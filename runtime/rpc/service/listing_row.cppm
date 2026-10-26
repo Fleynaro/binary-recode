@@ -17,7 +17,7 @@ struct ListingRow final {
     /// Instruction index recorded for instruction rows; unused for headers and data rows.
     std::size_t instruction_index{};
     /// Function index recorded for function-header rows; unused for other row kinds.
-    std::size_t function_index{};
+    std::size_t function_index{std::numeric_limits<std::size_t>::max()};
     /// Symbol index recorded for data rows; unused for other row kinds.
     std::size_t symbol_index{};
     /// Memory-region index for segment headers, or the sentinel when this row is not a segment header.
@@ -26,6 +26,8 @@ struct ListingRow final {
     bool function_header{};
     /// Whether this row represents projected data rather than an instruction.
     bool data_row{};
+    /// Whether an instruction row's function index was resolved while the listing snapshot was built.
+    bool function_owner_indexed{};
 };
 
 /// Describes an address-contiguous run whose individual byte rows are synthesized only for requested pages.

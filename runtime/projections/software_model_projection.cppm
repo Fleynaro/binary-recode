@@ -1406,31 +1406,86 @@ public:
                                                     instruction});
             }
         }
+        std::vector<core::Instruction> result;
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instructions", query.error());
             query_succeeded = false;
+            result.reserve(selected.size());
+            for (auto& [address, value] : selected) {
+                static_cast<void>(address);
+                result.push_back(std::move(value.second));
+            }
         } else {
-            // A one-pass storage scan loads each dense scope once while this canonical compatibility vector is built.
+            // Candidate manifests and each decoded scope are already ordered by full address. Merge that stream with
+            // the much smaller event-backed instruction set directly into the final vector. Building a std::map node
+            // for every chunk instruction made a 6.4M-row migration allocate a second, pointer-heavy instruction
+            // model before refresh_model copied the rows again.
+            const auto candidate_count = (*query)->candidate_count();
+            if (!candidate_count)
+                span.attribute("recode.projection.listing.count_prefetch_failed", true);
+            const auto count = candidate_count.value_or(0U);
+            if (count <= result.max_size() - std::min(selected.size(), result.max_size()))
+                result.reserve(count + selected.size());
+            span.attribute("recode.projection.listing.candidate_count",
+                           static_cast<std::int64_t>(std::min<std::size_t>(
+                               count, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            span.attribute("recode.projection.listing.event_instruction_count",
+                           static_cast<std::int64_t>(std::min<std::size_t>(
+                               selected.size(), static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            auto event_instruction = selected.begin();
+            bool has_pending_candidate{};
+            core::Address pending_address{};
+            std::uint64_t pending_sequence{};
+            std::optional<core::Instruction> pending_instruction;
+            const auto flush_candidate = [&] {
+                if (!has_pending_candidate || !pending_instruction)
+                    return;
+                while (event_instruction != selected.end() && event_instruction->first < pending_address) {
+                    result.push_back(std::move(event_instruction->second.second));
+                    ++event_instruction;
+                }
+                if (event_instruction != selected.end() && event_instruction->first == pending_address) {
+                    if (pending_sequence >= event_instruction->second.first)
+                        result.push_back(std::move(*pending_instruction));
+                    else
+                        result.push_back(std::move(event_instruction->second.second));
+                    ++event_instruction;
+                } else {
+                    result.push_back(std::move(*pending_instruction));
+                }
+                pending_instruction.reset();
+                has_pending_candidate = false;
+            };
             const auto scanned = (*query)->for_each_candidate(
-                [&selected](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
-                    auto& current = selected[record.instruction.key.address];
-                    // The chunk publication sequence decides whether a candidate supersedes a legacy row or an older
-                    // alternative at the same address.
-                    if (record.publication_sequence >= current.first)
-                        current = {record.publication_sequence, std::move(record.instruction)};
+                [&](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
+                    const auto& address = record.instruction.key.address;
+                    if (has_pending_candidate && address < pending_address)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "SQLite listing candidate scan violated its ordered-address contract"));
+                    if (has_pending_candidate && address != pending_address)
+                        flush_candidate();
+                    if (!has_pending_candidate) {
+                        pending_address = address;
+                        pending_sequence = record.publication_sequence;
+                        pending_instruction.emplace(std::move(record.instruction));
+                        has_pending_candidate = true;
+                    } else if (record.publication_sequence >= pending_sequence) {
+                        // Match the former address map's last-writer selection for equal or newer publications.
+                        pending_sequence = record.publication_sequence;
+                        pending_instruction.emplace(std::move(record.instruction));
+                    }
                     return {};
                 });
+            flush_candidate();
             if (!scanned) {
                 log_listing_query_failure("instructions", scanned.error());
                 query_succeeded = false;
             }
-        }
-        std::vector<core::Instruction> result;
-        result.reserve(selected.size());
-        for (auto& [address, value] : selected) {
-            static_cast<void>(address);
-            result.push_back(std::move(value.second));
+            for (; event_instruction != selected.end(); ++event_instruction)
+                result.push_back(std::move(event_instruction->second.second));
+            span.attribute("recode.projection.listing.materialization_mode", "ordered_stream_merge");
         }
         span.attribute("recode.projection.listing.materialized_instruction_count",
                        static_cast<std::int64_t>(result.size()));

@@ -190,6 +190,19 @@ public:
         return result;
     }
 
+    /// Returns the active candidate total without loading or deserializing any instruction object.
+    /// @param cancellation Cooperative stop request checked before reading the manifest and counts.
+    /// @return Exact candidate count for this pinned listing revision, or a storage/cancellation diagnostic.
+    [[nodiscard]] core::Result<std::size_t> candidate_count(std::stop_token cancellation = {}) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        const auto manifest = load_manifest(cancellation);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        return total_count(*manifest);
+    }
+
     /// Visits the complete active candidate stream while loading each scope group only once.
     /// @param visitor Callback receiving each resolved candidate by rvalue; it may update a caller-owned address map.
     /// @param cancellation Cooperative stop request checked before scopes and individual candidates are processed.

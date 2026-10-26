@@ -609,6 +609,7 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
 
     std::vector<core::Instruction> materialized;
     std::size_t chunk_deserializations{};
+    std::string materialization_mode;
     {
         telemetry::SpanCaptureScope captured_spans;
         materialized = projection->instructions();
@@ -616,8 +617,25 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
             captured_spans.spans(), [](const auto& span) {
                 return span.name == "storage.instruction_chunk.deserialize";
             }));
+        const auto materialization = std::ranges::find(
+            captured_spans.spans(), "projection.listing.compatibility_materialize",
+            &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(materialization, captured_spans.spans().end());
+        const auto mode = std::ranges::find_if(materialization->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.projection.listing.materialization_mode";
+        });
+        std::string captured_attribute_names;
+        for (const auto& attribute : materialization->attributes)
+            captured_attribute_names += attribute.key + ",";
+        ASSERT_NE(mode, materialization->attributes.end()) << captured_attribute_names;
+        ASSERT_TRUE(std::holds_alternative<std::string>(mode->value));
+        materialization_mode = std::get<std::string>(mode->value);
     }
     EXPECT_EQ(materialized.size(), instruction_count);
+    EXPECT_TRUE(std::ranges::is_sorted(materialized, {}, [](const auto& instruction) -> const core::Address& {
+        return instruction.key.address;
+    }));
+    EXPECT_EQ(materialization_mode, "ordered_stream_merge");
     // Six hundred rows cross the positional page limit, but the full scan must decode their shared scope only once.
     EXPECT_EQ(chunk_deserializations, 1U);
 }

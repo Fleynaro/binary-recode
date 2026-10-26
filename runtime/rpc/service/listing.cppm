@@ -543,11 +543,15 @@ public:
     /// @param row Database row or projected listing row to decode.
     /// @param position Replay or source position at which the operation begins.
     /// @param prefetched Address-to-reference pages prepared once for the complete Listing range, when available.
+    /// @param indexed_owner_rows Aggregate counter for constant-time ownership lookups.
+    /// @param fallback_owner_scans Aggregate counter for directly constructed legacy rows.
     /// @return Complete JSON DTO with bounded destination-side references for navigable rows.
     /// @throws RpcError If an indexed row points outside its captured listing snapshots.
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position,
                                              const std::map<core::Address, core::ReferencePage>* prefetched =
-                                                 nullptr) const {
+                                                 nullptr,
+                                             std::size_t* indexed_owner_rows = nullptr,
+                                             std::size_t* fallback_owner_scans = nullptr) const {
         if (row.memory_region_index != ListingRow::no_memory_region_index) {
             if (row.memory_region_index >= context_.memory_regions.size())
                 throw RpcError{-32001, "Listing segment header is out of range"};
@@ -658,11 +662,21 @@ public:
             throw RpcError{-32001, "Listing instruction row is out of range"};
         const auto& instruction = context_.instructions[row.instruction_index];
         const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
-        for (const auto& function : context_.functions)
-            if (function.body.contains(instruction.key.address)) {
-                owner = &function;
-                break;
-            }
+        if (row.function_owner_indexed) {
+            if (indexed_owner_rows != nullptr)
+                ++*indexed_owner_rows;
+            if (row.function_index < context_.functions.size())
+                owner = &context_.functions[row.function_index];
+        } else {
+            if (fallback_owner_scans != nullptr)
+                ++*fallback_owner_scans;
+            // Retain compatibility for callers/tests that construct legacy ListingRows directly.
+            for (const auto& function : context_.functions)
+                if (function.body.contains(instruction.key.address)) {
+                    owner = &function;
+                    break;
+                }
+        }
         auto result = context_.instruction_value(instruction, owner).object();
         result.emplace("id", "entry." + context_.address_string(instruction.key.address));
         result.emplace("position", static_cast<std::int64_t>(position));
@@ -747,6 +761,8 @@ public:
         span.attribute("recode.listing.returned_row_count", static_cast<std::int64_t>(end - begin));
         span.attribute("recode.listing.page_limit_applied", count->integer() > 512);
         span.attribute("recode.listing.unknown_byte_layout", show_unknown_bytes() ? "expanded" : "compact");
+        std::size_t indexed_owner_rows{};
+        std::size_t fallback_owner_scans{};
         std::set<core::Address> unique_targets;
         for (std::size_t position = begin; position < end; ++position) {
             const auto physical = physical_index_at_position(position);
@@ -861,7 +877,8 @@ public:
                 const auto physical = physical_index_at_position(position);
                 if (!physical)
                     throw RpcError{-32001, "Listing position does not resolve to a row"};
-                entry = listing_row_value(context_.listing_rows[*physical], position, &prefetched);
+                entry = listing_row_value(context_.listing_rows[*physical], position, &prefetched,
+                                          &indexed_owner_rows, &fallback_owner_scans);
             }
             if (reference_error) {
                 // Omit unavailable counts so callers can distinguish a failed preview from a true zero-reference row.
@@ -873,6 +890,10 @@ public:
             }
             entries.push_back(std::move(entry));
         }
+        span.attribute("recode.listing.indexed_function_owner_rows",
+                       static_cast<std::int64_t>(indexed_owner_rows));
+        span.attribute("recode.listing.fallback_function_owner_scans",
+                       static_cast<std::int64_t>(fallback_owner_scans));
         const auto page_result = end < total_count ? "page_returned_more_rows" : "page_reached_end";
         span.result(reference_error ? std::string{page_result} + "_without_xrefs" : page_result);
         return object({{"imageId", context_.image_id},

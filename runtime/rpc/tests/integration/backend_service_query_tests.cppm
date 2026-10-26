@@ -439,7 +439,30 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "limit must be a positive integer");
 
     stage = "finding the first instruction row in the Listing";
-    const auto first = first_instruction_entry();
+    JsonValue first;
+    {
+        recode::observability::telemetry::SpanCaptureScope captured_owner_lookup;
+        first = first_instruction_entry();
+        const auto indexed_owner_page = std::ranges::find_if(
+            captured_owner_lookup.spans(), [](const auto& span) {
+                if (span.name != "rpc.listing.range")
+                    return false;
+                const auto count = std::ranges::find_if(span.attributes, [](const auto& attribute) {
+                    return attribute.key == "recode.listing.indexed_function_owner_rows";
+                });
+                return count != span.attributes.end() && std::holds_alternative<std::int64_t>(count->value) &&
+                       std::get<std::int64_t>(count->value) > 0;
+            });
+        ASSERT_NE(indexed_owner_page, captured_owner_lookup.spans().end());
+        const auto fallback_owner_scans =
+            std::ranges::find_if(indexed_owner_page->attributes, [](const auto& attribute) {
+                return attribute.key == "recode.listing.fallback_function_owner_scans";
+            });
+        ASSERT_NE(fallback_owner_scans, indexed_owner_page->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(fallback_owner_scans->value));
+        EXPECT_EQ(std::get<std::int64_t>(fallback_owner_scans->value), 0);
+    }
+    ASSERT_TRUE(first.find("functionId"));
     const auto instruction_position = first.at("position").integer();
     stage = "requesting the bounded Listing page with references";
     const auto large_page = service().handle(
