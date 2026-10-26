@@ -343,76 +343,27 @@ public:
             auto selected = query_view->project_model_function_text_search_page(request);
             if (selected) {
                 const auto total = static_cast<std::int64_t>(selected->total_count);
-                // Compact imports keep function payloads in the migration projection, outside SQLite's native-event search index.
-                if (total == 0 && !context_.functions.empty()) {
-                    // Migration snapshots do not have one native FTS row per function, so the fallback must inspect
-                    // the retained function catalog. Resolve history timestamps in bounded SQL batches instead of
-                    // opening one indexed history query per match (which made broad GTA5 queries thousands of RPC
-                    // sub-operations despite retaining only a 30-row response page).
-                    constexpr auto timestamp_batch_size = core::contracts::maximum_entity_last_modified_batch_size;
-                    std::vector<std::string> matching_function_ids;
-                    std::vector<const core::FunctionSnapshot*> matching_functions;
-                    matching_function_ids.reserve(timestamp_batch_size);
-                    matching_functions.reserve(timestamp_batch_size);
-                    const auto flush_function_timestamp_batch = [&] {
-                        if (matching_function_ids.empty())
-                            return;
-                        const auto timestamps = query_view->last_modified_at_batch(matching_function_ids, "function");
-                        if (!timestamps)
-                            throw RpcError{-32001, "Global migrated function timestamp lookup failed: " +
-                                                       timestamps.error().message};
-                        if (timestamps->size() != matching_function_ids.size())
-                            throw RpcError{-32001, "Global migrated function timestamp lookup returned an invalid batch."};
-                        for (std::size_t index{}; index < matching_function_ids.size(); ++index) {
-                            const auto& function = *matching_functions[index];
-                            const auto& id = matching_function_ids[index];
-                            const auto last_modified = (*timestamps)[index];
-                            modified_at_by_entity.insert_or_assign(id, last_modified);
-                            const auto name = function.name.empty() ? id : function.name;
-                            // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
-                            add_result(object({{"id", id},
-                                               {"kind", "functions"},
-                                               {"entityKind", "functions"},
-                                               {"category", "internal"},
-                                               {"name", name},
-                                               {"detail", "native function"},
-                                               {"lastModified", static_cast<std::int64_t>(last_modified)},
-                                               {"navigation", object({{"kind", "listing"},
-                                                                      {"imageId", context_.image_id},
-                                                                      {"address", context_.address_string(function.key.entry)}})}}));
-                        }
-                        matching_function_ids.clear();
-                        matching_functions.clear();
-                    };
-                    for (const auto& function : context_.functions) {
-                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                        if (!query_matches(name + " " + function.key.entity.value()))
-                            continue;
-                        matching_function_ids.push_back(function.key.entity.value());
-                        matching_functions.push_back(&function);
-                        if (matching_function_ids.size() == timestamp_batch_size)
-                            flush_function_timestamp_batch();
-                    }
-                    flush_function_timestamp_batch();
-                } else {
-                    category_counts[std::string{function_bucket}] += total;
-                    for (const auto& match : selected->rows) {
-                        const auto& function = match.function;
-                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                        // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
-                        add_result(object(
-                                       {{"id", function.key.entity.value()},
-                                        {"kind", "functions"},
-                                        {"entityKind", "functions"},
-                                        {"category", "internal"},
-                                        {"name", name},
-                                        {"detail", "native function"},
-                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                                        {"navigation", object({{"kind", "listing"},
-                                                               {"imageId", context_.image_id},
-                                                               {"address", context_.address_string(function.key.entry)}})}}),
-                                   {}, {}, false);
-                    }
+                // Function names, qualified names, and IDs are represented by the SQLite history FTS projection.
+                // Keep empty-result searches on that index too; walking the retained catalog made a miss O(functions).
+                span.attribute("recode.search.function_catalog_scan_count", std::int64_t{0});
+                span.attribute("recode.search.function_search_source", "sqlite_projection");
+                category_counts[std::string{function_bucket}] += total;
+                for (const auto& match : selected->rows) {
+                    const auto& function = match.function;
+                    const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                    // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                    add_result(object(
+                                   {{"id", function.key.entity.value()},
+                                    {"kind", "functions"},
+                                    {"entityKind", "functions"},
+                                    {"category", "internal"},
+                                    {"name", name},
+                                    {"detail", "native function"},
+                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                    {"navigation", object({{"kind", "listing"},
+                                                           {"imageId", context_.image_id},
+                                                           {"address", context_.address_string(function.key.entry)}})}}),
+                               {}, {}, false);
                 }
             } else {
                 throw RpcError{-32001, "Global function search failed: " + selected.error().message};

@@ -330,11 +330,13 @@ public:
                                              "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
         std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
                                           : " WHERE n.project_id=?";
+        const std::string exact_name_predicate =
+            " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
+            "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
+            "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
+            "LIKE ? ESCAPE '\\')";
         if (!query_all) {
-            predicate += " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
-                         "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
-                         "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
-                         "LIKE ? ESCAPE '\\')";
+            predicate += exact_name_predicate;
             if (use_trigram_index)
                 predicate += " AND (f.search_text LIKE ? OR n.name='')";
         }
@@ -348,8 +350,42 @@ public:
             }
             return values;
         };
-        const auto count_sql = "SELECT COUNT(*)" + from + predicate + ";";
-        const auto count_rows = connection_->query_text_rows_without_span(count_sql, make_values());
+        const auto function_matches_cte = [&]() {
+            const std::string named_from =
+                " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
+                "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c ON "
+                "c.project_id=n.project_id AND c.aggregate_kind='function' AND c.entity_id=n.entity_id AND "
+                "c.event_id=n.event_id ";
+            const std::string unnamed_from =
+                " FROM function_current_by_name n JOIN current_entity_events c ON "
+                "c.project_id=n.project_id AND c.aggregate_kind='function' AND c.entity_id=n.entity_id AND "
+                "c.event_id=n.event_id ";
+            return "WITH function_matches(event_id,entity_id,created_key) AS ("
+                   "SELECT c.event_id,n.entity_id,c.created_key" + named_from + "WHERE n.project_id=? AND "
+                   "n.name<>''" + exact_name_predicate + " AND f.search_text LIKE ? UNION ALL "
+                   "SELECT c.event_id,n.entity_id,c.created_key" + unnamed_from + "WHERE n.project_id=? AND "
+                   "n.name=''" + exact_name_predicate + ") ";
+        };
+        const auto function_matches_values = [&]() {
+            return std::vector<std::string>{project_.value(), pattern, pattern, fts_pattern,
+                                            project_.value(), pattern, pattern};
+        };
+        const auto count_sql = use_trigram_index
+                                   ? function_matches_cte() + "SELECT COUNT(*) FROM function_matches;"
+                                   : "SELECT COUNT(*)" + from + predicate + ";";
+        const auto count_rows = [&]() {
+            telemetry::Span count_span{"storage.sqlite_entity_query.function_text_search.count",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            count_span.attribute("recode.search.function_search.strategy",
+                                 use_trigram_index ? "trigram_named_and_unnamed" : "current_name_index");
+            auto rows = connection_->query_text_rows_without_span(
+                count_sql, use_trigram_index ? function_matches_values() : make_values());
+            if (!rows)
+                count_span.fail(rows.error(), "count_function_text_matches");
+            else
+                count_span.result("counted");
+            return rows;
+        }();
         if (!count_rows) {
             span.fail(count_rows.error(), "count_function_text_matches");
             return std::unexpected(count_rows.error());
@@ -372,19 +408,39 @@ public:
         }
 
         const auto selected_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
-        auto page_sql = "SELECT c.event_id," + std::string{selected_entity_id} + from + predicate;
-        auto page_values = make_values();
+        auto page_sql = use_trigram_index
+                            ? function_matches_cte() + "SELECT event_id,entity_id FROM function_matches"
+                            : "SELECT c.event_id," + std::string{selected_entity_id} + from + predicate;
+        auto page_values = use_trigram_index ? function_matches_values() : make_values();
         const auto ordered_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
         if (request.cursor_last_modified_at) {
-            page_sql += " AND (c.created_key<? OR (c.created_key=? AND " + std::string{ordered_entity_id} + ">?))";
+            page_sql += use_trigram_index
+                            ? " WHERE (created_key<? OR (created_key=? AND entity_id>?))"
+                            : " AND (c.created_key<? OR (c.created_key=? AND " + std::string{ordered_entity_id} + ">?))";
             const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
             page_values.push_back(timestamp);
             page_values.push_back(timestamp);
             page_values.push_back(request.cursor_entity_id);
         }
-        page_sql += " ORDER BY c.created_key DESC," + std::string{ordered_entity_id} + " ASC LIMIT ?;";
+        page_sql += use_trigram_index ? " ORDER BY created_key DESC,entity_id ASC LIMIT ?;"
+                                      : " ORDER BY c.created_key DESC," + std::string{ordered_entity_id} +
+                                            " ASC LIMIT ?;";
         page_values.push_back(std::to_string(request.limit));
-        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        const auto rows = [&]() {
+            telemetry::Span page_span{"storage.sqlite_entity_query.function_text_search.page",
+                                      telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            page_span.attribute("recode.search.function_search.strategy",
+                                use_trigram_index ? "trigram_named_and_unnamed" : "current_name_index");
+            auto selected_rows = connection_->query_text_rows_without_span(page_sql, page_values);
+            if (!selected_rows)
+                page_span.fail(selected_rows.error(), "read_function_text_search_page");
+            else {
+                page_span.attribute("recode.storage.sqlite.page.returned_rows",
+                                    static_cast<std::int64_t>(selected_rows->size()));
+                page_span.result("read");
+            }
+            return selected_rows;
+        }();
         if (!rows) {
             span.fail(rows.error(), "read_function_text_search_page");
             return std::unexpected(rows.error());
@@ -396,7 +452,19 @@ public:
             span.fail(error, "validate_function_text_search_page");
             return std::unexpected(error);
         }
-        const auto selected = read_verified_events(*rows, "function", "FunctionStateChanged");
+        const auto selected = [&]() {
+            telemetry::Span hydrate_span{"storage.sqlite_entity_query.function_text_search.hydrate",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            auto hydrated = read_verified_events(*rows, "function", "FunctionStateChanged");
+            if (!hydrated)
+                hydrate_span.fail(hydrated.error(), "hydrate_function_text_search_page");
+            else {
+                hydrate_span.attribute("recode.storage.sqlite.page.hydrated_rows",
+                                       static_cast<std::int64_t>(hydrated->size()));
+                hydrate_span.result("verified");
+            }
+            return hydrated;
+        }();
         if (!selected) {
             span.fail(selected.error(), "hydrate_function_text_search_page");
             return std::unexpected(selected.error());
@@ -456,17 +524,17 @@ public:
                                                         " THEN 'globals' ELSE 'functions' END"
                                               : request.filter == "functions" ? category_expression
                                                                                 : "'globals'";
-        const std::string from =
+        const std::string indexed_from =
+            " FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid "
+            "CROSS JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
+            "AND c.entity_id=s.entity_id ";
+        const std::string direct_from =
             " FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
-            "AND c.entity_id=s.entity_id " +
-            (use_trigram_index ? "JOIN symbol_search_fts f ON f.rowid=s.rowid " : std::string{});
+            "AND c.entity_id=s.entity_id ";
+        const std::string from = use_trigram_index ? indexed_from : direct_from;
         std::string match_predicate;
         if (!request.query.empty()) {
-            if (use_trigram_index)
-                match_predicate = " AND ((" + global_predicate + " AND f.global_text LIKE ? AND " +
-                                  "s.global_search_text LIKE ? ESCAPE '\\') OR (NOT " + global_predicate +
-                                  " AND f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'))";
-            else
+            if (!use_trigram_index)
                 match_predicate = " AND ((" + global_predicate +
                                   " AND s.global_search_text LIKE ? ESCAPE '\\') OR (NOT " + global_predicate +
                                   " AND s.name LIKE ? ESCAPE '\\'))";
@@ -498,32 +566,83 @@ public:
         const std::string count_identity =
             "CASE WHEN " + global_predicate +
             " THEN COALESCE(s.space,'')||':'||CAST(s.address AS TEXT) ELSE s.entity_id END";
-        const auto count_rows = connection_->query_text_rows_without_span(
-            "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + from + "WHERE 1=1" +
-                match_predicate + eligible_predicate + " GROUP BY " + bucket_expression + ";",
-            base_values());
-        if (!count_rows) {
-            span.fail(count_rows.error(), "count_symbol_text_matches");
-            return std::unexpected(count_rows.error());
-        }
-
         SqliteSymbolTextSearchPage result;
-        for (const auto& row : *count_rows) {
-            if (row.size() != 2U || row[0].empty()) {
-                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "SQLite symbol-search count returned an unexpected row shape");
-                span.fail(error, "validate_symbol_text_match_count");
-                return std::unexpected(error);
+        const auto merge_count_rows = [&result](const std::vector<std::vector<std::string>>& rows)
+            -> core::Result<void> {
+            for (const auto& row : rows) {
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite symbol-search count returned an unexpected row shape"));
+                std::size_t count{};
+                const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
+                if (parse_error != std::errc{} || end != row[1].data() + row[1].size())
+                    return std::unexpected(
+                        core::Error::make(core::DiagnosticCode::event_corrupt, "SQLite symbol-search count is malformed"));
+                result.category_counts.insert_or_assign(row[0], count);
             }
-            std::size_t count{};
-            const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
-            if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
-                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "SQLite symbol-search count is malformed");
-                span.fail(error, "parse_symbol_text_match_count");
-                return std::unexpected(error);
+            return {};
+        };
+        const auto run_count_query = [&](const std::string& sql, const std::vector<std::string>& values,
+                                         std::string_view strategy) -> core::Result<void> {
+            telemetry::Span count_span{"storage.sqlite_entity_query.symbol_text_search.count",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            count_span.attribute("recode.search.symbol_search.strategy", strategy);
+            const auto rows = connection_->query_text_rows_without_span(sql, values);
+            if (!rows) {
+                count_span.fail(rows.error(), "count_symbol_text_matches");
+                return std::unexpected(rows.error());
             }
-            result.category_counts.emplace(row[0], count);
+            if (const auto merged = merge_count_rows(*rows); !merged) {
+                count_span.fail(merged.error(), "validate_symbol_text_match_count");
+                return merged;
+            }
+            count_span.attribute("recode.storage.sqlite.page.category_count_rows",
+                                 static_cast<std::int64_t>(rows->size()));
+            count_span.result("counted");
+            return {};
+        };
+        if (use_trigram_index) {
+            const std::vector<std::string> function_search_values{project_.value(), fts_pattern, exact_pattern};
+            const std::vector<std::string> global_search_values{project_.value(), fts_pattern, exact_pattern};
+            if (request.filter != "globals") {
+                const std::string function_bucket = request.filter == "all" ? "'functions'" : category_expression;
+                std::string function_count_sql =
+                    "SELECT " + function_bucket + ",COUNT(DISTINCT s.entity_id)" + indexed_from +
+                    "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\' AND NOT " + global_predicate;
+                if (request.filter == "functions")
+                    function_count_sql += " GROUP BY " + category_expression;
+                function_count_sql.push_back(';');
+                if (const auto counted = run_count_query(function_count_sql, function_search_values,
+                                                         "trigram_function_names");
+                    !counted) {
+                    span.fail(counted.error(), "count_symbol_function_matches");
+                    return std::unexpected(counted.error());
+                }
+            }
+            if (request.filter != "functions") {
+                const std::string global_count_sql =
+                    "SELECT 'globals',COUNT(DISTINCT " + count_identity + ")" + indexed_from +
+                    "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\' AND " +
+                    global_predicate + " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>'';";
+                if (const auto counted = run_count_query(global_count_sql, global_search_values,
+                                                         "trigram_global_symbols");
+                    !counted) {
+                    span.fail(counted.error(), "count_symbol_global_matches");
+                    return std::unexpected(counted.error());
+                }
+            }
+            span.attribute("recode.search.symbol_search.strategy", "trigram_partitioned_index");
+        } else {
+            const std::string count_sql =
+                "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + from + "WHERE 1=1" +
+                match_predicate + eligible_predicate + " GROUP BY " + bucket_expression + ";";
+            if (const auto counted = run_count_query(count_sql, base_values(), "current_symbol_projection");
+                !counted) {
+                span.fail(counted.error(), "count_symbol_text_matches");
+                return std::unexpected(counted.error());
+            }
+            span.attribute("recode.search.symbol_search.strategy", "current_symbol_projection");
         }
 
         std::vector<std::pair<std::string, std::string>> page_groups;
@@ -550,10 +669,20 @@ public:
         }
 
         for (const auto& [group, category_predicate] : page_groups) {
-            auto values = base_values();
+            const auto global_group = group == "globals";
+            auto values = use_trigram_index
+                              ? std::vector<std::string>{project_.value(), fts_pattern, exact_pattern}
+                              : base_values();
             std::string page_sql = "SELECT s.entity_id,s.name,s.space,CAST(s.address AS TEXT)," +
-                                   category_expression + ",c.created_key" + from + "WHERE 1=1" + match_predicate +
-                                   eligible_predicate + " AND " + category_predicate;
+                                   category_expression + ",c.created_key" + from;
+            if (use_trigram_index) {
+                page_sql += global_group
+                                ? "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\'"
+                                : "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'";
+                page_sql += eligible_predicate + " AND " + category_predicate;
+            } else {
+                page_sql += "WHERE 1=1" + match_predicate + eligible_predicate + " AND " + category_predicate;
+            }
             if (request.cursor_last_modified_at) {
                 // Current-event timestamps are zero-padded decimal keys, so lexical comparison preserves numeric order.
                 page_sql += " AND (c.created_key<? OR (c.created_key=? AND s.entity_id>?))";
