@@ -5,6 +5,7 @@ export module recode.service.trace_analysis;
 import std;
 import recode.core.trace_analysis;
 import recode.core.contracts.operation;
+import recode.core.contracts.project_query;
 import recode.core.contracts.trace_analysis;
 import recode.core.diagnostics;
 
@@ -12,6 +13,134 @@ export namespace recode::services::trace_analysis {
 
 namespace core = recode::core;
 namespace contracts = recode::core::contracts;
+
+/// Builds the provider-neutral trace request from bounded pages of one immutable project query.
+/// @param trace Finalized trace path selected for analysis.
+/// @param image_path Original executable path used by the trace provider for module matching.
+/// @param image_sha256 Stable SHA-256 identity of the loaded primary binary.
+/// @param preferred_image_base Static image base used to convert project addresses into RVAs.
+/// @param query Pinned project model whose function, block, and executable-region rows define the catalogs.
+/// @param context Cancellation and operation identity observed between bounded query pages.
+/// @return Sorted-independent RVA catalogs and half-open executable ranges, or a query/model diagnostic.
+[[nodiscard]] inline core::Result<core::TraceAnalysisRequest> make_trace_analysis_request(
+    std::filesystem::path trace, std::filesystem::path image_path, std::string image_sha256,
+    std::uint64_t preferred_image_base, const contracts::IProjectQuery& query,
+    const contracts::OperationContext& context) {
+    const bool valid_digest = image_sha256.size() == 64U && std::ranges::all_of(image_sha256, [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    });
+    if (trace.empty() || image_path.empty() || preferred_image_base == 0U || !valid_digest)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Trace catalog preparation requires trace, image, base, and SHA-256 inputs"));
+
+    core::TraceAnalysisRequest request;
+    request.trace = std::move(trace);
+    request.image_path = std::move(image_path);
+    request.image_sha256 = std::move(image_sha256);
+    request.preferred_image_base = preferred_image_base;
+    const auto page_size = contracts::maximum_project_model_enumeration_page_size;
+    const auto collect_regions = [&]() -> core::Result<void> {
+        using Kind = contracts::ProjectModelEnumerationKind;
+        std::size_t offset{};
+        std::optional<std::size_t> total;
+        while (!total || offset < *total) {
+            if (context.cancellation.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Trace catalog preparation was cancelled between region pages"));
+            auto page = query.project_model_enumeration_page({Kind::memory_regions}, offset, page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (const auto valid = contracts::validate_project_model_enumeration_page(
+                    *page, Kind::memory_regions, offset, page_size, total);
+                !valid)
+                return std::unexpected(valid.error());
+            total = page->total_count;
+            const auto* rows = std::get_if<std::vector<core::MemoryRegion>>(&page->rows);
+            if (rows == nullptr)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Project query returned the wrong memory-region page family"));
+            for (const auto& region : *rows) {
+                if (region.provenance != "pe_loader" || !region.permissions.executable ||
+                    region.range.start.space.name() != "ram" || region.range.end.space != region.range.start.space)
+                    continue;
+                if (region.range.start.offset < preferred_image_base ||
+                    region.range.end.offset < region.range.start.offset ||
+                    region.range.end.offset == std::numeric_limits<std::uint64_t>::max())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                             "Executable image region cannot be represented as an RVA interval"));
+                request.executable_ranges.push_back(core::TraceImageRange{
+                    region.range.start.offset - preferred_image_base,
+                    region.range.end.offset + 1U - preferred_image_base});
+            }
+            offset += rows->size();
+        }
+        std::ranges::sort(request.executable_ranges, {}, &core::TraceImageRange::start_rva);
+        for (std::size_t index{}; index < request.executable_ranges.size(); ++index)
+            if (request.executable_ranges[index].start_rva >= request.executable_ranges[index].end_rva ||
+                (index != 0U && request.executable_ranges[index].start_rva <
+                                    request.executable_ranges[index - 1U].end_rva))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Executable PE regions overlap or have invalid bounds"));
+        if (request.executable_ranges.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The analyzed project has no executable image regions"));
+        return {};
+    };
+    if (const auto regions = collect_regions(); !regions)
+        return std::unexpected(regions.error());
+
+    const auto is_executable_rva = [&request](std::uint64_t rva) {
+        const auto found = std::upper_bound(
+            request.executable_ranges.begin(), request.executable_ranges.end(), rva,
+            [](std::uint64_t address, const core::TraceImageRange& range) { return address < range.start_rva; });
+        return found != request.executable_ranges.begin() && rva < std::prev(found)->end_rva;
+    };
+    using Kind = contracts::ProjectModelEnumerationKind;
+    std::size_t offset{};
+    std::optional<std::size_t> total;
+    while (!total || offset < *total) {
+        if (context.cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Trace catalog preparation was cancelled between function pages"));
+        auto page = query.project_model_enumeration_page({Kind::functions}, offset, page_size);
+        if (!page)
+            return std::unexpected(page.error());
+        if (const auto valid = contracts::validate_project_model_enumeration_page(
+                *page, Kind::functions, offset, page_size, total);
+            !valid)
+            return std::unexpected(valid.error());
+        total = page->total_count;
+        const auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows);
+        if (functions == nullptr)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Project query returned the wrong function page family"));
+        for (const auto& function : *functions) {
+            const auto& entry = function.key.entry;
+            if (function.external || entry.space.name() != "ram" || entry.offset < preferred_image_base)
+                continue;
+            const auto function_rva = entry.offset - preferred_image_base;
+            if (!is_executable_rva(function_rva))
+                continue;
+            request.function_entry_rvas.push_back(function_rva);
+            for (const auto& block : function.blocks) {
+                std::optional<std::uint64_t> leader_rva;
+                if (!block.instruction_starts.empty()) {
+                    const auto first_instruction = block.instruction_starts.front();
+                    if (first_instruction >= preferred_image_base)
+                        leader_rva = first_instruction - preferred_image_base;
+                } else if (!block.ranges.empty()) {
+                    const auto& start = block.ranges.ranges().front().start;
+                    if (start.space == entry.space && start.offset >= preferred_image_base)
+                        leader_rva = start.offset - preferred_image_base;
+                }
+                if (leader_rva && is_executable_rva(*leader_rva))
+                    request.basic_block_entry_rvas.push_back(*leader_rva);
+            }
+        }
+        offset += functions->size();
+    }
+    return request;
+}
 
 namespace detail {
 
@@ -61,7 +190,8 @@ struct NormalizedRange {
 /// Normalizes image-relative executable ranges and validates their conversion to trace virtual addresses.
 /// @param request Analysis request whose image base and range list are validated.
 /// @return Sorted, non-overlapping image and runtime ranges.
-[[nodiscard]] inline core::Result<std::vector<NormalizedRange>> normalize_ranges(const core::TraceAnalysisRequest& request) {
+[[nodiscard]] inline core::Result<std::vector<NormalizedRange>>
+normalize_ranges(const core::TraceAnalysisRequest& request, std::uint64_t image_base) {
     std::vector<core::TraceImageRange> ranges = request.executable_ranges;
     for (const auto& range : ranges)
         if (range.start_rva >= range.end_rva)
@@ -80,11 +210,11 @@ struct NormalizedRange {
     std::vector<NormalizedRange> result;
     result.reserve(merged.size());
     for (const auto& range : merged) {
-        if (range.end_rva > std::numeric_limits<std::uint64_t>::max() - request.image_base)
+        if (range.end_rva > std::numeric_limits<std::uint64_t>::max() - image_base)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Executable range overflows the trace image base"));
-        result.push_back(NormalizedRange{range.start_rva, range.end_rva, request.image_base + range.start_rva,
-                                         request.image_base + range.end_rva});
+        result.push_back(NormalizedRange{range.start_rva, range.end_rva, image_base + range.start_rva,
+                                         image_base + range.end_rva});
     }
     return result;
 }
@@ -416,8 +546,19 @@ public:
         if (request.trace.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Trace analysis requires a trace path"));
+        if (request.image_path.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Trace analysis requires an image locator for module matching"));
         const auto aggregation_started = std::chrono::steady_clock::now();
-        auto ranges = detail::normalize_ranges(request);
+        const auto runtime_image_base = provider_.resolve_image_base(
+            contracts::TraceImageResolutionRequest{request.trace, request.image_path,
+                                                   request.preferred_image_base}, context);
+        if (!runtime_image_base)
+            return std::unexpected(runtime_image_base.error());
+        if (*runtime_image_base == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Trace provider resolved an invalid zero image base"));
+        auto ranges = detail::normalize_ranges(request, *runtime_image_base);
         if (!ranges)
             return std::unexpected(ranges.error());
 
@@ -431,12 +572,12 @@ public:
             request.basic_block_entry_rvas.end());
         for (const auto address : request.function_entry_rvas)
             if (!detail::contains_rva(address, *ranges) ||
-                address > std::numeric_limits<std::uint64_t>::max() - request.image_base)
+                address > std::numeric_limits<std::uint64_t>::max() - *runtime_image_base)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "A function entry is outside the executable image ranges"));
         for (const auto address : request.basic_block_entry_rvas)
             if (!detail::contains_rva(address, *ranges) ||
-                address > std::numeric_limits<std::uint64_t>::max() - request.image_base)
+                address > std::numeric_limits<std::uint64_t>::max() - *runtime_image_base)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "A basic-block entry is outside the executable image ranges"));
         if ((!request.function_entry_rvas.empty() || !request.basic_block_entry_rvas.empty()) && ranges->empty())
@@ -459,7 +600,7 @@ public:
             return result;
         }
 
-        const auto page_index = detail::build_page_index(request.image_base, statistics.functions.entries,
+        const auto page_index = detail::build_page_index(*runtime_image_base, statistics.functions.entries,
                                                          statistics.basic_blocks.entries);
         const bool use_page_index = !page_index.empty();
         std::vector<contracts::TraceInstructionRange> provider_ranges;
@@ -470,7 +611,7 @@ public:
 
         contracts::TraceInstructionScanRequest scan_request{std::move(request.trace), std::move(provider_ranges),
                                                             detail::trace_instruction_batch_size};
-        detail::AnalysisBatchSink sink{statistics, request.image_base, page_index, use_page_index, context};
+        detail::AnalysisBatchSink sink{statistics, *runtime_image_base, page_index, use_page_index, context};
         const auto prepared_at = std::chrono::steady_clock::now();
         const auto provider_summary = provider_.enumerate(std::move(scan_request), context, sink);
         if (!provider_summary)

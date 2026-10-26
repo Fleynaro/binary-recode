@@ -14,7 +14,7 @@ Acceptance criteria:
 - JSON is compact and deterministic, with two-integer rows, version/image metadata, strict validation, and stream-based read/write so production callers need not materialize a full JSON DOM/string.
 - Difference, intersection, and union run in linear time over canonical sorted rows. Function-entry and BB-entry statistics use the same address/count value type and can be mixed in these operations when image identity matches. Membership is based on key presence; count-preservation rules are explicit.
 - Tests cover generic service behavior with a fake provider, real TTD provider replay when the checked-in TTD runtime is available, serialization, malformed input, set operations, concurrency, cancellation, and million-row-scale behavior.
-- Documentation describes ownership, semantics, API cost, large-binary estimates, build/test commands, and limitations. No frontend or RPC path is added in this change.
+- Documentation describes ownership, semantics, API cost, large-binary estimates, build/test commands, and limitations. The original backend-only phase does not add frontend/RPC; a separate follow-up integrates the service through thin layers.
 
 ## Findings from Repository Reconnaissance
 
@@ -112,7 +112,7 @@ Implement direct linear merge functions for `difference(A,B)`, `intersection(A,B
 - **JSON:** exact compact bytes for a small fixture, round trip for function and BB stats, stream read/write, malformed fields/types/versions/ordering/duplicates/zero/overflow/trailing content, and a large row-array case without DOM parsing.
 - **Algebra:** empty and disjoint/intersecting sets, count semantics, source compatibility failures, derived symmetric difference, address zero and `UINT64_MAX` keys, and one-million-row linear operations.
 - **TTD adapter:** open the checked-in `.run`, stream non-empty executed-instruction batches through the provider, enforce the requested code range when supplied, exercise bounded cancellation, and verify provider builds without native TTD support.
-- **Build/workflow:** `build.bat trace_analysis --test` and `build.bat ttd_replay --test`; no frontend launch is needed because frontend files are unchanged.
+- **Original backend phase:** `build.bat trace_analysis --test` and `build.bat ttd_replay --test`. The follow-up also runs `build.bat rpc --test`, focused frontend validation, and the paired ready-mode VS Code launcher.
 
 ## Risks and Mitigations
 
@@ -152,6 +152,18 @@ The research draft had several design gaps; they are resolved here before coding
 - [x] Baseline time/RAM/disk costs and an index budget/fallback are stated.
 - [x] Focused build/test commands and native fixture strategy are identified.
 - [x] Self-review weaknesses were corrected before implementation begins.
+
+## Follow-up Plan: RPC and VS Code Workflows
+
+The user extended the scope after the provider-neutral service plan was reviewed: expose collection and operation-plan execution in `recode/traces`, while keeping all trace parsing, persisted-statistics JSON parsing, set evaluation, and output writing in backend services.
+
+1. Add three typed RPC methods: `traceAnalysis/collect`, `traceAnalysis/executePlan`, and `traceAnalysis/task`. Admission/status stay bounded; one backend worker serializes long trace replay and AST evaluation, limits pending/retained task records, cancels project-scoped collection when the project closes, and lets project-independent AST plans finish.
+2. For collection, validate a finalized `.run` under the active project's `recode/traces`, ask for `function` or `bb` from VS Code, and write `stats-<granularity>-<trace-stem>.json` beside the trace. Both origins remain the same address/count set and operations may mix them when image identity matches.
+3. Create `.trace-ast.json` files beside traces and add a context command to run them. The compact v1 grammar supports a `file` leaf, a directory or glob `files` group, and nested `diff`, `intersect`, and `union`; relative paths resolve from the AST directory, and omitted output defaults beside the plan. `diff` is binary; `intersect`/`union` may reduce grouped inputs.
+4. Keep extension code to selection, save/open behavior, one-second progress polling, and bounded DTO validation. Keep RPC code to validation, queue admission/status, and service delegation. The backend service remains responsible for AST deserialization, glob expansion, set algebra, and atomic output writing.
+5. Add focused frontend and RPC/service tests, update both module READMEs and the RPC API reference, run focused builds/tests, check both worktree diffs, and launch `pnpm run dev:extension:real:ready` from the paired frontend checkout.
+
+Follow-up self-review addresses likely gaps: unsaved AST editor content must be saved before backend execution; queued tasks must be polled at a fixed interval to avoid a busy loop; plans must not be cancelled on unrelated project close; and the operation DTO must not embed large statistics arrays. Collection remains project-bound while plan execution remains usable without an open project. RPC admission/status cost is independent of binary scale; worker cost is proportional to the selected trace/catalog or expanded statistics inputs and stays off the interactive request path.
 
 ## Review Decision
 

@@ -12,6 +12,7 @@ import recode.core.contracts.operation;
 import recode.core.contracts.trace_analysis;
 import recode.service.trace_analysis;
 import recode.service.trace_analysis_json;
+import recode.service.trace_analysis_operations;
 
 namespace recode::services::trace_analysis::tests {
 
@@ -19,6 +20,58 @@ namespace core = recode::core;
 namespace contracts = recode::core::contracts;
 
 inline constexpr std::string_view image_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Owns a deterministic temporary directory for AST deserialization, glob, set-algebra, and output-file tests.
+class TraceStatisticsOperationTest : public testing::Test {
+protected:
+    /// Removes output from a prior invocation and creates the test's isolated filesystem fixture.
+    void SetUp() override {
+        std::error_code error;
+        std::filesystem::remove_all(root_, error);
+        std::filesystem::create_directories(root_);
+    }
+
+    /// Removes temporary plan and statistics artifacts after each test case.
+    void TearDown() override {
+        std::error_code error;
+        std::filesystem::remove_all(root_, error);
+    }
+
+    /// Returns the stable isolated test root.
+    [[nodiscard]] const std::filesystem::path& root() const noexcept {
+        return root_;
+    }
+
+    /// Writes one canonical compact set used by a plan test.
+    /// @param path Destination statistics file.
+    /// @param rows Sorted nonzero address/count entries.
+    void write_set(const std::filesystem::path& path,
+                   std::initializer_list<core::TraceInvocationCount> rows) const {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream output{path, std::ios::binary | std::ios::trunc};
+        const core::TraceInvocationStatistics statistics{
+            std::string{image_digest}, std::vector<core::TraceInvocationCount>{rows}};
+        const auto written = write_invocation_statistics(output, statistics);
+        ASSERT_TRUE(written) << written.error().message;
+    }
+
+    /// Writes a UTF-8 plan document under the test root.
+    /// @param path Plan destination path.
+    /// @param json Complete plan source.
+    /// @return Plan path passed to the operation service.
+    [[nodiscard]] std::filesystem::path write_plan(const std::filesystem::path& path, std::string_view json) const {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream output{path, std::ios::binary | std::ios::trunc};
+        output.write(json.data(), static_cast<std::streamsize>(json.size()));
+        output.flush();
+        EXPECT_TRUE(output.good());
+        return path;
+    }
+
+private:
+    /// Stable temporary root; the test fixture removes any prior contents before creating it.
+    std::filesystem::path root_{std::filesystem::temp_directory_path() / "recode-trace-statistics-operation-tests"};
+};
 
 /// Supplies deterministic raw instruction batches without importing any trace-format code.
 class FakeInstructionProvider final : public contracts::ITraceInstructionProvider {
@@ -33,6 +86,20 @@ public:
     std::optional<contracts::TraceInstructionScanRequest> last_request;
     /// Tracks whether the analyzer invoked this source.
     bool called{};
+
+    /// Resolves synthetic traces at their declared preferred base.
+    /// @param request Synthetic image identity and preferred load address.
+    /// @param context Cancellation observation for this test analysis.
+    /// @return The preferred image base used by the fake trace.
+    [[nodiscard]] core::Result<std::uint64_t>
+    resolve_image_base(const contracts::TraceImageResolutionRequest& request,
+                       contracts::OperationContext context) override {
+        static_cast<void>(request);
+        if (context.cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Synthetic trace analysis was cancelled before replay"));
+        return 0x140000000ULL;
+    }
 
     [[nodiscard]] core::Result<contracts::TraceInstructionScanSummary>
     enumerate(contracts::TraceInstructionScanRequest request, contracts::OperationContext,
@@ -80,8 +147,9 @@ public:
 [[nodiscard]] core::TraceAnalysisRequest basic_request() {
     core::TraceAnalysisRequest request;
     request.trace = "synthetic.run";
+    request.image_path = "synthetic.exe";
     request.image_sha256 = image_digest;
-    request.image_base = 0x140000000ULL;
+    request.preferred_image_base = 0x140000000ULL;
     request.executable_ranges = {{0x1000U, 0x2000U}, {0x3000U, 0x4000U}};
     request.function_entry_rvas = {0x1000U, 0x1100U, 0x1000U};
     request.basic_block_entry_rvas = {0x1000U, 0x1008U, 0x1010U, 0x1100U};
@@ -97,7 +165,7 @@ public:
 TEST(TraceAnalysisService, CountsFunctionAndBasicBlockEntryHitsFromProviderBatches) {
     FakeInstructionProvider provider;
     const auto request = basic_request();
-    const auto base = request.image_base;
+    const auto base = request.preferred_image_base;
     provider.events = {base + 0x1000U, base + 0x1000U, base + 0x1008U, base + 0x1010U,
                        base + 0x1100U, base + 0x1100U, base + 0x1000U, base + 0x2000U};
     TraceAnalysisService service{provider};
@@ -127,7 +195,7 @@ TEST(TraceAnalysisService, CountsConcurrentBatchesWithoutChangingCanonicalAddres
     FakeInstructionProvider provider;
     provider.parallel = true;
     const auto request = basic_request();
-    const auto base = request.image_base;
+    const auto base = request.preferred_image_base;
     provider.events.reserve(40'000U);
     for (std::size_t index = 0U; index < 40'000U; ++index)
         provider.events.push_back(base + (index % 2U == 0U ? 0x1000U : 0x1008U));
@@ -175,7 +243,7 @@ TEST(TraceAnalysisService, RejectsTargetsOutsideTheExecutableCatalogBeforeOpenin
 TEST(TraceAnalysisService, PropagatesCancellationAndProviderErrors) {
     FakeInstructionProvider provider;
     const auto request = basic_request();
-    provider.events = {request.image_base + 0x1000U};
+    provider.events = {request.preferred_image_base + 0x1000U};
     TraceAnalysisService service{provider};
     contracts::OperationContext context;
     context.cancellation = contracts::CancellationQuery([] { return true; });
@@ -323,6 +391,84 @@ TEST(TraceStatisticsJson, ReadsLargeRowArraysIncrementally) {
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ(decoded->entries.size(), row_count);
     EXPECT_EQ(decoded->entries.back(), input.entries.back());
+}
+
+TEST_F(TraceStatisticsOperationTest, DeserializesNestedDifferenceAndDirectoryIntersection) {
+    write_set(root() / "stats-function-jump.json", {{1U, 4U}, {2U, 3U}, {5U, 1U}});
+    write_set(root() / "earlier" / "stats-function-walk.json", {{2U, 8U}, {3U, 1U}});
+    write_set(root() / "earlier" / "stats-bb-idle.json", {{2U, 2U}, {4U, 1U}});
+    const auto plan_path = write_plan(
+        root() / "plans" / "jump-only.trace-ast.json",
+        R"({"v":1,"out":"result.json","expr":{"op":"diff","args":[{"file":"../stats-function-jump.json"},{"op":"intersect","files":{"dir":"../earlier","pattern":"stats-*.json"}}]}})");
+
+    const auto result = TraceStatisticsOperationService::execute(plan_path);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->first, root() / "plans" / "result.json");
+    EXPECT_EQ(result->second.entries, (std::vector<core::TraceInvocationCount>{{1U, 4U}, {5U, 1U}}));
+    std::ifstream output{result->first, std::ios::binary};
+    const auto decoded = read_invocation_statistics(output);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(*decoded, result->second);
+}
+
+TEST_F(TraceStatisticsOperationTest, ExpandsRecursiveGlobAndDefaultsOutputBesidePlan) {
+    write_set(root() / "inputs" / "first.json", {{4U, 2U}, {8U, 1U}});
+    write_set(root() / "inputs" / "nested" / "second.json", {{8U, 9U}, {12U, 1U}});
+    const auto plan_path = write_plan(
+        root() / "plans" / "union.trace-ast.json",
+        R"({"v":1,"expr":{"op":"union","files":{"glob":"../inputs/**/*.json"}}})");
+
+    const auto result = TraceStatisticsOperationService::execute(plan_path);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->first, root() / "plans" / "stats-result-union.trace-ast.json");
+    EXPECT_EQ(result->second.entries,
+              (std::vector<core::TraceInvocationCount>{{4U, 2U}, {8U, 9U}, {12U, 1U}}));
+}
+
+TEST_F(TraceStatisticsOperationTest, ResolvesAbsoluteStatisticsPathsAndRejectsMismatchedImages) {
+    write_set(root() / "first.json", {{1U, 2U}});
+    const auto absolute_path = root() / "first.json";
+    const auto plan_path = write_plan(
+        root() / "absolute.trace-ast.json",
+        "{\"v\":1,\"expr\":{\"file\":\"" + absolute_path.generic_string() + "\"}}");
+    const auto absolute_result = TraceStatisticsOperationService::execute(plan_path);
+    ASSERT_TRUE(absolute_result) << absolute_result.error().message;
+
+    write_set(root() / "other-image.json", {{1U, 2U}});
+    std::ofstream different_image{root() / "other-image.json", std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(write_invocation_statistics(different_image,
+                                            core::TraceInvocationStatistics{
+                                                std::string(64U, 'b'), {{1U, 2U}}}));
+    different_image.flush();
+    different_image.close();
+    const auto mismatch_plan = write_plan(
+        root() / "mismatch.trace-ast.json",
+        R"({"v":1,"expr":{"op":"intersect","args":[{"file":"first.json"},{"file":"other-image.json"}]}})");
+    const auto mismatch = TraceStatisticsOperationService::execute(mismatch_plan);
+    ASSERT_FALSE(mismatch);
+    EXPECT_EQ(mismatch.error().code, core::DiagnosticCode::resource_mismatch);
+}
+
+TEST_F(TraceStatisticsOperationTest, RejectsMalformedAndOverdeepPlansBeforeEvaluation) {
+    const auto bad_operation = write_plan(root() / "bad.trace-ast.json",
+                                          R"({"v":1,"expr":{"op":"difference","args":[]}})");
+    const auto malformed = TraceStatisticsOperationService::deserialize_plan(bad_operation);
+    ASSERT_FALSE(malformed);
+    EXPECT_EQ(malformed.error().code, core::DiagnosticCode::parse_failure);
+
+    std::string deep_document = R"({"v":1,"expr":)";
+    for (std::size_t index{}; index < 160U; ++index)
+        deep_document += R"({"op":"union","args":[)";
+    deep_document += R"({"file":"missing.json"})";
+    for (std::size_t index{}; index < 160U; ++index)
+        deep_document += "]}}";
+    deep_document += "}";
+    const auto deep_plan = write_plan(root() / "deep.trace-ast.json", deep_document);
+    const auto too_deep = TraceStatisticsOperationService::deserialize_plan(deep_plan);
+    ASSERT_FALSE(too_deep);
+    EXPECT_EQ(too_deep.error().code, core::DiagnosticCode::parse_failure);
 }
 
 } // namespace recode::services::trace_analysis::tests

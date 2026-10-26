@@ -39,6 +39,18 @@ inline constexpr std::uint32_t maximum_worker_batch = 65'536U;
                              "Build on Windows with Microsoft.TimeTravelDebugging.Apis and TTD runtime DLLs.");
 }
 
+/// Converts a module path to a stable, case-folded spelling for Windows TTD image matching.
+/// @param path Absolute or relative module path supplied by the project or replay cursor.
+/// @return Lexically normalized generic path with ASCII case folded for Windows path components.
+[[nodiscard]] inline std::string normalized_module_path(const std::filesystem::path& path) {
+    auto spelling = path.lexically_normal().generic_u8string();
+    std::string result{reinterpret_cast<const char*>(spelling.data()), spelling.size()};
+    std::ranges::transform(result, result.begin(), [](unsigned char character) {
+        return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character);
+    });
+    return result;
+}
+
 /// Holds raw instruction addresses for one worker and one active replay segment.
 struct WorkerBuffer {
     /// Raw absolute instruction addresses collected since the last bounded flush.
@@ -54,6 +66,49 @@ struct ThreadBufferCache {
     /// State-owned buffer used by this worker while its generation is active.
     WorkerBuffer* buffer{};
 };
+
+/// Retains one already-open TTD engine/cursor for image resolution and its following scan.
+struct ReplayHandle {
+#if defined(RECODE_HAS_TTD_REPLAY)
+    /// Initialized engine whose trace metadata has already been loaded.
+    TTD::Replay::UniqueReplayEngine engine;
+    /// Cursor positioned at the trace's first event and ready for executable-range watchpoints.
+    TTD::Replay::UniqueCursor cursor;
+    /// Engine initialization duration shared with the eventual scan summary.
+    std::chrono::nanoseconds open_elapsed{};
+#endif
+    /// Lexically normalized trace path identifying the retained native replay session.
+    std::filesystem::path trace;
+};
+
+#if defined(RECODE_HAS_TTD_REPLAY)
+/// Opens one first-position replay session for either image lookup or an independent instruction scan.
+/// @param trace Existing finalized TTD trace path.
+/// @return Initialized engine/cursor with its setup time, or a Replay API diagnostic.
+[[nodiscard]] inline core::Result<ReplayHandle> open_replay_handle(const std::filesystem::path& trace) {
+    const auto open_started = std::chrono::steady_clock::now();
+    auto [engine, create_result] = TTD::Replay::MakeReplayEngine();
+    if (create_result != 0 || engine == nullptr)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Windows TTD MakeReplayEngine failed while opening the trace"));
+    if (!engine->Initialize(trace.wstring().c_str()))
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Windows TTD could not initialize the selected trace"));
+    TTD::Replay::UniqueCursor cursor{engine->NewCursor()};
+    if (!cursor)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Windows TTD did not create a replay cursor"));
+    cursor->SetPosition(engine->GetFirstPosition());
+
+    ReplayHandle replay;
+    replay.trace = trace.lexically_normal();
+    replay.open_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - open_started);
+    replay.engine = std::move(engine);
+    replay.cursor = std::move(cursor);
+    return replay;
+}
+#endif
 
 /// Reuses one lightweight run/buffer pair per native callback thread.
 inline thread_local ThreadBufferCache thread_buffer_cache;
@@ -192,7 +247,7 @@ void finish_all_workers(ReplayState& state) noexcept {
 /// Executes the TTD trace scan using only the Replay API event collection and bounded raw-address buffers.
 [[nodiscard]] inline core::Result<contracts::TraceInstructionScanSummary>
 enumerate_native(contracts::TraceInstructionScanRequest request, contracts::OperationContext& context,
-                 contracts::ITraceInstructionBatchSink& sink) {
+                 contracts::ITraceInstructionBatchSink& sink, ReplayHandle replay) {
     if (request.trace.empty() || request.ranges.empty())
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "TTD analysis requires a trace path and executable ranges"));
@@ -224,24 +279,24 @@ enumerate_native(contracts::TraceInstructionScanRequest request, contracts::Oper
 
 #if !defined(RECODE_HAS_TTD_REPLAY)
     static_cast<void>(sink);
+    static_cast<void>(replay);
     return std::unexpected(unsupported());
 #else
-    const auto open_started = std::chrono::steady_clock::now();
-    auto [engine, create_result] = TTD::Replay::MakeReplayEngine();
-    if (create_result != 0 || engine == nullptr)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "Windows TTD MakeReplayEngine failed with code " +
-                                                     std::to_string(create_result)));
-    if (!engine->Initialize(request.trace.wstring().c_str()))
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "Windows TTD could not initialize the requested trace"));
-    TTD::Replay::UniqueCursor cursor{engine->NewCursor()};
-    if (!cursor)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "Windows TTD did not create an analysis cursor"));
-    cursor->SetPosition(engine->GetFirstPosition());
-    const auto open_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - open_started);
+    // The normal service path already opened the trace while resolving its image base. Direct contract callers may
+    // enumerate an address filter independently, in which case initialize a scan-only replay session here.
+    if (!replay.engine || !replay.cursor) {
+        auto opened = open_replay_handle(request.trace);
+        if (!opened)
+            return std::unexpected(opened.error());
+        replay = std::move(*opened);
+    }
+    if (replay.trace != request.trace.lexically_normal() || !replay.engine || !replay.cursor)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::conflict,
+            "TTD scan received a replay handle for a different trace"));
+    auto engine = std::move(replay.engine);
+    auto cursor = std::move(replay.cursor);
+    const auto open_elapsed = replay.open_elapsed;
 
     ReplayState state;
     state.sink = &sink;
@@ -338,6 +393,83 @@ enumerate_native(contracts::TraceInstructionScanRequest request, contracts::Oper
 /// Implements the provider-neutral instruction stream contract with a dedicated Windows TTD Replay cursor.
 class WinTtdTraceInstructionProvider final : public contracts::ITraceInstructionProvider {
 public:
+    /// Finds the module instance that corresponds to the analyzed project image in the selected trace.
+    /// @param request Trace path, project image locator, and static preferred base.
+    /// @param context Cancellation observation for the image lookup.
+    /// @return Runtime module base recorded in TTD or a structured unsupported/missing/ambiguous diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t>
+    resolve_image_base(const contracts::TraceImageResolutionRequest& request,
+                       contracts::OperationContext context) override {
+#if defined(RECODE_HAS_TTD_REPLAY)
+        // A reused provider must never let a failed second resolution reuse the first trace's engine or base mapping.
+        replay_.cursor.reset();
+        replay_.engine.reset();
+        replay_.trace.clear();
+        replay_.open_elapsed = std::chrono::nanoseconds{};
+#endif
+        if (context.cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Trace image resolution was cancelled before TTD opened"));
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(request);
+        return std::unexpected(trace_detail::unsupported());
+#else
+        if (request.trace.empty() || request.image_path.empty() || request.preferred_image_base == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Trace image resolution requires trace, image, and preferred-base inputs"));
+        auto replay = trace_detail::open_replay_handle(request.trace);
+        if (!replay)
+            return std::unexpected(replay.error());
+        auto& engine = replay->engine;
+        auto& cursor = replay->cursor;
+
+        const auto expected_path = trace_detail::normalized_module_path(request.image_path);
+        const auto expected_filename = trace_detail::normalized_module_path(request.image_path.filename());
+        std::optional<std::uint64_t> exact_match;
+        std::optional<std::uint64_t> filename_match;
+        bool duplicate_exact{};
+        bool duplicate_filename{};
+        for (std::size_t index{}; index < cursor->GetModuleCount(); ++index) {
+            const auto& instance = cursor->GetModuleList()[index];
+            if (instance.pModule == nullptr)
+                continue;
+            const auto* module = instance.pModule;
+            const std::filesystem::path module_path{std::wstring{module->pName, module->NameLength}};
+            const auto candidate_path = trace_detail::normalized_module_path(module_path);
+            const auto base = static_cast<std::uint64_t>(module->Address);
+            if (candidate_path == expected_path) {
+                duplicate_exact = exact_match.has_value() && *exact_match != base;
+                exact_match = base;
+            }
+            if (trace_detail::normalized_module_path(module_path.filename()) == expected_filename) {
+                duplicate_filename = filename_match.has_value() && *filename_match != base;
+                filename_match = base;
+            }
+        }
+        if (context.cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Trace image resolution was cancelled during module lookup"));
+        if (exact_match && !duplicate_exact) {
+            replay_ = std::move(*replay);
+            return *exact_match;
+        }
+        if (exact_match && duplicate_exact)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The trace contains multiple runtime instances of the selected image"));
+        if (filename_match && !duplicate_filename) {
+            replay_ = std::move(*replay);
+            return *filename_match;
+        }
+        if (filename_match && duplicate_filename)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "The trace contains multiple modules with the selected image filename"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_mismatch,
+            "The selected trace does not contain the project's analyzed image at its initial replay position",
+            "Use a trace recorded from this exact executable and ensure its main module is present at trace start."));
+#endif
+    }
+
     /// Streams every executed instruction address matching the request's ranges in bounded concurrent batches.
     /// @param request Finalized `.run` path, absolute executable ranges, and maximum batch size.
     /// @param context Cancellation and operation identity for this offline pass.
@@ -345,8 +477,12 @@ public:
     [[nodiscard]] core::Result<contracts::TraceInstructionScanSummary>
     enumerate(contracts::TraceInstructionScanRequest request, contracts::OperationContext context,
               contracts::ITraceInstructionBatchSink& sink) override {
-        return trace_detail::enumerate_native(std::move(request), context, sink);
+        return trace_detail::enumerate_native(std::move(request), context, sink, std::move(replay_));
     }
+
+private:
+    /// Cached from image resolution so replay initialization occurs only once for a single analysis operation.
+    trace_detail::ReplayHandle replay_;
 };
 
 } // namespace recode::services::debugger::win_ttd

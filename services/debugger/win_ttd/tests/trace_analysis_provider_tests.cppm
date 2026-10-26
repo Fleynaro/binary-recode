@@ -61,6 +61,30 @@ TEST(WinTtdTraceInstructionProvider, StreamsRawExecutedAddressesInBoundedBatches
     EXPECT_GT(result->analyzed_segments, 0U);
 }
 
+TEST(WinTtdTraceInstructionProvider, ReusesReplaySessionOpenedForImageBaseResolution) {
+    WinTtdTraceInstructionProvider provider;
+    const auto trace = trace_fixture();
+    const auto image = std::filesystem::current_path() /
+                       "services/debugger/win_ttd/tests/data/debugger_debuggee.exe";
+    const auto runtime_base = provider.resolve_image_base(
+        contracts::TraceImageResolutionRequest{trace, image, 0x140000000ULL}, {});
+    if (!runtime_base && runtime_base.error().code == core::DiagnosticCode::unsupported)
+        GTEST_SKIP() << runtime_base.error().message;
+
+    ASSERT_TRUE(runtime_base) << runtime_base.error().message;
+    CountingInstructionSink sink;
+    contracts::TraceInstructionScanRequest request;
+    request.trace = trace;
+    request.ranges = {{*runtime_base, std::numeric_limits<std::uint64_t>::max()}};
+    request.maximum_batch_instructions = 16'384U;
+    const auto result = provider.enumerate(std::move(request), {}, sink);
+
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_GT(sink.batches.load(std::memory_order_relaxed), 0U);
+    EXPECT_GT(sink.events.load(std::memory_order_relaxed), 0U);
+    EXPECT_EQ(result->executed_instructions, sink.events.load(std::memory_order_relaxed));
+}
+
 TEST(WinTtdTraceInstructionProvider, RejectsUnfilteredScansAndHonorsPreflightCancellation) {
     WinTtdTraceInstructionProvider provider;
     CountingInstructionSink sink;

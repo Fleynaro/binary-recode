@@ -44,6 +44,16 @@ struct TraceInstructionScanSummary {
     std::chrono::nanoseconds replay{};
 };
 
+/// Identifies the analyzed image so a trace provider can resolve its trace-specific load base.
+struct TraceImageResolutionRequest {
+    /// Trace artifact whose recorded module map is inspected.
+    std::filesystem::path trace;
+    /// Original binary path or stable image locator used to match a loaded module.
+    std::filesystem::path image_path;
+    /// Preferred static base recorded by the project loader.
+    std::uint64_t preferred_image_base{};
+};
+
 /// Consumes bounded batches of raw instruction addresses from a provider.
 class ITraceInstructionBatchSink {
 public:
@@ -63,6 +73,13 @@ class ITraceInstructionProvider {
 public:
     /// Releases the provider and its native trace resources.
     virtual ~ITraceInstructionProvider() = default;
+
+    /// Resolves the analyzed image's actual load base before the RVA catalog is matched to trace events.
+    /// @param request Trace path, stable image locator, and preferred image base.
+    /// @param context Stable operation identity and cancellation observation.
+    /// @return Trace-specific module base or an explicit missing/ambiguous-image diagnostic.
+    [[nodiscard]] virtual Result<std::uint64_t>
+    resolve_image_base(const TraceImageResolutionRequest& request, OperationContext context) = 0;
 
     /// Streams executed instruction addresses from the requested ranges in bounded batches.
     /// @param request Trace path, absolute executable ranges, and batch limit.

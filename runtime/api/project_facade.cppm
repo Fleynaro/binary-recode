@@ -69,6 +69,12 @@ public:
         return session_->state();
     }
 
+    /// Returns the primary artifact identity, including the SHA-256 completed during binary loading.
+    /// @return Immutable project-owned metadata valid while this facade remains open.
+    [[nodiscard]] const core::BinaryArtifact& primary_artifact() const noexcept {
+        return session_->primary_artifact();
+    }
+
     /// Reads one bounded project event-history page using backend-validated filters and a pinned sequence view.
     /// @param filter Exact query constraints, snapshot, cursor, and page size supplied by the RPC boundary.
     /// @return Newest-first readable metadata for the selected page, or a storage diagnostic.

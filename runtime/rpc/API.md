@@ -191,6 +191,18 @@ Recording is coordinated by the provider-neutral `TraceRecordingCoordinator`, wh
 
 The coordinator enforces `maximumDurationMs` on the backend and reports `durationLimitReached`; this works even if the editor closes. `maximumFileSizeBytes`, rolling mode, children, module filters, and replay CPU/virtual CPU settings are advertised through provider capabilities, with provider-specific values carried only in `providerConfiguration`. Existing trace and advertised diagnostic companion files are never silently replaced: explicit naming fails on collision, while numeric/timestamp strategies choose an unused stem. `keepDiagnosticLog` controls whether a provider-created companion log remains after capture; the Windows TTD provider removes its `.out` sidecar when the option is false. Backend shutdown requests a provider stop and joins the session worker. TTD attach may leave its injected recorder components in the target after tracing stops, as documented by Microsoft; stopping capture does not kill the target.
 
+### Trace Statistics
+
+Trace statistics run through the provider-neutral `TraceAnalysisService`; the Windows TTD provider only resolves the recorded module and streams executed instruction addresses. Long work is admitted to a single background worker so the RPC request returns a task ID without replaying a trace or reading the full function catalog inline. Task IDs are retained in a bounded history of 256 results; at most 16 tasks wait behind the active task.
+
+| Method | Parameters | Result and behavior |
+| --- | --- | --- |
+| `traceAnalysis/collect` | `{ tracePath, granularity }`; `tracePath` is an absolute or project-relative finalized `.run` file under `<project>/recode/traces`; `granularity` is `function` or `bb` | Queued task snapshot. Requires an analyzed PE project. The worker pages the function and executable-region catalog, resolves the recorded image base, scans the TTD trace, and writes compact `stats-<granularity>-<trace-stem>.json` beside the trace. The result uses the generic standalone set schema `{"v":1,"i":"<sha256>","r":[[rva,count],...]}`. Admission is O(1) after request validation; background work is O(F+B+E) for F function rows, B block leaders, and E executed instruction events, with bounded catalog pages and provider batches. |
+| `traceAnalysis/executePlan` | `{ planPath }`; an absolute or plan-relative `.trace-ast.json` JSON plan path | Queued task snapshot; a loaded project is not required. AST parsing, input path expansion, JSON set loading, Boolean evaluation, and output commit all run in `services/trace_analysis`. Output uses the plan's optional `out` value or defaults to `stats-result-<plan-stem>.json` beside the plan. Admission is O(1); background work is proportional to expanded input files and their address/count rows. |
+| `traceAnalysis/task` | `{ taskId }` | One task snapshot: `{ taskId, kind, state }` plus `outputPath` and `entryCount` on completion or `message` on failure/cancellation. Lookup is O(log 256), independent of project size. |
+
+Task lifecycle states are `queued`, `running`, `completed`, `failed`, and `cancelled`. Closing a project requests cancellation of its project-scoped collection tasks; plan execution is project-independent and continues. Backend shutdown cancels both kinds of task. These methods do not mutate the project projection and therefore do not emit `rpc/writeCompleted`.
+
 ### TTD Function Snapshots
 
 Function snapshot extraction replays a recorded trace and writes portable, isolated test inputs beneath each selected function's existing generated `build/tests` directory. A selected batch is processed in one ordered replay so call boundaries and nested target invocations retain one shared trace order.

@@ -86,10 +86,12 @@ struct TraceAnalysisResult {
 struct TraceAnalysisRequest {
     /// Finalized trace path opened by the selected provider.
     std::filesystem::path trace;
+    /// Host path or stable image locator used by the provider to match this image in the trace.
+    std::filesystem::path image_path;
     /// Lowercase SHA-256 identity used to compare persisted statistics across runs.
     std::string image_sha256;
-    /// Runtime base address of this image in the selected trace.
-    std::uint64_t image_base{};
+    /// Preferred static image base from which the provider resolves the trace-specific load base.
+    std::uint64_t preferred_image_base{};
     /// Executable image-relative ranges monitored by the provider.
     std::vector<TraceImageRange> executable_ranges;
     /// Image-relative function entry addresses from the analyzed binary catalog.
