@@ -10,6 +10,7 @@ The contract modules define service, provider, operation, command, persistence, 
 - [`command.cppm`](command.cppm), [`event_store.cppm`](event_store.cppm), [`projection.cppm`](projection.cppm), and [`event_bus.cppm`](event_bus.cppm) define runtime infrastructure boundaries without naming SQLite or native Ghidra classes.
 - [`debugger.cppm`](debugger.cppm), [`debugger_execution.cppm`](debugger_execution.cppm), and [`trace_recorder.cppm`](trace_recorder.cppm) define portable live/replay debugging and recording interfaces.
 - [`runtime_library_loader.cppm`](runtime_library_loader.cppm) and [`test_snapshot_recorder.cppm`](test_snapshot_recorder.cppm) provide provider-neutral runtime-library and test-snapshot entrypoints.
+- [`trace_analysis.cppm`](trace_analysis.cppm) separates the format-neutral analyzer from trace providers that stream bounded batches of executed instruction addresses.
 - [`migration.cppm`](migration.cppm) defines a format-neutral source path, format validation result, normalized entity envelope, progress snapshot, and streaming migration-provider interface for files and folders.
 
 Implementations live under [`../../services`](../../services) and [`../../runtime`](../../runtime); this layer remains independent of those concrete components.

@@ -14,7 +14,10 @@ else()
 endif()
 
 add_library(recode_win_ttd_replay STATIC)
-target_sources(recode_win_ttd_replay PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES win_ttd.cppm)
+target_sources(recode_win_ttd_replay PUBLIC FILE_SET cxx_modules TYPE CXX_MODULES FILES
+    win_ttd.cppm
+    trace_analysis_provider.cppm
+)
 add_library(ReCode::WinTtdReplay ALIAS recode_win_ttd_replay)
 target_link_libraries(recode_win_ttd_replay PUBLIC ReCode::Core ReCode::Std)
 target_compile_features(recode_win_ttd_replay PUBLIC cxx_std_23)
