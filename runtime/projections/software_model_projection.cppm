@@ -674,6 +674,139 @@ public:
         }
     }
 
+    /// Returns one address-ordered page of direct instruction events, function entries, or symbols.
+    /// @param request Exact row family, inclusive address range, offset, and maximum page size.
+    /// @return Exact matching total and typed rows, or a validation, SQLite, or event diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelAddressPage>
+    project_model_address_page(const core::contracts::ProjectModelAddressPageRequest& request) const override {
+        using Kind = core::contracts::ProjectModelAddressPageKind;
+        using Page = core::contracts::ProjectModelAddressPage;
+        if (request.range.start.space != request.range.end.space ||
+            request.range.start.offset > request.range.end.offset || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            request.offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model address page request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->address_page(request);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page{request.kind, request.range, request.offset, selected->total_count,
+                      std::vector<core::Instruction>{}};
+            if (request.kind == Kind::instruction_events) {
+                std::vector<core::Instruction> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Instruction>(
+                        event, [](const auto& model) { return model.instructions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::function_entries) {
+                std::vector<core::FunctionSnapshot> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                        event, [](const auto& model) { return model.functions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::symbols) {
+                std::vector<core::Symbol> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model address page row family is invalid"));
+            }
+            if (const auto valid = core::contracts::validate_project_model_address_page(page, request); !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        Page page{request.kind, request.range, request.offset, 0U, std::vector<core::Instruction>{}};
+        if (request.kind == Kind::instruction_events) {
+            std::vector<core::Instruction> rows;
+            std::size_t matching_count{};
+            auto current = instructions_.lower_bound(request.range.start);
+            for (; current != instructions_.end() && current->first.space == request.range.start.space &&
+                   current->first.offset <= request.range.end.offset; ++current, ++matching_count) {
+                if (matching_count >= request.offset && rows.size() < request.limit)
+                    rows.push_back(current->second);
+            }
+            page.total_count = matching_count;
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model instruction address offset is out of range"));
+            page.rows = std::move(rows);
+        } else if (request.kind == Kind::function_entries) {
+            std::vector<core::FunctionSnapshot> matches;
+            for (const auto& [identity, function] : functions_) {
+                static_cast<void>(identity);
+                if (request.range.contains(function.key.entry))
+                    matches.push_back(function);
+            }
+            std::ranges::sort(matches, [](const auto& left, const auto& right) {
+                return left.key.entry != right.key.entry ? left.key.entry < right.key.entry
+                                                         : left.key.entity.value() < right.key.entity.value();
+            });
+            page.total_count = matches.size();
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model function address offset is out of range"));
+            const auto count = std::min(request.limit, page.total_count - request.offset);
+            std::vector<core::FunctionSnapshot> rows;
+            rows.reserve(count);
+            for (std::size_t index = 0U; index < count; ++index)
+                rows.push_back(std::move(matches[request.offset + index]));
+            page.rows = std::move(rows);
+        } else if (request.kind == Kind::symbols) {
+            std::vector<core::Symbol> matches;
+            for (const auto& [identity, symbol] : symbols_) {
+                static_cast<void>(identity);
+                if (symbol.address && request.range.contains(*symbol.address))
+                    matches.push_back(symbol);
+            }
+            std::ranges::sort(matches, [](const auto& left, const auto& right) {
+                if (left.address != right.address)
+                    return left.address < right.address;
+                return left.id.value() < right.id.value();
+            });
+            page.total_count = matches.size();
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model symbol address offset is out of range"));
+            const auto count = std::min(request.limit, page.total_count - request.offset);
+            std::vector<core::Symbol> rows;
+            rows.reserve(count);
+            for (std::size_t index = 0U; index < count; ++index)
+                rows.push_back(std::move(matches[request.offset + index]));
+            page.rows = std::move(rows);
+        } else {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model address page row family is invalid"));
+        }
+        if (const auto valid = core::contracts::validate_project_model_address_page(page, request); !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
     /// Reads one exact function or symbol name-and-namespace page through the indexed project query provider.
     /// @param search Exact case-sensitive name and namespace selection.
     /// @param offset Zero-based page position in stable entity-ID order.

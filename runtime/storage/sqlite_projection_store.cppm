@@ -332,6 +332,7 @@ public:
             "CREATE INDEX IF NOT EXISTS functions_by_name ON functions(name,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_name_namespace ON symbols(name,namespace,entity_id);"
             "CREATE INDEX IF NOT EXISTS symbols_by_scope_address ON symbols(namespace,space,address,entity_id);"
+            "CREATE INDEX IF NOT EXISTS symbols_by_address ON symbols(space,address,entity_id);"
             "CREATE INDEX IF NOT EXISTS regions_by_address ON memory_regions(space,start_address,end_address);");
         if (!schema) {
             if (is_rebuildable_sqlite_corruption(schema.error())) {

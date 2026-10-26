@@ -942,8 +942,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     static_cast<void>(service().handle("source/tree", object({})));
     const std::array<std::string_view, 3> dependent_function_names{
         "filler_engine_a", "filler_engine_c", "filler_engine_d"};
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(decompiler_get_when_ready(service(), function_id_for_export(function_name)));
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", dependent_function_id}})));
+        const auto materialized_tree = wait_for_function_source_files(dependent_function_id);
+        const auto materialized_source = std::ranges::find_if(
+            materialized_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == dependent_function_id;
+            });
+        ASSERT_NE(materialized_source, materialized_tree.at("files").array().end());
+        ASSERT_TRUE(materialized_source->at("materialized").boolean()) << materialized_source->stringify();
+    }
     const auto function_id = function_id_for_export("filler_engine_a");
     const auto source_tree = service().handle("source/tree", object({}));
     const auto& files = source_tree.at("files").array();
@@ -1006,7 +1016,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
             has_function_use = true;
     }
     EXPECT_TRUE(has_global_declaration);
-    EXPECT_TRUE(has_function_use);
+    EXPECT_TRUE(has_function_use) << symbol_references.stringify();
     EXPECT_EQ(global_function_header_map_count, 0U)
         << "A global variable cannot appear in a function declaration header";
 

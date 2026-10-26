@@ -175,6 +175,121 @@ public:
         return result;
     }
 
+    /// Returns one address-ordered page of direct instruction events, function entries, or address-backed symbols.
+    /// @param request Bounded row family, inclusive address interval, offset, and limit.
+    /// @return Exact total and verified current events for the selected page.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    address_page(const contracts::ProjectModelAddressPageRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.address_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project.model_address_page.kind", static_cast<std::int64_t>(request.kind));
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(request.offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || !event_store_ || request.range.start.space != request.range.end.space ||
+            request.range.start.offset > request.range.end.offset || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            request.offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project address query is outside its supported bounds");
+            span.fail(error, "validate_request");
+            return std::unexpected(error);
+        }
+
+        std::string_view count_sql;
+        std::string_view page_sql;
+        std::string_view aggregate_kind;
+        std::string_view event_type;
+        std::vector<std::string> count_parameters;
+        const auto project = project_.value();
+        const auto& space = request.range.start.space.name();
+        if (request.kind == contracts::ProjectModelAddressPageKind::instruction_events) {
+            count_sql = "SELECT COUNT(*) FROM instruction_current_by_address WHERE project_id=? AND space=? "
+                        "AND address_key BETWEEN ? AND ?;";
+            page_sql = "SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? AND space=? "
+                       "AND address_key BETWEEN ? AND ? ORDER BY address_key,entity_id LIMIT ? OFFSET ?;";
+            aggregate_kind = "instruction";
+            event_type = "ListingStateChanged";
+            count_parameters = {project, space, padded_decimal(request.range.start.offset),
+                                padded_decimal(request.range.end.offset)};
+        } else if (request.kind == contracts::ProjectModelAddressPageKind::function_entries) {
+            count_sql = "SELECT COUNT(*) FROM function_current_by_entry WHERE project_id=? AND space=? "
+                        "AND entry_key BETWEEN ? AND ?;";
+            page_sql = "SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? AND space=? "
+                       "AND entry_key BETWEEN ? AND ? ORDER BY entry_key,entity_id LIMIT ? OFFSET ?;";
+            aggregate_kind = "function";
+            event_type = "FunctionStateChanged";
+            count_parameters = {project, space, padded_decimal(request.range.start.offset),
+                                padded_decimal(request.range.end.offset)};
+        } else if (request.kind == contracts::ProjectModelAddressPageKind::symbols) {
+            count_sql = "SELECT COUNT(*) FROM symbols s JOIN current_entity_events c ON c.project_id=? AND "
+                        "c.aggregate_kind='symbol' AND c.entity_id=s.entity_id WHERE s.space=? AND "
+                        "s.address BETWEEN ? AND ?;";
+            page_sql = "SELECT c.event_id,s.entity_id FROM symbols s JOIN current_entity_events c ON "
+                       "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id WHERE s.space=? "
+                       "AND s.address BETWEEN ? AND ? ORDER BY s.address,s.entity_id LIMIT ? OFFSET ?;";
+            aggregate_kind = "symbol";
+            event_type = "SymbolStateChanged";
+            count_parameters = {project, space, std::to_string(request.range.start.offset),
+                                std::to_string(request.range.end.offset)};
+        } else {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project address query has an unknown row family");
+            span.fail(error, "validate_kind");
+            return std::unexpected(error);
+        }
+
+        const auto selected_count = connection_->scalar_u64(count_sql, count_parameters);
+        if (!selected_count) {
+            span.fail(selected_count.error(), "count_address_rows");
+            return std::unexpected(selected_count.error());
+        }
+        if (*selected_count > std::numeric_limits<std::size_t>::max()) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Indexed project address query count exceeds the host size range");
+            span.fail(error, "validate_total_count");
+            return std::unexpected(error);
+        }
+        const auto total = static_cast<std::size_t>(*selected_count);
+        if (request.offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project address query offset exceeds its pinned row count");
+            span.fail(error, "validate_offset");
+            return std::unexpected(error);
+        }
+        auto page_parameters = std::move(count_parameters);
+        page_parameters.push_back(std::to_string(request.limit));
+        page_parameters.push_back(std::to_string(request.offset));
+        const auto rows = connection_->query_text_rows_without_span(page_sql, page_parameters);
+        if (!rows) {
+            span.fail(rows.error(), "read_address_rows");
+            return std::unexpected(rows.error());
+        }
+        const auto expected_count = std::min(request.limit, total - request.offset);
+        if (rows->size() != expected_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Indexed project address page is incomplete for its pinned count");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_page_coverage");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, aggregate_kind, event_type);
+        if (!events) {
+            span.fail(events.error(), "hydrate_address_events");
+            return std::unexpected(events.error());
+        }
+        const auto kind = request.kind == contracts::ProjectModelAddressPageKind::instruction_events
+                              ? contracts::ProjectModelEnumerationKind::instructions
+                          : request.kind == contracts::ProjectModelAddressPageKind::function_entries
+                              ? contracts::ProjectModelEnumerationKind::functions
+                              : contracts::ProjectModelEnumerationKind::symbols;
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "empty" : "address_page_loaded");
+        return SqliteEntityEventPage{kind, request.offset, total, std::move(*events)};
+    }
+
     /// Reads one exact-name page from the function or symbol composite index without scanning unrelated entities.
     /// @param search Exact case-sensitive entity name and namespace request.
     /// @param offset Zero-based position in stable entity-ID order.

@@ -35,6 +35,54 @@ namespace {
 
 namespace telemetry = recode::observability::telemetry;
 namespace format_versions = recode::runtime::storage::format_versions;
+namespace storage = recode::runtime::storage;
+
+/// Confirms the SQLite projection can order instructions, functions, and symbol annotations by address.
+TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityIndexes) {
+    const auto directory = temporary_project_path("address-ordered-entity-indexes");
+    const core::ProjectId project{"address-ordered-entity-indexes-project"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+
+    auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    const std::vector<std::string> function_parameters{"address-ordered-entity-indexes-project", "ram",
+                                                       "00000000000000004096", "00000000000000008192", "64"};
+    const auto function_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? AND space=? "
+        "AND entry_key BETWEEN ? AND ? ORDER BY entry_key,entity_id LIMIT ?;",
+        function_parameters);
+    ASSERT_TRUE(function_plan);
+    ASSERT_FALSE(function_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*function_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("function_current_by_entry") != std::string::npos;
+    }));
+
+    const std::vector<std::string> symbol_parameters{"address-ordered-entity-indexes-project", "ram", "4096",
+                                                     "8192", "64"};
+    const auto symbol_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT c.event_id,s.entity_id FROM symbols s JOIN current_entity_events c ON "
+        "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id WHERE s.space=? AND "
+        "s.address BETWEEN ? AND ? ORDER BY s.address,s.entity_id LIMIT ?;",
+        symbol_parameters);
+    ASSERT_TRUE(symbol_plan);
+    ASSERT_FALSE(symbol_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*symbol_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("symbols_by_address") != std::string::npos;
+    }));
+
+    const std::vector<std::string> instruction_parameters{
+        "address-ordered-entity-indexes-project", "ram", "00000000000000004096", "00000000000000008192", "64"};
+    const auto instruction_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? "
+        "AND space=? AND address_key BETWEEN ? AND ? ORDER BY address_key,entity_id LIMIT ?;",
+        instruction_parameters);
+    ASSERT_TRUE(instruction_plan);
+    ASSERT_FALSE(instruction_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*instruction_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("instruction_current_by_address") != std::string::npos;
+    }));
+}
 
 /// Verifies projection replay rejects unregistered event families and superseded payload versions before changing
 /// the visible revision, so unsupported history cannot be mistaken for a complete but empty rebuild.
@@ -2149,6 +2197,45 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         *function_candidates, named_functions.kind, 0U, 64U));
     ASSERT_EQ(function_candidates->total_count, 2U);
     EXPECT_EQ(std::get<std::vector<core::FunctionSnapshot>>(function_candidates->rows).size(), 2U);
+    const core::contracts::ProjectModelAddressPageRequest function_address_page_request{
+        core::contracts::ProjectModelAddressPageKind::function_entries,
+        core::AddressRange{function.key.entry, function.key.entry}, 0U, 1U};
+    const auto function_address_page = pinned->project_model_address_page(function_address_page_request);
+    ASSERT_TRUE(function_address_page) << (function_address_page ? "" : function_address_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_address_page(*function_address_page,
+                                                                     function_address_page_request));
+    ASSERT_EQ(function_address_page->total_count, 2U);
+    ASSERT_EQ(std::get<std::vector<core::FunctionSnapshot>>(function_address_page->rows).size(), 1U);
+    EXPECT_EQ(std::get<std::vector<core::FunctionSnapshot>>(function_address_page->rows).front().key.entity,
+              function.key.entity);
+    const core::contracts::ProjectModelAddressPageRequest symbol_address_page_request{
+        core::contracts::ProjectModelAddressPageKind::symbols,
+        core::AddressRange{core::Address{core::AddressSpaceId{"register"}, 0x200U},
+                           core::Address{core::AddressSpaceId{"register"}, 0x300U}},
+        0U, 8U};
+    const auto symbol_address_page = pinned->project_model_address_page(symbol_address_page_request);
+    ASSERT_TRUE(symbol_address_page) << (symbol_address_page ? "" : symbol_address_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_address_page(*symbol_address_page,
+                                                                      symbol_address_page_request));
+    ASSERT_EQ(symbol_address_page->total_count, 1U);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(symbol_address_page->rows).size(), 1U);
+    EXPECT_EQ(std::get<std::vector<core::Symbol>>(symbol_address_page->rows).front().id,
+              core::EntityId{"indexed-symbol-1"});
+    const core::contracts::ProjectModelAddressPageRequest instruction_address_page_request{
+        core::contracts::ProjectModelAddressPageKind::instruction_events,
+        core::AddressRange{instruction.key.address, instruction.key.address}, 0U, 8U};
+    const auto instruction_address_page = pinned->project_model_address_page(instruction_address_page_request);
+    ASSERT_TRUE(instruction_address_page)
+        << (instruction_address_page ? "" : instruction_address_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_address_page(*instruction_address_page,
+                                                                      instruction_address_page_request));
+    ASSERT_EQ(instruction_address_page->total_count, 1U);
+    const auto* instruction_address_rows =
+        std::get_if<std::vector<core::Instruction>>(&instruction_address_page->rows);
+    ASSERT_NE(instruction_address_rows, nullptr);
+    ASSERT_EQ(instruction_address_rows->size(), 1U);
+    EXPECT_EQ(instruction_address_rows->front().key.entity, instruction.key.entity);
+    EXPECT_EQ(instruction_address_rows->front().mnemonic, instruction.mnemonic);
     const core::contracts::ProjectModelEnumeration function_enumeration{
         core::contracts::ProjectModelEnumerationKind::functions};
     const auto first_function_page = pinned->project_model_enumeration_page(function_enumeration, 0U, 1U);

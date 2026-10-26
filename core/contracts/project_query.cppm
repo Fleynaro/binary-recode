@@ -133,6 +133,111 @@ struct ProjectModelNameSearchPage final {
     std::variant<std::vector<FunctionSnapshot>, std::vector<Symbol>> rows{std::vector<FunctionSnapshot>{}};
 };
 
+/// Selects one family of current rows whose canonical location falls inside an address interval.
+enum class ProjectModelAddressPageKind : std::uint8_t {
+    /// Direct event-backed instructions; immutable chunk candidates use ListingQueryRange instead.
+    instruction_events,
+    /// Functions whose entry address belongs to the requested interval.
+    function_entries,
+    /// Address-backed symbols whose location belongs to the requested interval.
+    symbols
+};
+
+/// Requests a bounded address-ordered page of direct instructions, functions, or symbols.
+struct ProjectModelAddressPageRequest final {
+    /// Row family selected by this request.
+    ProjectModelAddressPageKind kind{ProjectModelAddressPageKind::function_entries};
+    /// Inclusive, single-address-space interval to query.
+    AddressRange range;
+    /// Zero-based offset within rows ordered by address and stable identity.
+    std::size_t offset{};
+    /// Maximum row count, capped by the shared project-query page size.
+    std::size_t limit{};
+};
+
+/// Holds one bounded address-ordered page from the selected current row family.
+struct ProjectModelAddressPage final {
+    /// Row family selected by the request.
+    ProjectModelAddressPageKind kind{ProjectModelAddressPageKind::function_entries};
+    /// Inclusive address interval used to select the rows.
+    AddressRange range;
+    /// Zero-based offset within the complete matching row set.
+    std::size_t offset{};
+    /// Total matching rows at the pinned project revision.
+    std::size_t total_count{};
+    /// Complete typed rows, ordered by address then stable entity identity.
+    std::variant<std::vector<Instruction>, std::vector<FunctionSnapshot>, std::vector<Symbol>> rows{
+        std::vector<Instruction>{}};
+};
+
+/// Validates one bounded address-ordered query result and its row-family semantics.
+/// @param page Provider result whose range, identity, ordering, and coverage are checked.
+/// @param request Original bounded range request.
+/// @return Success for an exact address-ordered page, or an argument or projection diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_address_page(
+    const ProjectModelAddressPage& page, const ProjectModelAddressPageRequest& request) {
+    if (request.range.start.space != request.range.end.space ||
+        request.range.start.offset > request.range.end.offset || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model address page request is outside its supported bounds"));
+    if (page.kind != request.kind || page.range != request.range || page.offset != request.offset ||
+        page.offset > page.total_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model address page identity or range is inconsistent"));
+    const auto row_count = std::visit(
+        [&](const auto& values) -> std::optional<std::size_t> {
+            using Rows = std::remove_cvref_t<decltype(values)>;
+            const bool matches =
+                (request.kind == ProjectModelAddressPageKind::instruction_events &&
+                 std::is_same_v<Rows, std::vector<Instruction>>) ||
+                (request.kind == ProjectModelAddressPageKind::function_entries &&
+                 std::is_same_v<Rows, std::vector<FunctionSnapshot>>) ||
+                (request.kind == ProjectModelAddressPageKind::symbols && std::is_same_v<Rows, std::vector<Symbol>>);
+            return matches ? std::optional<std::size_t>{values.size()} : std::nullopt;
+        },
+        page.rows);
+    if (!row_count || page.offset > page.total_count ||
+        *row_count != std::min(request.limit, page.total_count - page.offset))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model address page has an invalid row family or coverage"));
+
+    const auto address_and_identity = [](const auto& row) {
+        using Row = std::remove_cvref_t<decltype(row)>;
+        if constexpr (std::is_same_v<Row, Instruction>)
+            return std::pair{row.key.address, row.key.entity.value()};
+        else if constexpr (std::is_same_v<Row, FunctionSnapshot>)
+            return std::pair{row.key.entry, row.key.entity.value()};
+        else
+            return std::pair{row.address.value_or(Address{}), row.id.value()};
+    };
+    bool ordered = true;
+    std::optional<std::pair<Address, std::string>> previous;
+    std::visit(
+        [&](const auto& values) {
+            for (const auto& row : values) {
+                const auto current = address_and_identity(row);
+                if (current.first.space != request.range.start.space ||
+                    current.first.offset < request.range.start.offset || current.first.offset > request.range.end.offset ||
+                    (previous && current < *previous)) {
+                    ordered = false;
+                    return;
+                }
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(row)>, Symbol>)
+                    if (!row.address) {
+                        ordered = false;
+                        return;
+                    }
+                previous = current;
+            }
+        },
+        page.rows);
+    if (!ordered)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model address page rows are outside the range or not address ordered"));
+    return {};
+}
+
 /// Requests a bounded, case-insensitive substring search over current function names and qualified names.
 struct ProjectModelFunctionTextSearchRequest final {
     /// Literal text to find inside a function name or its namespace-qualified spelling; empty matches every function.
@@ -1112,6 +1217,17 @@ public:
             Error::make(DiagnosticCode::unsupported,
                         "This project query provider cannot return bounded project-model enumeration pages",
                         "Implement stable provider-backed paging before using whole-collection currentness."));
+    }
+
+    /// Returns direct instruction events, function entries, or symbols from one bounded address interval.
+    /// @param request Exact row family, inclusive address interval, offset, and page limit.
+    /// @return A typed, address-ordered page with an exact total, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelAddressPage>
+    project_model_address_page(const ProjectModelAddressPageRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot page address-backed model entities"));
     }
 
     /// Returns one bounded page from an exact function or symbol name-and-namespace search.
