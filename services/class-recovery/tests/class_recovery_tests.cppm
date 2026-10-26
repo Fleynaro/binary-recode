@@ -8331,6 +8331,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(machine_read_text_page_stats->maximum_resident_pages, 1U);
         EXPECT_LE(machine_read_text_page_stats->resident_pages, 1U);
         EXPECT_GT(machine_read_text_page_stats->page_evictions, 0U);
+        const auto global_storage_text_page_stats = global_storage_identities.text_segment().page_store_statistics();
+        ASSERT_TRUE(global_storage_text_page_stats.has_value());
+        EXPECT_EQ(global_storage_text_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(global_storage_text_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(global_storage_text_page_stats->resident_pages, 1U);
         EXPECT_TRUE(frontiers.row_segment().is_backed());
         EXPECT_TRUE(frontiers.text_segment().is_backed());
         EXPECT_TRUE(indirect_call_targets.is_backed());
@@ -8358,7 +8363,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(global_storage_identities.string_segment().is_backed());
         EXPECT_TRUE(global_storage_identities.string_segment().is_paged_backed());
         EXPECT_TRUE(global_storage_identities.text_segment().is_backed());
-        EXPECT_FALSE(global_storage_identities.text_segment().is_paged_backed());
+        EXPECT_TRUE(global_storage_identities.text_segment().is_paged_backed());
         EXPECT_TRUE(global_storage_identities.access_segment().is_backed());
         EXPECT_TRUE(global_storage_identities.access_segment().is_paged_backed());
         EXPECT_TRUE(program_data_manifest.is_backed());
@@ -8373,10 +8378,23 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
             << "Page eviction must preserve exact region, relocation, module-coverage, digest, and identity data.";
         auto retained_global_storage_view = global_storage_identities.view(0U);
         ASSERT_TRUE(retained_global_storage_view.access_page_copy);
+        ASSERT_TRUE(retained_global_storage_view.text_page_copy)
+            << "Page-backed identity strings must be copied before cache frames are released.";
+        EXPECT_EQ(retained_global_storage_view.stable_anchor, first_global_storage.stable_anchor);
+        EXPECT_EQ(retained_global_storage_view.canonical_identity, first_global_storage.canonical_identity);
+        EXPECT_EQ(retained_global_storage_view.memory_space, first_global_storage.memory_space);
+        ASSERT_TRUE(retained_global_storage_view.module_identity.has_value());
+        EXPECT_EQ(*retained_global_storage_view.module_identity, *first_global_storage.module_identity);
         EXPECT_TRUE(std::ranges::equal(retained_global_storage_view.access_operation_occurrences,
                                        first_global_storage.access_operation_occurrences));
         EXPECT_EQ(global_storage_identities.get(1U), second_global_storage)
-            << "Reading another paged row may evict the access-handle page, but a returned view owns its copied handles.";
+            << "Reading another row may evict identity-text and access pages, but the returned view owns both.";
+        const auto global_storage_text_page_stats_after = global_storage_identities.text_segment().page_store_statistics();
+        ASSERT_TRUE(global_storage_text_page_stats_after.has_value());
+        EXPECT_GT(global_storage_text_page_stats_after->page_evictions, 0U);
+        EXPECT_EQ(retained_global_storage_view.stable_anchor, first_global_storage.stable_anchor);
+        EXPECT_EQ(retained_global_storage_view.canonical_identity, first_global_storage.canonical_identity);
+        EXPECT_EQ(retained_global_storage_view.memory_space, first_global_storage.memory_space);
         EXPECT_TRUE(std::ranges::equal(retained_global_storage_view.access_operation_occurrences,
                                        first_global_storage.access_operation_occurrences));
         EXPECT_TRUE(node_index.row_segment().is_backed());
@@ -9487,6 +9505,62 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                 return std::get<std::string>(field.value).find("global_storage_identities") != std::string::npos;
             });
     })) << "The page-family summary names global-storage identities when their canonical table is supplied.";
+}
+
+/// Verifies global-storage identity text can remain mapped through the existing family opt-out.
+/// @return No value; exact stable identity strings remain compatible with the mapped view and snapshot value.
+TEST(ClassRecoveryQueryIndexSpillTest, GlobalStorageIdentityTextPagingCanBeDisabled) {
+    SemanticModelQueryIndex index;
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+    SemanticGlobalStorageIdentityTable global_storage_identities;
+    const SemanticGlobalStorageIdentity expected{
+        "psm-global-storage-page-opt-out-anchor", "global-range:image-a:0x2800:8", "ram",
+        std::string{"image-a"}, 0x2800U, 0x402800U, 8U, SemanticIdentityStability::canonical, {31U, 37U}};
+    global_storage_identities.push_back(expected);
+
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 64U * 1024U;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.page_back_global_storage_identities = false;
+    const auto spilled = spill_semantic_model_tables(
+        index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+        semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+        points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &global_storage_identities);
+
+    ASSERT_TRUE(spilled) << spilled.error().message;
+    ASSERT_GT(*spilled, 0U);
+    ASSERT_TRUE(global_storage_identities.is_backed());
+    EXPECT_TRUE(global_storage_identities.row_segment().is_backed());
+    EXPECT_FALSE(global_storage_identities.row_segment().is_paged_backed());
+    EXPECT_TRUE(global_storage_identities.string_segment().is_backed());
+    EXPECT_FALSE(global_storage_identities.string_segment().is_paged_backed());
+    EXPECT_TRUE(global_storage_identities.text_segment().is_backed());
+    EXPECT_FALSE(global_storage_identities.text_segment().is_paged_backed());
+    EXPECT_TRUE(global_storage_identities.access_segment().is_backed());
+    EXPECT_FALSE(global_storage_identities.access_segment().is_paged_backed());
+    const auto view = global_storage_identities.view(0U);
+    EXPECT_FALSE(view.text_page_copy);
+    EXPECT_FALSE(view.access_page_copy);
+    EXPECT_EQ(view.stable_anchor, expected.stable_anchor);
+    EXPECT_EQ(view.canonical_identity, expected.canonical_identity);
+    EXPECT_EQ(view.memory_space, expected.memory_space);
+    ASSERT_TRUE(view.module_identity.has_value());
+    EXPECT_EQ(*view.module_identity, *expected.module_identity);
+    EXPECT_EQ(global_storage_identities.get(0U), expected);
 }
 
 /// Verifies escape-only paging is represented by the aggregate backing telemetry category.

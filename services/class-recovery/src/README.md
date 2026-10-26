@@ -565,9 +565,10 @@ not themselves the semantic evidence or the authority for a recovered type.
   and address-space text stays in the primary mapping. `SemanticCfgEdgeIdentityTable` pages fixed edge rows, and
   `SemanticTagAssignmentTable` pages assignments plus interned-name descriptors; canonical edge and tag text stays
   mapped for stable views. `SemanticGlobalStorageIdentityTable` also pages fixed range rows, interned address-space and
-  module descriptors, and flat operation-access handles; stable anchors, collision-verification text, and label text
-  remain mapped, while returned access spans own copy-out data so page eviction cannot invalidate a view. Copy-out
-  reads and copy-on-write preserve the existing owning snapshot values. These four families raised the selected
+  module descriptors, the complete stable-anchor/collision-preimage/label text arena, and flat operation-access
+  handles. Returned views copy only one identity's selected strings and access handles, so later page eviction cannot
+  invalidate them. Copy-out reads and copy-on-write preserve the existing owning snapshot values. These four families
+  raised the selected
   page-backed family count to nineteen; page-backed observed-layout and object-group header rows raise it to
   twenty-one. `SemanticVirtualTableMetadataFactTable` then pages fixed ABI candidate rows, CALLIND support ordinals,
   and digest-only image-read rows while keeping type names, unresolved explanations, address-space names, and read
@@ -579,9 +580,10 @@ not themselves the semantic evidence or the authority for a recovered type.
   spans and strings keep stable storage;
   broader whole-model residency gates remain open.
   `SemanticGlobalStorageIdentityTable` stores stable static-range identities in fixed rows, interns address-space and
-  module labels, and keeps digest/collision text plus accessed-operation occurrence handles in flat arenas. The table
-  records coordinates and provenance only; it does not copy memory bytes or retain source DFG operations. Snapshot
-  encoding keeps the existing portable `global_storage_identities` representation.
+  module labels, and keeps digest/collision text plus accessed-operation occurrence handles in flat arenas. The text
+  arena is page-backed with the other identity segments by default; returned page-backed views copy only their selected
+  strings. The table records coordinates and provenance only; it does not copy memory bytes or retain source DFG
+  operations. Snapshot encoding keeps the existing portable `global_storage_identities` representation.
   `SemanticCfgEdgeIdentityTable` stores the durable function/local-edge key and stability class in fixed rows, with
   stable anchors and canonical edge descriptors sharing a text arena. Stable-reference lookup uses checked row reads;
   snapshot encoding keeps the existing portable `cfg_edge_identities` representation. `SemanticTagAssignmentTable`

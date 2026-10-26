@@ -134,7 +134,10 @@ documentation-only oracles and are never passed to the analyzer.
   ranges through the production model build path.
   `AuthoritativeFieldAndScalarFactsShareTheBoundedMapping` also pages points-to support handles, exact-value group
   headers/members, and semantic-domain headers/members/rules together, checks lifetime-safe reads under a one-page
-  cache, asserts bounded-family telemetry, and compares canonical snapshot bytes across resident and paged models.
+  cache, pages global-storage stable-anchor/canonical-identity/interned-label text with eviction-safe views, asserts
+  bounded-family telemetry, and compares canonical snapshot bytes across resident and paged models.
+  `GlobalStorageIdentityTextPagingCanBeDisabled` verifies the family opt-out keeps the exact same owning identity
+  values on the primary spill mapping.
   `ClassRecoveryNodeIndexTest.SharesIdentityTextAndSortsFixedRows` checks deterministic row ordering, bounded-batch
   append, compatibility materialization, and key-preserving identity replacement.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value

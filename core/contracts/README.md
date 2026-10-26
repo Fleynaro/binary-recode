@@ -56,9 +56,9 @@ The Class Recovery spill path uses this paging contract by default for canonical
 `SemanticUseObservation`, `SemanticPendingDependency`, `SemanticPointsToFactRow`, and `SemanticEscapeFact` rows, plus
 the fixed `SemanticFieldObservationRow` and `SemanticRelationFactRow` segments and their numeric packed-bit/affine or
 support/proof payloads, the `SemanticNodeIndexRow` segment, and the node occurrence permutation, once the model crosses
-its resident spill threshold; each row-family option can disable page backing. Field guard/hypothesis text and
-relation guard/hypothesis/environment text remain in the primary
-mapping. All selected page-backed rows share one fact-page file and one per-model/process payload-cache budget. This
+its resident spill threshold; each row-family option can disable page backing. Field guard/hypothesis and relation
+guard/hypothesis/environment text use checked page reads too; returned views copy only selected strings so eviction
+cannot invalidate them. All selected page-backed rows share one fact-page file and one per-model/process payload-cache budget. This
 also includes observed-layout field rows, object/support memberships, packed-bit mappings, affine strides, value kinds,
 object-group memberships, source-range coordinates, selected context/proof segments, and ABI target metadata. Fact-page
 payloads are migrated through chunked file writes without a writable mapping of the complete page file; already paged
@@ -71,9 +71,9 @@ hard whole-process RSS limit, so it does not close P10.
 `SemanticGlobalStorageIdentityTable` in [class_recovery.cppm](class_recovery.cppm) stores canonical static-range identity
 rows, interned address-space/module labels, shared digest/collision text, and flat access-operation provenance. It names
 ranges and their source accesses; it does not duplicate memory contents or Global DFG operations. Fixed rows,
-interned label descriptors, and access-operation handles can use the bounded fact-page cache; stable identity and label
-strings remain in the primary mapped arena. A page-backed view copies only its selected access handles into view-owned
-storage so an evicted page cannot invalidate the returned span.
+interned label descriptors, the complete identity text arena, and access-operation handles can use the bounded fact-page
+cache. A page-backed view copies only its selected strings and access handles into view-owned storage so evicted pages
+cannot invalidate returned string views or spans.
 `SemanticCfgEdgeIdentityTable` stores function/local-edge keys and stability in fixed rows, with stable anchors and
 collision-verification descriptors in shared text; fixed identity rows use bounded page backing while stable references
 read from the mapped text arena, and snapshots retain the same owning fact shape. `SemanticTagAssignmentTable` stores

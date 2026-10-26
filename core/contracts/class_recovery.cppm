@@ -2327,6 +2327,18 @@ struct SemanticGlobalStorageStringRow final {
 };
 static_assert(std::is_trivially_copyable_v<SemanticGlobalStorageStringRow>);
 
+/// Owns only the selected identity strings when their shared text arena uses evictable pages.
+struct SemanticGlobalStorageIdentityTextPayload final {
+    /// Stable digest bytes copied for one returned identity view.
+    std::string stable_anchor;
+    /// Canonical collision-verification preimage copied for one returned identity view.
+    std::string canonical_identity;
+    /// Interned address-space label copied for one returned identity view.
+    std::string memory_space;
+    /// Optional interned module identity copied for one returned identity view.
+    std::string module_identity;
+};
+
 /// Non-owning view over one compact static-storage identity and its contributing accesses.
 struct SemanticGlobalStorageIdentityView final {
     /// Stable digest and canonical collision-verification preimage.
@@ -2345,6 +2357,8 @@ struct SemanticGlobalStorageIdentityView final {
     std::span<const std::uint32_t> access_operation_occurrences;
     /// Owns access handles copied from evictable pages; empty for resident or contiguous-backed segments.
     std::shared_ptr<const std::vector<std::uint32_t>> access_page_copy;
+    /// Owns selected strings copied from evictable text pages; empty for resident or contiguous-backed text.
+    std::shared_ptr<const SemanticGlobalStorageIdentityTextPayload> text_page_copy;
 
     /// Materializes the public owning fact at API and snapshot boundaries.
     /// @return A standalone fact with independent strings and access vector.
@@ -2408,7 +2422,7 @@ public:
 
     /// Returns a checked non-owning fact view.
     /// @param index Dense storage-range ordinal.
-    /// @return Stable mapped strings and access handles; page-backed handles are owned by the returned view.
+    /// @return Stable strings and access handles; page-backed payloads are copied into the returned view's owners.
     /// @errors Throws std::out_of_range or std::logic_error for invalid ranges and std::runtime_error when a paged
     /// row or access range cannot be read.
     [[nodiscard]] SemanticGlobalStorageIdentityView view(std::size_t index) const {
@@ -2421,9 +2435,53 @@ public:
             (row.has_module_identity != 0U && row.module_identity_index >= strings_.size()) ||
             row.access_offset > accesses_.size() || row.access_count > accesses_.size() - row.access_offset)
             throw std::logic_error{"Global-storage row references an invalid dictionary or access range"};
-        const auto module = row.has_module_identity != 0U
-                                ? std::optional<std::string_view>{dictionary_text(row.module_identity_index)}
-                                : std::nullopt;
+        std::optional<std::string_view> module;
+        std::string_view stable_anchor;
+        std::string_view canonical_identity;
+        std::string_view memory_space;
+        std::shared_ptr<const SemanticGlobalStorageIdentityTextPayload> text_page_copy;
+        if (text_.is_paged_backed()) {
+            auto owned_text = std::make_shared<SemanticGlobalStorageIdentityTextPayload>();
+            const auto copy_text = [&](std::uint32_t offset, std::uint32_t size, std::string& destination,
+                                       std::string_view description) {
+                auto selected = text_.read_range(static_cast<std::size_t>(offset),
+                                                 static_cast<std::size_t>(size));
+                if (!selected)
+                    throw std::runtime_error{"Global-storage " + std::string{description} +
+                                             " text could not be read: " + selected.error().message};
+                destination.assign(selected->begin(), selected->end());
+            };
+            const auto copy_dictionary_text = [&](std::size_t dictionary_index, std::string& destination,
+                                                  std::string_view description) {
+                auto descriptor = strings_.read(dictionary_index);
+                if (!descriptor)
+                    throw std::runtime_error{"Global-storage " + std::string{description} +
+                                             " descriptor could not be read: " + descriptor.error().message};
+                if (descriptor->text_offset > text_.size() ||
+                    descriptor->text_size > text_.size() - descriptor->text_offset)
+                    throw std::logic_error{"Global-storage dictionary text exceeds its shared arena"};
+                copy_text(descriptor->text_offset, descriptor->text_size, destination, description);
+            };
+            copy_text(row.stable_anchor_offset, row.stable_anchor_size, owned_text->stable_anchor,
+                      "stable-anchor");
+            copy_text(row.canonical_identity_offset, row.canonical_identity_size,
+                      owned_text->canonical_identity, "canonical-identity");
+            copy_dictionary_text(row.memory_space_index, owned_text->memory_space, "address-space");
+            if (row.has_module_identity != 0U) {
+                copy_dictionary_text(row.module_identity_index, owned_text->module_identity, "module-identity");
+                module = owned_text->module_identity;
+            }
+            stable_anchor = owned_text->stable_anchor;
+            canonical_identity = owned_text->canonical_identity;
+            memory_space = owned_text->memory_space;
+            text_page_copy = std::move(owned_text);
+        } else {
+            stable_anchor = text_range(row.stable_anchor_offset, row.stable_anchor_size);
+            canonical_identity = text_range(row.canonical_identity_offset, row.canonical_identity_size);
+            memory_space = dictionary_text(row.memory_space_index);
+            if (row.has_module_identity != 0U)
+                module = dictionary_text(row.module_identity_index);
+        }
         std::shared_ptr<const std::vector<std::uint32_t>> access_page_copy;
         std::span<const std::uint32_t> accesses;
         if (row.access_count != 0U) {
@@ -2442,12 +2500,11 @@ public:
             }
         }
         return SemanticGlobalStorageIdentityView{
-            text_range(row.stable_anchor_offset, row.stable_anchor_size),
-            text_range(row.canonical_identity_offset, row.canonical_identity_size),
-            dictionary_text(row.memory_space_index), module,
+            stable_anchor, canonical_identity, memory_space, module,
             row.has_module_relative_start != 0U ? std::optional<std::uint64_t>{row.module_relative_start}
                                                 : std::nullopt,
-            row.absolute_start, row.size_bytes, row.stability, accesses, std::move(access_page_copy)};
+            row.absolute_start, row.size_bytes, row.stability, accesses, std::move(access_page_copy),
+            std::move(text_page_copy)};
     }
 
     /// Materializes an owning fact for callers that require independent storage.
@@ -2559,9 +2616,25 @@ private:
     /// @return Existing or newly assigned dictionary index.
     /// @errors Throws std::length_error if the label cannot be represented.
     std::uint32_t intern(std::string_view value) {
-        for (std::uint32_t index = 0U; index < strings_.size(); ++index)
-            if (dictionary_text(index) == value)
+        for (std::uint32_t index = 0U; index < strings_.size(); ++index) {
+            if (text_.is_paged_backed()) {
+                const auto descriptor = strings_.read(index);
+                if (!descriptor)
+                    throw std::runtime_error{"Global-storage string descriptor could not be read: " +
+                                             descriptor.error().message};
+                if (descriptor->text_offset > text_.size() ||
+                    descriptor->text_size > text_.size() - descriptor->text_offset)
+                    throw std::logic_error{"Global-storage dictionary text exceeds its shared arena"};
+                const auto selected = text_.read_range(descriptor->text_offset, descriptor->text_size);
+                if (!selected)
+                    throw std::runtime_error{"Global-storage interned label could not be read: " +
+                                             selected.error().message};
+                if (selected->size() == value.size() && std::ranges::equal(*selected, value))
+                    return index;
+            } else if (dictionary_text(index) == value) {
                 return index;
+            }
+        }
         const auto offset = checked_count(text_.size());
         const auto length = checked_count(value.size());
         if (value.size() > std::numeric_limits<std::uint32_t>::max() - offset)

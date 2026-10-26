@@ -62,11 +62,11 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for region-lifetime escape facts after spill.
     /// This policy defaults to true and can be disabled independently.
     bool page_back_escape_facts{true};
-    /// Enables bounded page backing for field rows and numeric packed-bit/affine payloads after spill.
-    /// Field text remains in the ordinary spill mapping; this defaults to true.
+    /// Enables bounded page backing for field rows, numeric packed-bit/affine payloads, and selected field text.
+    /// Page-backed views copy selected strings so eviction cannot invalidate them; this defaults to true.
     bool page_back_field_observations{true};
-    /// Enables bounded page backing for relation rows and numeric support/proof payloads after spill.
-    /// Relation text remains in the ordinary spill mapping; this defaults to true.
+    /// Enables bounded page backing for relation rows, numeric support/proof payloads, and selected relation text.
+    /// Page-backed views copy selected strings so eviction cannot invalidate them; this defaults to true.
     bool page_back_relation_facts{true};
     /// Enables bounded page backing for durable node-identity rows, occurrence permutation, and identity text.
     /// Page-backed reads copy only one entry's text so views do not pin evictable pages; this defaults to true.
@@ -96,8 +96,8 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for abstract-region rows and address-space descriptors. Identity text remains
     /// in the ordinary mapping so existing string views retain their generation lifetime.
     bool page_back_abstract_regions{true};
-    /// Enables bounded page backing for global-storage identities, interned label descriptors, and access handles.
-    /// Stable anchors, canonical identity, and interned labels remain in the primary mapping.
+    /// Enables bounded page backing for global-storage identity rows, interned label descriptors, identity text,
+    /// and access handles. Returned views copy only the selected text ranges so page eviction cannot invalidate them.
     bool page_back_global_storage_identities{true};
     /// Enables bounded page backing for durable CFG edge identity rows; canonical identity text remains mapped.
     bool page_back_cfg_edge_identities{true};
@@ -1125,7 +1125,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 3U> source_body_range_page_file_offsets{};
     std::array<std::size_t, 6U> indirect_call_target_page_file_offsets{};
     std::array<std::size_t, 2U> abstract_region_page_file_offsets{};
-    std::array<std::size_t, 3U> global_storage_identity_page_file_offsets{};
+    std::array<std::size_t, 4U> global_storage_identity_page_file_offsets{};
     std::size_t cfg_edge_identity_page_file_offset{};
     std::array<std::size_t, 2U> semantic_tag_assignment_page_file_offsets{};
     std::array<std::size_t, 7U> observed_layout_shape_page_file_offsets{};
@@ -1577,9 +1577,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool global_storage_access_rows_use_page_file = global_storage_identities &&
         !global_storage_identities->access_segment().empty() && options.page_back_global_storage_identities &&
         !global_storage_identities->access_segment().is_paged_backed();
+    const bool global_storage_text_use_page_file = global_storage_identities &&
+        !global_storage_identities->text_segment().empty() && options.page_back_global_storage_identities &&
+        !global_storage_identities->text_segment().is_paged_backed();
     const bool global_storage_needs_backing = global_storage_identities &&
         (!global_storage_identities->is_backed() || global_storage_rows_use_page_file ||
-         global_storage_string_rows_use_page_file || global_storage_access_rows_use_page_file);
+         global_storage_string_rows_use_page_file || global_storage_access_rows_use_page_file ||
+         global_storage_text_use_page_file);
     const bool cfg_edge_identity_rows_use_page_file = cfg_edge_identities &&
         !cfg_edge_identities->row_segment().empty() && options.page_back_cfg_edge_identities &&
         !cfg_edge_identities->row_segment().is_paged_backed();
@@ -1739,7 +1743,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                              global_storage_identity_page_file_offsets[1U]);
         else if (!global_storage_identities->string_segment().is_backed())
             include_table(63U, global_storage_identities->string_segment());
-        if (!global_storage_identities->text_segment().is_backed())
+        if (global_storage_text_use_page_file)
+            include_page_backed_fact_metrics(global_storage_identities->text_segment(),
+                                             global_storage_identity_page_file_offsets[3U]);
+        else if (!global_storage_identities->text_segment().is_backed())
             include_table(64U, global_storage_identities->text_segment());
         if (global_storage_access_rows_use_page_file)
             include_page_backed_fact_metrics(global_storage_identities->access_segment(),
@@ -2372,7 +2379,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!global_storage_needs_backing || global_storage_string_rows_use_page_file ||
          global_storage_identities->string_segment().is_backed() ||
          copy_table(63U, global_storage_identities->string_segment())) &&
-        (!global_storage_needs_backing || global_storage_identities->text_segment().is_backed() ||
+        (!global_storage_needs_backing || global_storage_text_use_page_file ||
+         global_storage_identities->text_segment().is_backed() ||
          copy_table(64U, global_storage_identities->text_segment())) &&
         (!global_storage_needs_backing || global_storage_access_rows_use_page_file ||
          global_storage_identities->access_segment().is_backed() ||
@@ -2515,6 +2523,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<SemanticGlobalStorageIdentityRow>> paged_global_storage_rows_view;
     std::optional<SemanticPagedRowView<SemanticGlobalStorageStringRow>> paged_global_storage_strings_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_global_storage_accesses_view;
+    std::optional<SemanticPagedRowView<char>> paged_global_storage_text_view;
     std::optional<SemanticPagedRowView<SemanticCfgEdgeIdentityRow>> paged_cfg_edge_identity_rows_view;
     std::optional<SemanticPagedRowView<SemanticTagAssignmentRow>> paged_tag_assignment_rows_view;
     std::optional<SemanticPagedRowView<SemanticTagNameRow>> paged_tag_name_rows_view;
@@ -2913,6 +2922,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                           "copy_global_storage_access_occurrences");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_global_storage_access_page_copy");
+        }
+        if (global_storage_text_use_page_file) {
+            auto copied = copy_paged_fact(global_storage_identities->text_segment(),
+                                          global_storage_identity_page_file_offsets[3U],
+                                          "copy_global_storage_identity_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_global_storage_identity_text_page_copy");
         }
         if (cfg_edge_identity_rows_use_page_file) {
             auto copied = copy_paged_fact(cfg_edge_identities->row_segment(),
@@ -3422,6 +3438,14 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!rows_view)
                 return fail(rows_view.error(), "global_storage_access_page_view_create");
             paged_global_storage_accesses_view = std::move(*rows_view);
+        }
+        if (global_storage_text_use_page_file) {
+            auto text_view = SemanticPagedRowView<char>::create(
+                page_store, global_storage_identity_page_file_offsets[3U],
+                global_storage_identities->text_segment().size());
+            if (!text_view)
+                return fail(text_view.error(), "global_storage_identity_text_page_view_create");
+            paged_global_storage_text_view = std::move(*text_view);
         }
         if (cfg_edge_identity_rows_use_page_file) {
             auto rows_view = SemanticPagedRowView<SemanticCfgEdgeIdentityRow>::create(
@@ -3951,8 +3975,16 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             return fail(Error::make(DiagnosticCode::resource_unavailable,
                                     "Global-storage string row page view could not be attached"),
                         "global_storage_string_row_page_view_missing");
-        if (!global_storage_identities->text_segment().is_backed())
-            bind_table(64U, global_storage_identities->text_segment());
+        if (global_storage_text_use_page_file && paged_global_storage_text_view)
+            global_storage_identities->text_segment().attach_paged_backing(
+                std::move(*paged_global_storage_text_view));
+        else if (!global_storage_text_use_page_file) {
+            if (!global_storage_identities->text_segment().is_backed())
+                bind_table(64U, global_storage_identities->text_segment());
+        } else
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Global-storage identity text page view could not be attached"),
+                        "global_storage_identity_text_page_view_missing");
         if (global_storage_access_rows_use_page_file && paged_global_storage_accesses_view)
             global_storage_identities->access_segment().attach_paged_backing(
                 std::move(*paged_global_storage_accesses_view));
@@ -4337,14 +4369,22 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
          global_storage_identities->string_segment().is_paged_backed()) &&
         (global_storage_identities->access_segment().empty() ||
          global_storage_identities->access_segment().is_paged_backed()) &&
+        (global_storage_identities->text_segment().empty() ||
+         global_storage_identities->text_segment().is_paged_backed()) &&
         (!global_storage_identities->row_segment().empty() ||
          !global_storage_identities->string_segment().empty() ||
-         !global_storage_identities->access_segment().empty());
+         !global_storage_identities->access_segment().empty() ||
+         !global_storage_identities->text_segment().empty());
     const auto global_storage_page_row_bytes = global_storage_rows_page_backed
         ? global_storage_identities->row_segment().backed_bytes() +
               global_storage_identities->string_segment().backed_bytes() +
               global_storage_identities->access_segment().backed_bytes()
         : 0U;
+    const bool global_storage_text_page_backed = global_storage_identities &&
+        !global_storage_identities->text_segment().empty() &&
+        global_storage_identities->text_segment().is_paged_backed();
+    const auto global_storage_text_page_bytes = global_storage_text_page_backed
+        ? global_storage_identities->text_segment().backed_bytes() : 0U;
     const bool observed_layout_shape_rows_page_backed = observed_layout_shapes &&
         !observed_layout_shapes->row_segment().empty() &&
         observed_layout_shapes->row_segment().is_paged_backed();
@@ -4540,6 +4580,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                global_storage_rows_page_backed},
                               telemetry::Field{"page_backed_global_storage_row_bytes",
                                                detail::telemetry_count(global_storage_page_row_bytes)},
+                              telemetry::Field{"page_backed_global_storage_identity_text",
+                                               global_storage_text_page_backed},
+                              telemetry::Field{"page_backed_global_storage_identity_text_bytes",
+                                               detail::telemetry_count(global_storage_text_page_bytes)},
                               telemetry::Field{"page_backed_cfg_edge_identity_rows",
                                                cfg_edge_identity_rows_page_backed},
                               telemetry::Field{"page_backed_cfg_edge_identity_row_bytes",
