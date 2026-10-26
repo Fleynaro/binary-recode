@@ -1,9 +1,13 @@
+module;
+
+#include <nlohmann/json.hpp>
+
+export module recode.runtime.project.session;
+
 // Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle
 // so mutations remain serialized. It commits direct project entities and schedules bounded native analysis waves from
 // newly committed trigger events. Decompilation requests capture an immutable query revision so their function root
 // and provider lookups remain consistent while queued native work runs.
-export module recode.runtime.project.session;
-
 import std;
 
 import recode.core;
@@ -19,6 +23,8 @@ import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.storage.objects.store;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.workers.pool;
 import recode.runtime.workers.task;
 import recode.observability.telemetry;
@@ -38,6 +44,529 @@ import recode.runtime.decompilation_index.snapshot;
 import recode.core.digest;
 
 namespace project_session_detail {
+
+namespace core = recode::core;
+
+/// Creates an integrity diagnostic for malformed normalized records held only during project import.
+/// @param message Explanation of the invalid record.
+/// @return Event-corruption diagnostic returned by the import operation.
+[[nodiscard]] core::Error migration_entity_error(std::string message) {
+    return core::Error::make(core::DiagnosticCode::event_corrupt, std::move(message));
+}
+
+/// Parses a common source address without interpreting opaque external identities as program memory.
+/// @param text Provider address from a normalized entity.
+/// @return Typed address, or no value for opaque or invalid identities.
+[[nodiscard]] std::optional<core::Address> migration_address(std::string_view text) {
+    if (text.starts_with("ghidra-key:"))
+        return std::nullopt;
+    const auto marker = text.rfind("0x");
+    if (marker == std::string_view::npos)
+        return std::nullopt;
+    const auto digits = text.substr(marker + 2U);
+    std::uint64_t offset{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+    if (error != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    auto space = std::string{text.substr(0U, marker)};
+    if (space.ends_with(':'))
+        space.pop_back();
+    if (space.empty())
+        space = "ram";
+    return core::Address{core::AddressSpaceId{std::move(space)}, offset};
+}
+
+/// Parses a function entry, retaining opaque external ProgramDB keys in a non-memory address space.
+/// @param text Provider entry string.
+/// @param external Whether the source marks this function external.
+/// @return Function entry address or no value for an invalid identity.
+[[nodiscard]] std::optional<core::Address> migration_function_address(std::string_view text, bool external) {
+    if (const auto mapped = migration_address(text); mapped)
+        return mapped;
+    constexpr std::string_view prefix{"ghidra-key:0x"};
+    if (!external || !text.starts_with(prefix))
+        return std::nullopt;
+    const auto digits = text.substr(prefix.size());
+    std::uint64_t key{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), key, 16);
+    if (error != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return core::Address{core::AddressSpaceId{"ghidra-external"}, key};
+}
+
+/// Preserves opaque source address-map keys in a tagged non-memory address space for references.
+/// @param text Address emitted for a source or target reference endpoint.
+/// @return Mapped address or tagged opaque-key identity, when the source key is valid.
+[[nodiscard]] std::optional<core::Address> migration_reference_address(std::string_view text) {
+    if (const auto mapped = migration_address(text); mapped)
+        return mapped;
+    constexpr std::string_view prefix{"ghidra-key:0x"};
+    if (!text.starts_with(prefix))
+        return std::nullopt;
+    const auto digits = text.substr(prefix.size());
+    std::uint64_t key{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), key, 16);
+    if (error != std::errc{} || end != digits.data() + digits.size())
+        return std::nullopt;
+    return core::Address{core::AddressSpaceId{"ghidra-key"}, key};
+}
+
+/// Parses a hex-encoded instruction byte string into a bounded owned vector.
+/// @param text Even-length hexadecimal byte string.
+/// @return Decoded bytes or no value for invalid input.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> migration_hex_bytes(std::string_view text) {
+    if (text.size() % 2U != 0U)
+        return std::nullopt;
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(text.size() / 2U);
+    for (std::size_t index{}; index < text.size(); index += 2U) {
+        unsigned value{};
+        const auto [end, error] = std::from_chars(text.data() + index, text.data() + index + 2U, value, 16);
+        if (error != std::errc{} || end != text.data() + index + 2U || value > 0xffU)
+            return std::nullopt;
+        bytes.push_back(static_cast<std::uint8_t>(value));
+    }
+    return bytes;
+}
+
+/// Parses one normalized entity payload and checks its family and stable source identity.
+/// @param entity Temporary common record from a source migrator.
+/// @param expected_kind Required common record family.
+/// @return JSON object payload or an integrity diagnostic.
+[[nodiscard]] core::Result<nlohmann::json> migration_payload(
+    const core::contracts::MigrationEntity& entity, std::string_view expected_kind) {
+    if (entity.kind != expected_kind || entity.source_id.empty())
+        return std::unexpected(migration_entity_error("A normalized migration entity has an invalid family or identity"));
+    try {
+        auto payload = nlohmann::json::parse(entity.payload_json);
+        if (!payload.is_object())
+            return std::unexpected(migration_entity_error("A normalized migration entity payload is not an object"));
+        return payload;
+    } catch (const nlohmann::json::exception&) {
+        return std::unexpected(migration_entity_error("A normalized migration entity payload contains malformed JSON"));
+    }
+}
+
+/// Converts one temporary normalized function into the ordinary project function snapshot.
+/// @param entity Provider-neutral function and ABI facts.
+/// @param format_id Stable provider identity retained as the function source.
+/// @return Canonical function snapshot or an integrity diagnostic.
+[[nodiscard]] core::Result<core::FunctionSnapshot> promote_migration_function(
+    const core::contracts::MigrationEntity& entity, std::string_view format_id) {
+    const auto parsed = migration_payload(entity, "function");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& payload = *parsed;
+    if (format_id.empty() || !payload.contains("name") || !payload["name"].is_string() ||
+        payload["name"].get_ref<const std::string&>().empty() || !payload.contains("entry") ||
+        !payload["entry"].is_string() || !payload.contains("namespace") || !payload["namespace"].is_string() ||
+        !payload.contains("body_ranges") || !payload["body_ranges"].is_array())
+        return std::unexpected(migration_entity_error("A normalized function is missing its name, entry, or body"));
+    if (payload.contains("external") && !payload["external"].is_boolean())
+        return std::unexpected(migration_entity_error("A normalized function external flag is invalid"));
+    const bool external = payload.value("external", false);
+    const auto entry = migration_function_address(payload["entry"].get_ref<const std::string&>(), external);
+    if (!entry)
+        return std::unexpected(migration_entity_error("A normalized function entry address is invalid"));
+    core::FunctionSnapshot function;
+    function.key = {core::EntityId{entity.source_id}, *entry};
+    function.name = payload["name"].get<std::string>();
+    function.namespace_name = payload["namespace"].get<std::string>();
+    function.source = std::string{format_id};
+    function.analysis_status = "migrated";
+    if (payload.contains("external")) {
+        function.external = external;
+        function.external_state = core::FactState::present;
+    }
+    if (payload.contains("no_return")) {
+        if (!payload["no_return"].is_boolean())
+            return std::unexpected(migration_entity_error("A normalized function no-return flag is invalid"));
+        function.no_return = payload["no_return"].get<bool>();
+    }
+    for (const auto& range : payload["body_ranges"]) {
+        if (!range.is_object() || !range.contains("start") || !range["start"].is_string() ||
+            !range.contains("end") || !range["end"].is_string())
+            return std::unexpected(migration_entity_error("A normalized function body range is malformed"));
+        const auto start = migration_address(range["start"].get_ref<const std::string&>());
+        const auto end = migration_address(range["end"].get_ref<const std::string&>());
+        if (!start || !end || start->space != end->space || start->offset > end->offset)
+            return std::unexpected(migration_entity_error("A normalized function body range has invalid endpoints"));
+        function.body.add(core::AddressRange{*start, *end});
+    }
+    if (const auto return_type = payload.find("return_type_id"); return_type != payload.end()) {
+        if (!return_type->is_string() || return_type->get_ref<const std::string&>().empty())
+            return std::unexpected(migration_entity_error("A normalized function return type identity is invalid"));
+        core::FunctionSignature signature;
+        signature.return_type = core::DataTypeId{return_type->get<std::string>()};
+        signature.source = std::string{format_id};
+        signature.calling_convention.name = payload.value("calling_convention", std::string{});
+        signature.no_return = function.no_return;
+        signature.variadic = payload.value("variadic", false);
+        signature.inline_hint = payload.value("inline_hint", false);
+        signature.this_call = payload.value("this_call", false);
+        if (const auto parameters = payload.find("parameters"); parameters != payload.end()) {
+            if (!parameters->is_array())
+                return std::unexpected(migration_entity_error("A normalized function parameter list is invalid"));
+            for (const auto& value : *parameters) {
+                if (!value.is_object() || !value.contains("name") || !value["name"].is_string() ||
+                    !value.contains("type_id") || !value["type_id"].is_string() ||
+                    !value.contains("ordinal") || !value["ordinal"].is_number_unsigned())
+                    return std::unexpected(migration_entity_error("A normalized function parameter is malformed"));
+                core::FunctionParameter parameter;
+                parameter.name = value["name"].get<std::string>();
+                parameter.type = core::DataTypeId{value["type_id"].get<std::string>()};
+                parameter.ordinal = value["ordinal"].get<std::uint32_t>();
+                parameter.id = value.value("id", std::string{});
+                parameter.comment = value.value("comment", std::string{});
+                parameter.indirect = value.value("indirect", false);
+                signature.parameters.push_back(std::move(parameter));
+            }
+            std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
+        }
+        function.signature = std::move(signature);
+        function.signature_state = core::FactState::present;
+    }
+    return function;
+}
+
+/// Converts a temporary normalized symbol to the ordinary project symbol model.
+/// @param entity Provider-neutral symbol identity, name, kind, namespace, and address.
+/// @return Canonical symbol or an integrity diagnostic.
+[[nodiscard]] core::Result<core::Symbol> promote_migration_symbol(const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "symbol");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& payload = *parsed;
+    if (!payload.contains("name") || !payload["name"].is_string() || !payload.contains("namespace") ||
+        !payload["namespace"].is_string() || !payload.contains("symbol_type") || !payload["symbol_type"].is_string() ||
+        !payload.contains("source") || !payload["source"].is_string())
+        return std::unexpected(migration_entity_error("A normalized symbol is missing common identity fields"));
+    core::Symbol symbol;
+    symbol.id = core::EntityId{entity.source_id};
+    symbol.name = payload["name"].get<std::string>();
+    symbol.namespace_name = payload["namespace"].get<std::string>();
+    const auto type = payload["symbol_type"].get<std::string>();
+    const bool typed_label = type == "LABEL" && payload.contains("data_type_id") &&
+                             payload["data_type_id"].is_string() && !payload["data_type_id"].get<std::string>().empty();
+    symbol.kind = type == "FUNCTION" ? core::SymbolKind::function
+                  : type == "LABEL" ? (typed_label ? core::SymbolKind::data : core::SymbolKind::label)
+                  : type == "GLOBAL_VAR" || type == "LOCAL_VAR" ? core::SymbolKind::data
+                  : type == "NAMESPACE" || type == "CLASS" ? core::SymbolKind::namespace_scope
+                  : core::SymbolKind::unknown;
+    if (payload.value("external", false))
+        symbol.kind = core::SymbolKind::external;
+    const auto source = payload["source"].get<std::string>();
+    symbol.source = source == "USER_DEFINED" ? core::SymbolSource::user
+                    : source == "IMPORTED" ? core::SymbolSource::import
+                    : source == "DEFAULT" ? core::SymbolSource::default_name
+                    : source == "PDB" ? core::SymbolSource::pdb
+                    : core::SymbolSource::analysis;
+    symbol.primary = payload.value("primary", false);
+    if (payload.contains("address") && payload["address"].is_string()) {
+        const auto encoded = payload["address"].get<std::string>();
+        if (const auto address = migration_address(encoded); address)
+            symbol.address = *address;
+        else if (encoded.starts_with("ghidra-key:"))
+            symbol.external_identity = encoded;
+    }
+    if (payload.contains("data_type_id") && payload["data_type_id"].is_string())
+        symbol.data_type = core::DataTypeId{payload["data_type_id"].get<std::string>()};
+    return symbol;
+}
+
+/// Converts a normalized common type descriptor to the core datatype graph model.
+/// @param model Descriptor graph node nested in the temporary migration entity.
+/// @return Core descriptor or an integrity diagnostic.
+[[nodiscard]] core::Result<core::DataTypeDescriptor> promote_migration_type(const nlohmann::json& model) {
+    if (!model.is_object() || !model.contains("id") || !model["id"].is_string() ||
+        !model.contains("name") || !model["name"].is_string() || !model.contains("kind") || !model["kind"].is_string())
+        return std::unexpected(migration_entity_error("A normalized datatype is missing its identity"));
+    static const std::map<std::string_view, core::DataTypeKind> kinds{
+        {"void", core::DataTypeKind::void_type}, {"boolean", core::DataTypeKind::boolean},
+        {"signed_integer", core::DataTypeKind::signed_integer}, {"unsigned_integer", core::DataTypeKind::unsigned_integer},
+        {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
+        {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
+        {"union", core::DataTypeKind::union_type}, {"typedef", core::DataTypeKind::typedef_type},
+        {"enumeration", core::DataTypeKind::enumeration}, {"function_definition", core::DataTypeKind::function_definition},
+        {"unknown", core::DataTypeKind::unknown}};
+    const auto kind = kinds.find(model["kind"].get_ref<const std::string&>());
+    if (kind == kinds.end())
+        return std::unexpected(migration_entity_error("A normalized datatype has an unknown kind"));
+    core::DataTypeDescriptor type;
+    type.id = model["id"].get<std::string>();
+    type.name = model["name"].get<std::string>();
+    type.path = model.value("path", std::string{});
+    type.namespace_name = model.value("namespace_name", std::string{});
+    type.kind = kind->second;
+    type.size = model.value("size", 0U);
+    type.alignment = model.value("alignment", 0U);
+    type.signed_value = model.value("signed_value", false);
+    type.element_type = model.value("element_type", std::string{});
+    type.element_count = model.value("element_count", 0U);
+    type.declaration = model.value("declaration", std::string{});
+    type.comment = model.value("comment", std::string{});
+    type.file_id = model.value("file_id", std::string{});
+    if (model.contains("source_archive") && model["source_archive"].is_string())
+        type.source_archive = model["source_archive"].get<std::string>();
+    if (model.contains("fields")) {
+        if (!model["fields"].is_array())
+            return std::unexpected(migration_entity_error("A normalized datatype field collection is invalid"));
+        for (const auto& field : model["fields"]) {
+            if (!field.is_object() || !field.contains("id") || !field["id"].is_string() ||
+                !field.contains("name") || !field["name"].is_string() || !field.contains("type_id") ||
+                !field["type_id"].is_string())
+                return std::unexpected(migration_entity_error("A normalized datatype field is malformed"));
+            type.fields.push_back({field["id"].get<std::string>(), field["name"].get<std::string>(),
+                                   field["type_id"].get<std::string>(), field.value("offset", 0U),
+                                   field.value("length", 0U), field.value("bit_offset", 0U),
+                                   field.value("bit_size", 0U), field.value("ordinal", 0U),
+                                   field.value("comment", std::string{})});
+        }
+    }
+    if (model.contains("enum_values")) {
+        if (!model["enum_values"].is_array())
+            return std::unexpected(migration_entity_error("A normalized datatype enum collection is invalid"));
+        for (const auto& value : model["enum_values"]) {
+            if (!value.is_object() || !value.contains("id") || !value["id"].is_string() ||
+                !value.contains("name") || !value["name"].is_string() || !value.contains("value") ||
+                !value["value"].is_number_integer())
+                return std::unexpected(migration_entity_error("A normalized datatype enum value is malformed"));
+            type.enum_values.push_back({value["id"].get<std::string>(), value["name"].get<std::string>(),
+                                        value["value"].get<std::int64_t>(), value.value("ordinal", 0U),
+                                        value.value("comment", std::string{})});
+        }
+    }
+    if (model.contains("function_signature") && model["function_signature"].is_object()) {
+        const auto& source = model["function_signature"];
+        if (!source.contains("return_type") || !source["return_type"].is_string() ||
+            !source.contains("parameters") || !source["parameters"].is_array())
+            return std::unexpected(migration_entity_error("A normalized function type signature is malformed"));
+        core::DataTypeFunctionSignature signature;
+        signature.return_type = source["return_type"].get<std::string>();
+        signature.calling_convention = source.value("calling_convention", std::string{});
+        signature.variadic = source.value("variadic", false);
+        signature.no_return = source.value("no_return", false);
+        signature.inline_hint = source.value("inline_hint", false);
+        signature.this_call = source.value("this_call", false);
+        signature.return_storage = source.value("return_storage", std::string{});
+        for (const auto& parameter : source["parameters"]) {
+            if (!parameter.is_object() || !parameter.contains("id") || !parameter["id"].is_string() ||
+                !parameter.contains("name") || !parameter["name"].is_string() ||
+                !parameter.contains("type_id") || !parameter["type_id"].is_string())
+                return std::unexpected(migration_entity_error("A normalized function type parameter is malformed"));
+            signature.parameters.push_back({parameter["id"].get<std::string>(), parameter["name"].get<std::string>(),
+                                            parameter["type_id"].get<std::string>(), parameter.value("ordinal", 0U),
+                                            parameter.value("storage", std::string{}), parameter.value("comment", std::string{})});
+        }
+        type.function_signature = std::move(signature);
+    }
+    return type;
+}
+
+/// Converts one normalized datatype entity to the core descriptor graph.
+/// @param entity Temporary type record and nested common descriptor.
+/// @return Canonical type descriptor or an integrity diagnostic.
+[[nodiscard]] core::Result<core::DataTypeDescriptor> promote_migration_data_type(
+    const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "data_type");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto model = parsed->find("model");
+    if (model == parsed->end())
+        return std::unexpected(migration_entity_error("A normalized datatype entity has no descriptor model"));
+    return promote_migration_type(*model);
+}
+
+/// Converts an imported header membership row into the canonical project type-file binding.
+/// @param entity Temporary normalized type-file record.
+/// @return Type-file binding or an integrity diagnostic.
+[[nodiscard]] core::Result<core::DataTypeFileBinding> promote_migration_data_type_file(
+    const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "data_type_file");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto model = parsed->find("model");
+    if (model == parsed->end() || !model->is_object() || !model->contains("id") || !(*model)["id"].is_string() ||
+        !model->contains("relative_path") || !(*model)["relative_path"].is_string() ||
+        !model->contains("type_ids") || !(*model)["type_ids"].is_array())
+        return std::unexpected(migration_entity_error("A normalized type-file binding is malformed"));
+    core::DataTypeFileBinding binding;
+    binding.id = (*model)["id"].get<std::string>();
+    binding.relative_path = (*model)["relative_path"].get<std::string>();
+    binding.readonly = model->value("readonly", true);
+    binding.revision = model->value("revision", std::uint64_t{});
+    for (const auto& id : (*model)["type_ids"]) {
+        if (!id.is_string() || id.get_ref<const std::string&>().empty())
+            return std::unexpected(migration_entity_error("A normalized type-file member identity is invalid"));
+        binding.type_ids.push_back(id.get<std::string>());
+    }
+    if (binding.id.empty() || binding.relative_path.empty() || binding.type_ids.empty())
+        return std::unexpected(migration_entity_error("A normalized type-file binding is empty"));
+    return binding;
+}
+
+/// Converts one normalized instruction into the normal listing chunk instruction model.
+/// @param entity Saved decoded address, bytes, mnemonic, operands, and flow.
+/// @return Canonical listing instruction or an integrity diagnostic.
+[[nodiscard]] core::Result<core::Instruction> promote_migration_instruction(
+    const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "instruction");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& payload = *parsed;
+    if (!payload.contains("address") || !payload["address"].is_string() || !payload.contains("bytes_hex") ||
+        !payload["bytes_hex"].is_string() || !payload.contains("length") || !payload["length"].is_number_unsigned() ||
+        !payload.contains("mnemonic") || !payload["mnemonic"].is_string())
+        return std::unexpected(migration_entity_error("A normalized instruction is missing address, bytes, or mnemonic"));
+    const auto address = migration_address(payload["address"].get_ref<const std::string&>());
+    const auto bytes = migration_hex_bytes(payload["bytes_hex"].get_ref<const std::string&>());
+    const auto length = payload["length"].get<std::size_t>();
+    if (!address || !bytes || length == 0U || length > bytes->size())
+        return std::unexpected(migration_entity_error("A normalized instruction address, length, or bytes are invalid"));
+    core::Instruction instruction;
+    instruction.key = {core::EntityId{core::make_identifier("instruction-" + address->space.name(), address->offset)},
+                       *address};
+    instruction.length = length;
+    instruction.bytes = core::Bytes{*bytes};
+    instruction.mnemonic = payload["mnemonic"].get<std::string>();
+    instruction.architecture = "unknown";
+    instruction.provenance = "ghidra_gzf";
+    if (payload.contains("operands") && payload["operands"].is_array()) {
+        for (const auto& source_operand : payload["operands"]) {
+            if (!source_operand.is_string())
+                return std::unexpected(migration_entity_error("A normalized instruction operand is invalid"));
+            core::InstructionOperand operand;
+            operand.text = source_operand.get<std::string>();
+            instruction.operands.push_back(std::move(operand));
+        }
+    }
+    instruction.assembly = instruction.mnemonic;
+    for (std::size_t index{}; index < instruction.operands.size(); ++index) {
+        instruction.assembly.append(index == 0U ? " " : ", ");
+        instruction.assembly.append(instruction.operands[index].text);
+    }
+    const auto flow = payload.value("flow_type", std::string{"FALL_THROUGH"});
+    instruction.flow.kind = flow == "BRANCH" ? core::FlowKind::branch
+                            : flow == "CONDITIONAL_BRANCH" || flow == "CBRANCH" ? core::FlowKind::conditional_branch
+                            : flow == "CONDITIONAL_CALL" ? core::FlowKind::conditional_call
+                            : flow == "CALL" ? core::FlowKind::call
+                            : flow == "INDIRECT_BRANCH" ? core::FlowKind::indirect_branch
+                            : flow == "INDIRECT_CALL" ? core::FlowKind::indirect_call
+                            : flow == "RETURN" ? core::FlowKind::return_op
+                            : core::FlowKind::none;
+    instruction.flow.has_fallthrough = instruction.flow.kind != core::FlowKind::branch &&
+                                       instruction.flow.kind != core::FlowKind::indirect_branch &&
+                                       instruction.flow.kind != core::FlowKind::return_op;
+    instruction.flow.terminal = !instruction.flow.has_fallthrough;
+    if (payload.contains("flow_target") && payload["flow_target"].is_string())
+        instruction.flow.target = migration_address(payload["flow_target"].get_ref<const std::string&>());
+    return instruction;
+}
+
+/// Converts a saved string record into a canonical typed-data object when its source bytes were available.
+/// @param entity Normalized data item with optional decoded string content.
+/// @return String object or an empty optional when source memory was unavailable.
+[[nodiscard]] core::Result<std::optional<core::DataObject>> promote_migration_string(
+    const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "string");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& payload = *parsed;
+    if (!payload.contains("string_value_status") || !payload["string_value_status"].is_string() ||
+        payload["string_value_status"] != "decoded_from_saved_memory")
+        return std::optional<core::DataObject>{};
+    if (!payload.contains("address") || !payload["address"].is_string() || !payload.contains("string_value") ||
+        !payload["string_value"].is_string() || !payload.contains("string_length") ||
+        !payload["string_length"].is_number_unsigned())
+        return std::unexpected(migration_entity_error("A normalized string record is malformed"));
+    const auto address = migration_address(payload["address"].get_ref<const std::string&>());
+    const auto length = payload["string_length"].get<std::uint64_t>();
+    if (!address || length == 0U || length - 1U > std::numeric_limits<std::uint64_t>::max() - address->offset)
+        return std::unexpected(migration_entity_error("A normalized string address range is invalid"));
+    core::DataObject object;
+    object.id = core::EntityId{entity.source_id};
+    object.range = {*address, core::Address{address->space, address->offset + length - 1U}};
+    object.value = payload["string_value"].get<std::string>();
+    if (object.value.empty())
+        return std::optional<core::DataObject>{};
+    object.display = object.value;
+    object.value_state = core::FactState::present;
+    object.selection = core::CandidateSelectionState::selected;
+    object.string_value = true;
+    object.provenance = "ghidra_gzf";
+    if (payload.contains("data_type_id") && payload["data_type_id"].is_string()) {
+        object.type = core::DataTypeId{payload["data_type_id"].get<std::string>()};
+        object.type_state = core::FactState::present;
+    }
+    return std::optional<core::DataObject>{std::move(object)};
+}
+
+/// Converts one normalized reference to the existing canonical reference model.
+/// @param entity Provider-neutral source/target reference and provenance.
+/// @return Typed reference or an integrity diagnostic.
+[[nodiscard]] core::Result<core::Reference> promote_migration_reference(
+    const core::contracts::MigrationEntity& entity) {
+    const auto parsed = migration_payload(entity, "reference");
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& payload = *parsed;
+    if (!payload.contains("source_address") || !payload["source_address"].is_string() ||
+        !payload.contains("kind") || !payload["kind"].is_string())
+        return std::unexpected(migration_entity_error("A normalized reference is missing its source or kind"));
+    const auto source = migration_reference_address(payload["source_address"].get_ref<const std::string&>());
+    if (!source)
+        return std::unexpected(migration_entity_error("A normalized reference source address is invalid"));
+    core::Reference reference;
+    reference.id = core::EntityId{entity.source_id};
+    reference.source = *source;
+    const auto kind = payload["kind"].get<std::string>();
+    static const std::map<std::string_view, core::ReferenceKind> kinds{
+        {"fallthrough", core::ReferenceKind::fallthrough}, {"conditional_jump", core::ReferenceKind::conditional_jump},
+        {"unconditional_jump", core::ReferenceKind::unconditional_jump}, {"conditional_call", core::ReferenceKind::conditional_call},
+        {"unconditional_call", core::ReferenceKind::unconditional_call}, {"computed_jump", core::ReferenceKind::computed_jump},
+        {"computed_call", core::ReferenceKind::computed_call}, {"indirection", core::ReferenceKind::indirection},
+        {"read", core::ReferenceKind::read}, {"write", core::ReferenceKind::write},
+        {"read_write", core::ReferenceKind::read_write}, {"read_indirect", core::ReferenceKind::read_indirect},
+        {"write_indirect", core::ReferenceKind::write_indirect}, {"read_write_indirect", core::ReferenceKind::read_write_indirect},
+        {"external_reference", core::ReferenceKind::external_reference}, {"data_indirect", core::ReferenceKind::data_indirect},
+        {"parameter", core::ReferenceKind::parameter}, {"data", core::ReferenceKind::data}};
+    if (const auto found = kinds.find(kind); found != kinds.end())
+        reference.kind = found->second;
+    if (payload.contains("target_address") && payload["target_address"].is_string())
+        reference.target = migration_reference_address(payload["target_address"].get_ref<const std::string&>());
+    if (payload.contains("target_entity") && payload["target_entity"].is_string())
+        reference.target_entity = core::EntityId{payload["target_entity"].get<std::string>()};
+    const auto origin = payload.value("origin", std::string{});
+    reference.origin = origin == "user_defined" ? core::ReferenceOrigin::user_defined
+                       : origin == "imported" ? core::ReferenceOrigin::imported
+                       : origin == "ai" ? core::ReferenceOrigin::ai
+                       : origin == "default" ? core::ReferenceOrigin::default_origin
+                       : core::ReferenceOrigin::analysis;
+    const auto location = payload.value("location_kind", std::string{});
+    reference.location_kind = location == "external" ? core::ReferenceLocationKind::external
+                              : location == "offset_memory" ? core::ReferenceLocationKind::offset_memory
+                              : location == "shifted_memory" ? core::ReferenceLocationKind::shifted_memory
+                              : location == "stack" ? core::ReferenceLocationKind::stack
+                              : location == "register" ? core::ReferenceLocationKind::register_location
+                              : core::ReferenceLocationKind::memory;
+    const auto access = payload.value("access", std::string{});
+    reference.access = access == "read" ? core::ReferenceAccess::read
+                       : access == "write" ? core::ReferenceAccess::write
+                       : access == "read_write" ? core::ReferenceAccess::read_write
+                       : core::ReferenceAccess::unspecified;
+    reference.primary = payload.value("primary", false);
+    reference.source_reference = payload.value("source_reference", false);
+    reference.external = payload.value("external", false);
+    reference.entry_point = payload.value("entry_point", false);
+    if (payload.contains("operand_index") && payload["operand_index"].is_number_unsigned())
+        reference.operand_index = payload["operand_index"].get<std::uint32_t>();
+    if (payload.contains("offset") && payload["offset"].is_number_integer())
+        reference.offset = payload["offset"].get<std::int64_t>();
+    if (payload.contains("shift") && payload["shift"].is_number_unsigned())
+        reference.shift = payload["shift"].get<std::uint32_t>();
+    reference.provenance = payload.value("provenance", std::string{"ghidra_gzf"});
+    return reference;
+}
 
 /// Version of the dependency evidence extracted from each completed function snapshot.
 inline constexpr std::uint32_t dependency_extractor_version{2U};
@@ -357,102 +886,6 @@ data_object_refresh_keys(std::span<const recode::core::DataObject> objects) {
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
 
-namespace recode::runtime::project::detail {
-
-namespace core = recode::core;
-
-/// Gives imported initialized bytes precedence while retaining PE section metadata and fallback reads.
-class LayeredMemoryProvider final : public core::contracts::IMemoryProvider {
-public:
-    /// Combines a parsed executable image with the memory bytes captured by a project migration.
-    /// @param base Immutable PE image used for section metadata and reads outside imported overlays.
-    /// @param overlays Exact memory slices that take precedence over the original PE image.
-    LayeredMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> base,
-                          std::vector<ProjectMemoryOverlaySegment> overlays)
-        : base_(std::move(base)), overlays_(std::move(overlays)) {
-        std::ranges::sort(overlays_, {}, [](const auto& overlay) {
-            return std::pair{overlay.start.space.name(), overlay.start.offset};
-        });
-    }
-
-    /// Returns a stable identity for the base image and every imported overlay segment.
-    /// @return Versioned fingerprint, or the base provider's diagnostic when unavailable.
-    [[nodiscard]] core::Result<std::string> content_fingerprint() const override {
-        const auto base_fingerprint = base_->content_fingerprint();
-        if (!base_fingerprint)
-            return std::unexpected(base_fingerprint.error());
-        std::string identity = "project-memory-overlay.v1\n" + *base_fingerprint + "\n";
-        for (const auto& overlay : overlays_) {
-            identity.append(overlay.start.space.name());
-            identity.push_back(':');
-            identity.append(std::to_string(overlay.start.offset));
-            identity.push_back(':');
-            identity.append(core::sha256_digest_hex(std::span<const core::Byte>{overlay.bytes}));
-            identity.push_back('\n');
-        }
-        return "project-memory-overlay-sha256-v1-" + core::sha256_digest_hex(identity);
-    }
-
-    /// Reads a mapped PE range and replaces any overlapping bytes with the imported memory snapshot.
-    /// @param address Starting address of the requested memory read.
-    /// @param size Number of bytes to read.
-    /// @return Exact layered bytes, or the base provider's address/range diagnostic.
-    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
-        if (size > std::numeric_limits<std::uint64_t>::max() - address.offset)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Migrated memory read exceeds the address space"));
-        auto result = base_->read(address, size);
-        if (!result)
-            return std::unexpected(result.error());
-        auto bytes = result->values();
-        const auto read_end = address.offset + static_cast<std::uint64_t>(size);
-        for (const auto& overlay : overlays_) {
-            if (overlay.start.space != address.space || overlay.bytes.empty() ||
-                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset)
-                continue;
-            const auto overlay_end = overlay.start.offset + static_cast<std::uint64_t>(overlay.bytes.size());
-            const auto overlap_start = std::max(address.offset, overlay.start.offset);
-            const auto overlap_end = std::min(read_end, overlay_end);
-            if (overlap_start >= overlap_end)
-                continue;
-            const auto overlay_offset = static_cast<std::size_t>(overlap_start - overlay.start.offset);
-            const auto result_offset = static_cast<std::size_t>(overlap_start - address.offset);
-            const auto overlap_size = static_cast<std::size_t>(overlap_end - overlap_start);
-            // Replace only the intersecting slice so imported bytes preserve the original address layout.
-            std::copy_n(overlay.bytes.begin() + static_cast<std::ptrdiff_t>(overlay_offset), overlap_size,
-                        bytes.begin() + static_cast<std::ptrdiff_t>(result_offset));
-        }
-        return core::Bytes{std::move(bytes)};
-    }
-
-    /// Returns the PE region containing the requested address.
-    /// @param address Address whose containing region is requested.
-    /// @return Base-image region when mapped, otherwise no value.
-    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
-        return base_->region_at(std::move(address));
-    }
-
-    /// Returns the PE section map used to classify code, read-only data, and writable ranges.
-    /// @return Owned mapped-region snapshots from the base image.
-    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override {
-        return base_->regions();
-    }
-
-    /// Preserves any volatile-range declarations from the wrapped provider.
-    /// @return Volatile ranges reported by the base provider.
-    [[nodiscard]] std::vector<core::AddressRange> volatile_ranges() const override {
-        return base_->volatile_ranges();
-    }
-
-private:
-    /// Immutable PE provider retained for reads outside imported snapshots and section classification.
-    std::shared_ptr<const core::contracts::IMemoryProvider> base_;
-    /// Ordered imported memory ranges whose saved contents override original executable bytes.
-    std::vector<ProjectMemoryOverlaySegment> overlays_;
-};
-
-} // namespace recode::runtime::project::detail
-
 export namespace recode::runtime::project {
 
 namespace core = recode::core;
@@ -465,6 +898,7 @@ namespace project_analysis = recode::runtime::project::analysis;
 namespace storage_objects = recode::runtime::storage::objects;
 namespace task_queue = recode::runtime::task_queue;
 namespace decompilation_index = recode::runtime::decompilation_index;
+namespace listing = recode::runtime::storage::listing;
 
 /// Publishes one queued function's generated source while the task remains running.
 /// The callback must return only after both the `.cpp` and `.h` paths have been published to disk or an error is known.
@@ -484,13 +918,13 @@ inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32
 /// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
 inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 
-/// Reports the durable files and immutable snapshot size produced by one project migration commit.
+/// Reports durable event, projection, and object-store sizes produced by one project migration.
 struct ProjectMigrationCommitSummary final {
-    /// Revision assigned to the compact migration event after projection application.
+    /// Project revision after the ordinary entity events and listing-chunk publications commit.
     core::Revision revision;
-    /// Canonical NDJSON snapshot length stored in the immutable object store.
+    /// Canonical NDJSON snapshot length consumed from the temporary migration staging file.
     std::uint64_t snapshot_bytes{};
-    /// Physical bytes used by the content-addressed immutable snapshot pack.
+    /// Physical bytes retained for the temporary normalized snapshot (zero after import).
     std::uint64_t snapshot_stored_bytes{};
     /// Current size of the authoritative append-only event log.
     std::uint64_t events_log_bytes{};
@@ -543,9 +977,8 @@ public:
                                                 "Verify the configured project path and available disk permissions.");
             return fail_open("create_directory", diagnostic);
         }
-        // Whole-project migration snapshots can exceed four GiB even though the store retains only one bounded
-        // segment in memory at a time. Give project objects a finite 32 GiB ceiling and compress their independent
-        // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
+        // Imported primary binaries and listing chunks can be large. Keep a finite object-size ceiling and compress
+        // independent segments so reads remain bounded and each object can be verified incrementally.
         storage_objects::ObjectStoreOptions object_store_options;
         object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
         object_store_options.zstd_compression_level = config.object_store_zstd_compression_level;
@@ -718,6 +1151,16 @@ public:
             return fail_open("runtime_task_queue_gate_recovery", gates.error());
         if (const auto leases = session->task_queue_->recover_expired_leases(); !leases)
             return fail_open("runtime_task_queue_lease_recovery", leases.error());
+        telemetry::Span abandoned_task_span{"project.open.task_lease_recovery", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "task_queue"};
+        const auto abandoned_leases = session->task_queue_->recover_abandoned_leases(session->runtime_session_id_);
+        if (!abandoned_leases) {
+            abandoned_task_span.fail(abandoned_leases.error(), "recover_abandoned_task_leases");
+            return fail_open("runtime_task_queue_abandoned_lease_recovery", abandoned_leases.error());
+        }
+        abandoned_task_span.attribute("recode.task_queue.recovered_abandoned_leases",
+                                      static_cast<std::int64_t>(*abandoned_leases));
+        abandoned_task_span.result(*abandoned_leases == 0U ? "no_abandoned_leases" : "recovered");
         if (const auto retries = session->task_queue_->promote_due_retries(); !retries)
             return fail_open("runtime_task_queue_retry_recovery", retries.error());
         session->state_.status = ProjectStatus::open;
@@ -1215,15 +1658,15 @@ public:
         return dependency_index_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
-    /// Stores one normalized migration snapshot and commits a compact event that makes it replayable.
+    /// Streams normalized migration rows into the ordinary project event and listing-chunk stores.
     /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
     /// @param format_id Stable migration format identity registered by a provider.
     /// @param source_name Display-safe source Program name.
     /// @param source_path Canonical file or folder path selected for migration.
     /// @param source_snapshot_id Provider identity or digest describing the exported source state.
     /// @param entity_counts_json Compact JSON object mapping normalized entity families to exact counts.
-    /// @param source_metadata_json Provider-neutral source metadata retained for future readers.
-    /// @return Durable revision and measured project storage totals, or a storage/event diagnostic.
+    /// @param source_metadata_json Provider-neutral source metadata retained for the completion response only.
+    /// @return Durable revision and measured project storage totals, or a model/event diagnostic.
     [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
         const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
         std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
@@ -1232,77 +1675,338 @@ public:
         if (state_.status == ProjectStatus::closed || !object_store_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::project_closed, "Project migration requires an open project session"));
-        telemetry::Span span{"project.migration.commit_snapshot", telemetry::current_operation_id(),
+        telemetry::Span span{"project.migration.materialize_project_entities", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
         span.attribute("recode.project.id", config_.id.value());
         span.attribute("recode.migration.format_id", format_id);
+        static_cast<void>(source_name);
+        static_cast<void>(source_path);
+        static_cast<void>(entity_counts_json);
+        static_cast<void>(source_metadata_json);
         std::ifstream snapshot(snapshot_path, std::ios::binary);
         if (!snapshot)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
                 "Verify temporary-file access and retry the migration."));
-        const auto stored = object_store_->write_stream("project-migration", 1U, snapshot);
-        if (!stored) {
-            span.fail(stored.error(), "write_snapshot_object");
-            return std::unexpected(stored.error());
+        const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
+        std::vector<core::events::EventDraft> event_batch;
+        event_batch.reserve(128U);
+        std::size_t event_batch_payload_bytes{};
+        std::uint64_t materialized_entity_count{};
+        std::uint64_t unsupported_entity_count{};
+        std::uint64_t instruction_count{};
+        std::uint64_t expected_reference_count{};
+        try {
+            const auto counts = nlohmann::json::parse(entity_counts_json);
+            const auto found = counts.find("reference");
+            if (!counts.is_object() || found == counts.end() || !found->is_number_unsigned())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The migration manifest does not contain a valid reference count"));
+            expected_reference_count = found->get<std::uint64_t>();
+        } catch (const nlohmann::json::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The migration entity-count manifest is malformed"));
+        }
+        constexpr std::size_t reference_part_row_limit{1024U};
+        const auto reference_part_count_u64 = expected_reference_count / reference_part_row_limit +
+                                              (expected_reference_count % reference_part_row_limit == 0U ? 0U : 1U);
+        if (reference_part_count_u64 > core::events::maximum_analyzer_reference_set_parts)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The imported reference set exceeds the normal bounded publication manifest"));
+        const auto reference_part_count = static_cast<std::size_t>(reference_part_count_u64);
+        const auto reference_scope = config_.primary_artifact.sha256.empty()
+                                         ? config_.id.value() + ":" + config_.primary_artifact.id.value()
+                                         : config_.primary_artifact.sha256;
+        const std::string reference_producer{"project-migrator.ghidra-gzf.references"};
+        const std::string reference_producer_version{"ghidra-gzf-reference-import.v1"};
+        const auto reference_read_set = core::sha256_digest_hex(source_snapshot_id);
+        const auto reference_set_id = core::events::analyzer_reference_set_publication_id(
+            reference_scope, reference_producer, reference_producer_version, reference_read_set, correlation);
+        std::vector<core::Reference> reference_part;
+        reference_part.reserve(reference_part_row_limit);
+        std::vector<std::string> reference_part_digests;
+        reference_part_digests.reserve(reference_part_count);
+        std::size_t next_reference_part_index{};
+        std::uint64_t imported_reference_count{};
+        std::vector<core::Instruction> instruction_scope;
+        instruction_scope.reserve(listing::instruction_chunk_scope_size);
+        std::optional<std::uint64_t> active_instruction_scope;
+        std::optional<core::Address> previous_instruction_address;
+        constexpr std::size_t maximum_event_batch_count{128U};
+        constexpr std::size_t maximum_event_batch_payload_bytes{4U * 1024U * 1024U};
+
+        const auto flush_events = [&]() -> core::Result<void> {
+            if (event_batch.empty())
+                return {};
+            const auto appended = commit(event_batch, std::nullopt);
+            if (!appended)
+                return std::unexpected(appended.error());
+            event_batch.clear();
+            event_batch_payload_bytes = 0U;
+            return {};
+        };
+        const auto queue_event = [&](core::events::EventDraft event) -> core::Result<void> {
+            if (!event_batch.empty() &&
+                (event_batch.size() >= maximum_event_batch_count ||
+                 event.payload.size() > maximum_event_batch_payload_bytes -
+                                            std::min(event_batch_payload_bytes, maximum_event_batch_payload_bytes))) {
+                if (const auto flushed = flush_events(); !flushed)
+                    return flushed;
+            }
+            event_batch_payload_bytes += event.payload.size();
+            event_batch.push_back(std::move(event));
+            if (event_batch.size() >= maximum_event_batch_count ||
+                event_batch_payload_bytes >= maximum_event_batch_payload_bytes)
+                return flush_events();
+            return {};
+        };
+        const auto flush_reference_part = [&]() -> core::Result<void> {
+            if (reference_part.empty())
+                return {};
+            if (next_reference_part_index >= reference_part_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "The normalized GZF reference count exceeds its declared manifest total"));
+            for (auto& reference : reference_part) {
+                reference.provenance = core::events::analyzer_reference_provenance(
+                    reference_scope, reference_producer);
+                reference.id = core::events::analyzer_reference_row_id(
+                    reference_scope, reference_producer, reference);
+            }
+            const auto event = core::events::analyzer_reference_set_part(
+                config_.id, reference_set_id, next_reference_part_index, reference_part_count,
+                reference_scope, reference_producer, reference_producer_version, reference_read_set,
+                reference_part, correlation);
+            if (!event)
+                return std::unexpected(event.error());
+            reference_part_digests.push_back(core::sha256_digest_hex(event->payload));
+            ++next_reference_part_index;
+            if (const auto queued = queue_event(std::move(*event)); !queued)
+                return queued;
+            reference_part.clear();
+            return {};
+        };
+        const auto flush_instruction_scope = [&]() -> core::Result<void> {
+            if (!active_instruction_scope || instruction_scope.empty())
+                return {};
+            if (const auto flushed = flush_events(); !flushed)
+                return flushed;
+            const auto start = *active_instruction_scope;
+            const auto end = start + listing::instruction_chunk_scope_size - 1U;
+            const auto input_digest = core::sha256_digest_hex(source_snapshot_id);
+            const auto decoder_fingerprint = core::sha256_digest_hex(format_id + ":listing-snapshot-v1");
+            const auto module_id = core::sha256_digest_hex(source_snapshot_id + ":primary-module");
+            listing::InstructionChunkHeader header{
+                instruction_scope.front().key.address.space, module_id, start, end, "project-migrator",
+                "migrated-primary", input_digest, decoder_fingerprint};
+            const auto publication = listing::publish_instruction_chunk(
+                *object_store_, config_.id, header, instruction_scope,
+                core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+            if (!publication)
+                return std::unexpected(publication.error());
+            const auto appended = commit(std::span{&*publication, 1U}, std::nullopt);
+            if (!appended)
+                return std::unexpected(appended.error());
+            instruction_scope.clear();
+            active_instruction_scope.reset();
+            return {};
+        };
+
+        telemetry::Span materialize_span{"project.migration.canonical_entities", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "project"};
+        std::string line;
+        while (std::getline(snapshot, line)) {
+            nlohmann::json record;
+            try {
+                record = nlohmann::json::parse(line);
+            } catch (const nlohmann::json::exception&) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The normalized migration snapshot contains malformed JSON");
+                materialize_span.fail(error, "parse_snapshot_record");
+                return std::unexpected(error);
+            }
+            if (!record.is_object() || !record.contains("record") || !record["record"].is_string()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The normalized migration snapshot record envelope is invalid");
+                materialize_span.fail(error, "validate_snapshot_record");
+                return std::unexpected(error);
+            }
+            if (record["record"] == "complete")
+                continue;
+            if (record["record"] != "entity" || !record.contains("kind") || !record["kind"].is_string() ||
+                !record.contains("source_id") || !record["source_id"].is_string() ||
+                !record.contains("payload") || !record["payload"].is_object()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A normalized migration entity has an invalid envelope");
+                materialize_span.fail(error, "validate_entity_record");
+                return std::unexpected(error);
+            }
+            core::contracts::MigrationEntity entity{
+                record["kind"].get<std::string>(), record["source_id"].get<std::string>(),
+                record["payload"].dump()};
+            core::Result<void> promoted;
+            bool string_materialized{};
+            if (entity.kind == "instruction") {
+                auto instruction = project_session_detail::promote_migration_instruction(entity);
+                if (!instruction) {
+                    materialize_span.fail(instruction.error(), "decode_instruction");
+                    return std::unexpected(instruction.error());
+                }
+                if (previous_instruction_address && instruction->key.address <= *previous_instruction_address) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Migrated instructions are not ordered by address for bounded chunk publication");
+                    materialize_span.fail(error, "validate_instruction_order");
+                    return std::unexpected(error);
+                }
+                const auto scope_start = instruction->key.address.offset -
+                                         instruction->key.address.offset % listing::instruction_chunk_scope_size;
+                if (active_instruction_scope &&
+                    (*active_instruction_scope != scope_start ||
+                     instruction_scope.front().key.address.space != instruction->key.address.space)) {
+                    if (const auto flushed = flush_instruction_scope(); !flushed) {
+                        materialize_span.fail(flushed.error(), "publish_instruction_chunk");
+                        return std::unexpected(flushed.error());
+                    }
+                }
+                if (!active_instruction_scope)
+                    active_instruction_scope = scope_start;
+                instruction_scope.push_back(std::move(*instruction));
+                previous_instruction_address = instruction_scope.back().key.address;
+                ++instruction_count;
+                if (instruction_scope.size() == listing::instruction_chunk_maximum_record_count) {
+                    if (const auto flushed = flush_instruction_scope(); !flushed) {
+                        materialize_span.fail(flushed.error(), "publish_full_instruction_chunk");
+                        return std::unexpected(flushed.error());
+                    }
+                }
+            } else if (entity.kind == "function") {
+                auto function = project_session_detail::promote_migration_function(entity, format_id);
+                if (!function) {
+                    materialize_span.fail(function.error(), "decode_function");
+                    return std::unexpected(function.error());
+                }
+                promoted = queue_event(core::events::function_state_changed(config_.id, *function, correlation));
+            } else if (entity.kind == "symbol") {
+                auto symbol = project_session_detail::promote_migration_symbol(entity);
+                if (!symbol) {
+                    materialize_span.fail(symbol.error(), "decode_symbol");
+                    return std::unexpected(symbol.error());
+                }
+                promoted = queue_event(core::events::symbol_state_changed(config_.id, *symbol, correlation));
+            } else if (entity.kind == "data_type") {
+                auto type = project_session_detail::promote_migration_data_type(entity);
+                if (!type) {
+                    materialize_span.fail(type.error(), "decode_data_type");
+                    return std::unexpected(type.error());
+                }
+                promoted = queue_event(core::events::type_state_changed(config_.id, *type, correlation));
+            } else if (entity.kind == "data_type_file") {
+                auto file = project_session_detail::promote_migration_data_type_file(entity);
+                if (!file) {
+                    materialize_span.fail(file.error(), "decode_data_type_file");
+                    return std::unexpected(file.error());
+                }
+                promoted = queue_event(core::events::type_file_state_changed(config_.id, *file, correlation));
+            } else if (entity.kind == "string") {
+                auto string = project_session_detail::promote_migration_string(entity);
+                if (!string) {
+                    materialize_span.fail(string.error(), "decode_string");
+                    return std::unexpected(string.error());
+                }
+                if (string->has_value()) {
+                    promoted = queue_event(core::events::data_object_state_changed(
+                        config_.id, **string, correlation, "project-migrator.ghidra-gzf"));
+                    string_materialized = true;
+                } else {
+                    ++unsupported_entity_count;
+                }
+            } else if (entity.kind == "reference") {
+                auto reference = project_session_detail::promote_migration_reference(entity);
+                if (!reference) {
+                    materialize_span.fail(reference.error(), "decode_reference");
+                    return std::unexpected(reference.error());
+                }
+                reference_part.push_back(std::move(*reference));
+                ++imported_reference_count;
+                if (reference_part.size() == reference_part_row_limit) {
+                    promoted = flush_reference_part();
+                }
+            } else {
+                // Families without a canonical ReCode event are not copied into a parallel migration-only table.
+                ++unsupported_entity_count;
+            }
+            if (!promoted) {
+                materialize_span.fail(promoted.error(), "commit_entity_batch");
+                return std::unexpected(promoted.error());
+            }
+            if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
+                entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
+                entity.kind == "reference")
+                ++materialized_entity_count;
+        }
+        if (snapshot.bad()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::io_failure, "The normalized migration snapshot could not be read completely");
+            materialize_span.fail(error, "read_snapshot");
+            return std::unexpected(error);
+        }
+        if (const auto flushed = flush_instruction_scope(); !flushed) {
+            materialize_span.fail(flushed.error(), "publish_final_instruction_chunk");
+            return std::unexpected(flushed.error());
+        }
+        if (const auto flushed = flush_reference_part(); !flushed) {
+            materialize_span.fail(flushed.error(), "publish_final_reference_part");
+            return std::unexpected(flushed.error());
+        }
+        if (imported_reference_count != expected_reference_count ||
+            next_reference_part_index != reference_part_count) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The imported reference rows disagree with the migration manifest count");
+            materialize_span.fail(error, "validate_reference_count");
+            return std::unexpected(error);
+        }
+        const auto reference_manifest = core::events::analyzer_reference_set_manifest(
+            config_.id, reference_set_id, reference_scope, reference_producer, reference_producer_version,
+            reference_read_set, imported_reference_count, reference_part_digests, correlation);
+        if (!reference_manifest) {
+            materialize_span.fail(reference_manifest.error(), "build_reference_manifest");
+            return std::unexpected(reference_manifest.error());
+        }
+        if (const auto queued = queue_event(std::move(*reference_manifest)); !queued) {
+            materialize_span.fail(queued.error(), "queue_reference_manifest");
+            return std::unexpected(queued.error());
+        }
+        if (const auto flushed = flush_events(); !flushed) {
+            materialize_span.fail(flushed.error(), "commit_final_entity_batch");
+            return std::unexpected(flushed.error());
+        }
+        materialize_span.attribute("recode.migration.canonical_entity_count",
+                                   static_cast<std::int64_t>(materialized_entity_count));
+        materialize_span.attribute("recode.migration.unsupported_entity_count",
+                                   static_cast<std::int64_t>(unsupported_entity_count));
+        materialize_span.attribute("recode.migration.instruction_count",
+                                   static_cast<std::int64_t>(instruction_count));
+        materialize_span.attribute("recode.migration.reference_count",
+                                   static_cast<std::int64_t>(imported_reference_count));
+        materialize_span.result("canonical_event_import_completed");
+        std::error_code error;
+        const auto snapshot_bytes = std::filesystem::file_size(snapshot_path, error);
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure the temporary normalized migration snapshot");
+            span.fail(failure, "measure_snapshot");
+            return std::unexpected(failure);
         }
         span.attribute("recode.migration.snapshot_bytes",
-                       static_cast<std::int64_t>(std::min<std::uint64_t>(
-                           stored->reference.byte_length, std::numeric_limits<std::int64_t>::max())));
-        span.attribute("recode.migration.snapshot_stored_bytes",
-                       static_cast<std::int64_t>(std::min<std::uint64_t>(
-                           stored->stored_byte_length, std::numeric_limits<std::int64_t>::max())));
-        const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
-        const auto event = core::events::project_migration_imported(
-            config_.id, std::move(format_id), std::move(source_name), std::move(source_path),
-            std::move(source_snapshot_id), stored->reference.object_namespace, stored->reference.object_id.value(),
-            stored->reference.schema_version, stored->reference.byte_length, std::move(entity_counts_json),
-            std::move(source_metadata_json), correlation);
-        const auto committed = [&]() -> core::Result<core::contracts::AppendResult> {
-            try {
-                return commit(std::span{&event, 1U}, std::nullopt);
-            } catch (const std::exception& exception) {
-                auto message = std::string{exception.what()};
-                constexpr std::size_t maximum_exception_message_bytes{512U};
-                if (message.size() > maximum_exception_message_bytes)
-                    message.resize(maximum_exception_message_bytes);
-                const auto redact_path = [&message](const std::filesystem::path& path) {
-                    for (const auto& value : {path.string(), path.generic_string()}) {
-                        if (value.empty())
-                            continue;
-                        std::size_t position{};
-                        while ((position = message.find(value, position)) != std::string::npos) {
-                            message.replace(position, value.size(), "<path>");
-                            position += 6U;
-                        }
-                    }
-                };
-                redact_path(snapshot_path);
-                redact_path(std::filesystem::path{source_path});
-                redact_path(config_.directory);
-                telemetry::log_required(
-                    telemetry::Severity::error, "project", "Migration event projection raised an exception",
-                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
-                               telemetry::Field{"recode.error.exception_type", std::string{typeid(exception).name()}},
-                               telemetry::Field{"recode.error.exception_message", std::move(message)}});
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "A standard exception interrupted migration event projection"));
-            } catch (...) {
-                telemetry::log_required(
-                    telemetry::Severity::error, "project", "Migration event projection raised an unknown exception",
-                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}}});
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "An unknown exception interrupted migration event projection"));
-            }
-        }();
-        if (!committed) {
-            span.fail(committed.error(), "commit_migration_event");
-            return std::unexpected(committed.error());
-        }
+                       static_cast<std::int64_t>(std::min<std::uintmax_t>(
+                           snapshot_bytes, static_cast<std::uintmax_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.migration.unsupported_entity_count",
+                       static_cast<std::int64_t>(unsupported_entity_count));
 
-        std::error_code error;
         const auto file_size = [&error](const std::filesystem::path& path) -> core::Result<std::uint64_t> {
             if (!std::filesystem::exists(path, error)) {
                 if (error)
@@ -1362,9 +2066,8 @@ public:
         span.attribute("recode.project.migration.projection_bytes", static_cast<std::int64_t>(projection_bytes));
         span.attribute("recode.project.migration.object_store_bytes", static_cast<std::int64_t>(object_store_bytes));
         span.attribute("recode.project.migration.project_bytes", static_cast<std::int64_t>(project_bytes));
-        span.result("snapshot_committed");
-        return ProjectMigrationCommitSummary{state_.revision, stored->reference.byte_length,
-                                             stored->stored_byte_length, *log_bytes, projection_bytes,
+        span.result("canonical_entities_committed");
+        return ProjectMigrationCommitSummary{state_.revision, snapshot_bytes, 0U, *log_bytes, projection_bytes,
                                              object_store_bytes, project_bytes};
     }
 
@@ -1979,13 +2682,13 @@ private:
             // GZF keeps executable bytes even when Ghidra saved no listing row; admit a one-byte instruction such as
             // RET, and classify only opcodes whose decoded length cannot fit the authoritative imported body.
             bool decoded_instruction_exceeds_body{};
-            if (decompiler_memory_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
-                const auto region = decompiler_memory_->region_at(selected_function.key.entry);
+            if (image_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
+                const auto region = image_->region_at(selected_function.key.entry);
                 if (region && region->range.end.space == selected_function.key.entry.space &&
                     region->range.end.offset >= selected_function.key.entry.offset) {
                     const auto available = region->range.end.offset - selected_function.key.entry.offset + 1U;
                     const auto decode_size = static_cast<std::size_t>(std::min<std::uint64_t>(available, 15U));
-                    const auto bytes = decompiler_memory_->read(selected_function.key.entry, decode_size);
+                    const auto bytes = image_->read(selected_function.key.entry, decode_size);
                     if (bytes && !bytes->empty()) {
                         core::ProcessorContext context;
                         if (architecture_->language_id == "x86:LE:64:default")
@@ -2086,7 +2789,7 @@ private:
         request.read_revision = query_snapshot->current_revision();
         request.providers = core::contracts::ProviderContext{
             std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-            decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
+            image_, query_snapshot, architecture_};
         const auto native_result = decompiler_->decompile_now(request);
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -2382,92 +3085,7 @@ public:
             decoder_read_handle_.store(decoder_, std::memory_order_release);
         if (loaded)
             image_read_handle_.store(image_, std::memory_order_release);
-        if (loaded)
-            decompiler_memory_ = image_;
         return loaded;
-    }
-
-    /// Opens the imported executable and binds saved memory to the ordinary native decompiler services.
-    /// This setup is derived from the migration snapshot and deliberately commits no per-function or per-instruction
-    /// events, preserving the compact migration event history.
-    /// @param executable_path Project-local PE materialized from the common migration File Bytes entity.
-    /// @param overlays Imported initialized memory slices that override original PE bytes.
-    /// @return Preferred image base needed by listing and address rendering, or a load/architecture diagnostic.
-    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
-        const std::filesystem::path& executable_path, std::vector<ProjectMemoryOverlaySegment> overlays) {
-        const auto current_operation_id = telemetry::current_operation_id();
-        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
-        telemetry::Span span{"project.migration.decompiler_context", operation_id,
-                             telemetry::SpanKind::internal, "project"};
-        span.attribute("recode.program.id", config_.id.value());
-        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlays.size()));
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed) {
-            const auto error = core::Error::make(core::DiagnosticCode::project_closed, "Project is closed");
-            span.fail(error, "project_closed");
-            return std::unexpected(error);
-        }
-        for (const auto& overlay : overlays) {
-            if (overlay.start.space.name() != "ram" || overlay.bytes.empty() ||
-                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset) {
-                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Migrated memory contains an invalid address range");
-                span.fail(error, "validate_memory_overlays");
-                return std::unexpected(error);
-            }
-        }
-        core::BinaryArtifact artifact;
-        artifact.id = core::ArtifactId{config_.id.value() + ".migration-image"};
-        artifact.display_name = executable_path.filename().string();
-        artifact.format = "PE";
-        artifact.locator = executable_path.string();
-        artifact.primary = true;
-        auto loaded = loader_.load(artifact, config_.load_options);
-        if (!loaded) {
-            span.fail(loaded.error(), "parse_migrated_executable");
-            return std::unexpected(loaded.error());
-        }
-        auto image = loader_.open(executable_path, config_.load_options);
-        if (!image) {
-            span.fail(image.error(), "open_migrated_memory_image");
-            return std::unexpected(image.error());
-        }
-        std::filesystem::path specification = config_.sleigh_specification;
-        if (specification.empty()) {
-            const auto& language = loaded->architecture.language_id;
-            // The runtime currently bundles native specifications for its supported x86 PE architectures.
-            if (language == "x86:LE:64:default")
-                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86-64.sla";
-            else if (language == "x86:LE:32:default")
-                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86.sla";
-            else {
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::unsupported,
-                    "The migrated executable architecture has no configured Sleigh specification",
-                    "Use a supported x86 PE project or provide a matching Sleigh specification.");
-                span.fail(error, "select_migrated_architecture");
-                return std::unexpected(error);
-            }
-        }
-        auto decoder = sleigh_service::SleighService::open(specification);
-        if (!decoder) {
-            span.fail(decoder.error(), "open_migrated_decoder");
-            return std::unexpected(decoder.error());
-        }
-        auto layered_memory = std::make_shared<detail::LayeredMemoryProvider>(*image, std::move(overlays));
-        image_ = std::move(*image);
-        decoder_ = std::move(*decoder);
-        decoder_read_handle_.store(decoder_, std::memory_order_release);
-        image_read_handle_.store(image_, std::memory_order_release);
-        architecture_ = std::make_shared<core::ArchitectureDescription>(loaded->architecture);
-        decompiler_memory_ = std::move(layered_memory);
-        decompiler_ = std::make_shared<decompiler_service::DecompilerService>(specification, projection_,
-                                                                              decompiler_memory_);
-        config_.sleigh_specification = specification;
-        span.attribute("recode.sleigh.language_id", architecture_->language_id);
-        span.attribute("recode.sleigh.sla_filename", specification.filename().string());
-        span.result("ready");
-        return loaded->details.image_base;
     }
 
     /// Starts analysis with the established complete native profile.
@@ -2653,7 +3271,7 @@ public:
         request.read_revision = read_revision;
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
+                                             image_, query_snapshot, architecture_};
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", core::format_address(current->key.entry));
@@ -4275,7 +4893,6 @@ private:
     /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
     /// Memory provider consumed by decompilation; migrated sessions layer saved memory over the original PE image.
-    std::shared_ptr<const core::contracts::IMemoryProvider> decompiler_memory_;
     /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
     /// Decompiler service used to lift analyzed functions.

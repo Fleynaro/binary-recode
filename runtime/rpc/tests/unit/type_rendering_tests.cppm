@@ -302,6 +302,74 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
 }
 
+/// Verifies function headers can resolve one referenced type file without copying the project-wide file catalog.
+TEST(RuntimeRpcTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+
+    core::DataTypeDescriptor entity;
+    entity.id = "type.entity";
+    entity.name = "Entity";
+    entity.kind = core::DataTypeKind::structure;
+    entity.size = 8U;
+    entity.alignment = 8U;
+
+    core::DataTypeDescriptor entity_pointer;
+    entity_pointer.id = "type.entity.pointer";
+    entity_pointer.name = "EntityPointer";
+    entity_pointer.kind = core::DataTypeKind::pointer;
+    entity_pointer.size = 8U;
+    entity_pointer.alignment = 8U;
+    entity_pointer.element_type = entity.id;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {integer.id, integer}, {entity.id, entity}, {entity_pointer.id, entity_pointer}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> primitive_files{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = primitive_files,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+        .find_type_file_path = [&entity](std::string_view id) -> std::optional<std::string> {
+            if (id == entity.id)
+                return "types/ghidra/Entity.h";
+            return std::nullopt;
+        },
+    };
+
+    core::FunctionSnapshot function;
+    function.name = "read_entity";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "entity",
+                                                           .type = core::DataTypeId{entity_pointer.id},
+                                                           .ordinal = 0U});
+    function.signature = signature;
+    const std::string body{"int4 read_entity(Entity* entity) { return 1; }"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature,
+                                                                                    context);
+    EXPECT_NE(header.find("#include \"types/ghidra/Entity.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("Entity* entity"), std::string::npos) << header;
+}
+
 /// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.
 TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
     core::DataTypeDescriptor integer;

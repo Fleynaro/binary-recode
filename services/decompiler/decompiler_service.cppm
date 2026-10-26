@@ -791,7 +791,7 @@ struct FunctionDiscoveryStatistics final {
     const core::contracts::IProjectQuery& query, const core::Instruction& instruction,
     const core::AddressSpaceId& code_space) {
     std::vector<core::Address> targets;
-    // Older compact imports may preserve the `JMP` spelling and computed edges while omitting flow classification.
+    // Imported listing facts may preserve the `JMP` spelling and computed edges without flow classification.
     if (instruction.flow.kind != core::FlowKind::indirect_branch &&
         !is_unconditional_jump_mnemonic(instruction.mnemonic))
         return targets;
@@ -922,7 +922,7 @@ public:
                     child_ranges.front().end == child->key.entry;
                 bool child_instruction_fits_body{};
                 if (child_is_one_byte_migrated_record && (**child_instructions).empty() && pcode_) {
-                    // A compact migration may omit a listing row while preserving executable bytes. Accept a complete
+                    // An imported function may omit a listing row while executable bytes remain. Accept a complete
                     // one-byte instruction, but never use the next function's bytes to complete a truncated opcode.
                     const auto decoded_entry = pcode_->decode_from_memory(child->key.entry.offset);
                     child_instruction_fits_body = decoded_entry && decoded_entry->length == 1U;
@@ -2297,7 +2297,7 @@ private:
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        // CodeView and Ghidra migration records both carry authoritative member offsets and sizeof values, including
+        // CodeView and Ghidra import records both carry authoritative member offsets and sizeof values, including
         // packed layouts that do not match this host compiler's natural member or tail padding.
         const bool has_authoritative_member_layout = source.source_archive == "PDB Universal" ||
                                                      source.source_archive == "ghidra.gzf";
@@ -3157,13 +3157,15 @@ struct IndexedTailDispatchEvidence {
             result.push_back(std::move(*target));
     }
     evidence.target_function_count = result.size();
+    // The mask and bounded memory read prove the selector order, including duplicate slots. That proof is separate
+    // from whether the destinations can safely be expanded as child function bodies: keep the exact table for the
+    // native switch model even when ABI validation rejects one or more child snapshots.
+    evidence.verified_table = recode::decompiler::JumpTableDescription{
+        table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
     evidence.complete_compatible_targets =
         has_compatible_indirect_tail_targets(root, *instruction, references, result, code_space);
     if (!evidence.complete_compatible_targets) {
         result.clear();
-    } else {
-        evidence.verified_table = recode::decompiler::JumpTableDescription{
-            table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
     }
     return result;
 }
@@ -3914,7 +3916,7 @@ public:
             span.attribute("recode.decompiler.indexed_tail_complete_compatible_targets",
                            static_cast<std::int64_t>(indexed_tail_evidence.complete_compatible_targets));
             std::size_t expanded_tail_body_range_count{};
-            if (!tail_dispatch_functions.empty()) {
+            if (!tail_dispatch_functions.empty() || indexed_tail_evidence.verified_table) {
                 auto expanded_function = native_function;
                 std::vector<recode::decompiler::FunctionCodeRange> expanded_ranges;
                 std::vector<std::uint64_t> expanded_instruction_starts;
@@ -4489,8 +4491,9 @@ private:
         };
         using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
         constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
-        exception_stage = "imported_symbol_query";
+        exception_stage = "project_symbol_query";
         std::size_t symbol_offset{};
+        std::size_t symbol_page_count{};
         std::optional<std::size_t> symbol_total;
         bool symbol_paging_unsupported{};
         while (!symbol_total || symbol_offset < *symbol_total) {
@@ -4510,6 +4513,7 @@ private:
                 span.fail(valid.error(), "validate_symbol_page");
                 throw std::runtime_error("Invalid project symbol page: " + valid.error().message);
             }
+            ++symbol_page_count;
             const auto* rows = std::get_if<std::vector<core::Symbol>>(&page->rows);
             if (rows == nullptr)
                 throw std::runtime_error("Project symbol page returned a different row family");
@@ -4521,13 +4525,17 @@ private:
             symbol_offset += rows->size();
         }
         if (symbol_paging_unsupported) {
-            exception_stage = "imported_symbol_query_fallback";
+            exception_stage = "project_symbol_query_full_fallback";
             const auto all_symbols = project_query->symbols();
             for (const auto& symbol : all_symbols)
                 append_symbol(symbol);
             symbol_total = all_symbols.size();
         }
         catalog->project_symbol_count = symbol_total.value_or(0U);
+        span.attribute("recode.decompiler.provider.symbols.page_count",
+                       static_cast<std::int64_t>(symbol_page_count));
+        span.attribute("recode.decompiler.provider.symbols.page_size", static_cast<std::int64_t>(page_size));
+        span.attribute("recode.decompiler.provider.symbols.page_mode", "project_model_offset");
         std::ranges::sort(catalog->import_slot_addresses);
         catalog->import_slot_addresses.erase(
             std::unique(catalog->import_slot_addresses.begin(), catalog->import_slot_addresses.end()),

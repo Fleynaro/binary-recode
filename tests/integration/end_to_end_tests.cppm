@@ -346,7 +346,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
             << "## Input and analysis\n\n"
             << "- Executable: `services/analyzers/tests/data/test_analyzers_integration.exe`\n"
             << "- Architecture: `" << image.at("architecture").string() << "`\n"
-            << "- Image base: `" << image.at("imageBase").string() << "`\n"
+            << "- Image base: `" << image.at("preferredImageBase").string() << "`\n"
             << "- Image end: `" << image.at("imageEnd").string() << "`\n"
             << "- Backend version: `" << workspace.at("backendVersion").string() << "`\n"
             << "- Analysis status: `" << analysis.at("status").string() << "`\n"

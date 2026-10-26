@@ -283,56 +283,6 @@ public:
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
         };
-        /// Streams a complete imported entity family while retaining only one bounded page at a time.
-        /// @param kind Normalized migration family to search, such as `string` or `bookmark`.
-        /// @param visit Consumer receiving one source identity and parsed normalized payload at a time.
-        /// @throws RpcError if a page, import identity, or payload violates the migration query contract.
-        const auto for_each_migration_entity = [&](std::string_view kind, auto&& visit) {
-            if (!query_view)
-                return;
-            std::string after_source_id;
-            std::size_t consumed{};
-            std::optional<std::size_t> expected_total;
-            std::optional<std::string> expected_import;
-            std::optional<std::string> expected_format;
-            while (!expected_total || consumed < *expected_total) {
-                const auto page = query_view->migration_entity_page_after_source_id(
-                    kind, after_source_id, core::contracts::maximum_migration_entity_page_size);
-                if (!page)
-                    throw RpcError{-32001, "Global " + std::string{kind} + " search failed: " + page.error().message};
-                if (page->kind != kind || page->after_source_id != after_source_id ||
-                    (expected_total && page->total_count != *expected_total) ||
-                    (expected_import && page->import_id != *expected_import) ||
-                    (expected_format && page->format_id != *expected_format))
-                    throw RpcError{-32001, "The imported " + std::string{kind} + " page changed during search."};
-                expected_total = page->total_count;
-                expected_import = page->import_id;
-                expected_format = page->format_id;
-                if (page->entities.empty()) {
-                    if (consumed != *expected_total)
-                        throw RpcError{-32001, "The imported " + std::string{kind} +
-                                                   " keyset ended before its declared total."};
-                    break;
-                }
-                if (page->entities.size() > *expected_total - consumed)
-                    throw RpcError{-32001, "The imported " + std::string{kind} + " keyset exceeds its total."};
-                for (const auto& entity : page->entities) {
-                    if (entity.kind != kind || entity.source_id.empty() || entity.source_id <= after_source_id)
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has invalid identity."};
-                    JsonValue payload;
-                    try {
-                        payload = JsonValue::parse(entity.payload_json);
-                    } catch (const std::exception&) {
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has malformed JSON."};
-                    }
-                    if (!payload.is_object())
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " payload is not an object."};
-                    std::invoke(visit, entity.source_id, payload, *expected_format);
-                    after_source_id = entity.source_id;
-                }
-                consumed += page->entities.size();
-            }
-        };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
             const auto address = context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
@@ -395,23 +345,55 @@ public:
                 const auto total = static_cast<std::int64_t>(selected->total_count);
                 // Compact imports keep function payloads in the migration projection, outside SQLite's native-event search index.
                 if (total == 0 && !context_.functions.empty()) {
+                    // Migration snapshots do not have one native FTS row per function, so the fallback must inspect
+                    // the retained function catalog. Resolve history timestamps in bounded SQL batches instead of
+                    // opening one indexed history query per match (which made broad GTA5 queries thousands of RPC
+                    // sub-operations despite retaining only a 30-row response page).
+                    constexpr auto timestamp_batch_size = core::contracts::maximum_entity_last_modified_batch_size;
+                    std::vector<std::string> matching_function_ids;
+                    std::vector<const core::FunctionSnapshot*> matching_functions;
+                    matching_function_ids.reserve(timestamp_batch_size);
+                    matching_functions.reserve(timestamp_batch_size);
+                    const auto flush_function_timestamp_batch = [&] {
+                        if (matching_function_ids.empty())
+                            return;
+                        const auto timestamps = query_view->last_modified_at_batch(matching_function_ids, "function");
+                        if (!timestamps)
+                            throw RpcError{-32001, "Global migrated function timestamp lookup failed: " +
+                                                       timestamps.error().message};
+                        if (timestamps->size() != matching_function_ids.size())
+                            throw RpcError{-32001, "Global migrated function timestamp lookup returned an invalid batch."};
+                        for (std::size_t index{}; index < matching_function_ids.size(); ++index) {
+                            const auto& function = *matching_functions[index];
+                            const auto& id = matching_function_ids[index];
+                            const auto last_modified = (*timestamps)[index];
+                            modified_at_by_entity.insert_or_assign(id, last_modified);
+                            const auto name = function.name.empty() ? id : function.name;
+                            // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
+                            add_result(object({{"id", id},
+                                               {"kind", "functions"},
+                                               {"entityKind", "functions"},
+                                               {"category", "internal"},
+                                               {"name", name},
+                                               {"detail", "native function"},
+                                               {"lastModified", static_cast<std::int64_t>(last_modified)},
+                                               {"navigation", object({{"kind", "listing"},
+                                                                      {"imageId", context_.image_id},
+                                                                      {"address", context_.address_string(function.key.entry)}})}}));
+                        }
+                        matching_function_ids.clear();
+                        matching_functions.clear();
+                    };
                     for (const auto& function : context_.functions) {
                         const auto name = function.name.empty() ? function.key.entity.value() : function.name;
                         if (!query_matches(name + " " + function.key.entity.value()))
                             continue;
-                        const auto last_modified = entity_last_modified(function.key.entity.value());
-                        // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
-                        add_result(object({{"id", function.key.entity.value()},
-                                           {"kind", "functions"},
-                                           {"entityKind", "functions"},
-                                           {"category", "internal"},
-                                           {"name", name},
-                                           {"detail", "native function"},
-                                           {"lastModified", static_cast<std::int64_t>(last_modified)},
-                                           {"navigation", object({{"kind", "listing"},
-                                                                  {"imageId", context_.image_id},
-                                                                  {"address", context_.address_string(function.key.entry)}})}}));
+                        matching_function_ids.push_back(function.key.entity.value());
+                        matching_functions.push_back(&function);
+                        if (matching_function_ids.size() == timestamp_batch_size)
+                            flush_function_timestamp_batch();
                     }
+                    flush_function_timestamp_batch();
                 } else {
                     category_counts[std::string{function_bucket}] += total;
                     for (const auto& match : selected->rows) {
@@ -522,14 +504,18 @@ public:
         }
         if (filter == "all" || filter == "bookmarks") {
                 for (const auto& bookmark : context_.bookmarks) {
+                    const auto* bookmark_name = bookmark.find("name");
+                    const auto& name = bookmark_name != nullptr && bookmark_name->is_string()
+                                           ? bookmark_name->string()
+                                           : bookmark.at("id").string();
                     if (!lowered_query.empty() &&
-                        !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
-                                       bookmark.at("address").string()))
+                        !query_matches(bookmark.at("id").string() + " " + name + " " +
+                                       bookmark.at("comment").string() + " " + bookmark.at("address").string()))
                         continue;
                     add_result(object({{"id", bookmark.at("id")},
                                        {"kind", "bookmarks"},
                                        {"entityKind", "bookmarks"},
-                                       {"name", bookmark.at("id")},
+                                       {"name", name},
                                        {"detail", bookmark.at("address")},
                                        {"comment", bookmark.at("comment")},
                                        {"lastModified", bookmark.at("lastModified")},
@@ -537,50 +523,7 @@ public:
                                                               {"imageId", context_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
                 }
-            // Imported bookmarks belong to the immutable source snapshot, so expose them as read-only search results.
-            for_each_migration_entity("bookmark", [&](std::string_view source_id, const JsonValue& payload,
-                                                        std::string_view format_id) {
-                const auto string_value = [](const JsonValue& object_value, std::string_view key) {
-                    const auto* value = object_value.find(key);
-                    return value != nullptr && value->is_string() ? value->string() : std::string{};
-                };
-                std::string category = string_value(payload, "category");
-                std::string comment = string_value(payload, "comment");
-                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
-                    for (const auto& field : fields->array()) {
-                        if (!field.is_object())
-                            continue;
-                        const auto name = string_value(field, "name");
-                        const auto* values = field.find("value");
-                        if (values == nullptr || !values->is_array() || values->array().empty() ||
-                            !values->array().front().is_string())
-                            continue;
-                        if (name == "Category")
-                            category = values->array().front().string();
-                        else if (name == "Comment")
-                            comment = values->array().front().string();
-                    }
-                }
-                const auto address = string_value(payload, "address");
-                const std::string visible_name = !comment.empty() ? comment
-                                                : !category.empty() ? category
-                                                                    : std::string{source_id};
-                if (!query_matches(std::string{source_id} + " " + visible_name + " " + category + " " + address))
-                    return;
-                const auto id = "migration:" + std::string{format_id} + ":bookmark:" + std::string{source_id};
-                add_result(object({{"id", id},
-                                   {"kind", "bookmarks"},
-                                   {"entityKind", "bookmarks"},
-                                   {"name", visible_name},
-                                   {"detail", (category.empty() ? std::string{} : category + " | ") + address},
-                                   {"comment", comment},
-                                   {"readOnly", true},
-                                   {"lastModified", std::int64_t{0}},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address}})}}));
-            });
-            }
+        }
         if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
                     if (!lowered_query.empty() &&
@@ -789,30 +732,6 @@ public:
                                                           {"address", address_text}})}}),
                            {}, {}, false);
             }
-            // Imported string values do not create native event-index rows, so stream them through the bounded
-            // candidate sorter while preserving source identity and listing navigation.
-            for_each_migration_entity("string", [&](std::string_view source_id, const JsonValue& payload,
-                                                      std::string_view format_id) {
-                const auto* value = payload.find("string_value");
-                const auto* address_value = payload.find("address");
-                if (value == nullptr || !value->is_string() || address_value == nullptr ||
-                    !address_value->is_string() || value->string().empty())
-                    return;
-                const auto& text = value->string();
-                const auto& address = address_value->string();
-                if (!query_matches(text + " " + address + " " + std::string{source_id}))
-                    return;
-                const auto id = "migration:" + std::string{format_id} + ":string:" + std::string{source_id};
-                add_result(object({{"id", id},
-                                   {"kind", "strings"},
-                                   {"entityKind", "strings"},
-                                   {"name", text},
-                                   {"detail", "string at " + address},
-                                   {"lastModified", std::int64_t{0}},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address}})}}));
-            });
         }
         for (auto& [bucket, page] : pages) {
             static_cast<void>(bucket);

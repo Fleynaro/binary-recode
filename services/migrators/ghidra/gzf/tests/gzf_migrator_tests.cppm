@@ -13,6 +13,7 @@ import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
 import recode.services.migrators.ghidra.gzf.project_migrator;
+import recode.services.migrators.ghidra.gzf.type_file_grouping;
 import recode.core.contracts.migration;
 import recode.observability.telemetry;
 import std;
@@ -74,6 +75,48 @@ protected:
         return std::filesystem::temp_directory_path() / ("recode-gzf-" + id + std::string{suffix});
     }
 };
+
+TEST(GzfTypeFileGroupingTest, KeepsSourceHeadersTogetherAndShardsNestedClassCategories) {
+    EXPECT_EQ(gzf::GzfTypeFileGrouping::source_header_category_path("winnt.h::functions"), "winnt.h");
+    EXPECT_EQ(gzf::GzfTypeFileGrouping::root_key("winnt.h::functions", "Function Definitions"),
+              "header:winnt.h");
+    const auto winnt = gzf::GzfTypeFileGrouping::assign(
+        "winnt.h::functions", "Function Definitions", "42", 1U);
+    EXPECT_EQ(winnt.category_path, "winnt.h");
+    EXPECT_EQ(winnt.file_stem, "winnt");
+    EXPECT_EQ(winnt.key, "header:winnt.h");
+
+    const auto class_root =
+        gzf::GzfTypeFileGrouping::root_key("ClassDataTypes::CAgitatedConditionIsAgitatorArmed", "Composite Data Types");
+    EXPECT_EQ(class_root, "category:ClassDataTypes");
+    EXPECT_EQ(gzf::GzfTypeFileGrouping::root_key(
+                  "ClassDataTypes::CAgitatedConditionIsAgitatorArmed::Tunables", "Composite Data Types"),
+              class_root);
+
+    // GTA5 has over forty thousand class/category types; 512-type shards keep the output count in the low hundreds.
+    constexpr std::uint64_t gta_type_count{42'427U};
+    const auto shard_count = gzf::GzfTypeFileGrouping::shard_count_for(gta_type_count);
+    EXPECT_EQ(shard_count, 83U);
+    std::vector<std::uint16_t> first_allocation(shard_count);
+    std::vector<std::uint16_t> second_allocation(shard_count);
+    std::set<std::string> occupied_shards;
+    for (std::uint64_t type_id{}; type_id < gta_type_count; ++type_id) {
+        const auto category = "ClassDataTypes::Type_" + std::to_string(type_id);
+        const auto source_key = std::to_string(type_id);
+        const auto group = gzf::GzfTypeFileGrouping::assign(
+            category, "Composite Data Types", source_key, shard_count, first_allocation);
+        const auto repeated = gzf::GzfTypeFileGrouping::assign(
+            category, "Composite Data Types", source_key, shard_count, second_allocation);
+        EXPECT_EQ(group.category_path, "ClassDataTypes");
+        EXPECT_TRUE(group.file_stem.starts_with("types_"));
+        EXPECT_EQ(group.key, repeated.key);
+        occupied_shards.emplace(group.key);
+    }
+    EXPECT_EQ(occupied_shards.size(), shard_count);
+    EXPECT_EQ(std::accumulate(first_allocation.begin(), first_allocation.end(), std::uint64_t{}), gta_type_count);
+    EXPECT_EQ(*std::ranges::max_element(first_allocation), gzf::GzfTypeFileGrouping::maximum_types_per_header);
+    EXPECT_TRUE(std::ranges::equal(first_allocation, second_allocation));
+}
 
 /// Rewrites one row as an indirect DBRecord and checks BufferSubMemoryBlock reads the same chained logical bytes.
 TEST_F(GzfArchiveReaderTest, ReadsIndirectLongKeyRecordsThroughChainedBuffers) {
@@ -823,6 +866,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::map<std::string, nlohmann::json> data_type_models_by_id;
     std::map<std::string, std::string> data_type_file_ids_by_type_id;
     std::map<std::string, std::string> data_type_file_paths_by_type_id;
+    std::map<std::string, std::size_t> imported_type_file_member_counts;
     std::set<std::string> imported_type_file_ids;
     std::set<std::string> imported_type_file_paths;
     std::size_t pointer_type_count{};
@@ -830,6 +874,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::string named_global_payload;
     bool normalized_void_type_found{};
     bool function_signature_link_found{};
+    std::size_t default_return_sentinel_count{};
     bool imported_type_file_found{};
     std::size_t imported_type_file_members{};
     bool update_entity_pointer_parameters_found{};
@@ -861,6 +906,14 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_NE(source_symbol_fields, source_symbol_fields_by_id.end()) << entity.source_id;
             EXPECT_EQ(payload.at("function_fields"), source_function_fields->second) << entity.source_id;
             EXPECT_EQ(payload.at("symbol_fields"), source_symbol_fields->second) << entity.source_id;
+            const auto saved_return_type =
+                field_value(source_function_fields->second.dump(), "Return DataType ID");
+            if (saved_return_type.is_number_integer() && saved_return_type.get<std::int64_t>() == 0) {
+                ++default_return_sentinel_count;
+                EXPECT_FALSE(payload.contains("return_type_id"))
+                    << "Ghidra DataType.DEFAULT must not become a synthetic fixed return type: " << payload.dump();
+            }
+            EXPECT_NE(payload.value("return_type_id", std::string{}), "ghidra.type.0") << payload.dump();
             EXPECT_FALSE(name.empty()) << entity.source_id;
             ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
             ASSERT_TRUE(payload.at("body_ranges").is_array()) << entity.source_id;
@@ -939,20 +992,25 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(model.at("id").is_string());
             ASSERT_TRUE(model.at("relative_path").is_string());
             ASSERT_TRUE(model.at("type_ids").is_array());
-            ASSERT_EQ(model.at("type_ids").size(), 1U) << model.dump();
+            ASSERT_FALSE(model.at("type_ids").empty()) << model.dump();
             const auto file_id = model.at("id").get<std::string>();
             const auto relative_path = model.at("relative_path").get<std::string>();
-            const auto type_id = model.at("type_ids").front().get<std::string>();
             EXPECT_TRUE(file_id.starts_with("type-file.ghidra.")) << model.dump();
             EXPECT_TRUE(relative_path.starts_with("types/ghidra/")) << model.dump();
             EXPECT_TRUE(relative_path.ends_with(".h")) << model.dump();
+            EXPECT_EQ(relative_path.find("ghidra_type_"), std::string::npos) << model.dump();
             EXPECT_EQ(relative_path.find(".."), std::string::npos) << model.dump();
             EXPECT_EQ(relative_path.find('\\'), std::string::npos) << model.dump();
             EXPECT_TRUE(imported_type_file_ids.emplace(file_id).second) << model.dump();
             EXPECT_TRUE(imported_type_file_paths.emplace(relative_path).second) << model.dump();
-            EXPECT_TRUE(data_type_file_ids_by_type_id.emplace(type_id, file_id).second) << model.dump();
-            EXPECT_TRUE(data_type_file_paths_by_type_id.emplace(type_id, relative_path).second) << model.dump();
-            imported_type_file_members += model.at("type_ids").size();
+            imported_type_file_member_counts.emplace(file_id, model.at("type_ids").size());
+            for (const auto& imported_type_id : model.at("type_ids")) {
+                ASSERT_TRUE(imported_type_id.is_string()) << model.dump();
+                const auto type_id = imported_type_id.get<std::string>();
+                EXPECT_TRUE(data_type_file_ids_by_type_id.emplace(type_id, file_id).second) << model.dump();
+                EXPECT_TRUE(data_type_file_paths_by_type_id.emplace(type_id, relative_path).second) << model.dump();
+                imported_type_file_members++;
+            }
             imported_type_file_found = true;
         } else if (entity.kind == "reference") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
@@ -1069,7 +1127,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["function"], 408U);
     EXPECT_EQ(counts["symbol"], 4'828U);
     EXPECT_EQ(counts["data_type"], 4'837U);
-    EXPECT_EQ(counts["data_type_file"], data_type_ids.size());
+    EXPECT_LT(counts["data_type_file"], data_type_ids.size());
     EXPECT_EQ(counts["defined_data"], 3'179U);
     EXPECT_EQ(counts["string"], 800U);
     EXPECT_GT(decoded_string_count, 0U);
@@ -1098,17 +1156,50 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(normalized_void_type_found);
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    EXPECT_GT(default_return_sentinel_count, 0U)
+        << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(imported_type_file_found);
     EXPECT_EQ(imported_type_file_members, data_type_ids.size());
-    EXPECT_EQ(imported_type_file_ids.size(), data_type_ids.size());
+    EXPECT_LT(imported_type_file_ids.size(), data_type_ids.size());
     EXPECT_EQ(data_type_file_ids_by_type_id.size(), data_type_ids.size());
-    EXPECT_EQ(imported_type_file_paths.size(), data_type_ids.size());
+    EXPECT_EQ(imported_type_file_paths.size(), imported_type_file_ids.size());
     EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
         const auto model = data_type_models_by_id.find(type_id);
         const auto binding = data_type_file_ids_by_type_id.find(type_id);
         return model != data_type_models_by_id.end() && binding != data_type_file_ids_by_type_id.end() &&
                binding->second == model->second.value("file_id", std::string{});
     }));
+    std::map<std::string, std::uint64_t> grouped_type_counts;
+    std::map<std::string, std::set<std::string>> grouped_header_paths;
+    std::set<std::string> winnt_header_type_names;
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        const auto category = model.value("namespace_name", std::string{});
+        if (category.empty())
+            continue;
+        const auto path = data_type_file_paths_by_type_id.find(type_id);
+        ASSERT_NE(path, data_type_file_paths_by_type_id.end()) << model.dump();
+        const auto group_root = gzf::GzfTypeFileGrouping::root_key(category, "Composite Data Types");
+        ++grouped_type_counts[group_root];
+        grouped_header_paths[group_root].insert(path->second);
+        const auto source_header = gzf::GzfTypeFileGrouping::source_header_category_path(category);
+        if (source_header == "winnt.h") {
+            EXPECT_EQ(path->second, "types/ghidra/winnt/winnt.h") << model.dump();
+            const auto name = model.value("name", std::string{});
+            if (name == "LPSTR" || name == "LPCSTR" || name == "WCHAR")
+                winnt_header_type_names.emplace(name);
+        }
+    }
+    ASSERT_EQ(grouped_type_counts.size(), grouped_header_paths.size());
+    for (const auto& [group_root, type_count] : grouped_type_counts) {
+        const auto paths = grouped_header_paths.find(group_root);
+        ASSERT_NE(paths, grouped_header_paths.end());
+        const auto expected_file_count = group_root.starts_with("header:")
+                                             ? 1U
+                                             : gzf::GzfTypeFileGrouping::shard_count_for(type_count);
+        EXPECT_EQ(paths->second.size(), expected_file_count) << group_root;
+    }
+    for (const auto expected_name : {"LPCSTR", "WCHAR"})
+        EXPECT_TRUE(winnt_header_type_names.contains(expected_name)) << expected_name;
     bool entity_type_has_category_path{};
     for (const auto& [type_id, model] : data_type_models_by_id) {
         if (model.value("name", std::string{}) != "Entity" ||
@@ -1116,7 +1207,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             continue;
         const auto type_path = data_type_file_paths_by_type_id.find(type_id);
         ASSERT_NE(type_path, data_type_file_paths_by_type_id.end());
-        EXPECT_EQ(type_path->second, "types/ghidra/engine/Entity.h");
+        EXPECT_EQ(type_path->second, "types/ghidra/engine/engine.h");
+        const auto type_file_id = model.value("file_id", std::string{});
+        const auto type_file_members = imported_type_file_member_counts.find(type_file_id);
+        ASSERT_NE(type_file_members, imported_type_file_member_counts.end());
+        EXPECT_GT(type_file_members->second, 1U)
+            << "Types from the same Ghidra category must share a header: " << model.dump();
         entity_type_has_category_path = true;
         break;
     }

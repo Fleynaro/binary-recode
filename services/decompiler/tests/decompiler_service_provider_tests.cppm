@@ -12,12 +12,17 @@ import recode.core;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
 import recode.observability.telemetry;
+import recode.runtime.event_store.log;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.projection;
 import recode.service.decompiler;
 
 namespace recode::services::decompiler::tests {
 
 namespace telemetry = recode::observability::telemetry;
+namespace event_store = recode::runtime::event_store;
+namespace storage = recode::runtime::storage;
 
 /// Supplies unused provider contracts so service setup can reach a deliberately invalid architecture snapshot.
 class SetupFailurePcodeDecoder final : public core::contracts::IPCodeDecoder {
@@ -71,8 +76,27 @@ public:
 /// Verifies one decompiler operation reuses its pinned project revision and separates provider setup from architecture selection.
 TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     telemetry::SpanCaptureScope spans;
-    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
-        core::ProjectId{"decompiler-pinned-query"});
+    struct TemporaryDirectory final {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() /
+        ("recode-decompiler-provider-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(temporary_directory.path);
+    const core::ProjectId project_id{"decompiler-pinned-query"};
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    storage::SqliteConnectionOptions connection_options;
+    connection_options.memory_database = true;
+    auto reference_store = std::make_shared<storage::SqliteProjectionStore>(
+        "decompiler-provider-test", connection_options, nullptr, *event_log);
+    ASSERT_TRUE(reference_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(project_id, reference_store);
     core::contracts::DecompileRequest request;
     request.function.key.entity = core::EntityId{"decompiler-pinned-function"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
@@ -85,7 +109,10 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     // Empty body exits after the symbol and type providers run, avoiding unrelated native decode setup.
     const auto result = service.decompile_now(request);
 
-    ASSERT_FALSE(result.has_value());
+    ASSERT_FALSE(result.has_value())
+        << (result.has_value() && !result->diagnostics.empty() ? result->diagnostics.front().message
+                                                                : result.has_value() ? "fallback without diagnostic"
+                                                                                     : result.error().message);
     EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
     const auto projection_snapshot_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
         return span.name == "projection.query_snapshot";

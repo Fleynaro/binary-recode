@@ -245,6 +245,68 @@ TEST(RuntimeTaskQueue, RecoveryPreservesGatesOwnedByAnotherLiveSession) {
     EXPECT_EQ(*after_close, 1U);
 }
 
+/// Verifies expired session heartbeats release abandoned running leases before their long task lease expires.
+TEST(RuntimeTaskQueue, RecoveryReclaimsLeasesFromHeartbeatStaleSessions) {
+    ScopedTaskQueueDirectory directory{"stale-session-lease"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+    ASSERT_TRUE((*store)->register_session("session-stale-owner"));
+    ASSERT_TRUE((*store)->register_session("session-current"));
+
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-stale", "function-stale", "{}",
+                                "input-stale", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-successor", "function-successor",
+                                "{}", "input-old", 1U, 10, std::nullopt}};
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 2U);
+    const auto first_claim = (*store)->claim_next("decompilation", "session-stale-owner", std::chrono::hours{1});
+    ASSERT_TRUE(first_claim) << (first_claim ? "" : first_claim.error().message);
+    ASSERT_TRUE(first_claim->has_value());
+    const auto successor_claim = (*store)->claim_next("decompilation", "session-stale-owner", std::chrono::hours{1});
+    ASSERT_TRUE(successor_claim) << (successor_claim ? "" : successor_claim.error().message);
+    ASSERT_TRUE(successor_claim->has_value());
+
+    auto successor_request = requests[1];
+    successor_request.input_fingerprint = "input-new";
+    successor_request.requested_revision = 2U;
+    const auto successor = (*store)->enqueue_page(std::span{&successor_request, 1U});
+    ASSERT_TRUE(successor) << (successor ? "" : successor.error().message);
+    ASSERT_EQ(successor->size(), 1U);
+    ASSERT_GT(successor->front().task_id, enqueued->at(1).task_id);
+
+    const auto while_live = (*store)->recover_abandoned_leases("session-current");
+    ASSERT_TRUE(while_live) << (while_live ? "" : while_live.error().message);
+    EXPECT_EQ(*while_live, 0U);
+
+    auto writer = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    ASSERT_TRUE((*writer)->execute(
+        "UPDATE queue_sessions SET heartbeat_at_ms=0 WHERE session_id='session-stale-owner';"));
+    const auto recovered = (*store)->recover_abandoned_leases("session-current", std::chrono::milliseconds{1});
+    ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
+    EXPECT_EQ(*recovered, 2U);
+
+    const auto old_generation = (*store)->read_task(enqueued->at(1).task_id);
+    ASSERT_TRUE(old_generation) << (old_generation ? "" : old_generation.error().message);
+    EXPECT_EQ(old_generation->status, "superseded");
+    EXPECT_EQ(old_generation->result_key, "superseded");
+
+    const auto retried = (*store)->claim_next("decompilation", "session-current", std::chrono::seconds{30});
+    ASSERT_TRUE(retried) << (retried ? "" : retried.error().message);
+    ASSERT_TRUE(retried->has_value());
+    EXPECT_EQ(retried->value().task_id, enqueued->front().task_id);
+    EXPECT_EQ(retried->value().attempt_count, 2U);
+    const auto requested_generation = (*store)->claim_next("decompilation", "session-current", std::chrono::seconds{30});
+    ASSERT_TRUE(requested_generation) << (requested_generation ? "" : requested_generation.error().message);
+    ASSERT_TRUE(requested_generation->has_value());
+    EXPECT_EQ(requested_generation->value().task_id, successor->front().task_id);
+    EXPECT_EQ(requested_generation->value().input_fingerprint, "input-new");
+}
+
 /// Verifies an abandoned gated mutation survives a database reopen and is claimable only after recovery explicitly opens it.
 TEST(RuntimeTaskQueue, AbandonedGateStaysClosedAcrossSidecarReopenUntilRecovery) {
     ScopedTaskQueueDirectory directory{"reopen-gate"};

@@ -104,7 +104,6 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"project/close"},
         std::string_view{"project/create"},
         std::string_view{"project/migrationFormats"},
-        std::string_view{"project/migrationEntities"},
         std::string_view{"project/migrate"},
         std::string_view{"project/status"},
         std::string_view{"search/delete"},

@@ -60,38 +60,6 @@ struct MigrationEntity final {
     std::string payload_json;
 };
 
-/// Holds one bounded page from a project's most recently imported normalized source snapshot.
-struct MigrationEntityPage final {
-    /// Event identity of the import that owns the selected source snapshot.
-    std::string import_id;
-    /// Provider-neutral format identity recorded for this import.
-    std::string format_id;
-    /// Normalized entity family selected by the caller.
-    std::string kind;
-    /// Zero-based offset in stable source-identity order.
-    std::size_t offset{};
-    /// Exact number of entities in this family for the selected import.
-    std::size_t total_count{};
-    /// Bounded entity records returned from the immutable normalized snapshot projection.
-    std::vector<MigrationEntity> entities;
-};
-
-/// Holds one bounded keyset page from a migration snapshot without assigning an artificial row offset.
-struct MigrationEntityKeysetPage final {
-    /// Event identity of the import that owns the selected source snapshot.
-    std::string import_id;
-    /// Provider-neutral format identity recorded for this import.
-    std::string format_id;
-    /// Normalized entity family selected by the caller.
-    std::string kind;
-    /// Exact number of entities in this family for the selected import.
-    std::size_t total_count{};
-    /// Exclusive source identity supplied as the cursor; empty starts at the first row.
-    std::string after_source_id;
-    /// Bounded entity records in ascending source-identity order after the cursor.
-    std::vector<MigrationEntity> entities;
-};
-
 /// Describes one entity family and its source-side cardinality for a migration result or progress view.
 struct MigrationEntityProgress final {
     /// Stable normalized entity family emitted by the migration provider.

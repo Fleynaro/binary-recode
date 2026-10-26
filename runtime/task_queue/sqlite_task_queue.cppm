@@ -759,14 +759,82 @@ public:
     /// @return Number of abandoned tasks made eligible, or the SQLite update error.
     [[nodiscard]] core::Result<std::uint64_t> recover_expired_leases() {
         std::scoped_lock lock{mutex_};
-        const auto now = std::to_string(task_queue_detail::now_milliseconds());
-        const auto recovered = connection_->execute_cached(
-            "UPDATE runtime_tasks SET status='pending', lease_owner=NULL, lease_expires_at_ms=NULL, "
-            "updated_at_ms=? WHERE status='running' AND lease_expires_at_ms<=?;",
+        const auto now_value = task_queue_detail::now_milliseconds();
+        const auto now = std::to_string(now_value);
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto superseded = connection_->execute_cached(
+            "UPDATE runtime_tasks AS stale SET status='superseded', completed_at_ms=?, updated_at_ms=?, "
+            "result_key='superseded', lease_owner=NULL, lease_expires_at_ms=NULL "
+            "WHERE stale.status='running' AND stale.lease_expires_at_ms<=? AND EXISTS("
+            "SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=stale.queue_name "
+            "AND successor.task_kind=stale.task_kind AND successor.deduplication_key=stale.deduplication_key "
+            "AND successor.status='pending' AND successor.task_id>stale.task_id);",
+            std::array<std::string, 3>{now, now, now});
+        if (!superseded)
+            return std::unexpected(superseded.error());
+        const auto requeued = connection_->execute_cached(
+            "UPDATE runtime_tasks AS stale SET status='pending', updated_at_ms=?, lease_owner=NULL, "
+            "lease_expires_at_ms=NULL WHERE stale.status='running' AND stale.lease_expires_at_ms<=? "
+            "AND NOT EXISTS(SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=stale.queue_name "
+            "AND successor.task_kind=stale.task_kind AND successor.deduplication_key=stale.deduplication_key "
+            "AND successor.status='pending' AND successor.task_id>stale.task_id);",
             std::array<std::string, 2>{now, now});
-        if (!recovered)
-            return std::unexpected(recovered.error());
-        return static_cast<std::uint64_t>(*recovered);
+        if (!requeued)
+            return std::unexpected(requeued.error());
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return static_cast<std::uint64_t>(*superseded + *requeued);
+    }
+
+    /// Returns work leased by a closed or heartbeat-stale project session to the pending queue.
+    /// @param recovering_session_id Current session that has completed event-log and projection recovery.
+    /// @param stale_after Maximum age of a prior session heartbeat before its lease is considered abandoned.
+    /// @return Number of recovered tasks, or a validation/storage diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t>
+    recover_abandoned_leases(std::string_view recovering_session_id,
+                             std::chrono::milliseconds stale_after = std::chrono::minutes{2}) {
+        if (recovering_session_id.empty() || stale_after < std::chrono::milliseconds::zero())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Task lease recovery requires a session and nonnegative staleness window"));
+        std::scoped_lock lock{mutex_};
+        const auto now_value = task_queue_detail::now_milliseconds();
+        const auto stale_window = std::max<std::int64_t>(0, stale_after.count());
+        const auto cutoff = now_value < std::numeric_limits<std::int64_t>::min() + stale_window
+                                ? std::numeric_limits<std::int64_t>::min()
+                                : now_value - stale_window;
+        const auto now = std::to_string(now_value);
+        const auto cutoff_text = std::to_string(cutoff);
+        auto transaction = task_queue_detail::Transaction::begin(connection_);
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto superseded = connection_->execute_cached(
+            "UPDATE runtime_tasks AS stale SET status='superseded', completed_at_ms=?, updated_at_ms=?, "
+            "result_key='superseded', lease_owner=NULL, lease_expires_at_ms=NULL "
+            "WHERE stale.status='running' AND stale.lease_owner IS NOT NULL AND stale.lease_owner<>? "
+            "AND NOT EXISTS(SELECT 1 FROM queue_sessions s WHERE s.session_id=stale.lease_owner "
+            "AND s.active=1 AND s.heartbeat_at_ms>=?) AND EXISTS(SELECT 1 FROM runtime_tasks AS successor "
+            "WHERE successor.queue_name=stale.queue_name AND successor.task_kind=stale.task_kind "
+            "AND successor.deduplication_key=stale.deduplication_key AND successor.status='pending' "
+            "AND successor.task_id>stale.task_id);",
+            std::array<std::string, 4>{now, now, std::string{recovering_session_id}, cutoff_text});
+        if (!superseded)
+            return std::unexpected(superseded.error());
+        const auto requeued = connection_->execute_cached(
+            "UPDATE runtime_tasks AS stale SET status='pending', updated_at_ms=?, lease_owner=NULL, "
+            "lease_expires_at_ms=NULL WHERE stale.status='running' AND stale.lease_owner IS NOT NULL "
+            "AND stale.lease_owner<>? AND NOT EXISTS(SELECT 1 FROM queue_sessions s "
+            "WHERE s.session_id=stale.lease_owner AND s.active=1 AND s.heartbeat_at_ms>=?) "
+            "AND NOT EXISTS(SELECT 1 FROM runtime_tasks AS successor WHERE successor.queue_name=stale.queue_name "
+            "AND successor.task_kind=stale.task_kind AND successor.deduplication_key=stale.deduplication_key "
+            "AND successor.status='pending' AND successor.task_id>stale.task_id);",
+            std::array<std::string, 3>{now, std::string{recovering_session_id}, cutoff_text});
+        if (!requeued)
+            return std::unexpected(requeued.error());
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return static_cast<std::uint64_t>(*superseded + *requeued);
     }
 
     /// Returns aggregate counts for queue visualization without loading task payloads.

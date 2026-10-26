@@ -37,16 +37,6 @@ public:
         return session_->load_primary_binary();
     }
 
-    /// Installs native decoder and decompiler services over an imported project image without emitting model events.
-    /// @param executable_path Project-local executable reconstructed from the common migration source-byte entity.
-    /// @param overlays Saved initialized memory slices that replace bytes from the original executable image.
-    /// @return Preferred image base for presentation, or the underlying PE, architecture, or Sleigh diagnostic.
-    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
-        const std::filesystem::path& executable_path,
-        std::vector<project::ProjectMemoryOverlaySegment> overlays = {}) {
-        return session_->initialize_migration_decompiler(executable_path, std::move(overlays));
-    }
-
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();

@@ -61,7 +61,6 @@ struct MethodMetadata final {
         MethodMetadata{"project/close", true},
         MethodMetadata{"project/create", true},
         MethodMetadata{"project/migrationFormats"},
-        MethodMetadata{"project/migrationEntities"},
         MethodMetadata{"project/migrate", true},
         MethodMetadata{"project/status"},
         MethodMetadata{"runtimePatch/createTests", true},

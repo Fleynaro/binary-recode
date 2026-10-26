@@ -14,6 +14,7 @@ import recode.core.diagnostics;
 import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
+import recode.services.migrators.ghidra.gzf.type_file_grouping;
 import sleigh_runtime;
 
 export namespace recode::services::migrators::ghidra::gzf {
@@ -366,6 +367,14 @@ struct GzfReferenceFact final {
 /// projection to retain every supported primary record, including source-only manager state, without claiming that
 /// opaque Ghidra records already satisfy ReCode's analysis-event invariants.
 class GzfEntityExtractor final {
+    /// Exact migration-progress total and stable shard counts for the streamed datatype catalog.
+    struct TypeFileGroupingPlan final {
+        /// Number of non-empty generated headers, including source-header groups and every planned shard.
+        std::uint64_t file_count{};
+        /// Planned bounded shard count for each category/table root; one means the root needs no shard suffix.
+        std::unordered_map<std::string, std::uint32_t> shard_count_by_root;
+    };
+
     /// Builds common reference entities in parallel while the caller retains bounded, ordered sink ownership.
     ///
     /// Reference facts are fixed-size source values, so this pool can process a 2,048-edge batch without multiplying
@@ -900,6 +909,7 @@ public:
         std::uint64_t saved_reference_count{};
         std::uint64_t initialized_memory_count{};
         std::uint64_t imported_type_file_count{};
+        TypeFileGroupingPlan type_file_grouping_plan;
         {
             telemetry::Span stage_span{"migration.ghidra.gzf.preflight_counts", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
@@ -940,18 +950,19 @@ public:
             }
             const auto initialized_memory = count_initialized_memory_entities(
                 source_index, primary_table_record_count(*catalog, "Sub Memory Blocks"));
-            const auto type_file_count = count_unique_type_file_bindings(*catalog, source_index);
-            if (!references || !initialized_memory || !type_file_count) {
+            auto type_file_plan = count_unique_type_file_groups(*catalog, source_index);
+            if (!references || !initialized_memory || !type_file_plan) {
                 const auto& error = !references ? references.error()
                                   : !initialized_memory ? initialized_memory.error()
-                                                        : type_file_count.error();
+                                                        : type_file_plan.error();
                 stage_span.fail(error, "count_entity_totals");
                 extraction_span.fail(error, "count_entity_totals");
                 return std::unexpected(error);
             }
             saved_reference_count = *references;
             initialized_memory_count = *initialized_memory;
-            imported_type_file_count = *type_file_count;
+            type_file_grouping_plan = std::move(*type_file_plan);
+            imported_type_file_count = type_file_grouping_plan.file_count;
             stage_span.attribute("recode.migration.string_entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 string_record_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.attribute("recode.migration.reference_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
@@ -1061,18 +1072,21 @@ public:
             stage_span.result("completed");
         }
 
-        // Per-type bindings mirror Ghidra's category/type hierarchy in the generated tree while the extractor still
-        // streams descriptor payloads directly to the snapshot sink. Only compact identity/path metadata is retained.
+        // Category bindings mirror Ghidra's source grouping in the generated tree while the extractor still streams
+        // descriptor payloads directly to the snapshot sink. Only compact identity/path and membership metadata is
+        // retained.
         struct ImportedTypeFile final {
-            /// Stable binding identity assigned to this canonical Ghidra datatype.
+            /// Stable binding identity assigned to one Ghidra category header.
             std::string id;
-            /// Safe project-relative header path under `types/ghidra/`.
+            /// Safe project-relative header path shared by the category's canonical datatypes.
             std::string relative_path;
-            /// Canonical imported datatype identity owned by this one-type header.
-            std::string type_id;
+            /// Canonical imported datatype identities owned by this category header.
+            std::vector<std::string> type_ids;
         };
         std::vector<ImportedTypeFile> imported_type_files;
         std::unordered_map<std::string, std::size_t> imported_type_file_index;
+        std::unordered_map<std::string, std::size_t> imported_type_file_group_index;
+        std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
         std::set<std::string> occupied_type_file_paths;
 
         /// Produces an eight-digit stable suffix so shortening never merges distinct imported names.
@@ -1095,7 +1109,9 @@ public:
                 if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
                     (character >= '0' && character <= '9') || character == '_' || character == '-' ||
                     character == '.')
-                    component.push_back(static_cast<char>(character));
+                    component.push_back(static_cast<char>(character >= 'A' && character <= 'Z'
+                                                              ? character - 'A' + 'a'
+                                                              : character));
                 else
                     component.push_back('_');
             }
@@ -1129,42 +1145,58 @@ public:
                     character = static_cast<char>(character - 'A' + 'a');
             return value;
         };
-        /// Builds a portable per-type header path, preserving Ghidra category components and avoiding path aliases.
-        const auto make_type_file = [&](const Json& model) {
-            const auto type_id = model.at("id").get<std::string>();
-            const auto binding_id = "type-file.ghidra." + type_id;
+        /// Builds a portable header path for a Ghidra header category or bounded top-level category shard.
+        const auto make_type_file = [&](const GzfTypeFileGroup& group, std::string_view source_table) {
             std::filesystem::path relative_path{"types/ghidra"};
-            const auto namespace_name = model.value("namespace_name", std::string{});
+            std::vector<std::string> category_components;
             std::size_t begin{};
-            while (begin < namespace_name.size()) {
-                const auto separator = namespace_name.find("::", begin);
-                const auto end = separator == std::string::npos ? namespace_name.size() : separator;
-                relative_path /= safe_path_component(std::string_view{namespace_name}.substr(begin, end - begin));
-                if (separator == std::string::npos)
+            while (begin < group.category_path.size()) {
+                const auto separator = group.category_path.find("::", begin);
+                const auto end = separator == std::string::npos ? group.category_path.size() : separator;
+                category_components.push_back(safe_path_component(
+                    std::string_view{group.category_path}.substr(begin, end - begin)));
+                if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
             }
-            if (relative_path.generic_string().size() > 56U) {
-                // Retain the source category in the type record, but hash unusually deep paths to bound file names.
-                relative_path = std::filesystem::path{"types/ghidra"} /
-                                ("_nested_" + stable_path_suffix(namespace_name));
+            std::string file_stem;
+            if (category_components.empty()) {
+                // Uncategorised Ghidra manager rows still get a small number of predictable family headers.
+                relative_path /= "_root";
+                file_stem = safe_path_component(group.file_stem.empty() ? source_table : group.file_stem);
+            } else {
+                for (auto& component : category_components) {
+                    if (component.ends_with(".h"))
+                        component.resize(component.size() - 2U);
+                    if (component.empty())
+                        component = "unnamed";
+                    relative_path /= component;
+                }
+                file_stem = safe_path_component(group.file_stem.empty() ? category_components.back()
+                                                                         : group.file_stem);
             }
-            const auto file_stem = safe_path_component(model.value("name", std::string{}));
+            if (relative_path.generic_string().size() > 56U) {
+                // Retain the source category in each descriptor, but hash unusually deep paths to bound file names.
+                relative_path = std::filesystem::path{"types/ghidra"} /
+                                ("_nested_" + stable_path_suffix(group.key));
+            }
             auto filename = file_stem + ".h";
             relative_path /= filename;
             if (!occupied_type_file_paths.emplace(type_path_key(relative_path.generic_string())).second) {
                 // Distinct source categories may collapse to the same safe path on a case-insensitive filesystem.
-                filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(type_id) + ".h";
+                filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(group.key) + ".h";
                 relative_path.replace_filename(filename);
                 auto candidate = relative_path.generic_string();
                 for (std::uint32_t collision{};
                      !occupied_type_file_paths.emplace(type_path_key(candidate)).second; ++collision) {
-                    relative_path.replace_filename(file_stem + "__" + safe_path_component(type_id) + "_" +
+                    relative_path.replace_filename(file_stem + "__" + stable_path_suffix(group.key) + "_" +
                                                    std::to_string(collision + 1U) + ".h");
                     candidate = relative_path.generic_string();
                 }
             }
-            return ImportedTypeFile{binding_id, relative_path.generic_string(), type_id};
+            const auto binding_id = "type-file.ghidra.category." + stable_path_suffix(group.key) +
+                                    stable_path_suffix(relative_path.generic_string());
+            return ImportedTypeFile{binding_id, relative_path.generic_string(), {}};
         };
 
         std::atomic<std::uint64_t> function_type_lookup_hits{};
@@ -1837,8 +1869,7 @@ public:
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
                     if (kind == "data_type") {
-                        // One descriptor per generated file keeps Global Search navigation aligned with Ghidra's
-                        // category tree and lets generated C++ include only the type headers it actually needs.
+                        // Share one generated header across a source category instead of creating one file per type.
                         const auto model = record_payload.find("model");
                         if (model == record_payload.end() || !model->is_object() ||
                             !model->contains("id") || !model->at("id").is_string())
@@ -1846,13 +1877,34 @@ public:
                                 "A normalized GZF datatype has no stable model identity", table.name, row.key));
                         auto& model_value = *model;
                         const auto type_id = model_value["id"].get<std::string>();
-                        auto file = imported_type_file_index.find(type_id);
-                        if (file == imported_type_file_index.end()) {
-                            const auto index = imported_type_files.size();
-                            imported_type_files.push_back(make_type_file(model_value));
-                            file = imported_type_file_index.emplace(type_id, index).first;
+                        auto file_index = imported_type_file_index.find(type_id);
+                        if (file_index == imported_type_file_index.end()) {
+                            const auto namespace_name = model_value.value("namespace_name", std::string{});
+                            const auto root_key = GzfTypeFileGrouping::root_key(namespace_name, table.name);
+                            const auto shard_count = type_file_grouping_plan.shard_count_by_root.find(root_key);
+                            const auto planned_shard_count =
+                                shard_count == type_file_grouping_plan.shard_count_by_root.end() ? 1U
+                                                                                                : shard_count->second;
+                            std::span<std::uint16_t> shard_type_counts;
+                            if (planned_shard_count > 1U) {
+                                auto [occupancy, inserted] = type_shard_occupancy.try_emplace(
+                                    root_key, planned_shard_count, std::uint16_t{});
+                                (void)inserted;
+                                shard_type_counts = std::span<std::uint16_t>{occupancy->second};
+                            }
+                            const auto type_file_group = GzfTypeFileGrouping::assign(
+                                namespace_name, table.name, row.key, planned_shard_count, shard_type_counts);
+                            auto group = imported_type_file_group_index.find(type_file_group.key);
+                            if (group == imported_type_file_group_index.end()) {
+                                const auto index = imported_type_files.size();
+                                imported_type_files.push_back(make_type_file(type_file_group, table.name));
+                                group = imported_type_file_group_index.emplace(type_file_group.key, index).first;
+                            }
+                            const auto index = group->second;
+                            imported_type_files[index].type_ids.push_back(type_id);
+                            file_index = imported_type_file_index.emplace(type_id, index).first;
                         }
-                        model_value["file_id"] = imported_type_files[file->second].id;
+                        model_value["file_id"] = imported_type_files[file_index->second].id;
                     }
                     if (table.name == "File Bytes") {
                         const auto bytes = source_index.file_bytes_contents(row.key);
@@ -1892,7 +1944,8 @@ public:
                         if (!literal)
                             return std::unexpected(literal.error());
                         if (literal->has_value()) {
-                            string_payload["string_value"] = **literal;
+                            string_payload["string_value"] = literal->value().first;
+                            string_payload["string_length"] = literal->value().second;
                             string_payload["string_value_status"] = "decoded_from_saved_memory";
                         } else {
                             string_payload["string_value_status"] = "memory_bytes_unavailable";
@@ -2033,8 +2086,11 @@ public:
 
         std::ranges::sort(imported_type_files, {}, &ImportedTypeFile::relative_path);
         for (const auto& type_file : imported_type_files) {
+            Json type_ids = Json::array();
+            for (const auto& type_id : type_file.type_ids)
+                type_ids.push_back(type_id);
             Json binding{{"id", type_file.id}, {"relative_path", type_file.relative_path},
-                         {"type_ids", Json::array({type_file.type_id})}, {"readonly", true}, {"revision", 0U}};
+                         {"type_ids", std::move(type_ids)}, {"readonly", true}, {"revision", 0U}};
             const auto emitted = emit(MigrationEntity{
                 "data_type_file", "ghidra-type-file." + type_file.id,
                 Json{{"schema_version", 1}, {"model", std::move(binding)}}.dump()},
@@ -4507,14 +4563,13 @@ private:
         return "database_record";
     }
 
-    /// Counts staged datatype keys with SQLite's disk-backed DISTINCT query before reporting exact header progress.
-    /// Ghidra datatype table keys encode globally stable IDs, so duplicate keys across managers share one canonical
-    /// ReCode identity; the special void mapping changes that identity's spelling but not its cardinality.
+    /// Counts source-header groups and plans bounded category shards before publishing migration progress.
     /// @param catalog Validated MasterTable descriptors for the source Program database.
     /// @param source_index Disk-backed manager index containing the already staged datatype primary rows.
-    /// @return Unique canonical datatype count, or the first malformed key/index diagnostic.
-    [[nodiscard]] static core::Result<std::uint64_t> count_unique_type_file_bindings(
+    /// @return Stable shard counts and the exact number of generated headers.
+    [[nodiscard]] static core::Result<TypeFileGroupingPlan> count_unique_type_file_groups(
         const std::vector<GzfTableDescriptor>& catalog, SourceRecordIndex& source_index) {
+        static constexpr std::size_t maximum_source_key_cache_entries{131'072U};
         telemetry::Span count_span{"migration.ghidra.gzf.count_type_headers", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "project"};
         static constexpr std::array<std::string_view, 7U> type_tables{
@@ -4532,24 +4587,85 @@ private:
         }
         GzfScanProgress scan_progress{"type_file_count", "datatype source tables", source_rows_total,
                                        "unique_type_headers_found"};
-        const auto count = source_index.count_distinct_source_keys(type_tables);
-        if (!count) {
-            count_span.fail(count.error(), "count_type_headers");
-            return std::unexpected(count.error());
+        std::unordered_set<std::string> seen_type_source_keys;
+        seen_type_source_keys.reserve(
+            static_cast<std::size_t>(std::min<std::uint64_t>(source_rows_total, maximum_source_key_cache_entries)));
+        std::unordered_map<std::string, std::uint64_t> category_type_counts;
+        std::set<std::string> source_header_groups;
+        std::uint64_t source_rows_scanned{};
+        for (const auto& table : catalog) {
+            if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
+                continue;
+            const auto table_name = std::string_view{table.name};
+            const auto scanned = source_index.for_each_record(
+                table_name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                    const auto [key_position, first_source_key] = seen_type_source_keys.emplace(row.key);
+                    (void)key_position;
+                    if (first_source_key) {
+                        if (seen_type_source_keys.size() > maximum_source_key_cache_entries)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "The GZF datatype catalog exceeds the bounded category-grouping prepass",
+                                "Retry with no more than 131,072 distinct datatype manager rows."));
+                        const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                                     .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                                   .value_or(0U));
+                        const auto category_path = resolve_category_path(source_index, category_id);
+                        if (!category_path)
+                            return std::unexpected(category_path.error());
+                        const auto group_root = GzfTypeFileGrouping::root_key(*category_path, table_name);
+                        if (group_root.starts_with("header:"))
+                            source_header_groups.emplace(group_root);
+                        else
+                            ++category_type_counts[group_root];
+                    }
+                    scan_progress.advance(++source_rows_scanned, source_header_groups.size() +
+                                                                        category_type_counts.size());
+                    return {};
+                });
+            if (!scanned) {
+                count_span.fail(scanned.error(), "count_type_headers");
+                return std::unexpected(scanned.error());
+            }
         }
-        scan_progress.finish(source_rows_total, *count);
+        TypeFileGroupingPlan plan;
+        plan.file_count = static_cast<std::uint64_t>(source_header_groups.size());
+        std::uint64_t sharded_group_count{};
+        std::uint64_t occupied_shard_count{};
+        for (const auto& [group_root, type_count] : category_type_counts) {
+            const auto shard_count = GzfTypeFileGrouping::shard_count_for(type_count);
+            if (shard_count == 0U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A GZF datatype group has no planned output header"));
+            plan.shard_count_by_root.emplace(group_root, shard_count);
+            // shard_count is ceil(type_count / 512), so every planned shard must be occupied when no shard may
+            // exceed 512 records. This exact capacity argument avoids retaining all source IDs in RAM.
+            plan.file_count += shard_count;
+            if (shard_count > 1U) {
+                ++sharded_group_count;
+                occupied_shard_count += shard_count;
+            }
+        }
+        scan_progress.finish(source_rows_scanned, plan.file_count);
         count_span.attribute("recode.migration.type_header_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
-            *count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            plan.file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_source_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            category_type_counts.size() + source_header_groups.size(),
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_sharded_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            sharded_group_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_occupied_shard_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            occupied_shard_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         count_span.result("completed");
-        return *count;
+        return plan;
     }
 
-    /// Computes progress denominators from primary tables, including exact per-type headers and typed strings.
+    /// Computes progress denominators from primary tables, including category-grouped type headers and typed strings.
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
-    /// @param imported_type_file_count Unique canonical data-type headers counted by a streaming manager-table pass.
+    /// @param imported_type_file_count Unique category headers counted by a streaming manager-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
@@ -5208,36 +5324,36 @@ private:
     /// @param source_index Disk-backed cache that loads only the range containing this string.
     /// @param string_types On-demand resolver for referenced Ghidra string datatypes.
     /// @param little_endian Whether the source program decodes multibyte characters least-significant byte first.
-    /// @return Decoded UTF-8 text when its complete memory range is available, or an empty optional otherwise.
-    [[nodiscard]] static core::Result<std::optional<std::string>> read_string_literal(
+    /// @return Decoded UTF-8 text and source byte length, or an empty optional when saved memory is unavailable.
+    [[nodiscard]] static core::Result<std::optional<std::pair<std::string, std::size_t>>> read_string_literal(
         const GzfDatabaseRecord& row, const GzfProgramAddressDecoder& address_decoder,
         SourceRecordIndex& source_index, StringTypeResolver& string_types, bool little_endian) {
         const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
         if (!type_id)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto string_type = string_types.resolve(*type_id);
         if (!string_type)
             return std::unexpected(string_type.error());
         const auto address_key = parse_signed_key(row.key);
         if (!*string_type || !address_key)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto& layout = **string_type;
         const auto address = parse_default_space_address(
             address_decoder.decode(static_cast<std::uint64_t>(*address_key)));
         if (!address)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto segment_result = source_index.memory_byte_range_at(*address);
         if (!segment_result)
             return std::unexpected(segment_result.error());
         if (!*segment_result)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         auto segment = std::move(**segment_result);
         const auto begin = static_cast<std::size_t>(*address - segment.start_address);
         auto available = std::span<const std::uint8_t>{*segment.bytes}.subspan(begin);
         std::size_t unit_count = std::numeric_limits<std::size_t>::max();
         if (layout.length_prefix_bytes > 0U) {
             if (available.size() < layout.length_prefix_bytes)
-                return std::optional<std::string>{};
+                return std::optional<std::pair<std::string, std::size_t>>{};
             std::uint32_t prefix_length{};
             for (std::size_t index{}; index < layout.length_prefix_bytes; ++index) {
                 const auto byte_index = little_endian ? index : layout.length_prefix_bytes - index - 1U;
@@ -5246,15 +5362,21 @@ private:
             available = available.subspan(layout.length_prefix_bytes);
             unit_count = prefix_length;
             if (unit_count > available.size() / layout.code_unit_width)
-                return std::optional<std::string>{};
+                return std::optional<std::pair<std::string, std::size_t>>{};
         }
+        const auto prefix_bytes = layout.length_prefix_bytes;
+        std::size_t consumed_units{};
+        bool terminated{};
         std::string text;
         std::vector<std::uint16_t> code_units;
         if (layout.code_unit_width == 1U) {
             for (const auto byte : available) {
-                if (byte == 0U)
+                if (byte == 0U) {
+                    terminated = true;
                     break;
+                }
                 append_utf8(text, byte);
+                ++consumed_units;
             }
         } else if (layout.code_unit_width == 2U) {
             for (std::size_t offset{}; offset + 1U < available.size() && code_units.size() < unit_count;
@@ -5264,10 +5386,13 @@ private:
                                             static_cast<std::uint16_t>(available[offset + 1U] << 8U)
                                       : static_cast<std::uint16_t>(available[offset + 1U]) |
                                             static_cast<std::uint16_t>(available[offset] << 8U);
-                if (unit == 0U)
+                if (unit == 0U) {
+                    terminated = true;
                     break;
+                }
                 code_units.push_back(unit);
             }
+            consumed_units = code_units.size();
             for (std::size_t index{}; index < code_units.size(); ++index) {
                 std::uint32_t code_point = code_units[index];
                 if (code_point >= 0xd800U && code_point <= 0xdbffU && index + 1U < code_units.size() &&
@@ -5290,18 +5415,28 @@ private:
                     const auto byte_index = little_endian ? index : 3U - index;
                     code_point |= static_cast<std::uint32_t>(available[offset + index]) << (byte_index * 8U);
                 }
-                if (code_point == 0U)
+                if (code_point == 0U) {
+                    terminated = true;
                     break;
+                }
                 if (code_point > 0x10ffffU || (code_point >= 0xd800U && code_point <= 0xdfffU))
                     code_point = 0xfffdU;
                 append_utf8(text, code_point);
                 ++decoded_units;
             }
+            consumed_units = decoded_units;
         } else {
             return std::unexpected(record_error(
                 "A GZF string datatype has an unsupported character width", "Data", row.key));
         }
-        return std::optional<std::string>{std::move(text)};
+        const auto content_bytes = consumed_units * layout.code_unit_width;
+        const auto terminator_bytes = terminated && layout.length_prefix_bytes == 0U ? layout.code_unit_width : 0U;
+        if (content_bytes > std::numeric_limits<std::size_t>::max() - prefix_bytes - terminator_bytes)
+            return std::unexpected(record_error(
+                "A GZF string byte length exceeds the host range", "Data", row.key));
+        const auto source_byte_length = prefix_bytes + content_bytes + terminator_bytes;
+        return std::optional<std::pair<std::string, std::size_t>>{
+            std::pair{std::move(text), source_byte_length}};
     }
 
     /// Appends one Unicode scalar value in UTF-8 without locale-dependent conversions.
@@ -7078,7 +7213,10 @@ private:
         range_values.push_back(']');
         const auto return_type_id = unsigned_value(return_type_value);
         std::optional<std::string> canonical_return_type;
-        if (return_type_id) {
+        // Ghidra persists DataType.DEFAULT with the sentinel ID 0 when a function has no authoritative return type.
+        // It is not a real datatype row: publishing it as `ghidra.type.0` turns an inferred prototype into a fixed
+        // unknown type and prevents the native decompiler from recovering the function's actual return and inputs.
+        if (return_type_id && *return_type_id != 0U) {
             const auto resolved_return_type = function_type_identity(
                 source_index, data_type_lookup, *return_type_id, type_lookup_hits,
                 type_lookup_catalog_misses, type_lookup_fallbacks);

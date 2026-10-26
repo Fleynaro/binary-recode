@@ -16,6 +16,11 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 
+/// Default bounded number of function summaries returned during workspace startup.
+inline constexpr std::size_t default_workspace_function_page_size{512U};
+/// Maximum bounded number of function summaries returned by one workspace/load call.
+inline constexpr std::size_t maximum_workspace_function_page_size{4096U};
+
 /// Owns the stable project-lifecycle fields used by status and workspace DTOs.
 struct ProjectStatusSnapshot final {
     /// Whether the project is currently open for requests.
@@ -36,7 +41,7 @@ struct ProjectStatusSnapshot final {
     std::string compiler;
 };
 
-/// Holds one complete workspace response snapshot assembled under the backend request lock.
+/// Holds one bounded workspace response snapshot assembled under the backend request lock.
 struct WorkspaceSnapshot final {
     /// Project identity that scopes this value or operation.
     ProjectStatusSnapshot project;
@@ -54,6 +59,14 @@ struct WorkspaceSnapshot final {
     std::string image_end;
     /// Projected function records owned or indexed by this value.
     JsonValue::Array functions;
+    /// Number of function summaries in the full project catalog.
+    std::size_t function_count{};
+    /// Zero-based offset of the first summary in this response.
+    std::size_t function_offset{};
+    /// Whether this response contains the complete function catalog.
+    bool functions_complete{true};
+    /// First function with a body, retained separately so startup can open code without loading the full catalog.
+    JsonValue initial_function;
 };
 
 /// Provides narrow lifecycle callbacks and current snapshots to project endpoints.
@@ -63,8 +76,8 @@ struct ProjectRpcContext final {
     bool project_open{};
     /// Callback that returns the current project status snapshot.
     std::function<ProjectStatusSnapshot()> current_project;
-    /// Callback that returns the current workspace snapshot.
-    std::function<WorkspaceSnapshot()> current_workspace;
+    /// Callback that returns one bounded page of the current workspace function summaries.
+    std::function<WorkspaceSnapshot(std::size_t, std::size_t)> current_workspace;
     /// Callback that opens a project from the supplied RPC parameters.
     std::function<void(const JsonValue&)> open_project;
     /// Callback that closes the active project session.
@@ -96,10 +109,17 @@ public:
                                            {"analysisComplete", project.analyzed}})}});
     }
 
-    /// Returns the image, function, build, and project status fields for one workspace snapshot.
+    /// Returns the image, bounded function page, build, and project status fields for one workspace snapshot.
     /// @param snapshot Immutable project snapshot at the revision being analyzed.
     [[nodiscard]] static JsonValue workspace_load(const WorkspaceSnapshot& snapshot) {
-        return object(
+        telemetry::Span span{"rpc.project.workspace_load", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "project"};
+        const auto total_count = std::max(snapshot.function_count, snapshot.functions.size());
+        span.attribute("recode.project.function_count", static_cast<std::int64_t>(total_count));
+        span.attribute("recode.project.function_page_offset", static_cast<std::int64_t>(snapshot.function_offset));
+        span.attribute("recode.project.function_page_limit", static_cast<std::int64_t>(snapshot.functions.size()));
+        span.attribute("recode.project.function_page_complete", snapshot.functions_complete);
+        auto result = object(
             {{"image", object({{"imageId", snapshot.image_id},
                                {"name", snapshot.image_name.empty() ? "workspace" : snapshot.image_name},
                                {"architecture", snapshot.architecture.empty() ? "unknown" : snapshot.architecture},
@@ -107,9 +127,16 @@ public:
                                {"preferredImageBase", snapshot.preferred_image_base},
                                {"imageEnd", snapshot.image_end}})},
              {"functions", snapshot.functions},
+             {"functionCount", static_cast<std::int64_t>(total_count)},
+             {"functionOffset", static_cast<std::int64_t>(snapshot.function_offset)},
+             {"functionsComplete", snapshot.functions_complete},
              {"backendVersion", "recode-cpp23/1.0"},
              {"backendBuildTimestamp", RECODE_BACKEND_BUILD_TIMESTAMP},
              {"project", status(snapshot.project)}});
+        if (!snapshot.initial_function.is_null())
+            result.object().emplace("initialFunction", snapshot.initial_function);
+        span.result("loaded");
+        return result;
     }
 
     /// Optionally opens the supplied project descriptor before returning the generated source tree.

@@ -15,7 +15,6 @@ import recode.core.processor_context;
 import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
-import recode.core.contracts.migration;
 
 export namespace recode::core::contracts {
 
@@ -95,9 +94,6 @@ struct ProjectModelEnumeration final {
 
 /// Maximum number of owned project rows a provider may return in one enumeration page.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{64U};
-
-/// Maximum owned migration records returned by one internal import page; callers still retain only bounded slices.
-inline constexpr std::size_t maximum_migration_entity_page_size{4096U};
 
 /// Maximum row count a whole-collection currentness fingerprint may normalize.
 inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
@@ -713,26 +709,6 @@ struct ProjectModelEnumerationPage final {
     Rows rows{std::vector<FunctionSnapshot>{}};
 };
 
-/// Holds one typed, bounded project-model page read from a stable migration identity cursor.
-struct ProjectModelMigrationEnumerationPage final {
-    /// Import identity which owns this immutable migration snapshot.
-    std::string import_id;
-    /// Provider-neutral migration format identity recorded for this import.
-    std::string format_id;
-    /// Collection family whose rows are returned by this page.
-    ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
-    /// Number of rows before this keyset page in the stable collection order.
-    std::size_t offset{};
-    /// Total rows reported for the pinned imported collection.
-    std::size_t total_count{};
-    /// Exclusive source-identity cursor supplied by the caller.
-    std::string after_source_id;
-    /// Exclusive source-identity cursor to use for the next page.
-    std::string next_source_id;
-    /// Owned rows for exactly one collection family, selected by `kind`.
-    ProjectModelEnumerationPage::Rows rows{std::vector<FunctionSnapshot>{}};
-};
-
 /// Validates the shape and exact coverage of one project-model enumeration page.
 /// @param page Provider result whose identity, offset, and row count are checked.
 /// @param expected_kind Collection family requested by the caller.
@@ -792,37 +768,6 @@ struct ProjectModelMigrationEnumerationPage final {
     if (*row_count != expected_count)
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                            "Project-model enumeration page is incomplete or exceeds its limit"));
-    return {};
-}
-
-/// Validates the stable cursor and exact coverage of one typed migration-model page.
-/// @param page Provider result whose family, cursor, total, and row count are checked.
-/// @param expected_kind Collection family requested by the caller.
-/// @param expected_offset Number of rows already consumed from this pinned collection.
-/// @param expected_cursor Exclusive source identity passed to the provider.
-/// @param requested_limit Maximum row count passed to the provider.
-/// @param expected_total Optional total returned by an earlier page from the same import.
-/// @return Success for a complete page with a progressing cursor, or an integrity diagnostic.
-[[nodiscard]] inline Result<void> validate_project_model_migration_enumeration_page(
-    const ProjectModelMigrationEnumerationPage& page, ProjectModelEnumerationKind expected_kind,
-    std::size_t expected_offset, std::string_view expected_cursor, std::size_t requested_limit,
-    std::optional<std::size_t> expected_total = std::nullopt) {
-    if (page.import_id.empty() || page.format_id.empty() || page.kind != expected_kind ||
-        page.offset != expected_offset || page.after_source_id != expected_cursor ||
-        (expected_total && page.total_count != *expected_total) || page.offset > page.total_count)
-        return std::unexpected(Error::make(
-            DiagnosticCode::event_corrupt, "Project-model migration page identity, cursor, or total is inconsistent"));
-    ProjectModelEnumerationPage typed_page{page.kind, page.offset, page.total_count, page.rows};
-    if (auto valid = validate_project_model_enumeration_page(
-            typed_page, expected_kind, expected_offset, requested_limit, expected_total,
-            maximum_migration_entity_page_size);
-        !valid)
-        return valid;
-    const auto row_count = std::visit([](const auto& values) { return values.size(); }, page.rows);
-    if ((row_count == 0U && (page.next_source_id != expected_cursor || page.offset < page.total_count)) ||
-        (row_count != 0U && (page.next_source_id.empty() || page.next_source_id == expected_cursor)))
-        return std::unexpected(Error::make(
-            DiagnosticCode::event_corrupt, "Project-model migration page cursor did not advance with its rows"));
     return {};
 }
 
@@ -1165,56 +1110,6 @@ public:
             Error::make(DiagnosticCode::unsupported,
                         "This project query provider cannot return bounded project-model enumeration pages",
                         "Implement stable provider-backed paging before using whole-collection currentness."));
-    }
-
-    /// Reads a bounded, keyset-paged typed model view from the latest normalized migration import.
-    /// @param enumeration Collection family requested by the source-tree metadata consumer.
-    /// @param after_source_id Exclusive stable source-identity cursor; empty starts at the first entity.
-    /// @param offset Number of typed rows already consumed, used to validate complete coverage.
-    /// @param limit Maximum entities requested, capped by the migration-record page limit.
-    /// @return Import identity, typed rows, and the next cursor, or unsupported when this query is not migration-backed.
-    [[nodiscard]] virtual Result<ProjectModelMigrationEnumerationPage>
-    project_model_migration_enumeration_page_after_source_id(
-        const ProjectModelEnumeration& enumeration, std::string_view after_source_id, std::size_t offset,
-        std::size_t limit) const {
-        static_cast<void>(enumeration);
-        static_cast<void>(after_source_id);
-        static_cast<void>(offset);
-        static_cast<void>(limit);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot return keyset-paged typed migration model rows"));
-    }
-
-    /// Returns one bounded page of preserved normalized entities from the latest migration import.
-    /// @param kind Stable normalized source entity family, such as `function` or `memory_chunk`.
-    /// @param offset Zero-based source-identity position requested from the provider.
-    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
-    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
-    [[nodiscard]] virtual Result<MigrationEntityPage>
-    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
-        static_cast<void>(kind);
-        static_cast<void>(offset);
-        static_cast<void>(limit);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot read normalized migration entities"));
-    }
-
-    /// Returns the next bounded migration page after a stable source identity.
-    /// @param kind Stable normalized source entity family, such as `function` or `instruction`.
-    /// @param after_source_id Exclusive source identity cursor; an empty value selects the first page.
-    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
-    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
-    [[nodiscard]] virtual Result<MigrationEntityKeysetPage>
-    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
-                                          std::size_t limit) const {
-        static_cast<void>(kind);
-        static_cast<void>(after_source_id);
-        static_cast<void>(limit);
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
-            "This project query provider cannot read keyset-paged normalized migration entities"));
     }
 
     /// Returns one bounded page from an exact function or symbol name-and-namespace search.

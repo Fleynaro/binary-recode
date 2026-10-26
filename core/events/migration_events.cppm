@@ -1,6 +1,5 @@
-// Module purpose: This module defines compact import-completion events that point to immutable migration snapshots.
-// The event log records source identity, entity counts, and one object reference so arbitrarily large imports remain
-// replayable without copying the migrated entities into every event frame.
+// Module purpose: This module preserves the legacy migration-completion event schema for old event-history replay.
+// Current migration imports write canonical project events and listing chunks and do not emit this event.
 export module recode.core.events.migration;
 
 import std;
@@ -11,7 +10,7 @@ import recode.core.identifiers;
 
 export namespace recode::core::events {
 
-/// Active schema version for a completed project migration that references one immutable normalized snapshot.
+/// Legacy schema version for an import-completion event that referenced a normalized migration snapshot.
 inline constexpr std::uint32_t project_migration_imported_event_schema_version{
     event_schema_versions::project_migration_imported};
 
@@ -53,7 +52,8 @@ inline constexpr std::uint32_t project_migration_imported_event_schema_version{
     return length_error == std::errc{} && length_end == length_text.data() + length_text.size() && byte_length > 0U;
 }
 
-/// Creates a compact event that binds one completed source migration to its immutable normalized entity snapshot.
+/// Creates the legacy migration-completion event for decoding old histories and compatibility tests.
+/// Current import workflows must publish canonical entity events and listing chunks instead.
 /// @param project Project identity that scopes the imported snapshot.
 /// @param format_id Provider-neutral stable identity of the source format.
 /// @param source_name Display name extracted from the source Program.
