@@ -7469,6 +7469,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, MovesSortedPostingsToTemporaryBackingAndP
     options.maximum_resident_bytes = 0U;
     options.maximum_spill_bytes = 4096U;
     options.temporary_directory = temporary_directory;
+    options.page_back_query_postings = false;
 
     {
         SemanticModelQueryIndex index;
@@ -7524,6 +7525,90 @@ TEST(ClassRecoveryQueryIndexSpillTest, MovesSortedPostingsToTemporaryBackingAndP
                                          std::filesystem::directory_iterator{};
     EXPECT_TRUE(mapping_directory_empty)
         << "The temporary mapping must be removed when the final table owner is destroyed.";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies all derived posting families share the bounded page cache, remain readable after eviction, and preserve
+/// their row identities. The small page size forces multiple posting segments through one retained frame.
+TEST(ClassRecoveryQueryIndexSpillTest, DerivedQueryPostingsUseBoundedSharedPages) {
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-query-posting-pages-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.temporary_directory = temporary_directory;
+
+    {
+        SemanticModelQueryIndex index;
+        index.relations_by_occurrence.push_back({1U, 101U});
+        index.call_bindings_by_context.push_back({2U, 202U});
+        index.fields_by_occurrence.push_back({2U, 202U});
+        index.fields_by_owner_group.push_back({4U, 404U});
+        index.memory_state_facts_by_occurrence.push_back({3U, 303U});
+        index.points_to_facts_by_occurrence.push_back({4U, 404U});
+        index.escape_facts_by_occurrence.push_back({5U, 505U});
+        index.type_evidence_by_occurrence.push_back({6U, 606U});
+        index.use_observations_by_occurrence.push_back({7U, 707U});
+        index.frontiers_by_occurrence.push_back({8U, 808U});
+        index.object_groups_by_root.push_back({9U, 909U});
+        index.machine_data_reads_by_occurrence.push_back({10U, 1010U});
+        index.indirect_call_targets_by_occurrence.push_back({11U, 1111U});
+        index.virtual_table_metadata_by_occurrence.push_back({12U, 1212U});
+        index.stable_node_index_rows.push_back(15U);
+        index.stable_cfg_edge_index_rows.push_back(16U);
+        index.stable_global_storage_index_rows.push_back(17U);
+
+        const auto spilled = spill_semantic_query_index(index, options);
+        ASSERT_TRUE(spilled);
+        ASSERT_GT(*spilled, 0U);
+
+        const std::array occurrence_postings{
+            &index.relations_by_occurrence, &index.fields_by_occurrence, &index.memory_state_facts_by_occurrence,
+            &index.points_to_facts_by_occurrence, &index.escape_facts_by_occurrence,
+            &index.type_evidence_by_occurrence, &index.use_observations_by_occurrence,
+            &index.frontiers_by_occurrence, &index.object_groups_by_root,
+            &index.machine_data_reads_by_occurrence, &index.indirect_call_targets_by_occurrence,
+            &index.virtual_table_metadata_by_occurrence};
+        for (std::size_t ordinal = 0U; ordinal < occurrence_postings.size(); ++ordinal) {
+            const auto* table = occurrence_postings[ordinal];
+            ASSERT_TRUE(table->is_paged_backed());
+            const auto row = table->read(0U);
+            ASSERT_TRUE(row);
+            EXPECT_EQ(row->occurrence, ordinal + 1U);
+            EXPECT_EQ(row->row_index, (ordinal + 1U) * 101U);
+        }
+        ASSERT_TRUE(index.call_bindings_by_context.is_paged_backed());
+        const auto call_binding = index.call_bindings_by_context.read(0U);
+        ASSERT_TRUE(call_binding);
+        EXPECT_EQ(call_binding->context_id, 2U);
+        EXPECT_EQ(call_binding->relation_index, 202U);
+        ASSERT_TRUE(index.fields_by_owner_group.is_paged_backed());
+        const auto owner_field = index.fields_by_owner_group.read(0U);
+        ASSERT_TRUE(owner_field);
+        EXPECT_EQ(owner_field->group_id, 4U);
+        EXPECT_EQ(owner_field->row_index, 404U);
+
+        const std::array identity_postings{&index.stable_node_index_rows, &index.stable_cfg_edge_index_rows,
+                                           &index.stable_global_storage_index_rows};
+        for (std::size_t ordinal = 0U; ordinal < identity_postings.size(); ++ordinal) {
+            ASSERT_TRUE(identity_postings[ordinal]->is_paged_backed());
+            const auto row = identity_postings[ordinal]->read(0U);
+            ASSERT_TRUE(row);
+            EXPECT_EQ(*row, ordinal + 15U);
+        }
+        const auto page_stats = index.relations_by_occurrence.page_store_statistics();
+        ASSERT_TRUE(page_stats.has_value());
+        EXPECT_EQ(page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(page_stats->peak_resident_pages, 1U);
+        EXPECT_GT(page_stats->page_evictions, 0U);
+    }
+
+    EXPECT_EQ(std::filesystem::directory_iterator{temporary_directory}, std::filesystem::directory_iterator{});
     std::error_code cleanup_error;
     std::filesystem::remove_all(temporary_directory, cleanup_error);
     EXPECT_FALSE(cleanup_error);
@@ -11579,6 +11664,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
     ASSERT_FALSE((*resident_model)->use_observations.empty());
     ASSERT_FALSE((*resident_model)->relations.empty());
     ASSERT_TRUE((*mapped_model)->query_index.relations_by_occurrence.is_backed());
+    ASSERT_TRUE((*mapped_model)->query_index.relations_by_occurrence.is_paged_backed())
+        << "Derived occurrence postings must use the configured bounded page cache.";
     ASSERT_TRUE((*mapped_model)->query_index.stable_node_index_rows.is_backed());
     ASSERT_TRUE((*mapped_model)->occurrences.is_backed());
     ASSERT_TRUE((*mapped_model)->occurrences.row_segment().is_paged_backed());
@@ -11663,6 +11750,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
     EXPECT_EQ(resident_views->front().use_observation_indexes,
               mapped_views->front().use_observation_indexes);
     EXPECT_EQ(resident_views->front().frontier_indexes, mapped_views->front().frontier_indexes);
+    const auto query_posting_page_stats =
+        (*mapped_model)->query_index.relations_by_occurrence.page_store_statistics();
+    ASSERT_TRUE(query_posting_page_stats.has_value());
+    EXPECT_EQ(query_posting_page_stats->maximum_resident_pages, 1U);
+    EXPECT_LE(query_posting_page_stats->peak_resident_pages, 1U);
+    EXPECT_GT(query_posting_page_stats->page_evictions, 0U)
+        << "Query posting lookups must continue to work while their shared page cache evicts prior rows.";
     const auto resident_use_page = resident_service->query_use_observations(**resident_model, occurrence);
     const auto mapped_use_page = mapped_service->query_use_observations(**mapped_model, occurrence);
     ASSERT_TRUE(resident_use_page) << resident_use_page.error().message;
@@ -11734,6 +11828,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
             span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.page_backed_use_observations" &&
                        std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_query_postings" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_query_postings_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
             }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.page_backed_node_identities" &&
                        std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);

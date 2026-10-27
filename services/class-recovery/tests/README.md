@@ -97,11 +97,15 @@ documentation-only oracles and are never passed to the analyzer.
   [the big-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossBigEndianDirectCall.md),
   and both raw graphs under [reports/global_dfg/bitfields/](reports/global_dfg/bitfields/).
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) also contains `ClassRecoveryQueryIndexSpillTest`, which
-  forces sorted fixed-layout postings and authoritative type-use facts into temporary mapped storage, checks combined
-  resident and spill-budget/cancellation behavior, verifies copy-on-write detachment and mapping cleanup, and compares
+  checks sorted fixed-layout postings in the OS-managed opt-out mapping and in the default bounded page cache,
+  checks authoritative type-use facts in temporary backing, combined resident and spill-budget/cancellation behavior,
+  copy-on-write detachment, mapping cleanup, and compares
   public queries plus canonical snapshot round trips between resident and spill-backed models. The storage-equivalence
   test also verifies both table families are remapped after snapshot decode and storage policy is independent of
-  durable semantic identity. The same spill case checks that unified stable-node/occurrence rows, their shared digest/
+  durable semantic identity. `DerivedQueryPostingsUseBoundedSharedPages` forces all 17 occurrence, context, owner, and
+  stable-identity posting tables through one 16-byte cache frame and verifies values after eviction;
+  `PublicQueriesAndSnapshotReloadRemainStorageIndependent` checks that binary-search posting queries, public node views,
+  and snapshot reload remain equivalent with one-page backing. The same spill case checks that unified stable-node/occurrence rows, their shared digest/
   preimage arena, and the compact occurrence-to-row permutation are budgeted and mapped together, retain lookup data
   after backing, and detach independently on edit. Digest-only static-image LOAD facts are also checked for fixed-row
   plus shared-text byte accounting, zero-allocation indexed lookup, budget/cancellation atomicity, and copy-on-write

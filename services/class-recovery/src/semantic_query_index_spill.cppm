@@ -44,6 +44,9 @@ export struct SemanticQueryIndexSpillOptions final {
     std::uint64_t maximum_spill_bytes{2ULL * 1024ULL * 1024ULL * 1024ULL};
     /// Optional directory for temporary mapped files; an empty path uses the operating-system temp directory.
     std::filesystem::path temporary_directory;
+    /// Enables bounded page backing for derived query postings after spill.
+    /// This keeps occurrence/context-to-row indexes inside the same model/process page-cache limits as facts.
+    bool page_back_query_postings{true};
     /// Enables bounded page backing for type evidence after spill.
     /// This policy defaults to true and can be disabled independently.
     bool page_back_type_evidence{true};
@@ -948,6 +951,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.page_backed_type_evidence_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_use_observations", false);
     span.attribute("class_recovery.query_index_spill.page_backed_use_observations_bytes", std::int64_t{0});
+    span.attribute("class_recovery.query_index_spill.page_backed_query_postings", false);
+    span.attribute("class_recovery.query_index_spill.page_backed_query_postings_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_fact_file_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_function_manifests", false);
     span.attribute("class_recovery.query_index_spill.page_backed_function_manifest_bytes", std::int64_t{0});
@@ -1019,7 +1024,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.process_page_cache_limit_bytes",
                    detail::telemetry_count(detail::query_index_process_page_cache_byte_limit));
     span.attribute("class_recovery.query_index_spill.cross_provider_page_eviction_enabled",
-                   options.page_back_type_evidence || options.page_back_use_observations ||
+                   options.page_back_query_postings || options.page_back_type_evidence ||
+                       options.page_back_use_observations ||
                        options.page_back_pending_dependencies || options.page_back_points_to_facts ||
                        options.page_back_value_relation_indexes ||
                        options.page_back_escape_facts || options.page_back_field_observations ||
@@ -1056,7 +1062,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         return fail(Error::make(DiagnosticCode::invalid_argument,
                                 "Semantic query-index spill limit must be nonzero"),
                     "invalid_spill_limit");
-    if ((options.page_back_type_evidence || options.page_back_use_observations ||
+    if ((options.page_back_query_postings || options.page_back_type_evidence ||
+         options.page_back_use_observations ||
          options.page_back_pending_dependencies || options.page_back_points_to_facts ||
          options.page_back_value_relation_indexes ||
          options.page_back_escape_facts || options.page_back_field_observations ||
@@ -1139,6 +1146,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 3U> virtual_table_metadata_page_file_offsets{};
     std::array<std::size_t, 2U> function_manifest_page_file_offsets{};
     std::array<std::size_t, 6U> program_data_manifest_page_file_offsets{};
+    std::array<std::size_t, 17U> query_posting_page_file_offsets{};
     std::array<std::size_t, 101U> table_offsets{};
     bool size_overflow{};
     const auto include_table = [&]<typename Table>(std::size_t slot, const Table& table) {
@@ -1251,6 +1259,28 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         semantic_domain_rules_need_backing;
     const bool value_relation_indexes_use_page_file =
         value_relation_indexes_need_backing && options.page_back_value_relation_indexes;
+    const auto needs_query_posting_page = [](const auto& table) {
+        return !table.empty() && !table.is_paged_backed();
+    };
+    const bool query_postings_need_page_backing =
+        needs_query_posting_page(index.relations_by_occurrence) ||
+        needs_query_posting_page(index.call_bindings_by_context) ||
+        needs_query_posting_page(index.fields_by_occurrence) ||
+        needs_query_posting_page(index.fields_by_owner_group) ||
+        needs_query_posting_page(index.memory_state_facts_by_occurrence) ||
+        needs_query_posting_page(index.points_to_facts_by_occurrence) ||
+        needs_query_posting_page(index.escape_facts_by_occurrence) ||
+        needs_query_posting_page(index.type_evidence_by_occurrence) ||
+        needs_query_posting_page(index.use_observations_by_occurrence) ||
+        needs_query_posting_page(index.frontiers_by_occurrence) ||
+        needs_query_posting_page(index.object_groups_by_root) ||
+        needs_query_posting_page(index.machine_data_reads_by_occurrence) ||
+        needs_query_posting_page(index.indirect_call_targets_by_occurrence) ||
+        needs_query_posting_page(index.virtual_table_metadata_by_occurrence) ||
+        needs_query_posting_page(index.stable_node_index_rows) ||
+        needs_query_posting_page(index.stable_cfg_edge_index_rows) ||
+        needs_query_posting_page(index.stable_global_storage_index_rows);
+    const bool query_postings_use_page_file = options.page_back_query_postings && query_postings_need_page_backing;
     std::uint64_t indirect_call_target_page_payload_bytes{};
     const auto include_page_backed_fact_metrics = [&]<typename Table>(const Table& table,
                                                                       std::size_t& page_file_offset) {
@@ -1287,23 +1317,31 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         logical_row_bytes += rows_bytes;
         total_rows += size;
     };
-    include_table(0U, index.relations_by_occurrence);
-    include_table(1U, index.call_bindings_by_context);
-    include_table(2U, index.fields_by_occurrence);
-    include_table(3U, index.fields_by_owner_group);
-    include_table(4U, index.memory_state_facts_by_occurrence);
-    include_table(5U, index.points_to_facts_by_occurrence);
-    include_table(6U, index.escape_facts_by_occurrence);
-    include_table(7U, index.type_evidence_by_occurrence);
-    include_table(8U, index.use_observations_by_occurrence);
-    include_table(9U, index.frontiers_by_occurrence);
-    include_table(10U, index.object_groups_by_root);
-    include_table(11U, index.machine_data_reads_by_occurrence);
-    include_table(12U, index.indirect_call_targets_by_occurrence);
-    include_table(13U, index.virtual_table_metadata_by_occurrence);
-    include_table(14U, index.stable_node_index_rows);
-    include_table(15U, index.stable_cfg_edge_index_rows);
-    include_table(16U, index.stable_global_storage_index_rows);
+    const auto include_query_posting_table = [&]<typename Table>(std::size_t slot, const Table& table) {
+        if (query_postings_use_page_file) {
+            if (!table.is_paged_backed())
+                include_page_backed_fact_metrics(table, query_posting_page_file_offsets[slot]);
+        } else if (!table.is_paged_backed()) {
+            include_table(slot, table);
+        }
+    };
+    include_query_posting_table(0U, index.relations_by_occurrence);
+    include_query_posting_table(1U, index.call_bindings_by_context);
+    include_query_posting_table(2U, index.fields_by_occurrence);
+    include_query_posting_table(3U, index.fields_by_owner_group);
+    include_query_posting_table(4U, index.memory_state_facts_by_occurrence);
+    include_query_posting_table(5U, index.points_to_facts_by_occurrence);
+    include_query_posting_table(6U, index.escape_facts_by_occurrence);
+    include_query_posting_table(7U, index.type_evidence_by_occurrence);
+    include_query_posting_table(8U, index.use_observations_by_occurrence);
+    include_query_posting_table(9U, index.frontiers_by_occurrence);
+    include_query_posting_table(10U, index.object_groups_by_root);
+    include_query_posting_table(11U, index.machine_data_reads_by_occurrence);
+    include_query_posting_table(12U, index.indirect_call_targets_by_occurrence);
+    include_query_posting_table(13U, index.virtual_table_metadata_by_occurrence);
+    include_query_posting_table(14U, index.stable_node_index_rows);
+    include_query_posting_table(15U, index.stable_cfg_edge_index_rows);
+    include_query_posting_table(16U, index.stable_global_storage_index_rows);
     if (implicit_entry_ports_use_page_file) {
         include_page_backed_fact_metrics(*implicit_entry_ports, implicit_entry_ports_page_file_offset);
         implicit_entry_ports_page_row_bytes = static_cast<std::uint64_t>(implicit_entry_ports->size()) *
@@ -2231,7 +2269,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     if (total_aligned_bytes != 0U) {
         auto created_file = detail::TemporaryMappedIndexFile::create(
             options.temporary_directory, static_cast<std::size_t>(total_aligned_bytes),
-            (options.page_back_type_evidence || options.page_back_use_observations ||
+            (options.page_back_query_postings || options.page_back_type_evidence || options.page_back_use_observations ||
              options.page_back_pending_dependencies || options.page_back_points_to_facts ||
              options.page_back_value_relation_indexes ||
              options.page_back_escape_facts || options.page_back_field_observations ||
@@ -2243,7 +2281,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                options.page_back_implicit_entry_ports || options.page_back_function_manifests ||
                options.page_back_program_data_manifest)
                 ? options.page_size_bytes : 64U * 1024U,
-            (options.page_back_type_evidence || options.page_back_use_observations ||
+            (options.page_back_query_postings || options.page_back_type_evidence || options.page_back_use_observations ||
              options.page_back_pending_dependencies || options.page_back_points_to_facts ||
              options.page_back_value_relation_indexes ||
              options.page_back_escape_facts || options.page_back_field_observations ||
@@ -2293,17 +2331,26 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         }
         return true;
     };
-    const bool copy_completed = copy_table(0U, index.relations_by_occurrence) &&
-        copy_table(1U, index.call_bindings_by_context) && copy_table(2U, index.fields_by_occurrence) &&
-        copy_table(3U, index.fields_by_owner_group) && copy_table(4U, index.memory_state_facts_by_occurrence) &&
-        copy_table(5U, index.points_to_facts_by_occurrence) && copy_table(6U, index.escape_facts_by_occurrence) &&
-        copy_table(7U, index.type_evidence_by_occurrence) && copy_table(8U, index.use_observations_by_occurrence) &&
-        copy_table(9U, index.frontiers_by_occurrence) && copy_table(10U, index.object_groups_by_root) &&
-        copy_table(11U, index.machine_data_reads_by_occurrence) &&
-        copy_table(12U, index.indirect_call_targets_by_occurrence) &&
-        copy_table(13U, index.virtual_table_metadata_by_occurrence) &&
-        copy_table(14U, index.stable_node_index_rows) && copy_table(15U, index.stable_cfg_edge_index_rows) &&
-        copy_table(16U, index.stable_global_storage_index_rows) &&
+    const auto copy_query_posting_table = [&]<typename Table>(std::size_t slot, const Table& table) {
+        return query_postings_use_page_file || table.is_paged_backed() || copy_table(slot, table);
+    };
+    const bool copy_completed = copy_query_posting_table(0U, index.relations_by_occurrence) &&
+        copy_query_posting_table(1U, index.call_bindings_by_context) &&
+        copy_query_posting_table(2U, index.fields_by_occurrence) &&
+        copy_query_posting_table(3U, index.fields_by_owner_group) &&
+        copy_query_posting_table(4U, index.memory_state_facts_by_occurrence) &&
+        copy_query_posting_table(5U, index.points_to_facts_by_occurrence) &&
+        copy_query_posting_table(6U, index.escape_facts_by_occurrence) &&
+        copy_query_posting_table(7U, index.type_evidence_by_occurrence) &&
+        copy_query_posting_table(8U, index.use_observations_by_occurrence) &&
+        copy_query_posting_table(9U, index.frontiers_by_occurrence) &&
+        copy_query_posting_table(10U, index.object_groups_by_root) &&
+        copy_query_posting_table(11U, index.machine_data_reads_by_occurrence) &&
+        copy_query_posting_table(12U, index.indirect_call_targets_by_occurrence) &&
+        copy_query_posting_table(13U, index.virtual_table_metadata_by_occurrence) &&
+        copy_query_posting_table(14U, index.stable_node_index_rows) &&
+        copy_query_posting_table(15U, index.stable_cfg_edge_index_rows) &&
+        copy_query_posting_table(16U, index.stable_global_storage_index_rows) &&
         (!implicit_entry_ports_need_backing || implicit_entry_ports_use_page_file ||
          copy_table(92U, *implicit_entry_ports)) &&
         (!function_manifests_need_backing || function_manifest_rows_use_page_file ||
@@ -2503,6 +2550,11 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     }
 
     std::shared_ptr<detail::TemporaryMappedIndexFile> fact_page_file;
+    std::array<std::optional<SemanticPagedRowView<SemanticOccurrencePosting>>, 12U>
+        paged_query_occurrence_postings;
+    std::optional<SemanticPagedRowView<SemanticContextRelationPosting>> paged_query_call_bindings;
+    std::optional<SemanticPagedRowView<SemanticGroupPosting>> paged_query_owner_fields;
+    std::array<std::optional<SemanticPagedRowView<std::uint32_t>>, 3U> paged_query_identity_postings;
     std::optional<SemanticPagedRowView<SemanticTypeEvidence>> paged_type_evidence_view;
     std::optional<SemanticPagedRowView<SemanticImplicitEntryPortFact>> paged_implicit_entry_ports_view;
     std::optional<SemanticPagedRowView<SemanticFunctionManifestTable::storage_row_type>>
@@ -2674,6 +2726,68 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             }
             return {};
         };
+        const auto copy_query_posting_table_to_pages = [&]<typename Table>(std::size_t slot,
+                                                                           const Table& table,
+                                                                           std::string_view stage) -> Result<void> {
+            if (!query_postings_use_page_file || table.empty() || table.is_paged_backed())
+                return {};
+            return copy_paged_fact(table, query_posting_page_file_offsets[slot], stage);
+        };
+        const auto copy_query_postings_to_pages = [&]() -> Result<void> {
+            Result<void> copied;
+            copied = copy_query_posting_table_to_pages(0U, index.relations_by_occurrence,
+                                                       "copy_query_relation_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(1U, index.call_bindings_by_context,
+                                                       "copy_query_call_binding_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(2U, index.fields_by_occurrence,
+                                                       "copy_query_field_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(3U, index.fields_by_owner_group,
+                                                       "copy_query_owner_field_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(4U, index.memory_state_facts_by_occurrence,
+                                                       "copy_query_memory_state_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(5U, index.points_to_facts_by_occurrence,
+                                                       "copy_query_points_to_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(6U, index.escape_facts_by_occurrence,
+                                                       "copy_query_escape_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(7U, index.type_evidence_by_occurrence,
+                                                       "copy_query_type_evidence_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(8U, index.use_observations_by_occurrence,
+                                                       "copy_query_use_observation_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(9U, index.frontiers_by_occurrence,
+                                                       "copy_query_frontier_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(10U, index.object_groups_by_root,
+                                                       "copy_query_object_group_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(11U, index.machine_data_reads_by_occurrence,
+                                                       "copy_query_machine_data_read_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(12U, index.indirect_call_targets_by_occurrence,
+                                                       "copy_query_indirect_target_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(13U, index.virtual_table_metadata_by_occurrence,
+                                                       "copy_query_virtual_table_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(14U, index.stable_node_index_rows,
+                                                       "copy_query_stable_node_postings");
+            if (!copied) return copied;
+            copied = copy_query_posting_table_to_pages(15U, index.stable_cfg_edge_index_rows,
+                                                       "copy_query_stable_cfg_postings");
+            if (!copied) return copied;
+            return copy_query_posting_table_to_pages(16U, index.stable_global_storage_index_rows,
+                                                     "copy_query_global_storage_postings");
+        };
+        if (auto copied = copy_query_postings_to_pages(); !copied)
+            return fail(copied.error(), "cancelled_or_failed_query_posting_page_copy");
         if (type_evidence_uses_page_file) {
             auto copied = copy_paged_fact(type_evidence, type_evidence_page_file_offset,
                                           "copy_type_evidence_pages");
@@ -3178,6 +3292,89 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         page_file_copy_span.result("complete");
         active_fact_page_copy_span = nullptr;
         const auto page_store = std::static_pointer_cast<const ISemanticRowPageStore>(fact_page_file);
+        const auto create_query_posting_view = [&]<typename Table>(
+            const Table& table, std::size_t slot,
+            std::optional<SemanticPagedRowView<typename Table::value_type>>& destination,
+            std::string_view stage) -> Result<void> {
+            if (!query_postings_use_page_file || table.empty() || table.is_paged_backed())
+                return {};
+            using Row = typename Table::value_type;
+            auto view = SemanticPagedRowView<Row>::create(page_store, query_posting_page_file_offsets[slot],
+                                                          table.size());
+            if (!view)
+                return std::unexpected(Error::make(view.error().code, std::string{stage} + ": " +
+                                                                   view.error().message));
+            destination = std::move(*view);
+            return {};
+        };
+        const auto create_query_posting_views = [&]() -> Result<void> {
+            Result<void> created;
+            std::size_t occurrence_view{};
+            created = create_query_posting_view(index.relations_by_occurrence, 0U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "relation postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.call_bindings_by_context, 1U, paged_query_call_bindings,
+                                                "call-binding postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.fields_by_occurrence, 2U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "field postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.fields_by_owner_group, 3U, paged_query_owner_fields,
+                                                "owner-field postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.memory_state_facts_by_occurrence, 4U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "memory-state postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.points_to_facts_by_occurrence, 5U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "points-to postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.escape_facts_by_occurrence, 6U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "escape postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.type_evidence_by_occurrence, 7U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "type-evidence postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.use_observations_by_occurrence, 8U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "use-observation postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.frontiers_by_occurrence, 9U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "frontier postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.object_groups_by_root, 10U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "object-group postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.machine_data_reads_by_occurrence, 11U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "machine-data-read postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.indirect_call_targets_by_occurrence, 12U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "indirect-target postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.virtual_table_metadata_by_occurrence, 13U,
+                                                paged_query_occurrence_postings[occurrence_view++],
+                                                "virtual-table postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.stable_node_index_rows, 14U,
+                                                paged_query_identity_postings[0U], "stable-node postings");
+            if (!created) return created;
+            created = create_query_posting_view(index.stable_cfg_edge_index_rows, 15U,
+                                                paged_query_identity_postings[1U], "stable-CFG postings");
+            if (!created) return created;
+            return create_query_posting_view(index.stable_global_storage_index_rows, 16U,
+                                             paged_query_identity_postings[2U], "global-storage postings");
+        };
+        if (auto created = create_query_posting_views(); !created)
+            return fail(created.error(), "query_posting_page_view_create");
         if (type_evidence_uses_page_file) {
             auto view = SemanticPagedRowView<SemanticTypeEvidence>::create(
                 page_store, type_evidence_page_file_offset, type_evidence.size());
@@ -3751,23 +3948,80 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         const auto* rows = reinterpret_cast<const Row*>(file->bytes() + table_offsets[slot]);
         table.attach_backing(file, rows, table.size());
     };
-    bind_table(0U, index.relations_by_occurrence);
-    bind_table(1U, index.call_bindings_by_context);
-    bind_table(2U, index.fields_by_occurrence);
-    bind_table(3U, index.fields_by_owner_group);
-    bind_table(4U, index.memory_state_facts_by_occurrence);
-    bind_table(5U, index.points_to_facts_by_occurrence);
-    bind_table(6U, index.escape_facts_by_occurrence);
-    bind_table(7U, index.type_evidence_by_occurrence);
-    bind_table(8U, index.use_observations_by_occurrence);
-    bind_table(9U, index.frontiers_by_occurrence);
-    bind_table(10U, index.object_groups_by_root);
-    bind_table(11U, index.machine_data_reads_by_occurrence);
-    bind_table(12U, index.indirect_call_targets_by_occurrence);
-    bind_table(13U, index.virtual_table_metadata_by_occurrence);
-    bind_table(14U, index.stable_node_index_rows);
-    bind_table(15U, index.stable_cfg_edge_index_rows);
-    bind_table(16U, index.stable_global_storage_index_rows);
+    const auto bind_query_posting_table = [&]<typename Table>(
+        std::size_t slot, Table& table,
+        std::optional<SemanticPagedRowView<typename Table::value_type>>& paged_view) -> Result<void> {
+        if (table.empty()) {
+            table.release_empty_resident_capacity();
+            return {};
+        }
+        if (table.is_paged_backed())
+            return {};
+        if (query_postings_use_page_file) {
+            if (!paged_view)
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "A query posting page view was not created before attachment"));
+            table.attach_paged_backing(std::move(*paged_view));
+            return {};
+        }
+        if (!file)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "A nonempty query posting has no spill backing"));
+        bind_table(slot, table);
+        return {};
+    };
+    const auto bind_query_postings = [&]() -> Result<void> {
+        Result<void> bound;
+        std::size_t occurrence_view{};
+        bound = bind_query_posting_table(0U, index.relations_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(1U, index.call_bindings_by_context, paged_query_call_bindings);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(2U, index.fields_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(3U, index.fields_by_owner_group, paged_query_owner_fields);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(4U, index.memory_state_facts_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(5U, index.points_to_facts_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(6U, index.escape_facts_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(7U, index.type_evidence_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(8U, index.use_observations_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(9U, index.frontiers_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(10U, index.object_groups_by_root,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(11U, index.machine_data_reads_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(12U, index.indirect_call_targets_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(13U, index.virtual_table_metadata_by_occurrence,
+                                         paged_query_occurrence_postings[occurrence_view++]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(14U, index.stable_node_index_rows, paged_query_identity_postings[0U]);
+        if (!bound) return bound;
+        bound = bind_query_posting_table(15U, index.stable_cfg_edge_index_rows, paged_query_identity_postings[1U]);
+        if (!bound) return bound;
+        return bind_query_posting_table(16U, index.stable_global_storage_index_rows,
+                                        paged_query_identity_postings[2U]);
+    };
+    if (auto bound = bind_query_postings(); !bound)
+        return fail(bound.error(), "query_posting_page_attach");
     if (implicit_entry_ports_need_backing) {
         if (implicit_entry_ports_use_page_file && paged_implicit_entry_ports_view)
             implicit_entry_ports->attach_paged_backing(std::move(*paged_implicit_entry_ports_view));
@@ -4677,6 +4931,74 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         implicit_entry_ports && !implicit_entry_ports->empty());
     span.attribute("class_recovery.query_index_spill.page_backed_additional_fact_families",
                    page_backed_additional_fact_families);
+    const bool query_postings_page_backed =
+        (index.relations_by_occurrence.empty() || index.relations_by_occurrence.is_paged_backed()) &&
+        (index.call_bindings_by_context.empty() || index.call_bindings_by_context.is_paged_backed()) &&
+        (index.fields_by_occurrence.empty() || index.fields_by_occurrence.is_paged_backed()) &&
+        (index.fields_by_owner_group.empty() || index.fields_by_owner_group.is_paged_backed()) &&
+        (index.memory_state_facts_by_occurrence.empty() || index.memory_state_facts_by_occurrence.is_paged_backed()) &&
+        (index.points_to_facts_by_occurrence.empty() || index.points_to_facts_by_occurrence.is_paged_backed()) &&
+        (index.escape_facts_by_occurrence.empty() || index.escape_facts_by_occurrence.is_paged_backed()) &&
+        (index.type_evidence_by_occurrence.empty() || index.type_evidence_by_occurrence.is_paged_backed()) &&
+        (index.use_observations_by_occurrence.empty() || index.use_observations_by_occurrence.is_paged_backed()) &&
+        (index.frontiers_by_occurrence.empty() || index.frontiers_by_occurrence.is_paged_backed()) &&
+        (index.object_groups_by_root.empty() || index.object_groups_by_root.is_paged_backed()) &&
+        (index.machine_data_reads_by_occurrence.empty() || index.machine_data_reads_by_occurrence.is_paged_backed()) &&
+        (index.indirect_call_targets_by_occurrence.empty() || index.indirect_call_targets_by_occurrence.is_paged_backed()) &&
+        (index.virtual_table_metadata_by_occurrence.empty() ||
+         index.virtual_table_metadata_by_occurrence.is_paged_backed()) &&
+        (index.stable_node_index_rows.empty() || index.stable_node_index_rows.is_paged_backed()) &&
+        (index.stable_cfg_edge_index_rows.empty() || index.stable_cfg_edge_index_rows.is_paged_backed()) &&
+        (index.stable_global_storage_index_rows.empty() || index.stable_global_storage_index_rows.is_paged_backed());
+    const bool any_query_postings =
+        !index.relations_by_occurrence.empty() || !index.call_bindings_by_context.empty() ||
+        !index.fields_by_occurrence.empty() || !index.fields_by_owner_group.empty() ||
+        !index.memory_state_facts_by_occurrence.empty() || !index.points_to_facts_by_occurrence.empty() ||
+        !index.escape_facts_by_occurrence.empty() || !index.type_evidence_by_occurrence.empty() ||
+        !index.use_observations_by_occurrence.empty() || !index.frontiers_by_occurrence.empty() ||
+        !index.object_groups_by_root.empty() || !index.machine_data_reads_by_occurrence.empty() ||
+        !index.indirect_call_targets_by_occurrence.empty() || !index.virtual_table_metadata_by_occurrence.empty() ||
+        !index.stable_node_index_rows.empty() || !index.stable_cfg_edge_index_rows.empty() ||
+        !index.stable_global_storage_index_rows.empty();
+    const std::uint64_t query_posting_page_bytes =
+        static_cast<std::uint64_t>(index.relations_by_occurrence.is_paged_backed()
+                                       ? index.relations_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.call_bindings_by_context.is_paged_backed()
+                                       ? index.call_bindings_by_context.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.fields_by_occurrence.is_paged_backed()
+                                       ? index.fields_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.fields_by_owner_group.is_paged_backed()
+                                       ? index.fields_by_owner_group.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.memory_state_facts_by_occurrence.is_paged_backed()
+                                       ? index.memory_state_facts_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.points_to_facts_by_occurrence.is_paged_backed()
+                                       ? index.points_to_facts_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.escape_facts_by_occurrence.is_paged_backed()
+                                       ? index.escape_facts_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.type_evidence_by_occurrence.is_paged_backed()
+                                       ? index.type_evidence_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.use_observations_by_occurrence.is_paged_backed()
+                                       ? index.use_observations_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.frontiers_by_occurrence.is_paged_backed()
+                                       ? index.frontiers_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.object_groups_by_root.is_paged_backed()
+                                       ? index.object_groups_by_root.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.machine_data_reads_by_occurrence.is_paged_backed()
+                                       ? index.machine_data_reads_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.indirect_call_targets_by_occurrence.is_paged_backed()
+                                       ? index.indirect_call_targets_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.virtual_table_metadata_by_occurrence.is_paged_backed()
+                                       ? index.virtual_table_metadata_by_occurrence.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.stable_node_index_rows.is_paged_backed()
+                                       ? index.stable_node_index_rows.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.stable_cfg_edge_index_rows.is_paged_backed()
+                                       ? index.stable_cfg_edge_index_rows.backed_bytes() : 0U) +
+        static_cast<std::uint64_t>(index.stable_global_storage_index_rows.is_paged_backed()
+                                       ? index.stable_global_storage_index_rows.backed_bytes() : 0U);
+    span.attribute("class_recovery.query_index_spill.page_backed_query_postings",
+                   any_query_postings && query_postings_page_backed);
+    span.attribute("class_recovery.query_index_spill.page_backed_query_postings_bytes",
+                   detail::telemetry_count(query_posting_page_bytes));
     const bool indirect_call_targets_page_backed = indirect_call_targets &&
         indirect_call_targets->row_segment().is_paged_backed() &&
         (indirect_call_targets->image_read_index_segment().empty() ||
@@ -4706,8 +5028,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.resident_vector_capacity_after_bytes",
                    detail::telemetry_count(function_manifests ? function_manifests->profile_resident_bytes() : 0U));
     span.attribute("class_recovery.query_index_spill.working_set_policy",
-                   "chunked_fact_file_io_plus_os_managed_primary_mapping_not_hard_rss_cap");
-    const std::string_view backing_category = type_evidence.is_paged_backed() ||
+                   query_postings_page_backed
+                       ? "bounded_query_posting_and_selected_fact_pages_with_os_managed_opt_out_mapping"
+                       : "chunked_fact_file_io_plus_os_managed_primary_mapping_not_hard_rss_cap");
+    const std::string_view backing_category = query_postings_page_backed || type_evidence.is_paged_backed() ||
                                                       use_observations.is_paged_backed() ||
                                                       pending_dependencies.is_paged_backed() ||
                                                       points_to_facts.is_paged_backed() ||
@@ -4901,6 +5225,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                use_observations.is_paged_backed()},
                               telemetry::Field{"page_backed_use_observations_bytes",
                                                detail::telemetry_count(use_observations_page_row_bytes)},
+                              telemetry::Field{"page_backed_query_postings",
+                                               any_query_postings && query_postings_page_backed},
+                              telemetry::Field{"page_backed_query_postings_bytes",
+                                               detail::telemetry_count(query_posting_page_bytes)},
                               telemetry::Field{"page_backed_fact_file_bytes",
                                                detail::telemetry_count(page_backed_fact_file_bytes)},
                               telemetry::Field{"page_backed_pending_dependencies",

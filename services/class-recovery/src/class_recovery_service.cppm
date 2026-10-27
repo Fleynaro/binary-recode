@@ -4746,32 +4746,58 @@ private:
     return page.limit != 0U && page.limit <= 4096U;
 }
 
-/// Finds the contiguous posting range for one occurrence using two binary searches.
-/// @param postings Sorted postings for one semantic fact category.
-/// @param occurrence Dense source-node occurrence requested by the client.
-/// @return Non-owning range valid for the lifetime of the immutable model index.
-[[nodiscard]] std::span<const SemanticOccurrencePosting> postings_for_occurrence(
-    const SemanticRowTable<SemanticOccurrencePosting>& postings, std::uint32_t occurrence) {
-    const auto first = std::ranges::lower_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
-    const auto last = std::ranges::upper_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
-    const auto first_index = static_cast<std::size_t>(std::distance(postings.begin(), first));
-    const auto count = static_cast<std::size_t>(std::distance(first, last));
-    return std::span<const SemanticOccurrencePosting>{postings.data(), postings.size()}.subspan(first_index, count);
+/// Finds the lower or upper matching boundary in a sorted fixed-layout row table with indexed binary search.
+/// `SemanticRowTable` deliberately exposes forward iterators so a page-backed row cannot leak a frame reference;
+/// using a generic ranges lower_bound there would therefore walk the complete table. Indexed reads keep lookup work
+/// logarithmic and work the same way for resident, contiguous-backed, and page-backed tables.
+/// @param rows Sorted immutable table to search.
+/// @param key Projected key being selected.
+/// @param projection Selects the sorted key from one row.
+/// @param upper_bound True to find the first projected value greater than key; false finds the first value >= key.
+/// @return Dense insertion ordinal in [0, rows.size()].
+/// @errors Throws std::runtime_error if a page-backed row cannot be read, matching range-iterator failure behavior.
+template <typename Row, typename Key, typename Projection>
+[[nodiscard]] std::size_t semantic_row_bound_index(const SemanticRowTable<Row>& rows, const Key& key,
+                                                   Projection projection, bool upper_bound) {
+    std::size_t first{};
+    std::size_t last = rows.size();
+    while (first < last) {
+        const auto middle = first + (last - first) / 2U;
+        auto row = rows.read(middle);
+        if (!row)
+            throw std::runtime_error{"A semantic query-index posting could not be read: " + row.error().message};
+        const auto& projected = std::invoke(projection, *row);
+        const bool boundary_precedes = upper_bound ? key < projected : !(projected < key);
+        if (boundary_precedes)
+            last = middle;
+        else
+            first = middle + 1U;
+    }
+    return first;
 }
 
-/// Finds the contiguous call-binding posting range for one guard/invocation context.
+/// Finds the page-safe posting range for one occurrence using two indexed binary searches.
+/// @param postings Sorted postings for one semantic fact category.
+/// @param occurrence Dense source-node occurrence requested by the client.
+/// @return A lazy selected range that never retains an evictable cache-page reference.
+[[nodiscard]] SemanticRowRangeView<SemanticOccurrencePosting> postings_for_occurrence(
+    const SemanticRowTable<SemanticOccurrencePosting>& postings, std::uint32_t occurrence) {
+    const auto first = semantic_row_bound_index(postings, occurrence, &SemanticOccurrencePosting::occurrence, false);
+    const auto last = semantic_row_bound_index(postings, occurrence, &SemanticOccurrencePosting::occurrence, true);
+    return postings.read_range_view(first, last - first);
+}
+
+/// Finds the page-safe call-binding posting range for one guard/invocation context.
 /// @param postings Canonically sorted context-to-relation postings from the immutable model index.
 /// @param context_id Dense semantic context whose imported guard qualifies its call bindings.
-/// @return Non-owning relation-index range valid for the lifetime of the model query index.
-[[nodiscard]] std::span<const SemanticContextRelationPosting> postings_for_context(
+/// @return A lazy selected relation range that does not pin a page after dereference.
+[[nodiscard]] SemanticRowRangeView<SemanticContextRelationPosting> postings_for_context(
     const SemanticRowTable<SemanticContextRelationPosting>& postings, std::uint32_t context_id) {
-    const auto first = std::ranges::lower_bound(postings, context_id, {},
-                                                &SemanticContextRelationPosting::context_id);
-    const auto last = std::ranges::upper_bound(postings, context_id, {},
-                                               &SemanticContextRelationPosting::context_id);
-    const auto first_index = static_cast<std::size_t>(std::distance(postings.begin(), first));
-    const auto count = static_cast<std::size_t>(std::distance(first, last));
-    return std::span<const SemanticContextRelationPosting>{postings.data(), postings.size()}.subspan(first_index, count);
+    const auto first = semantic_row_bound_index(postings, context_id,
+                                                &SemanticContextRelationPosting::context_id, false);
+    const auto last = semantic_row_bound_index(postings, context_id,
+                                               &SemanticContextRelationPosting::context_id, true);
+    return postings.read_range_view(first, last - first);
 }
 
 /// Ensures transient postings were built from the exact model generation being queried.

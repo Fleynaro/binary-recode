@@ -2380,6 +2380,19 @@ contiguous view; 21 snapshot-codec/store/publication tests passed and one proces
 own guard. This only closes frontier paging: the whole-build peak-memory, remaining nested/manifest payloads,
 source-body eviction equivalence, durable compact-generation, and 200,000-function RSS/throughput gates remain open.
 
+2026-10-27 P10 query-posting working-set increment: the 17 derived occurrence, caller-context, owner-group, and
+stable-identity posting tables now use the shared model/process bounded page cache by default rather than the primary
+OS-managed mapping. A `page_back_query_postings` policy keeps an explicit compatibility opt-out. Occurrence and
+context lookups now use indexed binary search over checked row reads and return lazy `SemanticRowRangeView` selections;
+this avoids linear iterator advancement and prevents result ranges from retaining evictable page frames. Spill span
+and structured-log telemetry report whether all nonempty postings are page-backed and their payload bytes. The new
+`DerivedQueryPostingsUseBoundedSharedPages` test loads all 17 posting families through a one-frame cache, verifies
+exact row values after eviction, and checks cache residency; the public-query storage-equivalence test verifies
+binary-search node views and snapshot rebuild. The focused three-test filter passed, including the old explicit
+primary-mapping opt-out. This removes query postings from the default primary mapping, but opt-out tables, graph-body
+and build staging, disk cache residency, and remaining P10 lifecycle/resource gates are still open; P10 and the overall
+Program Semantic Model objective remain incomplete.
+
 ### P11 — Complete mandatory stress program and snapshot sequence
 
 - [ ] Finish every S1/S2/S3 variant, all canonical mini-fixtures, M0-M21 outcomes and composed mega program.

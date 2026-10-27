@@ -188,13 +188,15 @@ capacities, split between authoritative rows and derived query postings, with oc
 shown separately. It deliberately excludes nested vector/string payloads, allocator metadata, and the model root, so it
 helps quantify fixed row storage without claiming to be total model memory or adding another scan over all rows.
 After deterministic query-index construction, large fixed-layout postings and canonical fact tables are moved from
-ordinary vectors into one temporary model-owned file mapping. The dense occurrence facts and stable operation/value
+ordinary vectors into a temporary model-owned file-backed store. Query postings and enabled canonical fact families
+use the bounded page cache by default; explicitly disabled families may remain in the OS-managed primary mapping.
+The dense occurrence facts and stable operation/value
 identities now share `SemanticNodeIndexTable`: each fixed row contains the function/kind/local-ID key, dense handle,
 exact-value/domain memberships, and offsets into one shared digest/collision-material text arena. A compact 32-bit
 occurrence-to-sorted-row permutation preserves append-order handles after identity rows are sorted. This removes the
 former per-node `SemanticOccurrence` row and avoids duplicating its function/kind/local-ID fields in a second identity
-row. The identity rows, text arena, and reverse permutation enter the same resident threshold, per-model mapping quota,
-and process mapping reservation; their resident and backed byte counts are reported independently.
+row. The identity rows, text arena, and reverse permutation enter the same resident threshold, per-model spill quota,
+and process page-cache reservation; their resident and backed byte counts are reported independently.
 Snapshot schema v49 introduced this canonical `node_index` representation and omitted the duplicate top-level
 `occurrences` array. Decoding schemas v20-v48 still joins their occurrence-membership rows to the canonical identity
 directory by dense handle, then rebuilds the reverse permutation before validation and spill. The persisted lookup key
@@ -233,6 +235,13 @@ canonical model data rather than being reconstructed from postings. Their combin
 concurrent live mappings. Snapshot decode rebuilds postings and remaps canonical fact families plus the exact-group,
 semantic-domain, points-to, field, and relation payload arenas from the snapshot sequence. Query consumers see the same
 immutable row order regardless of backing. The OS manages primary mapping pages, so that storage is not a hard RSS cap.
+The 17 derived occurrence, context, owner, and stable-identity posting tables now use the same bounded fact-page
+cache by default. Posting lookup performs indexed binary searches over checked row reads and returns a lazy
+`SemanticRowRangeView`, so neither the query nor a retained result pins an evictable frame. Query-index posting bytes
+and page-backed status are reported separately in spill telemetry; page eviction counts are available from the shared
+page-store statistics and are checked by the one-frame regression. Explicitly disabled page-backed families can still
+remain in the OS-managed primary mapping; this migration reduces mapped residency but does not close the whole-model
+P10 working-set gate.
 After spill, canonical type-evidence, use-observation, pending pointer-dependency cursor, points-to membership,
 region-lifetime escape, field observations plus packed-bit/affine numeric payloads, and relation rows plus support and
 proof-bundle numeric payloads use one shared fact-page file by default, with a 4 MiB per-model and 64 MiB process-wide
