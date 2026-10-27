@@ -203,7 +203,9 @@ documentation-only oracles and are never passed to the analyzer.
   memory-state, use-role, and abstract-memory passes have finished. The
   `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` regression compares released row
   counts to the exact source graph, checks that graph rows and the large `FunctionWork` array are gone before guard
-  normalization, and verifies that the shared flat alpha-slot arena and fixed per-function slice directory survive
+  normalization, including early release of ABI entry-read rows immediately after formal discovery. The fixture
+  checks their exact count, nonzero released-capacity telemetry, zero residual rows, and release-before-normalization
+  order. It also verifies that the shared flat alpha-slot arena and fixed per-function slice directory survive
   through normalization before both are released. Field evidence and scan statistics remain intact. The test also
   checks flat-arena capacity accounting, function-index parity, positive reclaimed outer-container capacity,
   checked positional alpha-directory lookup, and avoidance of the former one-pointer-per-function directory in stage

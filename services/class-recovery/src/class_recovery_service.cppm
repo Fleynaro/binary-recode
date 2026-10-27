@@ -10596,6 +10596,45 @@ public:
                     add_formal_demand(callee.function_index, read.storage, false);
             }
         }
+        // Entry-read slices seed ABI formal discovery and have no later consumers. Reclaim the detached rows before
+        // the interprocedural demand worklist and subsequent whole-program fact projections expand their own state.
+        {
+            telemetry::Span local_input_release_span{
+                "class_recovery.release_consumed_local_input_reads", telemetry::current_operation_id(),
+                telemetry::SpanKind::internal, "class_recovery"};
+            std::uint64_t released_function_count{};
+            std::uint64_t released_row_count{};
+            std::uint64_t estimated_released_inline_bytes{};
+            for (auto& item : work) {
+                if (!item.graph)
+                    continue;
+                auto& reads = item.graph->local_input_reads;
+                if (!reads.empty())
+                    add_saturated(released_function_count, 1U);
+                add_saturated(released_row_count, static_cast<std::uint64_t>(reads.size()));
+                add_capacity_bytes(estimated_released_inline_bytes, reads.capacity(),
+                                   sizeof(GlobalDfgLocalInputRead));
+                std::vector<GlobalDfgLocalInputRead>{}.swap(reads);
+            }
+            local_input_release_span.attribute("class_recovery.local_input_read_release.function_count",
+                                               bounded_telemetry_count(released_function_count));
+            local_input_release_span.attribute("class_recovery.local_input_read_release.row_count",
+                                               bounded_telemetry_count(released_row_count));
+            local_input_release_span.attribute("class_recovery.local_input_read_release.estimated_inline_bytes",
+                                               bounded_telemetry_count(estimated_released_inline_bytes));
+            local_input_release_span.attribute("class_recovery.local_input_read_release.remaining_row_count",
+                                               std::int64_t{0});
+            local_input_release_span.attribute("class_recovery.local_input_read_release.estimate_scope",
+                                               "vector_capacity_inline_only");
+            local_input_release_span.result("released");
+            span.attribute("class_recovery.local_input_read_release.remaining_row_count", std::int64_t{0});
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery", "Released consumed local input-read projections",
+                std::array{telemetry::Field{"function_count", bounded_telemetry_count(released_function_count)},
+                           telemetry::Field{"row_count", bounded_telemetry_count(released_row_count)},
+                           telemetry::Field{"estimated_inline_bytes",
+                                            bounded_telemetry_count(estimated_released_inline_bytes)}});
+        }
         auto direct_pointer_register_formals = std::move(pointer_register_formals);
         pointer_register_formals.clear();
         for (const auto& [function_index, pointer_formals] : direct_pointer_register_formals)

@@ -2393,6 +2393,14 @@ primary-mapping opt-out. This removes query postings from the default primary ma
 and build staging, disk cache residency, and remaining P10 lifecycle/resource gates are still open; P10 and the overall
 Program Semantic Model objective remain incomplete.
 
+2026-10-27 P10 build-residency increment: detached `local_input_reads` are now released immediately after their last
+consumer seeds ABI formal demands, rather than remaining in every `FunctionWorkGraphProjection` until final graph
+teardown. A lifecycle span/log records source function count, row count, inline vector-capacity bytes, and zero remaining
+rows. `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` now uses a machine-backed entry
+read fixture and verifies exact release count, nonzero reclaimed capacity, release ordering, and preservation of field
+evidence and scan statistics. The focused seven-case residency suite passes. This is a bounded cross-stage lifetime
+improvement; other detached graph families and the representative 200,000-function memory/throughput gates remain open.
+
 ### P11 — Complete mandatory stress program and snapshot sequence
 
 - [ ] Finish every S1/S2/S3 variant, all canonical mini-fixtures, M0-M21 outcomes and composed mega program.

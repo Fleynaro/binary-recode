@@ -12423,9 +12423,12 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
-    const auto input = absolute_memory_alias_fixture(0x80fca0U);
+    const auto input = typed_guard_field_fixture("residency_guarded_reader", 0x80fca0U);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_GT((*graph)->local_input_reads.size(), 0U)
+        << "The fixture must include machine-backed entry reads to exercise their early release.";
+    const auto expected_local_input_read_count = (*graph)->local_input_reads.size();
     const auto expected_operations = (*graph)->operations.size();
     const auto expected_values = (*graph)->values.size();
     std::uint64_t expected_use_reference_count{};
@@ -12451,6 +12454,8 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto captured_spans = spans.spans();
     const auto graph_handoff_span = std::ranges::find(
         captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    const auto local_input_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_local_input_reads", &telemetry::CapturedSpanRecord::name);
     const auto graph_release_span = std::ranges::find(
         captured_spans, "class_recovery.release_consumed_graph_projections",
         &telemetry::CapturedSpanRecord::name);
@@ -12470,6 +12475,7 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         captured_spans, "class_recovery.release_consumed_guard_alpha_slot_directory",
         &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(graph_release_span, captured_spans.end());
+    ASSERT_NE(local_input_release_span, captured_spans.end());
     ASSERT_NE(cfg_block_release_span, captured_spans.end());
     ASSERT_NE(memory_access_release_span, captured_spans.end());
     ASSERT_NE(function_work_lookup_release_span, captured_spans.end());
@@ -12483,6 +12489,29 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), function_work_lookup_release_span),
               std::ranges::distance(captured_spans.begin(), graph_release_span))
         << "The sorted interprocedural lookup ordinals must be freed after route binding and before late build stages.";
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), local_input_release_span),
+              std::ranges::distance(captured_spans.begin(), guard_normalization_span))
+        << "ABI entry-read rows must be reclaimed after formal discovery, not retained through late build stages.";
+    const auto local_input_metric = [&](std::string_view key) {
+        return std::ranges::find_if(local_input_release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto released_local_input_count = local_input_metric("class_recovery.local_input_read_release.row_count");
+    ASSERT_NE(released_local_input_count, local_input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_local_input_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&released_local_input_count->value),
+              static_cast<std::int64_t>(expected_local_input_read_count));
+    const auto released_local_input_bytes =
+        local_input_metric("class_recovery.local_input_read_release.estimated_inline_bytes");
+    ASSERT_NE(released_local_input_bytes, local_input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_local_input_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&released_local_input_bytes->value), 0);
+    const auto remaining_local_input_count =
+        local_input_metric("class_recovery.local_input_read_release.remaining_row_count");
+    ASSERT_NE(remaining_local_input_count, local_input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_local_input_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_local_input_count->value), 0);
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span),
               std::ranges::distance(captured_spans.begin(), guard_normalization_span))
         << "Bulky FunctionWork rows must be reclaimed before guard normalization starts.";
