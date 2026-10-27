@@ -7,8 +7,8 @@ A type==1 writer calls a type==1 guarded relay and may constrain the leaf reader
 | Item | Value |
 |---|---|
 | Program identity | `guarded-intermediate-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-08afb10aae231cb83dc80d93c75f35645543e312f5ce8992703b068d9c362adf` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-f3c552dad8b22ea9973513a8aa180c3f65ed48268c7f2de893568d17522bbd0d` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

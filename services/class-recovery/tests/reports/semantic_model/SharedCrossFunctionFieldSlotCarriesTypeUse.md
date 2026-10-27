@@ -7,8 +7,8 @@ Two separate helpers access the same exact unguarded field through one caller-ow
 | Item | Value |
 |---|---|
 | Program identity | `shared-cross-function-field-type-v1` |
-| Model identity | `psm-model-sha256-v24-f8cb5d355909d628ac74026dcd5600cd1a61a8e70d99dcce42054cff32d13f49` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-39ee332071348598d31ea78f67ddbf3966d2d14da5a65794ac4e6b1581c2483f` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

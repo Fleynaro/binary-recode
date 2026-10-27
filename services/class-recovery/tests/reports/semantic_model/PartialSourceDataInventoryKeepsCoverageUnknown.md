@@ -7,8 +7,8 @@ Keep known image fragments and unmapped fallback bytes visible without inventing
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-partial-v1` |
-| Model identity | `psm-model-sha256-v24-53d1fd1f4e2006968d027ae5564d6a09a8e7d0927695c6c114305fc5d3d36cdc` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-353f257e95f153488e49aa3f1aff819aabb9598faede8c270c79b1d0398e16f6` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

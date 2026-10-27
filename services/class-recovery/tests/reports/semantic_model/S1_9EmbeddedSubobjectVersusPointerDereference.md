@@ -7,8 +7,8 @@ The fixture reads an inline Transform field through (owner+0x08)+0x10+0x04, read
 | Item | Value |
 |---|---|
 | Program identity | `s1-9-embedded-versus-pointer-v1` |
-| Model identity | `psm-model-sha256-v24-a0b2e28468ec80f9e48b59644c9b604c3d2d8de49dd5f00c3a6b6eea02af6d78` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-7071cb569026d81b4f26912acae57cd0a9fc586dca5f4740c8a24fe7ac36a860` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

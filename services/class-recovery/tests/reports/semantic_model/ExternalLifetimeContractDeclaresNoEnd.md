@@ -7,8 +7,8 @@ An exact-address external effect contract states that the call cannot end an exi
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-no-end-v1` |
-| Model identity | `psm-model-sha256-v24-3f5196d5e1620c17f6b90fbfb78b49bdd1c793c2c579f4f0ab7aa3c0cb49a5eb` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-c4a1fdbf9bfc0defab8e66f716addc8f3b8278a7bfba66d8b5e72dd1c5696702` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

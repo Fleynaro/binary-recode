@@ -7,8 +7,8 @@ S3.1 stage T6_UnknownAgain: T6 retracts every candidate and reopens the residual
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-90fca9e35923ed653d3ff39fcc3968aa23f6b3288541a924ff2a6d9d32d346f7` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-4814f757f731a02c4b2677606db5e7976c8d37a4e192f61e3f10b89b05e47c2b` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

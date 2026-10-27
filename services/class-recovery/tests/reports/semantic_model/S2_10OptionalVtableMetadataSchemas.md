@@ -7,8 +7,8 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v24-caa3c7fc40e0c7ea4976b2f95d81bbeee892dea6de90f5310c7ed4e725403271` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-aaefe1576d83ccfcfe156d73245cc798c9fef97ab4f5f47a2a33da105d0648b3` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

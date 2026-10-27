@@ -7,8 +7,8 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v24-c8dd19336a134d312ab92a6243428b3ce95a76b9310197644b853df738aabe89` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-e423a4d244ef0b46f9229d289b648f2f6edbc7ef19a5afc42436e0a08f328e2c` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

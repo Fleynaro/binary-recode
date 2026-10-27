@@ -7,8 +7,8 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v24-7b8c07b24afdce198d036d1963c81f5843885451f8fe1011bce9a1288b70bdf0` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-de87fe44d31518e194b63b4ce6b018d1c47502743e77b4d5d10e52a9bf011026` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

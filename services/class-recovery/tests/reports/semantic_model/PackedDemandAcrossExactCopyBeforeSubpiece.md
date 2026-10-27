@@ -7,8 +7,8 @@ One eight-byte LOAD reaches two independent SUBPIECE consumers only after a widt
 | Item | Value |
 |---|---|
 | Program identity | `packed-copy-demand-v1` |
-| Model identity | `psm-model-sha256-v24-86cc750697701fe800550a81916be5c5c510e9ca6d93b9c1261be7b144adbb04` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-5a629155a874572d838b5aa46318c6d88fb37faac2a736be5df0ad95a98fc8c8` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

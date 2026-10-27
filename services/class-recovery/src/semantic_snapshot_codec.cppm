@@ -2558,7 +2558,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Semantic node index is not strictly sorted"));
         }
     }
-    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v40" ||
+    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v41" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v40" ||
                                           model.rule_set_version == "program-semantic-model.rules.v39" ||
                                           model.rule_set_version == "program-semantic-model.rules.v38" ||
                                           model.rule_set_version == "program-semantic-model.rules.v37";
@@ -3432,7 +3433,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v40" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v41" ||
+                        model.rule_set_version == "program-semantic-model.rules.v40" ||
                         model.rule_set_version == "program-semantic-model.rules.v39" ||
                         model.rule_set_version == "program-semantic-model.rules.v38" ||
                         model.rule_set_version == "program-semantic-model.rules.v37" ||

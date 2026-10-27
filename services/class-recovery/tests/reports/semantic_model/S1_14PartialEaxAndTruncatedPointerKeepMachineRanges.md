@@ -7,8 +7,8 @@ Partial AL writes preserve high RAX bytes only under an explicit rule. An EAX wr
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_partial_and_truncated_checked_v1` |
-| Model identity | `psm-model-sha256-v24-4800eaf506af02b6da86c11c929912c486057c78f0dd7768da8f5e18779600fc` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-d4c178a377a0db61deabd039400387f9c12f6196fd86a9f4a9e0e406e786e599` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

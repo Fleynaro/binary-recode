@@ -7,8 +7,8 @@ The receiver PHI has one entry input and two guarded loop back edges. The paths 
 | Item | Value |
 |---|---|
 | Program identity | `stress-multiple-backedge-phi-v1` |
-| Model identity | `psm-model-sha256-v24-9b96908930e1cea253a87c0ad91dc33109edf9b2069da53ec82c0154004b3d77` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-c2bae82ddd741b1bbaadae133086e349874d0201f668bd8ceffa2199f6d74e30` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

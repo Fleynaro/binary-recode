@@ -7,8 +7,8 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v24-7101efba9cab608c6fe520bd222e6bc4439434482414f553485a59bc75116251` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-6035206acec1238c757aebd51f4838236521ca995bce38aa6482409531bf7449` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

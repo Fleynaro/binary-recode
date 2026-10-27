@@ -7,8 +7,8 @@ An adjustor thunk subtracts 0x10 from its RCX receiver, passes the adjusted poin
 | Item | Value |
 |---|---|
 | Program identity | `m14-interprocedural-adjustor-v1` |
-| Model identity | `psm-model-sha256-v24-384f1afce39e4bb09b279d66452f286f328a547e1c8efde53eed98afbd7f4eb1` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-f483a8de356451c96d2212f83e4eb22f8ce841a082e2193c5f78284cc9bfbc38` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

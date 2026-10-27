@@ -7,8 +7,8 @@ A direct callee stores a 32-bit field at object offset +0x10. After return, the 
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-source-v1` |
-| Model identity | `psm-model-sha256-v24-51d99a1e1885302e60901dee4c08ed3bced45a7246f9ef114b1a6aad837fbf23` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-c60bda952cc2713b3eec2de308140edc9aaf4fb655d5d7a9c2b3d8d5a85b7b2a` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

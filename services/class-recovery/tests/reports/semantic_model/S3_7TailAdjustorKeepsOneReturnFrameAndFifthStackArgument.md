@@ -7,8 +7,8 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-tail-adjustor-matched-continuation` |
-| Model identity | `psm-model-sha256-v24-d6a1c93adc9adb76905d952a975f4ce6278cac330f4f7e2cb645774e348e33d9` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-153ae52a038e5e709839f6f5cd809fae9fa9a57b39ce738fe75291e09f44559e` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ The callee writes a qword at object+0x10. The caller reads the upper dword at ob
 | Item | Value |
 |---|---|
 | Program identity | `packed-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v24-95e322cf5d8f9d6f45b9012c559e681af6a085254feabcccfe837c5b8bb14db1` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-88675ff660f528d4d4c7d0eba8091646b9b8307b8cfeb6446786543762183584` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

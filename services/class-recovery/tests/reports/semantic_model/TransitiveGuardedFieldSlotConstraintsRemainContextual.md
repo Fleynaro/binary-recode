@@ -7,8 +7,8 @@ One guarded writer reaches a field reader through an unguarded relay. The field-
 | Item | Value |
 |---|---|
 | Program identity | `guarded-two-hop-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-976bf531ef72dd342cee2ebe89d3047ca07de2c304b3de0a54d8fec6783497f0` |
-| Rule set | `program-semantic-model.rules.v40` |
+| Model identity | `psm-model-sha256-v24-f1240a991ef4a1bf294cd42e9bb9554571084f84ab59e5dfa482ebf5dea0055e` |
+| Rule set | `program-semantic-model.rules.v41` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

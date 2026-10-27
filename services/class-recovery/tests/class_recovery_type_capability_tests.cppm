@@ -35,6 +35,7 @@ namespace telemetry = recode::runtime::telemetry;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::microsoft_x64_test_profile;
 using recode::services::global_dfg::tests::one_operation_instruction;
 using recode::services::global_dfg::tests::operation;
@@ -878,9 +879,177 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RelatesTwoDimensionalArrayElementTy
          "runtime array element."});
 }
 
-/// Keeps field-slot type use inside one complete typed guard route and separates a sibling guard alternative.
-/// The synthetic fact model isolates the rule boundary: matching contexts may share a MAY type constraint, while
-/// another branch's value must receive neither that relation nor the resulting type-use requirement.
+/// Uses a Low P-code discriminator load to qualify only payload accesses from the same array element.
+/// @invariants The tag and two payload reads use index i and may share a contextual type relation; an otherwise
+///             identical payload read at index j remains outside that guard even though its stride is the same.
+TEST(ClassRecoveryTypeCapabilityIntegration, GuardsOnlyTheSelectedAffineArrayElement) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    constexpr std::uint64_t entry = 0x848000U;
+    const std::string name{"guarded_affine_array_element"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index_i = storage("register", 0x10U, 4U);
+    const auto index_j = storage("register", 0x40U, 4U);
+    const auto tag_element = storage("unique", entry + 0x100U, 8U);
+    const auto tag_address = storage("unique", entry + 0x108U, 8U);
+    const auto tag_value = storage("unique", entry + 0x110U, 4U);
+    const auto condition = storage("unique", entry + 0x118U, 1U);
+    const auto first_element_i = storage("unique", entry + 0x120U, 8U);
+    const auto first_address_i = storage("unique", entry + 0x128U, 8U);
+    const auto first_value_i = storage("unique", entry + 0x130U, 4U);
+    const auto first_integer_use = storage("unique", entry + 0x138U, 4U);
+    const auto second_element_i = storage("unique", entry + 0x140U, 8U);
+    const auto second_address_i = storage("unique", entry + 0x148U, 8U);
+    const auto second_value_i = storage("unique", entry + 0x150U, 4U);
+    const auto second_float_use = storage("unique", entry + 0x158U, 4U);
+    const auto element_j = storage("unique", entry + 0x160U, 8U);
+    const auto address_j = storage("unique", entry + 0x168U, 8U);
+    const auto value_j = storage("unique", entry + 0x170U, 4U);
+    const auto integer_use_j = storage("unique", entry + 0x178U, 4U);
+    auto function = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::ptradd, tag_element, {receiver, index_i, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, tag_address, {tag_element, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, tag_value,
+                      {storage("const", 1U, 8U), tag_address},
+                      recode::services::global_dfg::tests::memory_space("ram")),
+            operation(PcodeOpcode::int_equal, condition, {tag_value, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 4U, 8U), condition}),
+        }, recode::services::global_dfg::tests::conditional_flow("ram", entry + 4U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            operation(PcodeOpcode::ptradd, first_element_i, {receiver, index_i, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, first_address_i,
+                      {first_element_i, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, first_value_i,
+                      {storage("const", 1U, 8U), first_address_i},
+                      recode::services::global_dfg::tests::memory_space("ram")),
+            operation(PcodeOpcode::int_add, first_integer_use, {first_value_i, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::ptradd, second_element_i, {receiver, index_i, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, second_address_i,
+                      {second_element_i, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, second_value_i,
+                      {storage("const", 1U, 8U), second_address_i},
+                      recode::services::global_dfg::tests::memory_space("ram")),
+            operation(PcodeOpcode::float_add, second_float_use,
+                      {second_value_i, storage("const", 0x3f800000U, 4U)}),
+            operation(PcodeOpcode::ptradd, element_j, {receiver, index_j, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, address_j, {element_j, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, value_j,
+                      {storage("const", 1U, 8U), address_j},
+                      recode::services::global_dfg::tests::memory_space("ram")),
+            operation(PcodeOpcode::int_add, integer_use_j, {value_j, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    function.calling_convention_profile = **profile_result;
+
+    const auto graph_result = global_dfg->build_function(function);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto model_result = service->build(*global_dfg, "guarded-affine-array-element-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto local_function = std::ranges::find_if(model.functions, [&](const auto& candidate) {
+        return candidate.function == function.function.key;
+    });
+    ASSERT_NE(local_function, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(local_function - model.functions.begin());
+    const auto graph_index_for = [&](const StorageLocation& location) -> std::optional<std::uint32_t> {
+        const auto value = std::ranges::find_if((*graph_result)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.kind == GlobalDfgValueKind::local_entry && candidate.storage == location;
+        });
+        if (value == (*graph_result)->values.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::value &&
+                   candidate.local_id == value->id;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto occurrence_i = graph_index_for(index_i);
+    const auto occurrence_j = graph_index_for(index_j);
+    ASSERT_TRUE(occurrence_i);
+    ASSERT_TRUE(occurrence_j);
+
+    std::vector<std::uint32_t> values_i;
+    std::optional<std::uint32_t> value_at_j;
+    for (const auto field : model.fields) {
+        if (field.is_write || field.byte_offset != 0x10 || field.access_width_bytes != 4U ||
+            field.address_terms.size() != 1U || !field.content_occurrence)
+            continue;
+        if (field.address_terms.front().index_occurrence == *occurrence_i)
+            values_i.push_back(*field.content_occurrence);
+        else if (field.address_terms.front().index_occurrence == *occurrence_j)
+            value_at_j = *field.content_occurrence;
+    }
+    ASSERT_EQ(values_i.size(), 2U) << "Both guarded payload reads at index i must be retained.";
+    ASSERT_TRUE(value_at_j) << "The guarded payload read at index j must remain visible as raw field evidence.";
+    const auto is_field_slot_type_relation = [](const SemanticRelationFact& relation) {
+        return std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+            return bundle.rule_id == SemanticRelationRuleId::field_slot_type_compatibility ||
+                   bundle.rule_id == SemanticRelationRuleId::field_slot_type_assignability;
+        });
+    };
+    const auto same_element_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return is_field_slot_type_relation(relation) &&
+            ((relation.source_occurrence == values_i[0] && relation.destination_occurrence == values_i[1]) ||
+             (relation.source_occurrence == values_i[1] && relation.destination_occurrence == values_i[0]));
+    });
+    ASSERT_NE(same_element_relation, model.relations.end())
+        << "The tag[i] guard must preserve the type-only relation between payload[i] reads.";
+    EXPECT_EQ(same_element_relation->strength, SemanticEvidenceStrength::may);
+    EXPECT_NE(same_element_relation->guard, "true");
+    EXPECT_NE(same_element_relation->guard.find("const:1:4"), std::string::npos);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return is_field_slot_type_relation(relation) &&
+            (relation.source_occurrence == *value_at_j || relation.destination_occurrence == *value_at_j);
+    })) << "The same stride does not allow tag[i] to qualify payload[j].";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.field_slot_type_unrelated_guard_rejection_count" &&
+                       std::get_if<std::int64_t>(&attribute.value) &&
+                       *std::get_if<std::int64_t>(&attribute.value) >= 1;
+            });
+    })) << "Telemetry must report rejection of a field guard from a different runtime array element.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        function, *graph_result,
+        "struct Element { unsigned int type; unsigned int payload; };\n"
+        "unsigned int inspect(Element *items, unsigned int i, unsigned int j) {\n"
+        "    if (items[i].type != 1) return 0;\n"
+        "    unsigned int integer_use = items[i].payload;\n"
+        "    float floating_use = as_float(items[i].payload);\n"
+        "    unsigned int other = items[j].payload;\n"
+        "    return integer_use + floating_use + other;\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "GuardedAffineArrayElementKeepsIndexContextExact",
+        "The Low P-code reads Element[i].type, branches on type == 1, then reads payload at both i and j. Only the "
+        "same-element reads may share a guarded type view; equal stride does not transfer the discriminator guard "
+        "to the distinct runtime element j.",
+        report_functions, model,
+        {"The discriminator LOAD is indexed by i and its typed guard is preserved on the taken CFG edge.",
+         "The two payload LOADs indexed by i share a MAY type-compatibility relation under that guard.",
+         "The payload LOAD indexed by j remains in field evidence but is rejected from the i-qualified relation."},
+        {"The fixture does not establish array bounds or prove that i and j are unequal at runtime."},
+        {"The result concerns guarded type compatibility only; it does not assert value equality, exact bits, or "
+         "nominal type identity."});
+}
+
+/// Keeps field-slot type use inside one typed guard route and separates sibling branches and array elements.
+/// Matching same-element contexts may share a MAY constraint; a same-stride, different-index element must not.
 TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinTheExactContext) {
     recode::runtime::telemetry::SpanCaptureScope spans;
     recode::runtime::telemetry::DiagnosticCaptureScope logs;
@@ -913,10 +1082,10 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
         return index;
     };
 
-    const auto tag_value = append_occurrence(SemanticNodeKind::value, 1U, 32U);
+    const auto tag_value = append_occurrence(SemanticNodeKind::value, 1U, 8U);
     const auto branch_value = append_occurrence(SemanticNodeKind::value, 2U, 1U);
-    const auto first_constant = append_occurrence(SemanticNodeKind::value, 3U, 32U, true);
-    const auto second_constant = append_occurrence(SemanticNodeKind::value, 4U, 32U, true);
+    const auto first_constant = append_occurrence(SemanticNodeKind::value, 3U, 8U, true);
+    const auto second_constant = append_occurrence(SemanticNodeKind::value, 4U, 8U, true);
     const auto first_comparison = append_occurrence(SemanticNodeKind::operation, 5U);
     const auto second_comparison = append_occurrence(SemanticNodeKind::operation, 6U);
     const auto first_load = append_occurrence(SemanticNodeKind::operation, 7U);
@@ -934,6 +1103,12 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
     const auto unrelated_loaded_value = append_occurrence(SemanticNodeKind::value, 19U, 32U);
     const auto unrelated_store = append_occurrence(SemanticNodeKind::operation, 20U);
     const auto unrelated_stored_value = append_occurrence(SemanticNodeKind::value, 21U, 32U);
+    const auto array_index = append_occurrence(SemanticNodeKind::value, 22U, 32U);
+    const auto different_array_index = append_occurrence(SemanticNodeKind::value, 23U, 32U);
+    const auto different_element_load = append_occurrence(SemanticNodeKind::operation, 24U);
+    const auto different_element_value = append_occurrence(SemanticNodeKind::value, 25U, 32U);
+    const auto different_element_store = append_occurrence(SemanticNodeKind::operation, 26U);
+    const auto different_element_stored_value = append_occurrence(SemanticNodeKind::value, 27U, 32U);
 
     /// Adds one complete edge-qualified equality context to the fact model.
     /// @param id Dense context ID shared by the field rows in this route.
@@ -953,8 +1128,8 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
         predicate.controlling_edge = edge;
         predicate.predicate = GlobalDfgPredicateOperator::equal;
         predicate.strength = SemanticEvidenceStrength::may;
-        predicate.left_width_bits = 32U;
-        predicate.right_width_bits = 32U;
+        predicate.left_width_bits = id < 2U ? 8U : 32U;
+        predicate.right_width_bits = id < 2U ? 8U : 32U;
 
         SemanticContextFact context;
         context.id = id;
@@ -978,7 +1153,10 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
     /// @param is_write Whether the operation stores the value to memory.
     /// @return No value; the field table retains the compact owner, coordinate, and provenance handles.
     const auto append_field = [&](std::uint32_t operation, std::uint32_t value,
-                                  std::uint32_t context_id, bool is_write, std::int64_t byte_offset = 0x10) {
+                                  std::uint32_t context_id, bool is_write, std::int64_t byte_offset = 0x10,
+                                  std::optional<std::uint32_t> element_index = std::nullopt,
+                                  std::optional<SemanticBitRange> logical_bits = std::nullopt,
+                                  std::vector<SemanticBitRangeMapping> bit_mappings = {}) {
         SemanticFieldObservation field;
         field.owner_group = 0U;
         field.byte_offset = byte_offset;
@@ -991,13 +1169,25 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
         field.strength = SemanticEvidenceStrength::may;
         field.context_id = context_id;
         field.is_write = is_write;
+        field.logical_bits = logical_bits;
+        field.bit_mappings = std::move(bit_mappings);
+        if (element_index) {
+            field.array_stride_bytes = 0x20;
+            field.address_terms.push_back(SemanticAddressIndexTerm{*element_index, 0x20});
+        }
         model.fields.push_back(std::move(field));
     };
-    // The tag LOAD establishes that type predicates are sourced from this owner view.
-    append_field(tag_load, tag_value, std::numeric_limits<std::uint32_t>::max(), false, 0x08);
-    append_field(first_load, first_loaded_value, 0U, false);
-    append_field(first_store, first_stored_value, 0U, true);
-    append_field(sibling_store, sibling_value, 1U, true);
+    // The tag LOAD and same-element accesses establish that type predicates constrain this array element.
+    append_field(tag_load, tag_value, std::numeric_limits<std::uint32_t>::max(), false, 0x08, array_index,
+                 SemanticBitRange{8U, 16U},
+                 {SemanticBitRangeMapping{SemanticBitRange{0U, 8U}, SemanticBitRange{8U, 16U}}});
+    append_field(first_load, first_loaded_value, 0U, false, 0x10, array_index);
+    append_field(first_store, first_stored_value, 0U, true, 0x10, array_index);
+    append_field(sibling_store, sibling_value, 1U, true, 0x10, array_index);
+    // Equal stride and owner are not enough: these accesses select another runtime element.
+    append_field(different_element_load, different_element_value, 0U, false, 0x10, different_array_index);
+    append_field(different_element_store, different_element_stored_value, 0U, true, 0x10,
+                 different_array_index);
     // This read/write pair shares a complete local guard, but that guard reads no value from the owner.
     append_field(unrelated_load, unrelated_loaded_value, 2U, false, 0x18);
     append_field(unrelated_store, unrelated_stored_value, 2U, true, 0x18);
@@ -1011,14 +1201,18 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
     ASSERT_EQ(summary.candidate_count, 4U)
         << "scanned=" << summary.scanned_field_count
         << " unsupported=" << summary.unsupported_rejection_count
+        << " packed=" << summary.packed_candidate_count
+        << " affine=" << summary.affine_candidate_count
         << " guarded=" << summary.guarded_rejection_count
         << " unrelated=" << summary.unrelated_guard_rejection_count
         << " budget=" << summary.budget_exhausted;
+    EXPECT_EQ(summary.packed_candidate_count, 1U);
+    EXPECT_EQ(summary.affine_candidate_count, 6U);
     ASSERT_EQ(summary.shared_slot_count, 1U);
     ASSERT_EQ(summary.relation_count, 1U);
     ASSERT_EQ(summary.assignability_relation_count, 1U);
-    EXPECT_EQ(summary.guarded_rejection_count, 2U);
-    EXPECT_EQ(summary.unrelated_guard_rejection_count, 2U);
+    EXPECT_EQ(summary.guarded_rejection_count, 4U);
+    EXPECT_EQ(summary.unrelated_guard_rejection_count, 4U);
     const auto relation = std::ranges::find_if(model.relations, [](const auto& candidate) {
         return candidate.kind == SemanticRelationKind::type_assignability &&
             std::ranges::any_of(candidate.support_bundles, [](const auto& bundle) {
@@ -1058,6 +1252,12 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
             candidate.source_occurrence == unrelated_stored_value ||
             candidate.destination_occurrence == unrelated_stored_value;
     })) << "An unrelated local condition cannot establish a guarded type relation for this object field.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& candidate) {
+        return candidate.source_occurrence == different_element_value ||
+            candidate.destination_occurrence == different_element_value ||
+            candidate.source_occurrence == different_element_stored_value ||
+            candidate.destination_occurrence == different_element_stored_value;
+    })) << "A discriminator read from element i cannot constrain payload accesses to element j.";
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "class_recovery.field_slot_type_constraints" &&
@@ -1072,7 +1272,7 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
             std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                 return attribute.key == "class_recovery.field_slot_type_unrelated_guard_rejection_count" &&
                     std::get_if<std::int64_t>(&attribute.value) &&
-                    *std::get_if<std::int64_t>(&attribute.value) == 2;
+                    *std::get_if<std::int64_t>(&attribute.value) == 4;
             });
     }));
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {

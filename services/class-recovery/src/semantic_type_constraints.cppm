@@ -566,7 +566,91 @@ void seed_pointer_access_requirements(
         return true;
     };
 
-    /// Finds the unique direct local LOAD field supplying one typed guard value.
+    using GuardAffineIdentity = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t, std::string_view>;
+    using GuardAffineTerm = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t, std::string_view, std::int64_t>;
+    /// Produces a canonical, bounded affine index path for a field or rejects an invalid/oversized path.
+    /// Canonical constant indices compare by their durable value identity; dynamic indices remain function-local.
+    const auto canonical_guard_affine_terms = [&](SemanticFieldObservationView field)
+        -> std::optional<std::vector<GuardAffineTerm>> {
+        if (field.address_terms.size() > maximum_guard_formula_tokens / 5U ||
+            field.address_terms.size() > semantic_field_slot_type_guard_formula_token_budget / 5U) {
+            summary.budget_exhausted = true;
+            return std::nullopt;
+        }
+        std::vector<GuardAffineTerm> terms;
+        terms.reserve(field.address_terms.size());
+        for (const auto& term : field.address_terms) {
+            if (term.index_occurrence >= model.occurrences.size() ||
+                model.occurrences[term.index_occurrence].kind != SemanticNodeKind::value)
+                return std::nullopt;
+            const auto index = model.occurrences[term.index_occurrence];
+            const bool canonical_constant = index.stability == SemanticIdentityStability::canonical &&
+                (index.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
+                 index.canonical_identity.find("mapped-address-constant") != std::string_view::npos);
+            if (canonical_constant)
+                terms.emplace_back(1U, 0U, 0U, index.canonical_identity, term.stride_bytes);
+            else
+                terms.emplace_back(2U, index.function_index, term.index_occurrence, std::string_view{},
+                                   term.stride_bytes);
+        }
+        std::ranges::sort(terms, [](const GuardAffineTerm& left, const GuardAffineTerm& right) {
+            return GuardAffineIdentity{std::get<0>(left), std::get<1>(left), std::get<2>(left), std::get<3>(left)} <
+                GuardAffineIdentity{std::get<0>(right), std::get<1>(right), std::get<2>(right), std::get<3>(right)};
+        });
+
+        // Multiple additions of the same index are one affine coefficient; combine them before comparing paths.
+        std::vector<GuardAffineTerm> canonical_terms;
+        canonical_terms.reserve(terms.size());
+        for (const auto& term : terms) {
+            if (!canonical_terms.empty() &&
+                GuardAffineIdentity{std::get<0>(canonical_terms.back()), std::get<1>(canonical_terms.back()),
+                                    std::get<2>(canonical_terms.back()), std::get<3>(canonical_terms.back())} ==
+                    GuardAffineIdentity{std::get<0>(term), std::get<1>(term), std::get<2>(term), std::get<3>(term)}) {
+                const auto previous_stride = std::get<4>(canonical_terms.back());
+                const auto term_stride = std::get<4>(term);
+                if ((term_stride > 0 && previous_stride > std::numeric_limits<std::int64_t>::max() - term_stride) ||
+                    (term_stride < 0 && previous_stride < std::numeric_limits<std::int64_t>::min() - term_stride))
+                    return std::nullopt;
+                std::get<4>(canonical_terms.back()) = previous_stride + term_stride;
+            } else {
+                canonical_terms.push_back(term);
+            }
+        }
+        std::erase_if(canonical_terms, [](const GuardAffineTerm& term) { return std::get<4>(term) == 0; });
+        return canonical_terms;
+    };
+
+    /// Interns a canonical guard value identity under the same bounded budget used for the formula tokens.
+    const auto intern_guard_identity = [&](std::string_view identity) -> std::optional<std::uint32_t> {
+        const auto interned = guard_identity_ids.find(identity);
+        if (interned != guard_identity_ids.end())
+            return interned->second;
+        if (guard_identity_ids.size() >= maximum_guard_identity_count ||
+            identity.size() > maximum_guard_identity_text_bytes -
+                std::min(guard_identity_text_bytes, maximum_guard_identity_text_bytes)) {
+            summary.budget_exhausted = true;
+            return std::nullopt;
+        }
+        guard_identity_views.push_back(model.occurrences.front());
+        guard_identity_views.back().canonical_identity = identity;
+        const auto stored_identity = guard_identity_views.back().canonical_identity;
+        const auto identity_id = static_cast<std::uint32_t>(guard_identity_ids.size());
+        guard_identity_ids.emplace(stored_identity, identity_id);
+        guard_identity_text_bytes += stored_identity.size();
+        return identity_id;
+    };
+
+    /// Checks whether two field accesses select the same runtime array element, without equating field offsets.
+    const auto same_affine_selection = [&](SemanticFieldObservationView left,
+                                           SemanticFieldObservationView right) {
+        if (left.array_stride_bytes != right.array_stride_bytes)
+            return false;
+        const auto left_terms = canonical_guard_affine_terms(left);
+        const auto right_terms = canonical_guard_affine_terms(right);
+        return left_terms && right_terms && *left_terms == *right_terms;
+    };
+
+    /// Finds the unique direct local LOAD field supplying one typed guard value, including its affine element path.
     /// @param owner_group Object view that owns the guard route.
     /// @param occurrence Guard operand value in that route's function.
     /// @param function_index Function namespace of the typed predicate.
@@ -587,7 +671,7 @@ void seed_pointer_access_requirements(
                 break;
             if (field.is_write || field.projection_source_field || field.operation_occurrence >= model.occurrences.size() ||
                 model.occurrences[field.operation_occurrence].function_index != function_index ||
-                field.address_terms.size() != 0U || field.array_stride_bytes)
+                !canonical_guard_affine_terms(field))
                 continue;
             if (!selected) {
                 selected = *current;
@@ -597,7 +681,8 @@ void seed_pointer_access_requirements(
             if (previous.byte_offset != field.byte_offset ||
                 previous.access_width_bytes != field.access_width_bytes ||
                 previous.logical_bits != field.logical_bits ||
-                !std::ranges::equal(previous.bit_mappings, field.bit_mappings))
+                !std::ranges::equal(previous.bit_mappings, field.bit_mappings) ||
+                !same_affine_selection(previous, field))
                 return std::nullopt;
         }
         return selected;
@@ -638,14 +723,16 @@ void seed_pointer_access_requirements(
         return *first;
     };
 
-    /// Encodes a field operand by its projected owner-relative storage and exact packed-bit coordinates.
+    /// Encodes a field operand by its projected owner-relative storage, exact packed-bit coordinates, and affine path.
     /// @param atom Canonical predicate key being assembled.
     /// @param field_index Local or projected field row supplying the operand.
     /// @return True when the field has a supported fixed coordinate and all tokens fit the shared budget.
     const auto append_guard_field_key = [&](GuardAtomKey& atom, std::uint32_t field_index) {
         const auto field = model.fields.view(field_index);
-        if (field.owner_group >= model.object_groups.size() || field.access_width_bytes == 0U ||
-            field.array_stride_bytes || !field.address_terms.empty())
+        if (field.owner_group >= model.object_groups.size() || field.access_width_bytes == 0U)
+            return false;
+        const auto affine_terms = canonical_guard_affine_terms(field);
+        if (!affine_terms)
             return false;
         if (!append_guard_token(atom, 1U) ||
             !append_guard_token(atom, static_cast<std::uint64_t>(field.byte_offset)) ||
@@ -660,6 +747,24 @@ void seed_pointer_access_requirements(
                 !append_guard_token(atom, mapping.value_bits.end_bit) ||
                 !append_guard_token(atom, mapping.memory_bits.begin_bit) ||
                 !append_guard_token(atom, mapping.memory_bits.end_bit))
+                return false;
+        }
+        if (!append_guard_token(atom, field.array_stride_bytes.has_value()) ||
+            !append_guard_token(atom, static_cast<std::uint64_t>(field.array_stride_bytes.value_or(0))) ||
+            !append_guard_token(atom, affine_terms->size()))
+            return false;
+        for (const auto& term : *affine_terms) {
+            if (!append_guard_token(atom, std::get<0>(term)))
+                return false;
+            if (std::get<0>(term) == 1U) {
+                const auto identity_id = intern_guard_identity(std::get<3>(term));
+                if (!identity_id || !append_guard_token(atom, *identity_id))
+                    return false;
+            } else if (!append_guard_token(atom, std::get<1>(term)) ||
+                       !append_guard_token(atom, std::get<2>(term))) {
+                return false;
+            }
+            if (!append_guard_token(atom, static_cast<std::uint64_t>(std::get<4>(term))))
                 return false;
         }
         return true;
@@ -677,8 +782,11 @@ void seed_pointer_access_requirements(
             !context.alternative_contexts.empty() || context.typed_predicates.empty() ||
             context.guard_routes.empty() ||
             (context.strength != SemanticEvidenceStrength::must &&
-             context.strength != SemanticEvidenceStrength::may))
+             context.strength != SemanticEvidenceStrength::may &&
+             context.strength != SemanticEvidenceStrength::unknown))
             return std::nullopt;
+        // A branch-qualified context is often marked unknown at the enclosing path level. Its completed typed
+        // predicate routes can still support a MAY type constraint; each route and atom is validated below.
         const auto context_field = model.fields.view(chain[chain_index]);
         if (context_field.owner_group >= model.object_groups.size())
             return std::nullopt;
@@ -711,6 +819,7 @@ void seed_pointer_access_requirements(
                 }
                 const auto final_field = model.fields.view(projected_field);
                 if (final_field.owner_group != model.fields.view(chain.front()).owner_group ||
+                    !same_affine_selection(final_field, model.fields.view(chain.front())) ||
                     !append_guard_field_key(atom, projected_field))
                     return false;
                 route_tests_owner_field = true;
@@ -723,24 +832,8 @@ void seed_pointer_access_requirements(
             if (identity.stability == SemanticIdentityStability::canonical &&
                 (identity.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
                  identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos)) {
-                auto interned = guard_identity_ids.find(identity.canonical_identity);
-                std::uint32_t identity_id{};
-                if (interned == guard_identity_ids.end()) {
-                    if (guard_identity_ids.size() >= maximum_guard_identity_count ||
-                        identity.canonical_identity.size() > maximum_guard_identity_text_bytes -
-                            std::min(guard_identity_text_bytes, maximum_guard_identity_text_bytes)) {
-                        summary.budget_exhausted = true;
-                        return false;
-                    }
-                    guard_identity_views.push_back(identity);
-                    const auto stored_identity = guard_identity_views.back().canonical_identity;
-                    identity_id = static_cast<std::uint32_t>(guard_identity_ids.size());
-                    guard_identity_ids.emplace(stored_identity, identity_id);
-                    guard_identity_text_bytes += stored_identity.size();
-                } else {
-                    identity_id = interned->second;
-                }
-                return append_guard_token(atom, 2U) && append_guard_token(atom, identity_id);
+                const auto identity_id = intern_guard_identity(identity.canonical_identity);
+                return identity_id && append_guard_token(atom, 2U) && append_guard_token(atom, *identity_id);
             }
 
             // Non-field SSA values can match only within their original function. A function-local opaque token
@@ -783,6 +876,7 @@ void seed_pointer_access_requirements(
 
                 GuardAtomKey atom;
                 if (!append_guard_token(atom, std::to_underlying(predicate.predicate)) ||
+                    !append_guard_token(atom, std::to_underlying(predicate.strength)) ||
                     !append_guard_token(atom, predicate.left_width_bits) ||
                     !append_guard_token(atom, predicate.right_width_bits) ||
                     !append_guard_token(atom, predicate.left_operand_mask.has_value()) ||

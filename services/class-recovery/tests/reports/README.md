@@ -80,6 +80,10 @@ Markdown golden snapshot comparison.
   owner/base/width/stride shape, retains all index occurrences as provenance, and shows only a MAY compatible-type
   relation; it adds no ExactBits, SameType, or SameObject claim. The paired raw Low P-code/DFG report is under
   `global_dfg/control_flow/`.
+- [Guarded affine array element report](semantic_model/GuardedAffineArrayElementKeepsIndexContextExact.md) shows a
+  discriminator field read from `items[i]`, the branch-qualified MAY type relation between two `payload[i]`
+  reads, and rejection of `payload[j]` despite the equal stride. Its paired raw Low P-code/CFG report is under
+  `global_dfg/control_flow/`.
 - [Disjunctive typed-guard snapshot](semantic_model/DisjunctiveTypedGuardRoutes.md) distinguishes the direct
   `first == 1` route from the nested `first != 1 AND second == 2` route, retaining the OR/AND structure in a durable
   snapshot; its raw Low P-code and CFG are under `global_dfg/control_flow/`.
