@@ -11806,6 +11806,48 @@ TEST(ClassRecoveryResidencyTest, OccurrenceBudgetStopsBeforeDetachedGraphProject
     EXPECT_EQ(strict_result.error().code, recode::core::DiagnosticCode::resource_unavailable);
 }
 
+/// Verifies a partial function-count budget also bounds the FunctionWork reservation before graph handoff.
+TEST(ClassRecoveryResidencyTest, FunctionBudgetBoundsWorkDescriptorReservation) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    std::array inputs{arithmetic_fixture(0x80fc80U), arithmetic_fixture(0x80fd80U)};
+    const auto graphs = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graphs) << graphs.error().message;
+    ASSERT_EQ(graphs->size(), inputs.size());
+
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_functions = 1U;
+    const auto model = service->build(*global_dfg, "function-budget-work-reservation-v1", policy);
+    ASSERT_TRUE(model) << model.error().message;
+    EXPECT_FALSE((*model)->complete);
+    EXPECT_EQ((*model)->functions.size(), 1U);
+
+    const auto captured_spans = spans.spans();
+    const auto handoff = std::ranges::find(
+        captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff, captured_spans.end());
+    const auto reserved_rows = std::ranges::find(
+        handoff->attributes, "class_recovery.graph_handoff.function_work_capacity_rows", &telemetry::Field::key);
+    ASSERT_NE(reserved_rows, handoff->attributes.end());
+    const auto* reserved_row_count = std::get_if<std::int64_t>(&reserved_rows->value);
+    ASSERT_NE(reserved_row_count, nullptr);
+    EXPECT_EQ(*reserved_row_count, 1)
+        << "A one-function prefix must not reserve FunctionWork rows for the remaining inventory entries.";
+    const auto handoff_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Detached compact graph facts for semantic staging";
+    });
+    ASSERT_NE(handoff_log, logs.logs().end());
+    const auto logged_reserved_rows = std::ranges::find(
+        handoff_log->fields, "function_work_capacity_rows", &telemetry::Field::key);
+    ASSERT_NE(logged_reserved_rows, handoff_log->fields.end());
+    const auto* logged_reserved_row_count = std::get_if<std::int64_t>(&logged_reserved_rows->value);
+    ASSERT_NE(logged_reserved_row_count, nullptr);
+    EXPECT_EQ(*logged_reserved_row_count, 1);
+}
+
 /// Verifies the estimated projection-byte budget stops graph handoff before detached rows are copied.
 /// Partial mode must retain an explicit byte-budget frontier, and strict mode must fail without publishing a model.
 TEST(ClassRecoveryResidencyTest, ProjectionPayloadBudgetStopsBeforeDetachedGraphCopy) {

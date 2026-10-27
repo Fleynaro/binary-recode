@@ -188,6 +188,9 @@ documentation-only oracles and are never passed to the analyzer.
   reads checks that call-delimited lifetime epochs and guarded field observations survive the canonical operation
   scan. Exact omitted rows/payload bytes and structured-log parity are checked before the compact block vectors are
   released ahead of memory projection.
+  `ClassRecoveryResidencyTest.FunctionBudgetBoundsWorkDescriptorReservation` builds a two-function inventory with a
+  one-function policy limit and verifies the graph-handoff telemetry reports only one reserved `FunctionWork` row.
+  This prevents a partial-prefix build from reserving descriptor capacity for functions beyond its explicit limit.
   `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
   memory-state, use-role, and abstract-memory passes have finished. The

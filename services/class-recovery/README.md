@@ -591,8 +591,10 @@ released before query-index construction.
 This projection is still proportional to the analyzed operation/value/memory corpus, so it does not yet bound total
 whole-program PSM working memory. Store-backed Global DFG services now release duplicate canonical `source_inputs_`
 after publication and reload exact revisions from immutable records; no-store compatibility services intentionally
-retain those inputs. The remaining residency work requires further fact compression or scoped streaming, plus a full
-audit of query paths and cancellation behavior around cold body reloads.
+retain those inputs. A source-level audit of direct body acquisition found no additional cold reload under the
+Global DFG state lock: public roots acquire before locking, and nested paths either use the lock-release handoff or
+resident-only lookup. Broader concurrent multi-target and cancellation regression coverage remains open. The remaining
+residency work requires further fact compression or scoped streaming.
 
 The build's `maximum_occurrences` limit is enforced during graph handoff, before the next whole-function projection is
 detached. Strict builds return `resource_unavailable` at that boundary; partial builds retain the preceding complete
@@ -601,6 +603,10 @@ rejected graph occurrence counts and whether a projection copy was avoided. This
 being duplicated into `FunctionWork`, but it is still an occurrence-count limit rather than a byte-accurate whole-build
 resident-memory cap; nested graph capacities, active solver state, model fact arenas, and operating-system mapping
 residency remain separate P10 work.
+The fixed `FunctionWork` descriptor vector reserves at most `min(inventory_rows, maximum_functions)` rows, so a
+partial build does not allocate descriptor capacity for functions it will omit. The graph-handoff span reports the
+actual descriptor capacity, and its lifecycle log repeats the row count; full builds still retain one descriptor per
+accepted function.
 The independent `maximum_estimated_graph_projection_bytes` policy now checks the tracked detached payload before the
 copy: fixed graph rows, operation/value inputs, PHI edges, memory predecessor rows, retained profile vectors,
 operation-guard map rows, and copied address-space, guard, profile, and provenance string contents. It does not count

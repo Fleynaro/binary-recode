@@ -8837,7 +8837,12 @@ public:
         // Function descriptors borrow exact ranges from this build-local arena instead of retaining one vector each.
         std::vector<UniqueStorageSlot> unique_storage_slots;
         std::vector<FunctionWork> work;
-        work.reserve(inventory.revision_guard.size());
+        // A caller that requests a bounded function prefix must not reserve descriptors for the unselected tail.
+        // The accepted graph projection is still corpus-sized for a complete build, but this keeps partial builds'
+        // fixed FunctionWork capacity aligned with their explicit maximum_functions budget.
+        const auto work_reservation_rows = static_cast<std::size_t>(std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(inventory.revision_guard.size()), policy.maximum_functions));
+        work.reserve(work_reservation_rows);
         for (std::size_t inventory_index = 0U;
              inventory_index < inventory.revision_guard.size(); ++inventory_index) {
             const auto& function = inventory.revision_guard[inventory_index];
@@ -9150,6 +9155,10 @@ public:
         // The exact identity/revision guard was already compacted and reported during the paged source scan.
         graph_handoff_span.attribute("class_recovery.graph_handoff.function_count",
                                      bounded_handoff_count(graph_handoff_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.function_work_capacity_rows",
+                                     bounded_handoff_count(work.capacity()));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.function_work_capacity_strategy",
+                                     "reserved_to_min(inventory_rows,maximum_functions)");
         graph_handoff_span.attribute("class_recovery.graph_handoff.call_boundary_count",
                                      bounded_handoff_count(graph_handoff_call_boundary_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.operation_count",
@@ -9287,6 +9296,8 @@ public:
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Detached compact graph facts for semantic staging",
             std::array{telemetry::Field{"function_count", bounded_handoff_count(graph_handoff_count)},
+                       telemetry::Field{"function_work_capacity_rows",
+                                        bounded_handoff_count(work.capacity())},
                        telemetry::Field{"operation_count", bounded_handoff_count(graph_handoff_operation_count)},
                        telemetry::Field{"value_count", bounded_handoff_count(graph_handoff_value_count)},
                        telemetry::Field{"value_use_reference_count_omitted",
