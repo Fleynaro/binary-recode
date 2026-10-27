@@ -1727,6 +1727,11 @@ private:
                 return region.executable && region.start <= address && address <= region.end;
             });
         };
+        // Interactive Listing drops instruction rows whose starts are outside executable PE regions before
+        // calculating symbol visibility and unknown-byte runs. Their byte intervals must not hide rows in the rank.
+        std::erase_if(instruction_intervals, [&](const AddressInterval& interval) {
+            return !executable_address(interval.start);
+        });
         std::uint64_t instruction_rows_count{};
         for (const auto& interval : instruction_intervals)
             if (executable_address(interval.start))
@@ -1766,7 +1771,10 @@ private:
             symbol_coverage.push_back(address);
             const auto entry = std::ranges::lower_bound(
                 function_entries, address, {}, [](const auto& value) { return value.first; });
-            const bool function_entry = entry != function_entries.end() && entry->first == address;
+            // Listing removes function headers whose entry is outside executable PE memory before deciding whether
+            // a same-address symbol is its separate data row. Keep the persisted count on the same visibility rule.
+            const bool function_entry = entry != function_entries.end() && entry->first == address &&
+                                        executable_address(address);
             if ((!function_entry || has_imported_external) && !instruction_covers(address))
                 ++data_rows;
         }
@@ -3407,7 +3415,7 @@ private:
                                                        global_search_text};
             entity_result = execute_entity(
                 "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
-                "VALUES(?,?,?,?,?,?,?,?,?) "
+                "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                 "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
                 "source=excluded.source,global_search_text=excluded.global_search_text;",

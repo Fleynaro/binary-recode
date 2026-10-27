@@ -1818,10 +1818,12 @@ public:
             const auto end = start + listing::instruction_chunk_scope_size - 1U;
             const auto input_digest = core::sha256_digest_hex(source_snapshot_id);
             const auto decoder_fingerprint = core::sha256_digest_hex(format_id + ":listing-snapshot-v1");
-            const auto module_id = core::sha256_digest_hex(source_snapshot_id + ":primary-module");
-            listing::InstructionChunkHeader header{
-                instruction_scope.front().key.address.space, module_id, start, end, "project-migrator",
-                "migrated-primary", input_digest, decoder_fingerprint};
+            // Migration follows the ordinary primary-binary listing owner. Project open has already published a
+            // bounded Sleigh seed for this same binary; replace that bootstrap candidate with the saved Ghidra
+            // instructions instead of exposing a second, identical candidate beside it.
+            const auto module_id = config_.primary_artifact.id.value();
+            listing::InstructionChunkHeader header{instruction_scope.front().key.address.space, module_id, start, end,
+                                                    "sleigh", "primary-binary", input_digest, decoder_fingerprint};
             const auto publication = listing::publish_instruction_chunk(
                 *object_store_, config_.id, header, instruction_scope,
                 core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);

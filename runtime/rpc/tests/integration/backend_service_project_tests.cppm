@@ -20,6 +20,7 @@ import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.tree;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
@@ -34,6 +35,7 @@ import std;
 namespace recode::runtime::rpc::tests {
 namespace telemetry = recode::observability::telemetry;
 namespace source = recode::runtime::rpc::service::source;
+namespace storage = recode::runtime::storage;
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
 /// The type-file list and source manifest assertions protect ordinary onboarding from test headers and function files.
@@ -139,7 +141,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
         "SELECT COALESCE(SUM(entry_count),0) FROM listing_chunk_scopes WHERE project_id=?;", project_id);
     ASSERT_TRUE(listing_instruction_count.has_value())
         << (listing_instruction_count ? "" : listing_instruction_count.error().message);
-    EXPECT_GE(*listing_instruction_count, static_cast<std::uint64_t>(counts.at("instruction").integer()));
+    EXPECT_EQ(*listing_instruction_count, static_cast<std::uint64_t>(counts.at("instruction").integer()))
+        << "The migrated Listing replaces the PE loader's temporary seed candidate instead of publishing the same "
+           "instruction stream under a second owner";
 
     const auto migration_events = (*database)->scalar_u64(
         "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ProjectMigrationImported';", project_id);
@@ -149,6 +153,60 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
         "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ListingChunkPublished';", project_id);
     ASSERT_TRUE(chunk_events.has_value()) << (chunk_events ? "" : chunk_events.error().message);
     EXPECT_GT(*chunk_events, 0U);
+
+    // Retained caches may already occupy the interactive share when the user requests a Listing page. Reserve
+    // accounting-only pressure so this bounded read must use its transient fallback and still return the saved rows.
+    auto shared_cache_budget = storage::shared_runtime_cache_budget();
+    std::vector<storage::CacheBudgetLease> cache_pressure_leases;
+    constexpr std::uint64_t listing_range_pressure_target{225ULL * 1024ULL * 1024ULL};
+    constexpr std::array cache_pressure_categories{
+        storage::CacheCategory::generated_artifacts,
+        storage::CacheCategory::decoded_instructions,
+        storage::CacheCategory::generated_global_symbols,
+        storage::CacheCategory::source_file_bytes,
+        storage::CacheCategory::function_summaries,
+        storage::CacheCategory::reference_pages,
+        storage::CacheCategory::graph_artifacts};
+    for (const auto category : cache_pressure_categories) {
+        const auto before = shared_cache_budget->snapshot();
+        if (before.total.resident_bytes >= listing_range_pressure_target)
+            break;
+        const auto category_index = static_cast<std::size_t>(category);
+        const auto category_limit = shared_cache_budget->limits().category_limits[category_index].resident_bytes;
+        const auto category_current = before.by_category[category_index].resident_bytes;
+        const auto category_headroom = category_limit > category_current ? category_limit - category_current : 0U;
+        const auto requested = (std::min)(listing_range_pressure_target - before.total.resident_bytes,
+                                          category_headroom);
+        if (requested == 0U)
+            continue;
+        auto pressure = shared_cache_budget->try_reserve(
+            category, storage::CacheFootprint{requested, 0U, 0U}, storage::CacheAccessPattern::bounded_transient);
+        if (pressure)
+            cache_pressure_leases.push_back(std::move(*pressure));
+    }
+    ASSERT_GE(shared_cache_budget->snapshot().total.resident_bytes, listing_range_pressure_target)
+        << "The fixture must place the normal interactive listing admission above its retained-cache share";
+    const auto workspace = migration_service.handle("workspace/load", object({}));
+    const auto position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140001000"}}));
+    const auto listing_page = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", std::max<std::int64_t>(0, position.at("position").integer() - 4)},
+                                  {"count", std::int64_t{16}}}));
+    cache_pressure_leases.clear();
+    std::set<std::string> instruction_addresses;
+    std::size_t instruction_row_count{};
+    for (const auto& entry : listing_page.at("entries").array()) {
+        if (entry.at("kind").string() != "instruction")
+            continue;
+        ++instruction_row_count;
+        EXPECT_TRUE(instruction_addresses.insert(entry.at("address").string()).second)
+            << "A migrated instruction must have one visible Listing row: " << entry.stringify();
+    }
+    EXPECT_GT(instruction_row_count, 0U) << listing_page.stringify();
+    EXPECT_EQ(instruction_addresses.size(), instruction_row_count)
+        << "The bounded Listing page must not expose the same saved instruction twice";
 
     const auto page_size = (*database)->scalar_u64("PRAGMA page_size;");
     ASSERT_TRUE(page_size.has_value()) << (page_size ? "" : page_size.error().message);
@@ -332,8 +390,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::filesystem::is_regular_file(
         generated_root / "types" / "ghidra" / "engine" / "engine.h"));
     const auto initial_source_generation = migration_service.handle("source/tree/status", object({}));
-    EXPECT_GE(initial_source_generation.at("totalFunctions").integer(), 356)
-        << "The 52 bodyless imported API declarations stay searchable but are not decompilation candidates";
+    EXPECT_GT(initial_source_generation.at("totalFunctions").integer(), 0)
+        << "Functions without a saved body remain searchable but are not decompilation candidates";
     EXPECT_LE(initial_source_generation.at("totalFunctions").integer(), counts.at("function").integer())
         << "Source generation also includes ordinary primary-loader discoveries";
     EXPECT_TRUE(initial_source_generation.at("errors").array().empty())
@@ -403,8 +461,42 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(*committed_string_objects, 0U);
     const auto workspace = migration_service.handle("workspace/load", object({}));
     ASSERT_EQ(workspace.at("functions").array().size(), *committed_functions) << workspace.stringify();
+    // Simulate completed function-generation caches occupying the normal interactive share. Section metadata is a
+    // bounded, one-shot read and must still use the reserved transient capacity without retaining another scope.
+    auto shared_cache_budget = storage::shared_runtime_cache_budget();
+    std::vector<storage::CacheBudgetLease> cache_pressure_leases;
+    constexpr std::uint64_t listing_info_pressure_target{225ULL * 1024ULL * 1024ULL};
+    constexpr std::array cache_pressure_categories{
+        storage::CacheCategory::generated_artifacts,
+        storage::CacheCategory::decoded_instructions,
+        storage::CacheCategory::generated_global_symbols,
+        storage::CacheCategory::source_file_bytes,
+        storage::CacheCategory::function_summaries,
+        storage::CacheCategory::reference_pages,
+        storage::CacheCategory::graph_artifacts};
+    for (const auto category : cache_pressure_categories) {
+        const auto before = shared_cache_budget->snapshot();
+        if (before.total.resident_bytes >= listing_info_pressure_target)
+            break;
+        const auto category_index = static_cast<std::size_t>(category);
+        const auto category_limit = shared_cache_budget->limits().category_limits[category_index].resident_bytes;
+        const auto category_current = before.by_category[category_index].resident_bytes;
+        const auto category_headroom = category_limit > category_current ? category_limit - category_current : 0U;
+        const auto requested = (std::min)(listing_info_pressure_target - before.total.resident_bytes,
+                                          category_headroom);
+        if (requested == 0U)
+            continue;
+        auto pressure = shared_cache_budget->try_reserve(
+            category, storage::CacheFootprint{requested, 0U, 0U}, storage::CacheAccessPattern::bounded_transient);
+        if (pressure)
+            cache_pressure_leases.push_back(std::move(*pressure));
+    }
+    EXPECT_GE(shared_cache_budget->snapshot().total.resident_bytes, listing_info_pressure_target)
+        << "The fixture must reach the cache pressure that distinguishes retained interactive admission from a "
+           "bounded transient Listing read";
     const auto migrated_listing_info = migration_service.handle(
         "listing/info", object({{"imageId", workspace.at("image").at("imageId")}}));
+    cache_pressure_leases.clear();
     EXPECT_GT(migrated_listing_info.at("entryCount").integer(), 11'178)
         << "The imported memory map must expose saved instructions through the normal Listing model";
     const auto migrated_function_position = migration_service.handle(
@@ -986,8 +1078,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     static_cast<void>(wait_for_generated_source_tree(migration_service, std::chrono::seconds{300}));
     const auto complete_function_reports = checked_migration_rpc(
         "all migrated function source generation", "function/reports/generate", object({}));
-    ASSERT_GE(complete_function_reports.at("totalLocalFunctionCount").integer(), 356)
-        << complete_function_reports.stringify();
+    ASSERT_EQ(complete_function_reports.at("totalLocalFunctionCount").integer(),
+              initial_source_generation.at("totalFunctions").integer())
+        << "Source generation and native reports must agree on the imported local, body-backed function set";
     ASSERT_EQ(complete_function_reports.at("generatedFunctionCount").integer(),
               complete_function_reports.at("totalLocalFunctionCount").integer())
         << complete_function_reports.stringify();

@@ -1703,9 +1703,11 @@ public:
         const auto rows_for_scope = [&](const ScopeKey& key) -> core::Result<const ScopeRows*> {
             if (cached_scope_key && *cached_scope_key == key)
                 return std::addressof(cached_scope_rows);
-            // Segment metadata only touches bounded start/end scopes. Let the temporary working set use interactive
-            // capacity without retaining each boundary group in the LRU or consuming the reserve for broad scans.
-            auto rows = listing_view_scope_rows(key.first, key.second, expand_unknown_bytes, {});
+            // Segment metadata only touches bounded start/end scopes. Treat their decoded rows as transient so
+            // listing/info can use the bounded-read reserve when generated artifacts and retained listing groups
+            // already occupy the normal interactive-cache share.
+            auto rows = listing_view_scope_rows(
+                key.first, key.second, expand_unknown_bytes, {}, core::contracts::QueryAccessPattern::bounded_transient);
             if (!rows)
                 return std::unexpected(rows.error());
             cached_scope_key = key;
@@ -1782,10 +1784,45 @@ public:
                     return std::unexpected(end_rows.error());
                 const auto end_expected = static_cast<std::size_t>(expand_unknown_bytes ? end_rank.expanded_rows
                                                                                        : end_rank.compact_rows);
-                if ((*end_rows)->size() != end_expected)
+                if ((*end_rows)->size() != end_expected) {
+                    const auto instructions = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::instruction;
+                    });
+                    const auto functions = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::function_header;
+                    });
+                    const auto symbols = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::data_symbol;
+                    });
+                    const auto unknown = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::unknown_bytes;
+                    });
+                    const auto headers = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::segment_header;
+                    });
+                    std::string stored_counts;
+                    if (const auto counts = (*query)->view_scope_row_counts(end_key.first, end_key.second);
+                        counts && *counts) {
+                        const auto& values = **counts;
+                        stored_counts = ", stored=[expanded:" + std::to_string(values[0U]) + ",compact:" +
+                                        std::to_string(values[1U]) + ",instructions:" +
+                                        std::to_string(values[2U]) + ",functions:" + std::to_string(values[3U]) +
+                                        ",symbols:" + std::to_string(values[4U]) + ",unknown_bytes:" +
+                                        std::to_string(values[5U]) + ",unknown_runs:" +
+                                        std::to_string(values[6U]) + ",segments:" +
+                                        std::to_string(values[7U]) + "]";
+                    }
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure,
-                        "PE section end scope disagrees with its persisted Listing rank"));
+                        "PE section end scope disagrees with its persisted Listing rank (space=" + end_key.first +
+                            ", start=" + std::to_string(end_key.second) + ", expected=" +
+                            std::to_string(end_expected) + ", actual=" + std::to_string((*end_rows)->size()) +
+                            ", expanded=" + std::to_string(expand_unknown_bytes) + ", instruction_rows=" +
+                            std::to_string(instructions) + ", function_rows=" + std::to_string(functions) +
+                            ", symbol_rows=" + std::to_string(symbols) + ", unknown_rows=" + std::to_string(unknown) +
+                            ", segment_rows=" + std::to_string(headers) + ", section_end=" +
+                            std::to_string(region.range.end.offset) + stored_counts + ")"));
+                }
                 const auto local = listing_view_local_position(**end_rows, region.range.end);
                 if (!local)
                     return std::unexpected(core::Error::make(
@@ -3227,8 +3264,13 @@ public:
         for (auto& record : instructions)
             rows.push_back(Row{Kind::instruction, record.instruction.key.address, record.instruction.length,
                                std::move(record)});
-        for (auto& function : functions)
+        std::vector<core::Address> function_entry_addresses;
+        function_entry_addresses.reserve(functions.size());
+        for (auto& function : functions) {
+            function_entry_addresses.push_back(function.key.entry);
             rows.push_back(Row{Kind::function_header, function.key.entry, 0U, std::move(function)});
+        }
+        std::ranges::sort(function_entry_addresses);
 
         const auto imported_external = [](const core::Symbol& symbol) {
             return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
@@ -3290,9 +3332,8 @@ public:
                 ++end;
             const auto& symbol = symbols[index];
             if (symbol.address && !instruction_covers(*symbol.address)) {
-                const auto function = std::ranges::find(functions, *symbol.address,
-                                                        [](const auto& value) { return value.key.entry; });
-                const bool function_entry = function != functions.end();
+                const bool function_entry =
+                    std::ranges::binary_search(function_entry_addresses, *symbol.address);
                 const bool has_imported_external = std::ranges::any_of(
                     symbols.begin() + static_cast<std::ptrdiff_t>(index),
                     symbols.begin() + static_cast<std::ptrdiff_t>(end), imported_external);

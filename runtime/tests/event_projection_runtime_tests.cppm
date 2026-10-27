@@ -1813,6 +1813,44 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     EXPECT_TRUE(unknown_symbol_projection->symbols().empty());
 }
 
+/// Confirms symbols without addresses do not enqueue malformed Listing rank scopes during SQLite projection.
+TEST(RuntimeInfrastructureTest, SqliteProjectionTreatsUnaddressedSymbolsAsNullAddresses) {
+    const auto directory = temporary_project_path("sqlite-unaddressed-symbol-rank");
+    const core::ProjectId project{"sqlite-unaddressed-symbol-rank-project"};
+    const core::CorrelationId correlation{"sqlite-unaddressed-symbol-rank-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+
+    core::Symbol symbol;
+    symbol.id = core::EntityId{"unaddressed-namespace-symbol"};
+    symbol.name = "sample_namespace";
+    symbol.kind = core::SymbolKind::namespace_scope;
+    const auto event = make_projection_test_envelope(
+        core::events::symbol_state_changed(project, symbol, correlation), 1U, "unaddressed-namespace-symbol");
+    const std::array events{event};
+    const auto persisted = projection_store.persist_batch(events);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+
+    const auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    const std::array<std::string, 1> symbol_id{symbol.id.value()};
+    const auto symbol_rows = (*connection)->query_text_rows(
+        "SELECT typeof(address),space FROM symbols WHERE entity_id=?;", symbol_id);
+    ASSERT_TRUE(symbol_rows);
+    ASSERT_EQ(symbol_rows->size(), 1U);
+    ASSERT_EQ(symbol_rows->front().size(), 2U);
+    EXPECT_EQ(symbol_rows->front()[0], "null");
+    EXPECT_TRUE(symbol_rows->front()[1].empty());
+
+    const std::array<std::string, 1> project_id{project.value()};
+    const auto dirty_scopes = (*connection)->query_text_rows(
+        "SELECT COUNT(*) FROM listing_rank_dirty_scopes WHERE project_id=?;", project_id);
+    ASSERT_TRUE(dirty_scopes);
+    ASSERT_EQ(dirty_scopes->size(), 1U);
+    ASSERT_EQ(dirty_scopes->front().size(), 1U);
+    EXPECT_EQ(dirty_scopes->front()[0], "0");
+}
+
 /// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.
 TEST(RuntimeInfrastructureTest, EntityEventSchemasRejectUnsupportedVersionsAndFields) {
     const core::ProjectId project{"strict-entity-event-project"};

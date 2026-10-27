@@ -368,6 +368,36 @@ public:
         return prefixes;
     }
 
+    /// Reads one stored scope's row-family counters for diagnosing a mismatch against its bounded rendered rows.
+    [[nodiscard]] core::Result<std::optional<std::array<std::uint64_t, 8U>>>
+    view_scope_row_counts(std::string_view address_space, std::uint64_t scope_start) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const std::vector<std::string> values{
+            project_.value(), std::string{address_space}, std::to_string(scope_start)};
+        const auto rows = connection_->query_text_rows(
+            "SELECT expanded_rows,compact_rows,instruction_rows,function_header_rows,data_rows,unknown_bytes,"
+            "unknown_runs,segment_headers FROM listing_scope_row_counts WHERE project_id=? AND space=? AND scope_start=?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<std::array<std::uint64_t, 8U>>{};
+        if (rows->size() != 1U || rows->front().size() != 8U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing scope counters have an invalid row shape"));
+        std::array<std::uint64_t, 8U> counts{};
+        for (std::size_t index{}; index < counts.size(); ++index) {
+            const auto parsed = sqlite_listing_query_detail::parse_unsigned(
+                rows->front()[index], "Listing scope row-family count");
+            if (!parsed)
+                return std::unexpected(parsed.error());
+            counts[index] = *parsed;
+        }
+        return std::optional<std::array<std::uint64_t, 8U>>{counts};
+    }
+
     /// Visits effective decoded candidates for one address scope without copying a project-wide manifest or a second
     /// instruction vector.
     /// @param address_space Exact address-space identity.
@@ -1793,6 +1823,7 @@ private:
                 : access == contracts::QueryAccessPattern::bounded_transient
                       ? CacheAccessPattern::bounded_transient
                       : CacheAccessPattern::interactive;
+        bool retain_interactive_cache = cache_access == CacheAccessPattern::interactive;
         // A one-shot compatibility snapshot has no subsequent UI retry, so sequential reads get a bounded two-second
         // window for concurrent decompiler leases to drain; interactive pages retain their shorter latency bound.
         constexpr std::size_t maximum_interactive_cache_admission_retries{12U};
@@ -1846,12 +1877,51 @@ private:
             resident_budget = cache_budget_->try_reserve(
                 CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U}, cache_access);
         }
+        std::size_t transient_fallback_retries{};
+        if (!resident_budget && access == contracts::QueryAccessPattern::interactive && !cancellation.stop_requested()) {
+            // Keep a requested page usable when retained caches occupy the interactive share. One bounded scope can
+            // borrow the reserved transient share, then its lease is released with the query instead of entering the
+            // LRU; the rendered RPC page still owns only its bounded response rows.
+            constexpr std::size_t maximum_transient_fallback_retries{8U};
+            constexpr auto transient_fallback_retry_delay = std::chrono::milliseconds{25};
+            const auto& listing_limit = limits.category_limits[listing_category_index];
+            const bool transient_request_can_fit =
+                estimated_resident_bytes <= listing_limit.resident_bytes &&
+                estimated_resident_bytes <= limits.total_resident_bytes;
+            while (transient_request_can_fit && !resident_budget &&
+                   transient_fallback_retries <= maximum_transient_fallback_retries &&
+                   !cancellation.stop_requested()) {
+                resident_budget = cache_budget_->try_reserve(
+                    CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
+                    CacheAccessPattern::bounded_transient);
+                if (resident_budget || transient_fallback_retries == maximum_transient_fallback_retries)
+                    break;
+                std::this_thread::sleep_for(transient_fallback_retry_delay);
+                ++transient_fallback_retries;
+            }
+            if (resident_budget) {
+                retain_interactive_cache = false;
+                telemetry::log(
+                    telemetry::Severity::info, "storage",
+                    "Listing scope used bounded transient capacity under retained-cache pressure",
+                    std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
+                               telemetry::Field{"recode.cache.access_pattern", std::string{"bounded_transient"}},
+                               telemetry::Field{"recode.cache.requested_resident_bytes",
+                                                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                    estimated_resident_bytes,
+                                                    static_cast<std::uint64_t>(
+                                                        std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"recode.cache.admission_retry_count",
+                                                static_cast<std::int64_t>(cache_admission_retry_count +
+                                                                          transient_fallback_retries)}});
+            }
+        }
         if (!resident_budget && cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
         const auto admission_wait = std::chrono::steady_clock::now() - retry_started;
         const auto admission_wait_ms = static_cast<std::int64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(admission_wait).count());
-        if (resident_budget && cache_admission_retry_count != 0U)
+        if (resident_budget && cache_admission_retry_count != 0U && retain_interactive_cache)
             telemetry::log(telemetry::Severity::debug, "storage",
                            "Listing scope admitted after shared cache pressure cleared",
                            std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
@@ -1894,7 +1964,7 @@ private:
                 "Finish or cancel other large reads, reduce concurrent project activity, or retry a smaller listing page."));
         }
         replacement.resident_budget = std::move(*resident_budget);
-        if (eligible_for_local_cache && access == contracts::QueryAccessPattern::interactive) {
+        if (eligible_for_local_cache && retain_interactive_cache) {
             // Keep this reader's encoded-byte and group-count caps independent from the shared process budget.
             while (!recent_scope_keys_.empty() &&
                    (cached_groups_.size() >= maximum_cached_scope_groups ||
@@ -1973,7 +2043,7 @@ private:
         sort_records(replacement.records);
         replacement.encoded_byte_length = total_bytes;
         auto loaded_group = std::make_shared<CachedGroup>(std::move(replacement));
-        if (eligible_for_local_cache && access == contracts::QueryAccessPattern::interactive) {
+        if (eligible_for_local_cache && retain_interactive_cache) {
             recent_scope_keys_.push_front(cache_key);
             cached_scope_bytes_ += loaded_group->encoded_byte_length;
             loaded_group->admitted_to_lru = true;
