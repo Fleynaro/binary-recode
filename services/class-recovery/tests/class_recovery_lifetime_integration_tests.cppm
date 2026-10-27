@@ -532,6 +532,9 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
 
     // Durable snapshots must retain the region-relative coordinate so clients can distinguish a frame base from
     // another address within the same activation after the source Global DFG has been released.
+    ASSERT_GT(model.cfg_edge_identities.size(), 0U);
+    EXPECT_TRUE(model.cfg_edge_identities.view(0U).text_page_copy)
+        << "Snapshot validation must compare CFG-edge anchors whose row views own evictable page-backed text.";
     const auto encoded_model = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model) << encoded_model.error().message;
     EXPECT_NE(encoded_model->find("\"region_displacement\":-32"), std::string::npos);

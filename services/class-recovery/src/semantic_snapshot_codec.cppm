@@ -2609,7 +2609,16 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             DiagnosticCode::invalid_argument,
             "Implicit-entry storage table contains an orphan or unordered fact"));
     std::set<std::pair<std::uint32_t, GlobalDfgId>> cfg_edge_keys;
-    std::map<std::string_view, std::string, std::less<>> cfg_edge_material_by_anchor;
+    struct CfgEdgeAnchorProbe final {
+        /// Process-local hash used only to group equal stable-anchor strings during this validation pass.
+        std::size_t anchor_hash{};
+        /// Dense row ordinal used to re-read owning views only when a hash group needs exact comparison.
+        std::size_t edge_index{};
+    };
+    // Keep the collision index to two machine words per edge. Owning every digest as a map key would duplicate
+    // page-backed identity text and materially increase snapshot-validation peak memory on large programs.
+    std::vector<CfgEdgeAnchorProbe> cfg_edge_anchor_probes;
+    cfg_edge_anchor_probes.reserve(model.cfg_edge_identities.size());
     for (const auto edge_index : cancellable_indexes(model.cfg_edge_identities.size(), cancellation)) {
         const auto edge = model.cfg_edge_identities.view(edge_index);
         if (edge.function_index >= model.functions.size() || edge.local_id == 0U ||
@@ -2626,15 +2635,48 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (!valid_identity_digest(edge.stable_anchor, "psm-cfg-edge-sha256-v1-", expected_edge_material))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic CFG edge anchor fails canonical digest validation"));
-        const auto [previous, inserted] = cfg_edge_material_by_anchor.emplace(edge.stable_anchor,
-                                                                                expected_edge_material);
-        if (!inserted)
-            return std::unexpected(Error::make(
-                DiagnosticCode::invalid_argument,
-                previous->second == expected_edge_material
-                    ? "Semantic CFG edge directory contains a duplicate canonical anchor"
-                    : "Semantic CFG edge directory contains a digest collision"));
+        cfg_edge_anchor_probes.push_back(CfgEdgeAnchorProbe{
+            std::hash<std::string_view>{}(edge.stable_anchor), edge_index});
     }
+    // Page-backed text views own their selected strings, so no view-backed string_view may outlive the loop
+    // iteration that produced it. Sort compact row handles, then reacquire both owning views for exact comparison.
+    cancellation.set_stage("validate_cfg_edge_anchor_collisions");
+    cancellation.checkpoint();
+    std::ranges::sort(cfg_edge_anchor_probes, [](const CfgEdgeAnchorProbe& left,
+                                                const CfgEdgeAnchorProbe& right) {
+        return std::tie(left.anchor_hash, left.edge_index) < std::tie(right.anchor_hash, right.edge_index);
+    });
+    cancellation.checkpoint();
+    for (std::size_t group_begin = 0U; group_begin < cfg_edge_anchor_probes.size();) {
+        auto group_end = group_begin + 1U;
+        while (group_end < cfg_edge_anchor_probes.size() &&
+               cfg_edge_anchor_probes[group_end].anchor_hash ==
+                   cfg_edge_anchor_probes[group_begin].anchor_hash)
+            ++group_end;
+        for (auto current_index = group_begin; current_index < group_end; ++current_index) {
+            cancellation.observe_row();
+            const auto current = model.cfg_edge_identities.view(
+                cfg_edge_anchor_probes[current_index].edge_index);
+            for (auto previous_index = group_begin; previous_index < current_index; ++previous_index) {
+                cancellation.observe_row();
+                const auto previous = model.cfg_edge_identities.view(
+                    cfg_edge_anchor_probes[previous_index].edge_index);
+                if (current.stable_anchor != previous.stable_anchor)
+                    continue;
+                const bool same_canonical_material =
+                    model.functions[current.function_index].function_anchor ==
+                        model.functions[previous.function_index].function_anchor &&
+                    current.canonical_identity == previous.canonical_identity;
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    same_canonical_material
+                        ? "Semantic CFG edge directory contains a duplicate canonical anchor"
+                        : "Semantic CFG edge directory contains a digest collision"));
+            }
+        }
+        group_begin = group_end;
+    }
+    std::vector<CfgEdgeAnchorProbe>{}.swap(cfg_edge_anchor_probes);
     std::map<std::string, std::string, std::less<>> global_storage_material_by_anchor;
     std::set<std::string, std::less<>> global_storage_canonical_materials;
     for (const auto storage_index : cancellable_indexes(model.global_storage_identities.size(), cancellation)) {

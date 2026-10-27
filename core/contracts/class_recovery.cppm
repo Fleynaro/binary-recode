@@ -10854,7 +10854,7 @@ struct SemanticModelStatistics final {
     std::uint64_t value_flow_transitions{};
     /// Number of bounded Global DFG flow and slice queries performed during model construction.
     std::uint64_t value_flow_queries{};
-    /// Number of call-argument resolver queries used to bind caller values to callee entries.
+    /// Number of caller-to-callee argument requests resolved, including exact local-entry CFG fast paths.
     std::uint64_t call_input_queries{};
     /// Number of call-return resolver queries used to bind callee outputs to caller continuations.
     std::uint64_t call_output_queries{};

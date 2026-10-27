@@ -14,6 +14,7 @@ namespace recode::services::class_recovery::identity_collision_tests {
 
 using recode::core::contracts::SemanticIdentityStability;
 using recode::core::contracts::SemanticNodeIndexEntry;
+using recode::core::contracts::SemanticNodeIndexEntryView;
 using recode::core::contracts::SemanticNodeIndexTable;
 using recode::core::contracts::SemanticNodeKind;
 using recode::services::class_recovery::detail::SemanticNodeIdentityCollisionIndex;
@@ -35,6 +36,23 @@ using recode::services::class_recovery::detail::SemanticNodeIdentityCollisionInd
     return nodes;
 }
 
+/// Counts random-access identity reads without changing the table's exact view behavior.
+struct CountingNodeTable final {
+    /// Identity directory inspected by the collision-index algorithm.
+    const SemanticNodeIndexTable& nodes;
+    /// Number of row-view reads issued through this adapter.
+    mutable std::uint64_t access_count{};
+
+    /// Returns the dense occurrence count.
+    [[nodiscard]] std::size_t size() const noexcept { return nodes.size(); }
+
+    /// Reads one exact identity view and increments the test-only access counter.
+    [[nodiscard]] SemanticNodeIndexEntryView operator[](std::size_t occurrence) const {
+        ++access_count;
+        return nodes[occurrence];
+    }
+};
+
 /// Sorting preserves occurrence handles after the durable identity rows are reordered by their local graph keys.
 TEST(ClassRecoveryIdentityCollisionIndex, FindsExactDuplicateAnchorsAfterDirectoryReordering) {
     const std::array<std::string_view, 4U> anchors{
@@ -42,15 +60,15 @@ TEST(ClassRecoveryIdentityCollisionIndex, FindsExactDuplicateAnchorsAfterDirecto
     const auto nodes = make_identity_table(anchors);
     SemanticNodeIdentityCollisionIndex index;
     index.reserve(anchors.size());
-    index.add(3U);
-    index.add(2U);
-    index.add(0U);
-    index.add(1U);
+    for (std::uint32_t occurrence = 0U; occurrence < anchors.size(); ++occurrence)
+        index.add(occurrence, anchors[occurrence]);
 
-    index.sort_by_anchor(nodes);
+    const auto sort_summary = index.sort_by_anchor(nodes);
     const auto duplicate = index.first_duplicate(nodes);
     ASSERT_TRUE(duplicate);
     EXPECT_EQ(*duplicate, (std::pair<std::uint32_t, std::uint32_t>{1U, 3U}));
+    EXPECT_EQ(sort_summary.captured_anchor_prefix_count, anchors.size());
+    EXPECT_GT(sort_summary.exact_anchor_prefix_tie_comparison_count, 0U);
     EXPECT_EQ(index.occurrence_indices().size(), anchors.size());
     EXPECT_GE(index.capacity_bytes(), anchors.size() * sizeof(std::uint32_t));
 }
@@ -59,14 +77,38 @@ TEST(ClassRecoveryIdentityCollisionIndex, FindsExactDuplicateAnchorsAfterDirecto
 TEST(ClassRecoveryIdentityCollisionIndex, ComparesCompleteAnchorBytesForNearCollisions) {
     constexpr std::string_view first{"psm-node-sha256-v1-0123456789abcdef000000000000000000000000000000000000000000000000"};
     constexpr std::string_view second{"psm-node-sha256-v1-0123456789abcdef000000000000000000000000000000000000000000000001"};
-    const std::array<std::string_view, 3U> anchors{second, "another-anchor", first};
+    const std::array<std::string_view, 3U> anchors{
+        second,
+        "psm-node-sha256-v1-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        first};
     const auto nodes = make_identity_table(anchors);
     SemanticNodeIdentityCollisionIndex index;
     for (std::uint32_t occurrence = 0U; occurrence < anchors.size(); ++occurrence)
-        index.add(occurrence);
+        index.add(occurrence, anchors[occurrence], 0U);
 
-    index.sort_by_anchor(nodes);
+    const auto sort_summary = index.sort_by_anchor(nodes);
     EXPECT_FALSE(index.first_duplicate(nodes));
+    EXPECT_GT(sort_summary.exact_anchor_prefix_tie_comparison_count, 0U)
+        << "A shared lexical-prefix key must fall back to complete stable-anchor ordering.";
+}
+
+/// Captured lexical keys avoid random page-backed reads for distinct anchors, while retaining exact tie checks.
+TEST(ClassRecoveryIdentityCollisionIndex, CapturesLexicalKeysBeforeDirectoryPaging) {
+    const std::array<std::string_view, 4U> anchors{"anchor-a", "anchor-b", "anchor-c", "anchor-d"};
+    const auto nodes = make_identity_table(anchors);
+    CountingNodeTable counted_nodes{nodes};
+    SemanticNodeIdentityCollisionIndex index;
+    for (std::uint32_t occurrence = 0U; occurrence < anchors.size(); ++occurrence)
+        index.add(occurrence, anchors[occurrence]);
+
+    const auto sort_summary = index.sort_by_anchor(counted_nodes);
+
+    EXPECT_EQ(sort_summary.captured_anchor_prefix_count, anchors.size());
+    EXPECT_EQ(sort_summary.exact_anchor_prefix_tie_comparison_count, 0U);
+    EXPECT_EQ(counted_nodes.access_count, 0U)
+        << "Distinct captured keys should not reread durable identity rows from the sort comparator or duplicate scan.";
+    EXPECT_EQ(sort_summary.prefix_scratch_capacity_bytes, nodes.size() * sizeof(std::uint64_t));
+    EXPECT_FALSE(index.first_duplicate(counted_nodes));
 }
 
 /// A malformed staged handle is rejected before row access, and explicit release relinquishes its allocation.
@@ -75,10 +117,11 @@ TEST(ClassRecoveryIdentityCollisionIndex, RejectsInvalidHandlesAndReleasesScratc
     const auto nodes = make_identity_table(anchors);
     SemanticNodeIdentityCollisionIndex index;
     index.reserve(8U);
-    index.add(1U);
+    index.add(0U, "stable-anchor");
 
-    EXPECT_THROW(index.sort_by_anchor(nodes), std::logic_error);
-    EXPECT_GE(index.capacity_bytes(), 8U * sizeof(std::uint32_t));
+    const SemanticNodeIndexTable empty_nodes;
+    EXPECT_THROW(static_cast<void>(index.sort_by_anchor(empty_nodes)), std::logic_error);
+    EXPECT_GE(index.capacity_bytes(), 8U * sizeof(std::uint32_t) + 8U * sizeof(std::uint64_t));
     index.release();
     EXPECT_TRUE(index.occurrence_indices().empty());
     EXPECT_EQ(index.capacity_bytes(), 0U);

@@ -334,6 +334,12 @@ struct PreservedCallEffectInput final {
 /// Stores only the rare per-function candidates needed to interpret preserved stack-pointer call effects.
 using PreservedCallEffectInputMap = std::unordered_map<GlobalDfgId, PreservedCallEffectInput>;
 
+/// Retains the exact entry-only call proof bits needed after CFG blocks are released.
+struct FunctionWorkCallEntryProof final {
+    /// True only when this call is the first operation in a block with exactly one normal synthetic-entry edge.
+    std::uint8_t entry_only{};
+};
+
 /// Contains only the graph rows consumed by Class Recovery; the public Global DFG graph also owns query indexes
 /// that are intentionally absent from this detached build projection.
 struct FunctionWorkGraphProjection final {
@@ -357,6 +363,8 @@ struct FunctionWorkGraphProjection final {
     std::vector<GlobalDfgMemoryAccess> memory_accesses;
     /// Call boundary rows retained regardless of target availability.
     std::vector<GlobalDfgCallBoundary> call_boundaries;
+    /// Per-call exact entry-only proof retained after temporary CFG block rows are released.
+    std::vector<FunctionWorkCallEntryProof> call_entry_proofs;
     /// Actual machine-backed entry reads by storage slice.
     std::vector<GlobalDfgLocalInputRead> local_input_reads;
     /// Data byte order captured from the provider; absent layout keeps partial byte-to-bit projections unresolved.
@@ -778,10 +786,11 @@ private:
 /// analysis stage finishes. Each block retains its first instruction address for stable block identity and, when
 /// distinct, the function-entry address for reachability/lifetime membership. Block predecessor/successor rows are
 /// intentionally omitted because the canonical `cfg_edges` table already supplies both directions to the Class
-/// Recovery lifetime pass. When canonical operation order was verified, each block retains only its final operation
-/// for CFG-frontier explanation; lifetime analysis derives per-block call-boundary transfer rows and per-operation
-/// epochs from the canonical operation vector. An unverified graph keeps its complete ordered block membership as a
-/// conservative compatibility fallback. Canonical operations, forward value inputs, memory facts, and required CFG
+/// Recovery lifetime pass. A one-byte call proof preserves only the exact entry-only shape needed by later ABI
+/// binding after CFG block rows are released. When canonical operation order was verified, each block retains only
+/// its final operation for CFG-frontier explanation; lifetime analysis derives per-block call-boundary transfer rows
+/// and per-operation epochs from the canonical operation vector. An unverified graph keeps its complete ordered block
+/// membership as a conservative compatibility fallback. Canonical operations, forward value inputs, memory facts, and required CFG
 /// facts remain available to their consuming stages. When each Low P-code input/output storage slice is proven equal
 /// to its associated SSA value storage, the detached operation omits that duplicate descriptor and retains a compact
 /// per-operation flag so identity and guard logic can read the exact equivalent from SSA. Unmatched/malformed rows
@@ -873,6 +882,25 @@ private:
     }
     projection->memory_accesses = source.memory_accesses;
     projection->call_boundaries = source.call_boundaries;
+    projection->call_entry_proofs.reserve(source.call_boundaries.size());
+    for (const auto& call : source.call_boundaries) {
+        bool is_entry_only_call{};
+        if (call.operation != 0U && call.block != 0U && call.block <= source.blocks.size()) {
+            const auto& source_block = source.blocks[static_cast<std::size_t>(call.block - 1U)];
+            if (source_block.id == call.block && !source_block.operations.empty() &&
+                source_block.operations.front() == call.operation && source_block.predecessors.size() == 1U) {
+                const auto edge_id = source_block.predecessors.front();
+                if (edge_id != 0U && edge_id <= source.cfg_edges.size()) {
+                    const auto& edge = source.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                    is_entry_only_call = edge.id == edge_id && edge.source == 0U &&
+                                         edge.destination == call.block &&
+                                         edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+                }
+            }
+        }
+        projection->call_entry_proofs.push_back(
+            FunctionWorkCallEntryProof{static_cast<std::uint8_t>(is_entry_only_call ? 1U : 0U)});
+    }
     projection->local_input_reads = source.local_input_reads;
     // Profile payloads are interned separately by the whole-program handoff. Keeping no profile vectors in each
     // detached graph prevents identical ABI/effect contracts from multiplying with function count.
@@ -1044,6 +1072,7 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
     if (breakdown)
         active_component = &breakdown->call_and_local_input_bytes;
     add_vector(source.call_boundaries);
+    add_elements(source.call_boundaries.size(), sizeof(FunctionWorkCallEntryProof));
     for (const auto& boundary : source.call_boundaries)
         add_string(boundary.id);
     add_vector(source.local_input_reads);
@@ -9891,7 +9920,7 @@ public:
                     span.fail(error, "invalid_dense_operation_occurrence_id");
                     return std::unexpected(error);
                 }
-                node_identity_collision_index.add(occurrence->second);
+                node_identity_collision_index.add(occurrence->second, identity.anchor);
                 model->occurrences.push_back(SemanticNodeIndexEntry{
                     item.function_index, SemanticNodeKind::operation, operation.id, occurrence->second,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
@@ -9918,7 +9947,7 @@ public:
                 auto [identity, stability] = make_value_identity(
                     item.function_anchor, graph, value, model->occurrences, item.operation_occurrences,
                     canonical_source_manifest, unique_slots, item.pcode_storage_elided_by_operation);
-                node_identity_collision_index.add(occurrence->second);
+                node_identity_collision_index.add(occurrence->second, identity.anchor);
                 model->occurrences.push_back(SemanticNodeIndexEntry{
                     item.function_index, SemanticNodeKind::value, value.id, occurrence->second,
                     std::move(identity.anchor), std::move(identity.canonical_identity), stability});
@@ -9936,19 +9965,6 @@ public:
             span.fail(error, "invalid_occurrence_identity_permutation");
             return std::unexpected(error);
         }
-        telemetry::Span node_identity_order_span{
-            "class_recovery.sort_graph_node_identity_collision_handles", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
-        node_identity_collision_index.sort_by_anchor(model->occurrences);
-        const auto graph_node_identity_duplicate = node_identity_collision_index.first_duplicate(model->occurrences);
-        node_identity_order_span.attribute(
-            "class_recovery.identity_collision_index.graph_node_count",
-            bounded_handoff_count(static_cast<std::uint64_t>(node_identity_collision_index.occurrence_indices().size())));
-        node_identity_order_span.attribute("class_recovery.identity_collision_index.handle_capacity_bytes",
-                                           bounded_handoff_count(
-                                               node_identity_collision_index.capacity_bytes()));
-        node_identity_order_span.attribute("class_recovery.identity_collision_index.strategy",
-                                           "sorted_32bit_handles_exact_stable_anchor_comparison");
         const auto same_canonical_node_material = [&](std::uint32_t left_index, std::uint32_t right_index) {
             const auto left = model->occurrences[left_index];
             const auto right = model->occurrences[right_index];
@@ -9974,26 +9990,63 @@ public:
             }
             return std::string_view{"Two semantic nodes share one canonical durable identity"};
         };
-        if (graph_node_identity_duplicate) {
-            const auto error = Error::make(
-                DiagnosticCode::conflict,
-                std::string{duplicate_node_message(graph_node_identity_duplicate->first,
-                                                   graph_node_identity_duplicate->second)});
-            node_identity_order_span.fail(error, "graph_node_identity_collision");
-            identity_span.fail(error, "graph_node_identity_collision");
-            span.fail(error, "graph_node_identity_collision");
-            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
-                                      "validate_graph_node_identity", error);
-            return std::unexpected(error);
+        SemanticNodeAnchorSortSummary node_identity_sort_summary;
+        {
+            // Keep this span lifetime tight: the later inventory walk is a separate, much longer phase.
+            telemetry::Span node_identity_order_span{
+                "class_recovery.sort_graph_node_identity_collision_handles", telemetry::current_operation_id(),
+                telemetry::SpanKind::internal, "class_recovery"};
+            node_identity_sort_summary = node_identity_collision_index.sort_by_anchor(model->occurrences);
+            const auto graph_node_identity_duplicate =
+                node_identity_collision_index.first_duplicate(model->occurrences);
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.graph_node_count",
+                bounded_handoff_count(
+                    static_cast<std::uint64_t>(node_identity_collision_index.occurrence_indices().size())));
+            node_identity_order_span.attribute("class_recovery.identity_collision_index.handle_capacity_bytes",
+                                               bounded_handoff_count(node_identity_collision_index.capacity_bytes()));
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.captured_anchor_prefix_count",
+                bounded_handoff_count(node_identity_sort_summary.captured_anchor_prefix_count));
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.exact_anchor_prefix_tie_comparison_count",
+                bounded_handoff_count(node_identity_sort_summary.exact_anchor_prefix_tie_comparison_count));
+            node_identity_order_span.attribute("class_recovery.identity_collision_index.prefix_scratch_peak_bytes",
+                                               bounded_handoff_count(
+                                                   node_identity_sort_summary.prefix_scratch_capacity_bytes));
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.strategy",
+                "captured_64bit_digest_prefix_then_exact_stable_anchor_comparison");
+            if (graph_node_identity_duplicate) {
+                const auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    std::string{duplicate_node_message(graph_node_identity_duplicate->first,
+                                                       graph_node_identity_duplicate->second)});
+                node_identity_order_span.fail(error, "graph_node_identity_collision");
+                identity_span.fail(error, "graph_node_identity_collision");
+                span.fail(error, "graph_node_identity_collision");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                          "validate_graph_node_identity", error);
+                return std::unexpected(error);
+            }
+            node_identity_order_span.result("unique");
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery", "Sorted compact graph-node identity audit handles",
+                std::array{telemetry::Field{"node_count", bounded_handoff_count(static_cast<std::uint64_t>(
+                              node_identity_collision_index.occurrence_indices().size()))},
+                           telemetry::Field{"handle_capacity_bytes",
+                                            bounded_handoff_count(node_identity_collision_index.capacity_bytes())},
+                           telemetry::Field{"captured_anchor_prefix_count",
+                                            bounded_handoff_count(node_identity_sort_summary.captured_anchor_prefix_count)},
+                           telemetry::Field{"exact_anchor_prefix_tie_comparison_count",
+                                            bounded_handoff_count(node_identity_sort_summary
+                                                                      .exact_anchor_prefix_tie_comparison_count)},
+                           telemetry::Field{"prefix_scratch_peak_bytes",
+                                            bounded_handoff_count(node_identity_sort_summary
+                                                                      .prefix_scratch_capacity_bytes)},
+                           telemetry::Field{"strategy",
+                                            "captured_64bit_digest_prefix_then_exact_stable_anchor_comparison"}});
         }
-        node_identity_order_span.result("unique");
-        telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Sorted compact graph-node identity audit handles",
-            std::array{telemetry::Field{"node_count", bounded_handoff_count(
-                              static_cast<std::uint64_t>(node_identity_collision_index.occurrence_indices().size()))},
-                       telemetry::Field{"handle_capacity_bytes",
-                                        bounded_handoff_count(node_identity_collision_index.capacity_bytes())},
-                       telemetry::Field{"strategy", "sorted_32bit_handles_exact_stable_anchor_comparison"}});
 
         // Persist exact CFG edge identities separately from block-local edge numbers; outgoing ordinals distinguish
         // parallel routes even when both target the same block.
@@ -10411,6 +10464,7 @@ public:
             graph_handoff_call_boundary_count,
             static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))));
         std::uint64_t call_input_resolution_cache_hit_count{};
+        std::uint64_t call_input_entry_only_fast_path_count{};
         std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
         std::uint64_t pointer_call_input_query_count{};
         std::uint64_t pointer_call_address_root_count{};
@@ -10442,6 +10496,67 @@ public:
         const auto bounded_telemetry_count = [](std::uint64_t count) {
             return static_cast<std::int64_t>(std::min(
                 count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        /// Resolves the common untouched register argument directly from the detached local CFG projection.
+        /// @param caller Function whose immutable graph projection owns the call boundary.
+        /// @param call Exact call-site row selected from that same projection.
+        /// @param storage ABI register slice requested at the callee entry.
+        /// @return Compact Global DFG-equivalent implicit-entry result only when the call is the first operation
+        ///         reached from the sole synthetic function-entry edge; otherwise no value, so the full resolver runs.
+        /// @pre The caller projection remains immutable for this build and its graph revision is pinned by inventory.
+        /// @post No graph body is reloaded and no data-flow rule is inferred for writes, joins, loops, or stack slots.
+        const auto resolve_entry_only_register_input = [&](const FunctionWork& caller,
+                                                           const GlobalDfgCallBoundary& call,
+                                                           const StorageLocation& storage)
+            -> std::optional<CompactCallInputResolution> {
+            if (!caller.graph || caller.graph->cfg_incomplete || storage.size == 0U ||
+                storage.space.name() != "register" || call.block == 0U || call.operation == 0U ||
+                caller.graph->call_entry_proofs.size() != caller.graph->call_boundaries.size())
+                return std::nullopt;
+
+            const auto call_index = static_cast<std::size_t>(
+                std::addressof(call) - caller.graph->call_boundaries.data());
+            if (call_index >= caller.graph->call_entry_proofs.size() ||
+                caller.graph->call_entry_proofs[call_index].entry_only == 0U)
+                return std::nullopt;
+
+            const GlobalDfgOperation* call_operation{};
+            if (caller.block_operation_membership_compacted && call.operation <= caller.graph->operations.size()) {
+                const auto& candidate = caller.graph->operations[static_cast<std::size_t>(call.operation - 1U)];
+                if (candidate.id == call.operation)
+                    call_operation = &candidate;
+            } else {
+                const auto candidate = std::ranges::find(
+                    caller.graph->operations, call.operation, &GlobalDfgOperation::id);
+                if (candidate != caller.graph->operations.end())
+                    call_operation = std::addressof(*candidate);
+            }
+            if (!call_operation || call_operation->parent_block != call.block)
+                return std::nullopt;
+
+            // This is the exact entry route used by resolve_local_locked: its operation guard qualifies the
+            // symbolic entry, and a complete CFG gives the same May/Unknown certainty as the canonical resolver.
+            std::string guard{"unknown"};
+            if (const auto operation_guard = caller.graph->operation_guards.find(call.operation);
+                operation_guard != caller.graph->operation_guards.end())
+                guard = operation_guard->second.expression;
+
+            std::optional<GlobalDfgId> persistent_entry_value;
+            const auto entry_value = std::ranges::find_if(
+                caller.graph->values, [&](const GlobalDfgValue& value) {
+                    return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                           *value.storage == storage;
+                });
+            if (entry_value != caller.graph->values.end())
+                persistent_entry_value = entry_value->id;
+
+            CompactCallInputResolution result;
+            result.alternatives.push_back(CompactCallInputAlternative{
+                caller.function_index, GlobalDfgValueKind::local_entry, persistent_entry_value,
+                persistent_entry_value ? std::nullopt : std::optional<StorageLocation>{storage},
+                guard.starts_with("unknown") ? GlobalDfgProofState::unknown : GlobalDfgProofState::may,
+                std::move(guard)});
+            return result;
         };
         // Keep detailed spans for small interactive query sets, but represent large call-input batches with one
         // stage span and aggregate counters instead of flooding the exporter with one span per static callsite.
@@ -10641,9 +10756,11 @@ public:
             for (const auto& storage : pointer_formals)
                 add_formal_demand(function_index, storage, true);
 
-        telemetry::Span formal_input_demand_span{
+        std::optional<telemetry::Span> formal_input_demand_span_storage;
+        formal_input_demand_span_storage.emplace(
             "class_recovery.discover_forwarded_abi_formals", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
+        auto& formal_input_demand_span = *formal_input_demand_span_storage;
         std::uint64_t formal_demand_query_count{};
         std::uint64_t formal_demand_propagation_count{};
         std::uint64_t forwarded_formal_count{};
@@ -10750,15 +10867,17 @@ public:
                        telemetry::Field{"forwarded_pointer_formal_count",
                                         bounded_telemetry_count(forwarded_pointer_formal_count)},
                        telemetry::Field{"work_budget_exhausted", formal_demand_budget_exhausted}});
+        formal_input_demand_span_storage.reset();
 
         // Resolve only direct callsites here; dynamic target feedback is added in the later target-overlay pass.
         // The resulting small cache is reused by the full call-binding pass to avoid duplicate resolver work.
-        telemetry::Span pointer_call_input_prepass_span{
+        std::optional<telemetry::Span> pointer_call_input_prepass_span;
+        pointer_call_input_prepass_span.emplace(
             "class_recovery.resolve_pointer_call_inputs", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
-        pointer_call_input_prepass_span.attribute("class_recovery.call_boundary_count",
+            telemetry::SpanKind::internal, "class_recovery");
+        pointer_call_input_prepass_span->attribute("class_recovery.call_boundary_count",
                                                    bounded_telemetry_count(graph_handoff_call_boundary_count));
-        pointer_call_input_prepass_span.attribute("class_recovery.query_telemetry_mode",
+        pointer_call_input_prepass_span->attribute("class_recovery.query_telemetry_mode",
                                                    aggregate_call_input_query_telemetry ? "aggregate" : "per_query");
         constexpr std::uint64_t call_boundary_progress_batch_size{10000U};
         std::uint64_t pointer_prepass_processed_call_boundary_count{};
@@ -10861,12 +10980,12 @@ public:
             }
         }
         finish_pointer_prepass_batch();
-        pointer_call_input_prepass_span.attribute("class_recovery.call_input_query_count",
+        pointer_call_input_prepass_span->attribute("class_recovery.call_input_query_count",
                                                    bounded_telemetry_count(pointer_call_input_query_count));
-        pointer_call_input_prepass_span.attribute(
+        pointer_call_input_prepass_span->attribute(
             "class_recovery.suppressed_call_input_query_span_count",
             bounded_telemetry_count(aggregate_call_input_query_telemetry ? pointer_call_input_query_count : 0U));
-        pointer_call_input_prepass_span.result("completed");
+        pointer_call_input_prepass_span->result("completed");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Pointer-formal call inputs resolved",
             std::array{telemetry::Field{"call_boundary_count",
@@ -10878,6 +10997,7 @@ public:
                                                                     : 0U)},
                        telemetry::Field{"telemetry_mode",
                                         aggregate_call_input_query_telemetry ? "aggregate" : "per_query"}});
+        pointer_call_input_prepass_span.reset();
 
         // The formal directory only classifies pointer-valued ABI inputs during direct-call prepass construction.
         // Later binding uses cached pointer results when present and resolves other ABI slots independently.
@@ -11633,9 +11753,11 @@ public:
         // A function-scoped stack coordinate is not a dynamic activation identity. Find direct-recursion SCCs with
         // iterative Kosaraju passes so a long call chain cannot consume the host stack or turn one static frame into
         // a must-alias claim across recursive invocations.
-        telemetry::Span recursive_activation_span{
+        std::optional<telemetry::Span> recursive_activation_span_storage;
+        recursive_activation_span_storage.emplace(
             "class_recovery.classify_recursive_stack_activations", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
+        auto& recursive_activation_span = *recursive_activation_span_storage;
         std::vector<bool> recursive_activation_functions(work.size(), false);
         std::vector<bool> visited_functions(work.size(), false);
         std::vector<std::uint32_t> function_finish_order;
@@ -11704,6 +11826,7 @@ public:
                                        static_cast<std::int64_t>(recursive_component_count)},
                        telemetry::Field{"recursive_function_count",
                                         static_cast<std::int64_t>(recursive_function_count)}});
+        recursive_activation_span_storage.reset();
 
         // SCC membership is durable in the compact per-function recursion flags; the traversal order and visited
         // scratch rows no longer participate in lifetime-effect propagation or the later field walk.
@@ -13404,8 +13527,10 @@ public:
 
         // Memory-access IDs are unique within their owning graph, and only normalized accesses produce a field row.
         // Sort the compact append-only associations once so later packed-flow and caller-context joins can binary-search.
-        telemetry::Span field_index_span{"class_recovery.compact_field_index", telemetry::current_operation_id(),
-                                         telemetry::SpanKind::internal, "class_recovery"};
+        std::optional<telemetry::Span> field_index_span_storage;
+        field_index_span_storage.emplace("class_recovery.compact_field_index", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "class_recovery");
+        auto& field_index_span = *field_index_span_storage;
         std::uint64_t compact_field_index_capacity_bytes{};
         std::uint64_t compact_field_index_descriptor_bytes{};
         std::uint64_t compact_field_index_header_bytes_avoided{};
@@ -13485,6 +13610,7 @@ public:
                                         bounded_telemetry_count(compact_field_index_header_bytes_avoided)},
                        telemetry::Field{"duplicate_access_id_count",
                                         bounded_telemetry_count(duplicate_field_access_id_count)}});
+        field_index_span_storage.reset();
 
         // Exact table-backed pointer adjustments can name a shared virtual-base address even though they do not
         // reduce to one compile-time ADD constant. Resolve group links after every observed memory root has an
@@ -13786,9 +13912,11 @@ public:
             }
         };
 
-        telemetry::Span packed_flow_span{"class_recovery.packed_value_projection",
+        std::optional<telemetry::Span> packed_flow_span_storage;
+        packed_flow_span_storage.emplace("class_recovery.packed_value_projection",
                                          telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                         "class_recovery"};
+                                         "class_recovery");
+        auto& packed_flow_span = *packed_flow_span_storage;
         const auto packed_flow_query_start = model->statistics.value_flow_queries;
         const auto packed_flow_transition_start = model->statistics.value_flow_transitions;
         const auto packed_flow_field_start = model->fields.size();
@@ -14174,6 +14302,7 @@ public:
                                         static_cast<std::int64_t>(model->fields.size() - packed_flow_field_start)},
                        telemetry::Field{"frontier_count",
                                         static_cast<std::int64_t>(packed_flow_frontier_count)}});
+        packed_flow_span_storage.reset();
 
         const auto full_bit_range = [](const std::optional<StorageLocation>& storage)
             -> std::optional<SemanticBitRange> {
@@ -15038,9 +15167,11 @@ public:
                        telemetry::Field{"strategy", "swap_after_static_dispatch_feedback"}});
         machine_read_index_release_span.reset();
 
-        telemetry::Span metadata_probe_span{"class_recovery.probe_virtual_table_metadata",
-                                              telemetry::current_operation_id(),
-                                              telemetry::SpanKind::internal, "class_recovery"};
+        std::optional<telemetry::Span> metadata_probe_span_storage;
+        metadata_probe_span_storage.emplace("class_recovery.probe_virtual_table_metadata",
+                                            telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "class_recovery");
+        auto& metadata_probe_span = *metadata_probe_span_storage;
         // The provider manifest was moved into the canonical semantic data manifest earlier in this build. Index the
         // durable relocation rows there; consulting the moved-from provider vector silently produced an empty map.
         std::map<Address, std::uint32_t> relocations_by_place;
@@ -15339,6 +15470,7 @@ public:
                        telemetry::Field{"unresolved_count", static_cast<std::int64_t>(metadata_unresolved_count)},
                        telemetry::Field{"address_point_relation_count",
                                         static_cast<std::int64_t>(metadata_address_point_relation_count)}});
+        metadata_probe_span_storage.reset();
 
         span.attribute("class_recovery.static_dispatch_queries",
                        static_cast<std::int64_t>(static_dispatch_queries));
@@ -15397,14 +15529,18 @@ public:
         std::uint64_t affine_receiver_expression_count{};
         std::uint64_t unresolved_affine_receiver_expression_count{};
         const auto call_input_query_count_before_binding = model->statistics.call_input_queries;
+        const auto call_input_entry_only_fast_path_count_before_binding =
+            call_input_entry_only_fast_path_count;
         const auto call_output_query_count_before_binding = model->statistics.call_output_queries;
-        telemetry::Span call_boundary_binding_span{
+        std::optional<telemetry::Span> call_boundary_binding_span;
+        call_boundary_binding_span.emplace(
             "class_recovery.bind_call_boundaries", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
-        call_boundary_binding_span.attribute("class_recovery.query_telemetry_mode",
+            telemetry::SpanKind::internal, "class_recovery");
+        call_boundary_binding_span->attribute("class_recovery.query_telemetry_mode",
                                               aggregate_call_input_query_telemetry ? "aggregate" : "per_query");
         std::uint64_t call_binding_batch_first_ordinal{};
         std::uint64_t call_binding_batch_input_query_begin{};
+        std::uint64_t call_binding_batch_entry_fast_path_begin{};
         std::uint64_t call_binding_batch_output_query_begin{};
         std::uint64_t call_binding_batch_indexed_value_begin{};
         std::uint64_t call_binding_batch_scanned_value_begin{};
@@ -15412,6 +15548,7 @@ public:
         const auto start_call_binding_batch = [&] {
             call_binding_batch_first_ordinal = call_boundary_binding_count + 1U;
             call_binding_batch_input_query_begin = model->statistics.call_input_queries;
+            call_binding_batch_entry_fast_path_begin = call_input_entry_only_fast_path_count;
             call_binding_batch_output_query_begin = model->statistics.call_output_queries;
             call_binding_batch_indexed_value_begin = call_effect_indexed_value_count;
             call_binding_batch_scanned_value_begin = call_effect_value_index_scan_count;
@@ -15436,6 +15573,19 @@ public:
                 "class_recovery.batch.call_input_query_count",
                 bounded_telemetry_count(model->statistics.call_input_queries -
                                         call_binding_batch_input_query_begin));
+            call_binding_batch_span->attribute(
+                "class_recovery.batch.call_input_entry_only_fast_path_count",
+                bounded_telemetry_count(call_input_entry_only_fast_path_count -
+                                        call_binding_batch_entry_fast_path_begin));
+            const auto batch_call_input_queries = model->statistics.call_input_queries -
+                                                  call_binding_batch_input_query_begin;
+            const auto batch_entry_fast_paths = call_input_entry_only_fast_path_count -
+                                                call_binding_batch_entry_fast_path_begin;
+            call_binding_batch_span->attribute(
+                "class_recovery.batch.call_input_global_dfg_resolver_call_count",
+                bounded_telemetry_count(batch_call_input_queries >= batch_entry_fast_paths
+                                            ? batch_call_input_queries - batch_entry_fast_paths
+                                            : 0U));
             call_binding_batch_span->attribute(
                 "class_recovery.batch.call_output_query_count",
                 bounded_telemetry_count(model->statistics.call_output_queries -
@@ -15479,9 +15629,10 @@ public:
         std::vector<std::uint32_t> implicit_entry_port_occurrences;
         std::uint64_t implicit_entry_port_cache_hit_count{};
         bool implicit_entry_port_budget_frontier_reported{};
-        telemetry::Span implicit_entry_port_span{
+        std::optional<telemetry::Span> implicit_entry_port_span;
+        implicit_entry_port_span.emplace(
             "class_recovery.index_symbolic_entry_ports", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
         const auto ensure_implicit_entry_port = [&](FunctionWork& owner, const StorageLocation& storage)
             -> Result<std::optional<std::uint32_t>> {
             if (owner.function_index >= model->functions.size() || storage.size == 0U)
@@ -15724,7 +15875,7 @@ public:
                             }
                             const auto port = ensure_implicit_entry_port(*callee, formal_storage);
                             if (!port) {
-                                implicit_entry_port_span.fail(port.error(), "create_formal_symbolic_entry_port");
+                                implicit_entry_port_span->fail(port.error(), "create_formal_symbolic_entry_port");
                                 span.fail(port.error(), "create_formal_symbolic_entry_port");
                                 return std::unexpected(port.error());
                             }
@@ -15805,19 +15956,28 @@ public:
                             resolved = &cached->second;
                             ++call_input_resolution_cache_hit_count;
                         } else {
-                            const auto resolution = global_dfg.resolve_call_input(
-                                call.id, GlobalDfgLocation{formal_storage, false, {}}, query_policy);
-                            ++model->statistics.call_input_queries;
-                            if (!resolution) {
-                                model->complete = false;
-                                model->frontiers.push_back(SemanticFrontier{
-                                    "call_input_resolution_failed", formal_occurrence, std::nullopt,
-                                    "Global DFG could not resolve the callsite-matched caller value for this entry "
-                                    "slice."});
-                                continue;
+                            if (auto entry_only = resolve_entry_only_register_input(caller, call, formal_storage)) {
+                                resolved_storage = std::move(*entry_only);
+                                resolved = &*resolved_storage;
+                                add_saturated(call_input_entry_only_fast_path_count, 1U);
+                                // Count a resolved binding request even though this bounded proof avoids the full
+                                // Global DFG call-input resolver invocation.
+                                ++model->statistics.call_input_queries;
+                            } else {
+                                const auto resolution = global_dfg.resolve_call_input(
+                                    call.id, GlobalDfgLocation{formal_storage, false, {}}, query_policy);
+                                ++model->statistics.call_input_queries;
+                                if (!resolution) {
+                                    model->complete = false;
+                                    model->frontiers.push_back(SemanticFrontier{
+                                        "call_input_resolution_failed", formal_occurrence, std::nullopt,
+                                        "Global DFG could not resolve the callsite-matched caller value for this entry "
+                                        "slice."});
+                                    continue;
+                                }
+                                resolved_storage = compact_call_input_resolution(*resolution);
+                                resolved = &*resolved_storage;
                             }
-                            resolved_storage = compact_call_input_resolution(*resolution);
-                            resolved = &*resolved_storage;
                         }
                         if (resolved->has_unresolved_remainder) {
                             model->complete = false;
@@ -15855,7 +16015,7 @@ public:
                                 const auto port = ensure_implicit_entry_port(source_work,
                                                                              *alternative.source_storage);
                                 if (!port) {
-                                    implicit_entry_port_span.fail(port.error(), "create_symbolic_entry_port");
+                                    implicit_entry_port_span->fail(port.error(), "create_symbolic_entry_port");
                                     span.fail(port.error(), "create_symbolic_entry_port");
                                     return std::unexpected(port.error());
                                 }
@@ -16075,28 +16235,49 @@ public:
             }
         }
         finish_call_binding_batch();
-        call_boundary_binding_span.attribute("class_recovery.call_boundary_count",
+        call_boundary_binding_span->attribute("class_recovery.call_boundary_count",
                                               bounded_telemetry_count(call_boundary_binding_count));
-        call_boundary_binding_span.attribute("class_recovery.call_input_query_count",
+        call_boundary_binding_span->attribute("class_recovery.call_input_query_count",
                                               bounded_telemetry_count(model->statistics.call_input_queries -
                                                                       call_input_query_count_before_binding));
-        call_boundary_binding_span.attribute("class_recovery.call_output_query_count",
+        call_boundary_binding_span->attribute(
+            "class_recovery.call_input_entry_only_fast_path_count",
+            bounded_telemetry_count(call_input_entry_only_fast_path_count -
+                                    call_input_entry_only_fast_path_count_before_binding));
+        const auto bound_call_input_queries = model->statistics.call_input_queries -
+                                              call_input_query_count_before_binding;
+        const auto bound_entry_fast_paths = call_input_entry_only_fast_path_count -
+                                            call_input_entry_only_fast_path_count_before_binding;
+        call_boundary_binding_span->attribute(
+            "class_recovery.call_input_global_dfg_resolver_call_count",
+            bounded_telemetry_count(bound_call_input_queries >= bound_entry_fast_paths
+                                        ? bound_call_input_queries - bound_entry_fast_paths
+                                        : 0U));
+        call_boundary_binding_span->attribute("class_recovery.call_output_query_count",
                                               bounded_telemetry_count(model->statistics.call_output_queries -
                                                                       call_output_query_count_before_binding));
-        call_boundary_binding_span.attribute("class_recovery.call_effect_index.owner_count",
+        call_boundary_binding_span->attribute("class_recovery.call_effect_index.owner_count",
                                               bounded_telemetry_count(call_effect_index_owner_count));
-        call_boundary_binding_span.attribute("class_recovery.call_effect_index.value_count",
+        call_boundary_binding_span->attribute("class_recovery.call_effect_index.value_count",
                                               bounded_telemetry_count(call_effect_indexed_value_count));
-        call_boundary_binding_span.attribute("class_recovery.call_effect_index.value_rows_scanned",
+        call_boundary_binding_span->attribute("class_recovery.call_effect_index.value_rows_scanned",
                                               bounded_telemetry_count(call_effect_value_index_scan_count));
-        call_boundary_binding_span.attribute("class_recovery.work_budget_exhausted", call_work_exhausted);
-        call_boundary_binding_span.result(call_work_exhausted ? "partial" : "complete");
+        call_boundary_binding_span->attribute("class_recovery.work_budget_exhausted", call_work_exhausted);
+        call_boundary_binding_span->result(call_work_exhausted ? "partial" : "complete");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Call-boundary relations resolved",
             std::array{telemetry::Field{"call_boundary_count", bounded_telemetry_count(call_boundary_binding_count)},
                        telemetry::Field{"call_input_query_count",
                                         bounded_telemetry_count(model->statistics.call_input_queries -
                                                                 call_input_query_count_before_binding)},
+                       telemetry::Field{"call_input_entry_only_fast_path_count",
+                                        bounded_telemetry_count(call_input_entry_only_fast_path_count -
+                                                                call_input_entry_only_fast_path_count_before_binding)},
+                       telemetry::Field{"call_input_global_dfg_resolver_call_count",
+                                        bounded_telemetry_count(bound_call_input_queries >= bound_entry_fast_paths
+                                                                    ? bound_call_input_queries -
+                                                                          bound_entry_fast_paths
+                                                                    : 0U)},
                        telemetry::Field{"call_output_query_count",
                                         bounded_telemetry_count(model->statistics.call_output_queries -
                                                                 call_output_query_count_before_binding)},
@@ -16108,6 +16289,7 @@ public:
                                         bounded_telemetry_count(call_effect_value_index_scan_count)},
                        telemetry::Field{"query_telemetry_mode",
                                         aggregate_call_input_query_telemetry ? "aggregate" : "per_query"}});
+        call_boundary_binding_span.reset();
 
         // The compact cache reuses demand-discovery and pointer-prepass results during ABI argument matching.
         // Once that scan ends, all alternatives have been copied into durable semantic relations or frontiers;
@@ -16489,7 +16671,7 @@ public:
                     previous.canonical_identity == current.canonical_identity
                         ? "Two semantic input ports share one canonical durable identity"
                         : "A durable symbolic input-port digest collision was detected");
-                implicit_entry_port_span.fail(error, "symbolic_entry_port_identity_collision");
+                implicit_entry_port_span->fail(error, "symbolic_entry_port_identity_collision");
                 span.fail(error, "symbolic_entry_port_identity_collision");
                 return std::unexpected(error);
             }
@@ -16510,7 +16692,7 @@ public:
                 const auto error = Error::make(
                     DiagnosticCode::conflict,
                     "The symbolic input-port address-space interner produced a duplicate canonical name");
-                implicit_entry_port_span.fail(error, "symbolic_entry_port_space_collision");
+                implicit_entry_port_span->fail(error, "symbolic_entry_port_space_collision");
                 span.fail(error, "symbolic_entry_port_space_collision");
                 return std::unexpected(error);
             }
@@ -16535,13 +16717,14 @@ public:
             const auto error = Error::make(
                 DiagnosticCode::invalid_argument,
                 "Symbolic input-port identities do not map one-to-one to semantic occurrence handles");
-            implicit_entry_port_span.fail(error, "symbolic_entry_port_occurrence_index");
+            implicit_entry_port_span->fail(error, "symbolic_entry_port_occurrence_index");
             span.fail(error, "symbolic_entry_port_occurrence_index");
             return std::unexpected(error);
         }
-        telemetry::Span identity_cross_table_span{
+        std::optional<telemetry::Span> identity_cross_table_span;
+        identity_cross_table_span.emplace(
             "class_recovery.merge_graph_and_entry_port_identity_anchors", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
         const auto graph_identity_handles = node_identity_collision_index.occurrence_indices();
         const auto graph_identity_count = static_cast<std::uint64_t>(graph_identity_handles.size());
         std::size_t graph_identity_position{};
@@ -16562,16 +16745,16 @@ public:
             else
                 ++entry_port_position;
         }
-        identity_cross_table_span.attribute(
+        identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.graph_node_count",
             bounded_telemetry_count(graph_identity_count));
-        identity_cross_table_span.attribute(
+        identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.entry_port_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(implicit_entry_port_occurrences.size())));
-        identity_cross_table_span.attribute(
+        identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.handle_capacity_bytes",
             bounded_telemetry_count(node_identity_collision_index.capacity_bytes()));
-        identity_cross_table_span.attribute(
+        identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.cross_table_comparisons",
             bounded_telemetry_count(static_cast<std::uint64_t>(graph_identity_position + entry_port_position +
                                                                 (cross_table_duplicate ? 1U : 0U))));
@@ -16579,17 +16762,17 @@ public:
             const auto error = Error::make(DiagnosticCode::conflict,
                                            std::string{duplicate_node_message(cross_table_duplicate->first,
                                                                               cross_table_duplicate->second)});
-            identity_cross_table_span.fail(error, "entry_port_node_identity_collision");
-            implicit_entry_port_span.fail(error, "entry_port_node_identity_collision");
+            identity_cross_table_span->fail(error, "entry_port_node_identity_collision");
+            implicit_entry_port_span->fail(error, "entry_port_node_identity_collision");
             span.fail(error, "entry_port_node_identity_collision");
             telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
                                       "validate_entry_port_node_identity", error);
             return std::unexpected(error);
         }
-        identity_cross_table_span.result("unique");
+        identity_cross_table_span->result("unique");
         const auto identity_collision_index_capacity_bytes = node_identity_collision_index.capacity_bytes();
         node_identity_collision_index.release();
-        identity_cross_table_span.attribute(
+        identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.remaining_handle_capacity_bytes",
             bounded_telemetry_count(node_identity_collision_index.capacity_bytes()));
         telemetry::log_required(
@@ -16602,16 +16785,26 @@ public:
                                         bounded_telemetry_count(identity_collision_index_capacity_bytes)},
                        telemetry::Field{"remaining_handle_capacity_bytes",
                                         bounded_telemetry_count(node_identity_collision_index.capacity_bytes())}});
-        implicit_entry_port_span.attribute(
+        identity_cross_table_span.reset();
+        implicit_entry_port_span->attribute(
             "class_recovery.implicit_entry_port_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(model->implicit_entry_ports.size())));
-        implicit_entry_port_span.attribute(
+        implicit_entry_port_span->attribute(
+            "class_recovery.call_input_entry_only_fast_path_count",
+            bounded_telemetry_count(call_input_entry_only_fast_path_count -
+                                    call_input_entry_only_fast_path_count_before_binding));
+        implicit_entry_port_span->attribute(
+            "class_recovery.call_input_global_dfg_resolver_call_count",
+            bounded_telemetry_count(bound_call_input_queries >= bound_entry_fast_paths
+                                        ? bound_call_input_queries - bound_entry_fast_paths
+                                        : 0U));
+        implicit_entry_port_span->attribute(
             "class_recovery.implicit_entry_port_deduplication_hit_count",
             bounded_telemetry_count(implicit_entry_port_cache_hit_count));
-        implicit_entry_port_span.attribute(
+        implicit_entry_port_span->attribute(
             "class_recovery.implicit_entry_port_address_space_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(model->implicit_entry_port_address_spaces.size())));
-        implicit_entry_port_span.result(model->complete ? "complete" : "partial");
+        implicit_entry_port_span->result(model->complete ? "complete" : "partial");
         if (!model->implicit_entry_ports.empty())
             telemetry::log_required(
                 telemetry::Severity::info, "class_recovery",
@@ -16622,6 +16815,7 @@ public:
                                             bounded_telemetry_count(implicit_entry_port_cache_hit_count)},
                            telemetry::Field{"address_space_count", bounded_telemetry_count(
                               static_cast<std::uint64_t>(model->implicit_entry_port_address_spaces.size()))}});
+        implicit_entry_port_span.reset();
         span.attribute("class_recovery.external_callback_context_binding_count",
                        static_cast<std::int64_t>(external_callback_context_binding_count));
         span.attribute("class_recovery.external_callback_event_binding_count",
@@ -17787,9 +17981,11 @@ public:
         // Resolve memory immediately before field LOADs when local STOREs or a bounded call-effect summary shows
         // that an installed callee may write the accessed state. Packed fields need the complete byte container;
         // ordinary fields retain their exact source operands without manufacturing COPY nodes.
-        telemetry::Span memory_state_span{"class_recovery.memory_state_projection",
+        std::optional<telemetry::Span> memory_state_span_storage;
+        memory_state_span_storage.emplace("class_recovery.memory_state_projection",
                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                          "class_recovery"};
+                                          "class_recovery");
+        auto& memory_state_span = *memory_state_span_storage;
         std::uint64_t cfg_block_count_at_memory_state_start{};
         for (const auto& item : work)
             add_saturated(cfg_block_count_at_memory_state_start,
@@ -17964,69 +18160,79 @@ public:
             callers_by_callee[callee_index].push_back(static_cast<std::uint32_t>(caller_index));
             add_saturated(function_callee_edge_row_count, 1U);
         };
-        for (std::size_t caller_index = 0U; caller_index < work.size(); ++caller_index) {
-            const auto& caller = work[caller_index];
-            bool caller_has_resolved_callee{};
-            for (const auto& call : caller.graph->call_boundaries) {
-                if (aggregate_call_input_query_telemetry) {
-                    if (memory_call_target_batch_span &&
-                        memory_call_target_processed_boundary_count -
-                                memory_call_target_batch_first_ordinal + 1U >=
-                            call_boundary_progress_batch_size)
-                        finish_memory_call_target_batch();
-                    if (!memory_call_target_batch_span)
-                        start_memory_call_target_batch();
-                }
-                ++memory_call_target_processed_boundary_count;
-                if (memory_call_target_query_count >= policy.maximum_work_items) {
-                    function_has_open_call_effect[caller_index] = true;
-                    ++memory_call_target_query_failure_count;
-                    continue;
-                }
-                auto target_policy = policy.query;
-                bind_query_environment(target_policy, caller.graph->graph_version, query_environment);
-                target_policy.aggregate_call_boundary_query_telemetry = aggregate_call_input_query_telemetry;
-                ++memory_call_target_query_count;
-                const auto target_snapshot = global_dfg.get_call_targets(call.id, target_policy);
-                if (!target_snapshot) {
-                    function_has_open_call_effect[caller_index] = true;
-                    ++memory_call_target_query_failure_count;
-                    continue;
-                }
-                function_has_open_call_effect[caller_index] =
-                    function_has_open_call_effect[caller_index] || target_snapshot->residual_unknown;
-                for (const auto& target : target_snapshot->functions) {
-                    const auto target_anchor = make_function_anchor(target, canonical_source_manifest);
-                    const auto* target_work = find_work_by_anchor(target_anchor);
-                    if (!target_work || !target_work->graph || target_work->graph->function != target) {
+        const bool has_memory_load_fields = std::ranges::any_of(
+            model->fields, [](const auto& field) { return !field.is_write; });
+        memory_state_span.attribute("class_recovery.memory_state_projection.has_load_fields",
+                                    has_memory_load_fields);
+        memory_state_span.attribute("class_recovery.memory_state_projection.call_target_query_skipped",
+                                    !has_memory_load_fields);
+        if (has_memory_load_fields) {
+            // Call effects can influence this projection only through a memory LOAD. Avoid one target query per
+            // callsite when the model has no read fields; no memory-state result can consume those effects.
+            for (std::size_t caller_index = 0U; caller_index < work.size(); ++caller_index) {
+                const auto& caller = work[caller_index];
+                bool caller_has_resolved_callee{};
+                for (const auto& call : caller.graph->call_boundaries) {
+                    if (aggregate_call_input_query_telemetry) {
+                        if (memory_call_target_batch_span &&
+                            memory_call_target_processed_boundary_count -
+                                    memory_call_target_batch_first_ordinal + 1U >=
+                                call_boundary_progress_batch_size)
+                            finish_memory_call_target_batch();
+                        if (!memory_call_target_batch_span)
+                            start_memory_call_target_batch();
+                    }
+                    ++memory_call_target_processed_boundary_count;
+                    if (memory_call_target_query_count >= policy.maximum_work_items) {
                         function_has_open_call_effect[caller_index] = true;
+                        ++memory_call_target_query_failure_count;
                         continue;
                     }
-                    append_callee_candidate(caller_index, target_work->function_index,
-                                            caller_has_resolved_callee);
-                }
-                for (const auto& target_entry : target_snapshot->entries) {
-                    const auto target = function_indexes_by_entry.find(
-                        FunctionEntryKey{target_entry.space.name(), target_entry.offset});
-                    // An absent address or an empty collision bucket cannot certify an installed local writer.
-                    if (target == function_indexes_by_entry.end() || target->second.empty())
+                    auto target_policy = policy.query;
+                    bind_query_environment(target_policy, caller.graph->graph_version, query_environment);
+                    target_policy.aggregate_call_boundary_query_telemetry = aggregate_call_input_query_telemetry;
+                    ++memory_call_target_query_count;
+                    const auto target_snapshot = global_dfg.get_call_targets(call.id, target_policy);
+                    if (!target_snapshot) {
                         function_has_open_call_effect[caller_index] = true;
-                    else
-                        append_callee_candidate(caller_index, target->second.front(),
+                        ++memory_call_target_query_failure_count;
+                        continue;
+                    }
+                    function_has_open_call_effect[caller_index] =
+                        function_has_open_call_effect[caller_index] || target_snapshot->residual_unknown;
+                    for (const auto& target : target_snapshot->functions) {
+                        const auto target_anchor = make_function_anchor(target, canonical_source_manifest);
+                        const auto* target_work = find_work_by_anchor(target_anchor);
+                        if (!target_work || !target_work->graph || target_work->graph->function != target) {
+                            function_has_open_call_effect[caller_index] = true;
+                            continue;
+                        }
+                        append_callee_candidate(caller_index, target_work->function_index,
                                                 caller_has_resolved_callee);
-                }
-                if (!caller_has_resolved_callee &&
-                    target_snapshot->functions.empty() && target_snapshot->entries.empty() &&
-                    call.direct_target) {
-                    const auto& address_space = caller.graph->function.entry.space.name();
-                    const auto target = function_indexes_by_entry.find(
-                        FunctionEntryKey{address_space, *call.direct_target});
-                    // Preserve the former open-effect fallback when the staged inventory has no usable entry row.
-                    if (target == function_indexes_by_entry.end() || target->second.empty())
-                        function_has_open_call_effect[caller_index] = true;
-                    else
-                        append_callee_candidate(caller_index, target->second.front(),
-                                                caller_has_resolved_callee);
+                    }
+                    for (const auto& target_entry : target_snapshot->entries) {
+                        const auto target = function_indexes_by_entry.find(
+                            FunctionEntryKey{target_entry.space.name(), target_entry.offset});
+                        // An absent address or an empty collision bucket cannot certify an installed local writer.
+                        if (target == function_indexes_by_entry.end() || target->second.empty())
+                            function_has_open_call_effect[caller_index] = true;
+                        else
+                            append_callee_candidate(caller_index, target->second.front(),
+                                                    caller_has_resolved_callee);
+                    }
+                    if (!caller_has_resolved_callee &&
+                        target_snapshot->functions.empty() && target_snapshot->entries.empty() &&
+                        call.direct_target) {
+                        const auto& address_space = caller.graph->function.entry.space.name();
+                        const auto target = function_indexes_by_entry.find(
+                            FunctionEntryKey{address_space, *call.direct_target});
+                        // Preserve the former open-effect fallback when the staged inventory has no usable entry row.
+                        if (target == function_indexes_by_entry.end() || target->second.empty())
+                            function_has_open_call_effect[caller_index] = true;
+                        else
+                            append_callee_candidate(caller_index, target->second.front(),
+                                                    caller_has_resolved_callee);
+                    }
                 }
             }
         }
@@ -18310,9 +18516,11 @@ public:
             /// Durable semantic operation occurrence selected by the first staged row for this call-site identity.
             std::uint32_t occurrence{};
         };
-        telemetry::Span memory_call_occurrence_index_span{
+        std::optional<telemetry::Span> memory_call_occurrence_index_span_storage;
+        memory_call_occurrence_index_span_storage.emplace(
             "class_recovery.index_memory_call_site_occurrences", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
+        auto& memory_call_occurrence_index_span = *memory_call_occurrence_index_span_storage;
         std::vector<CallSiteOccurrenceIndexEntry> call_occurrence_by_site;
         std::uint64_t call_site_occurrence_lookup_candidate_count{};
         std::uint64_t memory_call_occurrence_processed_boundary_count{};
@@ -18393,6 +18601,7 @@ public:
             "class_recovery.memory_state.call_site_lookup.duplicate_rows_removed",
             bounded_telemetry_count(duplicate_call_site_occurrence_rows_removed));
         memory_call_occurrence_index_span.result("complete");
+        memory_call_occurrence_index_span_storage.reset();
         /// Resolves one Global DFG node reference only when its installed body revision matches the staged inventory.
         /// @param reference Stable function/revision/local-ID tuple from a value-flow memory component.
         /// @return Owning staged function record, or null when the reference is stale or outside this build inventory.
@@ -18404,9 +18613,11 @@ public:
                 return nullptr;
             return owner;
         };
-        telemetry::Span memory_field_projection_span{
+        std::optional<telemetry::Span> memory_field_projection_span_storage;
+        memory_field_projection_span_storage.emplace(
             "class_recovery.project_field_memory_sources", telemetry::current_operation_id(),
-            telemetry::SpanKind::internal, "class_recovery"};
+            telemetry::SpanKind::internal, "class_recovery");
+        auto& memory_field_projection_span = *memory_field_projection_span_storage;
         memory_field_projection_span.attribute(
             "class_recovery.memory_state.field_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(model->fields.size())));
@@ -18866,6 +19077,7 @@ public:
         memory_field_projection_span.attribute(
             "class_recovery.memory_state.unresolved_count", bounded_telemetry_count(memory_state_unresolved_count));
         memory_field_projection_span.result(memory_state_unresolved_count == 0U ? "complete" : "partial");
+        memory_field_projection_span_storage.reset();
         // All resolver calls are complete; retain only the final session label needed by a later local derivation.
         const std::string query_environment_session_identity = query_environment->session_identity;
         std::optional<telemetry::Span> query_environment_release_span;
@@ -19288,6 +19500,7 @@ public:
                        telemetry::Field{"store_context_index_strategy",
                                         "sorted_flat_operation_context_pairs"},
                        telemetry::Field{"store_context_index_released_after_use", true}});
+        memory_state_span_storage.reset();
 
         // Current-memory facts are the authority for local STORE-to-LOAD value transfer. Project only complete
         // same-function full-width byte mappings into exact type constraints; packed fragments remain represented
@@ -19482,8 +19695,10 @@ public:
         // a view cross several call boundaries while keeping the original machine observation and every immediate
         // callsite in a durable provenance chain. Caller invocation and source guard contexts remain separate because
         // they belong to different function-local predicate scopes.
-        telemetry::Span projection_span{"class_recovery.field_projection", telemetry::current_operation_id(),
-                                         telemetry::SpanKind::internal, "class_recovery"};
+        std::optional<telemetry::Span> projection_span_storage;
+        projection_span_storage.emplace("class_recovery.field_projection", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "class_recovery");
+        auto& projection_span = *projection_span_storage;
         // Reserve this bounded test-capture key before the projection span reaches its attribute cap. The final
         // value below counts caller-guarded field views, rather than only callee-local discriminator comparisons.
         projection_span.attribute("class_recovery.projected_caller_guarded_field_count", std::int64_t{});
@@ -20887,6 +21102,7 @@ public:
                            telemetry::Field{"projected_field_count",
                                             bounded_telemetry_count(interprocedural_field_projection_count)}});
         }
+        projection_span_storage.reset();
 
         // The same unguarded field slot can be accessed through several function bodies. Relate those contents as
         // type constraints only after caller-side field projections have established one common owner view; this
@@ -21263,6 +21479,7 @@ public:
         std::uint64_t released_graph_projection_phi_edge_count{};
         std::uint64_t released_graph_projection_cfg_edge_count{};
         std::uint64_t released_graph_projection_call_count{};
+        std::uint64_t released_graph_projection_call_entry_proof_count{};
         std::uint64_t released_graph_projection_local_input_read_count{};
         std::uint64_t released_graph_projection_guard_count{};
         std::uint64_t transferred_machine_profile_function_count{};
@@ -21282,6 +21499,8 @@ public:
             add_saturated(released_graph_projection_cfg_edge_count, static_cast<std::uint64_t>(graph.cfg_edges.size()));
             add_saturated(released_graph_projection_call_count,
                           static_cast<std::uint64_t>(graph.call_boundaries.size()));
+            add_saturated(released_graph_projection_call_entry_proof_count,
+                          static_cast<std::uint64_t>(graph.call_entry_proofs.size()));
             add_saturated(released_graph_projection_local_input_read_count,
                           static_cast<std::uint64_t>(graph.local_input_reads.size()));
             add_saturated(released_graph_projection_guard_count,
@@ -21297,6 +21516,8 @@ public:
                                sizeof(GlobalDfgValue));
             add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.call_boundaries.capacity(),
                                sizeof(GlobalDfgCallBoundary));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.call_entry_proofs.capacity(),
+                               sizeof(FunctionWorkCallEntryProof));
             add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.local_input_reads.capacity(),
                                sizeof(GlobalDfgLocalInputRead));
             add_capacity_bytes(estimated_released_graph_projection_vector_bytes,
@@ -21480,6 +21701,9 @@ public:
         graph_projection_release_span->attribute(
             "class_recovery.graph_projection_release.call_count",
             bounded_telemetry_count(released_graph_projection_call_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.call_entry_proof_count",
+            bounded_telemetry_count(released_graph_projection_call_entry_proof_count));
         graph_projection_release_span->attribute(
             "class_recovery.graph_projection_release.local_input_read_count",
             bounded_telemetry_count(released_graph_projection_local_input_read_count));

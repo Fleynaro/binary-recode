@@ -9721,6 +9721,108 @@ TEST(ClassRecoveryScale, DISABLED_TwoHundredThousandFunctionInventoryKeepsRepres
         "TwoHundredThousandFunctionInventoryRepresentativeDensity");
 }
 
+/// Keeps the fast-path proof alive after the bulk CFG block projection is released and rejects nearby shapes safely.
+/// One caller enters directly at CALL; another executes an unrelated COPY before CALL in the same block and must use
+/// the canonical Global DFG resolver. Both calls pass the same untouched RCX entry value to one shared handler.
+TEST(ClassRecoveryScale, EntryOnlyCallInputProofSurvivesCfgReleaseAndRejectsNonEntryCalls) {
+    constexpr std::uint64_t handler_entry = 0x2f0000U;
+    constexpr std::uint64_t fast_caller_entry = 0x2f0100U;
+    constexpr std::uint64_t fallback_caller_entry = 0x2f0200U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    auto handler = function_input("entry_input_handler", "ram", handler_entry, {
+        one_operation_instruction(
+            "entry_input_handler", "ram", handler_entry,
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U),
+                      {storage("register", 0x08U, 8U)})),
+        one_operation_instruction(
+            "entry_input_handler", "ram", handler_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 8U)}), return_flow()),
+    });
+    handler.calling_convention_profile = profile;
+
+    const auto call_operation = [](std::uint64_t target) {
+        return operation(PcodeOpcode::call, std::nullopt, {storage("const", target, 8U)});
+    };
+    auto fast_caller = function_input("entry_input_fast_caller", "ram", fast_caller_entry, {
+        one_operation_instruction(
+            "entry_input_fast_caller", "ram", fast_caller_entry,
+            call_operation(handler_entry),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, handler_entry}, std::nullopt, true, false}),
+        one_operation_instruction(
+            "entry_input_fast_caller", "ram", fast_caller_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    fast_caller.calling_convention_profile = profile;
+
+    auto fallback_caller = function_input("entry_input_fallback_caller", "ram", fallback_caller_entry, {
+        instruction("entry_input_fallback_caller", Address{AddressSpaceId{"ram"}, fallback_caller_entry}, {
+            operation(PcodeOpcode::copy, storage("unique", fallback_caller_entry + 0x100U, 8U),
+                      {storage("const", 1U, 8U)}),
+            call_operation(handler_entry),
+        }, FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, handler_entry}, std::nullopt, true, false}),
+        one_operation_instruction(
+            "entry_input_fallback_caller", "ram", fallback_caller_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    fallback_caller.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::array inputs{handler, fast_caller, fallback_caller};
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    ASSERT_TRUE(std::ranges::all_of(*graph_batch, [](const auto& graph) { return static_cast<bool>(graph); }));
+    EXPECT_EQ((*graph_batch)[1]->call_boundaries.size(), 1U);
+    EXPECT_EQ((*graph_batch)[2]->call_boundaries.size(), 1U);
+
+    telemetry::SpanCaptureScope spans;
+    const auto model_result = semantic_service->build(*global_dfg, "entry-only-call-input-proof-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    ASSERT_TRUE((*model_result)->complete);
+    EXPECT_EQ((*model_result)->statistics.call_input_queries, 2U);
+
+    const auto entry_port_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.index_symbolic_entry_ports";
+    });
+    ASSERT_NE(entry_port_span, spans.spans().end());
+    const auto read_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(entry_port_span->attributes, key, &telemetry::Field::key);
+        if (field == entry_port_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&field->value))
+            return *value;
+        return std::nullopt;
+    };
+    EXPECT_EQ(read_count("class_recovery.call_input_entry_only_fast_path_count"), 1);
+    EXPECT_EQ(read_count("class_recovery.call_input_global_dfg_resolver_call_count"), 1);
+
+    const auto memory_state_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.memory_state_projection";
+    });
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto read_memory_state_integer = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(memory_state_span->attributes, key, &telemetry::Field::key);
+        if (field == memory_state_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&field->value))
+            return *value;
+        return std::nullopt;
+    };
+    const auto memory_target_skip = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state_projection.call_target_query_skipped",
+        &telemetry::Field::key);
+    ASSERT_NE(memory_target_skip, memory_state_span->attributes.end());
+    const auto* skipped_memory_target_queries = std::get_if<bool>(&memory_target_skip->value);
+    ASSERT_NE(skipped_memory_target_queries, nullptr);
+    EXPECT_TRUE(*skipped_memory_target_queries);
+    EXPECT_EQ(read_memory_state_integer("class_recovery.memory_state_call_target_query_count"), 0);
+}
+
 /// Exercises the model's configured 200,000-function admission tier with a bounded-depth high-fan-in program.
 /// Every distinct caller passes an untouched Win64 RCX input to one shared handler, separating whole-program
 /// inventory scale from the deep relay behavior already measured by TenThousandFunctionRelayUsesIterativePointerTransfer.
@@ -9913,6 +10015,87 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
             return *value;
         return std::nullopt;
     };
+    const auto symbolic_entry_port_span = std::ranges::find_if(spans.spans(), [](const auto& captured) {
+        return captured.name == "class_recovery.index_symbolic_entry_ports";
+    });
+    ASSERT_NE(symbolic_entry_port_span, spans.spans().end());
+    const auto identity_sort_span = std::ranges::find_if(spans.spans(), [](const auto& captured) {
+        return captured.name == "class_recovery.sort_graph_node_identity_collision_handles";
+    });
+    ASSERT_NE(identity_sort_span, spans.spans().end());
+    const auto identity_sort_duration_ms = identity_sort_span->duration_ms;
+    const auto find_stage_duration_ms = [&](std::string_view name) -> std::optional<double> {
+        const auto stage = std::ranges::find(spans.spans(), name, &telemetry::CapturedSpanRecord::name);
+        if (stage == spans.spans().end())
+            return std::nullopt;
+        return stage->duration_ms;
+    };
+    struct StageDurationBound final {
+        std::string_view name;
+        double maximum_duration_ms;
+    };
+    constexpr std::array stage_duration_bounds{
+        StageDurationBound{"class_recovery.discover_forwarded_abi_formals", 60'000.0},
+        StageDurationBound{"class_recovery.resolve_pointer_call_inputs", 60'000.0},
+        StageDurationBound{"class_recovery.classify_recursive_stack_activations", 60'000.0},
+        StageDurationBound{"class_recovery.bind_call_boundaries", 60'000.0},
+        StageDurationBound{"class_recovery.index_symbolic_entry_ports", 60'000.0},
+        StageDurationBound{"class_recovery.merge_graph_and_entry_port_identity_anchors", 60'000.0},
+        StageDurationBound{"class_recovery.compact_field_index", 60'000.0},
+        StageDurationBound{"class_recovery.packed_value_projection", 60'000.0},
+        StageDurationBound{"class_recovery.probe_virtual_table_metadata", 60'000.0},
+        StageDurationBound{"class_recovery.index_memory_call_site_occurrences", 60'000.0},
+        StageDurationBound{"class_recovery.project_field_memory_sources", 60'000.0},
+        StageDurationBound{"class_recovery.field_projection", 60'000.0},
+        StageDurationBound{"class_recovery.memory_state_projection", 60'000.0},
+    };
+    for (const auto& bound : stage_duration_bounds) {
+        const auto duration_ms = find_stage_duration_ms(bound.name);
+        ASSERT_TRUE(duration_ms.has_value()) << "Expected one completed aggregate stage span: " << bound.name;
+        EXPECT_LT(*duration_ms, bound.maximum_duration_ms)
+            << "The stage span likely retained the enclosing model-build lifetime: " << bound.name;
+    }
+    const auto memory_state_span = std::ranges::find(spans.spans(), "class_recovery.memory_state_projection",
+                                                     &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto memory_target_skip = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state_projection.call_target_query_skipped",
+        &telemetry::Field::key);
+    ASSERT_NE(memory_target_skip, memory_state_span->attributes.end());
+    const auto* skipped_memory_target_queries = std::get_if<bool>(&memory_target_skip->value);
+    ASSERT_NE(skipped_memory_target_queries, nullptr);
+    EXPECT_TRUE(*skipped_memory_target_queries)
+        << "A memory-effect call-graph walk cannot affect a program with no memory LOAD fields.";
+    const auto memory_target_query_count = read_integer_span_attribute(
+        *memory_state_span, "class_recovery.memory_state_call_target_query_count");
+    ASSERT_TRUE(memory_target_query_count.has_value());
+    EXPECT_EQ(*memory_target_query_count, 0);
+    const auto identity_anchor_prefix_count = read_integer_span_attribute(
+        *identity_sort_span, "class_recovery.identity_collision_index.captured_anchor_prefix_count");
+    const auto identity_prefix_tie_comparison_count = read_integer_span_attribute(
+        *identity_sort_span, "class_recovery.identity_collision_index.exact_anchor_prefix_tie_comparison_count");
+    const auto identity_prefix_scratch_bytes = read_integer_span_attribute(
+        *identity_sort_span, "class_recovery.identity_collision_index.prefix_scratch_peak_bytes");
+    ASSERT_TRUE(identity_anchor_prefix_count.has_value());
+    ASSERT_TRUE(identity_prefix_tie_comparison_count.has_value());
+    ASSERT_TRUE(identity_prefix_scratch_bytes.has_value());
+    EXPECT_EQ(*identity_anchor_prefix_count,
+              static_cast<std::int64_t>((*model_result)->statistics.operations_scanned +
+                                        (*model_result)->statistics.values_scanned));
+    EXPECT_EQ(*identity_prefix_scratch_bytes,
+              *identity_anchor_prefix_count * static_cast<std::int64_t>(sizeof(std::uint64_t)));
+    EXPECT_LT(identity_sort_duration_ms, 60'000.0)
+        << "Sorting compact durable-node handles should not repeatedly reconstruct table views for every comparison.";
+    const auto entry_only_input_fast_paths = read_integer_span_attribute(
+        *symbolic_entry_port_span, "class_recovery.call_input_entry_only_fast_path_count");
+    const auto global_dfg_input_resolver_calls = read_integer_span_attribute(
+        *symbolic_entry_port_span, "class_recovery.call_input_global_dfg_resolver_call_count");
+    ASSERT_TRUE(entry_only_input_fast_paths.has_value());
+    ASSERT_TRUE(global_dfg_input_resolver_calls.has_value());
+    EXPECT_EQ(*entry_only_input_fast_paths, static_cast<std::int64_t>(expected_call_count));
+    EXPECT_EQ(*global_dfg_input_resolver_calls, 0)
+        << "The untouched entry-register fan-in should be answered from the pinned detached CFG facts, without "
+           "reloading each caller body for a full Global DFG query.";
     const auto estimated_projection_bytes = read_integer_span_attribute(
         *graph_handoff_span, "class_recovery.graph_handoff.estimated_projection_payload_bytes");
     const auto estimated_projection_string_bytes = read_integer_span_attribute(
@@ -10289,6 +10472,12 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
                        << "| Duplicate profile vector capacity removed (bytes) | "
                        << *machine_profile_duplicate_vector_bytes_avoided << " |\n"
                        << "| Collision-bucket bypasses | " << *machine_profile_collision_bypass_count << " |\n\n"
+                       << "| Durable node identity sort metric | Result |\n|---|---:|\n"
+                       << "| Sort duration (ms) | " << identity_sort_duration_ms << " |\n"
+                       << "| Stable anchor prefixes captured | " << *identity_anchor_prefix_count << " |\n"
+                       << "| Exact string comparisons after prefix ties | "
+                       << *identity_prefix_tie_comparison_count << " |\n"
+                       << "| Temporary prefix-array capacity (bytes) | " << *identity_prefix_scratch_bytes << " |\n\n"
                         << "| Function-manifest storage metric | Result |\n|---|---:|\n"
                         << "| Function rows | " << model.functions.size() << " |\n"
                         << "| Row and flat-text bytes on bounded backing | " << model.functions.backed_bytes()
@@ -10320,7 +10509,11 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
                        << "| Occurrences | " << model.occurrences.size() << " |\n"
                        << "| Relations | " << model.relations.size() << " |\n"
                        << "| Contexts | " << model.contexts.size() << " |\n"
-                       << "| Implicit entry ports | " << model.implicit_entry_ports.size() << " |\n";
+                       << "| Implicit entry ports | " << model.implicit_entry_ports.size() << " |\n"
+                       << "| Resolved call-input requests | " << model.statistics.call_input_queries << " |\n"
+                       << "| Exact entry-only local proofs | " << *entry_only_input_fast_paths << " |\n"
+                       << "| Global DFG call-input resolver invocations | "
+                       << *global_dfg_input_resolver_calls << " |\n";
     {
         std::lock_guard lock{stage_memory_samples_mutex};
         std::ranges::sort(stage_memory_samples, [](const auto& left, const auto& right) {

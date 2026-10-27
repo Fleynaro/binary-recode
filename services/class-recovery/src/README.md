@@ -15,12 +15,14 @@ not themselves the semantic evidence or the authority for a recovered type.
 ## Modules
 
 - [semantic_node_identity_collision_index.cppm](semantic_node_identity_collision_index.cppm) keeps a sorted 32-bit
-  occurrence-handle directory for exact duplicate durable-node-anchor validation. Stable anchors and canonical node
-  descriptors stay in the semantic model's shared identity arena; the temporary audit does not retain a second owning
-  map of anchor and collision-preimage strings. The builder checks graph-backed operation/value identities and later
-  merges sorted demand-created entry-port handles against that same exact anchor order before releasing the scratch.
-  This bounds the additional audit payload to four bytes per graph-backed node (excluding vector capacity slack) and
-  does not weaken byte-for-byte collision equality.
+  occurrence-handle directory plus one 64-bit lexical key per graph-backed node for exact duplicate durable-anchor
+  validation. The key is captured while each identity string is resident; current versioned node digests use their
+  first 64 digest bits, whose order matches the full lowercase-hex anchor order. Shared keys and mixed anchor formats
+  fall back to exact string comparisons, preserving bytewise sort order and collision equality. Stable anchors and
+  canonical node descriptors stay in the semantic model's shared identity arena; the temporary audit does not retain
+  another owning map of those strings. The builder later merges sorted demand-created entry-port handles against the
+  same exact anchor order. Temporary payload is 12 bytes per graph-backed node on 64-bit builds, excluding vector
+  capacity slack; the 200,000-function sparse test measured 6.1 MiB for 800,000 lexical keys.
 - [semantic_source_manifest.cppm](semantic_source_manifest.cppm) converts PE loader results into validated PSM source
   identities and bounded Global DFG machine-data snapshots. Source identities use length-framed SHA-256 material,
   exclude load bases from content identities, require an explicit exhaustive-inventory attestation, and withhold
@@ -68,6 +70,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   exact computed STORE operands retain full source-to-memory mappings, and branch alternatives remain distinct. Its
   path-complete byte-state contract accepts either a common known constant or an exhaustive set of exact mapped
   routes. Query count is bounded by `maximum_value_flow_queries` and unresolved same-space writes remain frontiers.
+  Interprocedural call-target effects are resolved for current-memory projection only when the model has at least one
+  read-field candidate (a non-write field occurrence). If no such candidate exists, the pass skips call-target queries
+  because no memory-state read can consume their effects; this shortcut is disabled whenever a read candidate exists.
   Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; proven
   no-write calls also retain the exact caller-side CFG context before their memory-preservation shortcut. Unsupported
   address expressions remain incomplete rather than being treated as object identity.
