@@ -275,21 +275,29 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
             "sqlite-batch-aggregate-event-" + std::to_string(index)));
     }
 
-    std::size_t captured_span_count{};
+    std::vector<telemetry::CapturedSpanRecord> captured_batch_spans;
     {
-        telemetry::SpanCaptureScope captured_spans;
+        telemetry::SpanCaptureScope captured_spans{"storage.sqlite_projection.persist_batch"};
         const auto persisted = projection_store.persist_batch(events);
         ASSERT_TRUE(persisted);
-        captured_span_count = captured_spans.spans().size();
+        captured_batch_spans = captured_spans.spans();
         EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
     }
-    EXPECT_EQ(captured_span_count, 3U);
+    ASSERT_EQ(captured_batch_spans.size(), 1U);
+    const auto& batch_span = captured_batch_spans.front();
+    const auto batch_statement_spans = std::ranges::find_if(
+        batch_span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.storage.sqlite.batch.cached_statement_span_count";
+        });
+    ASSERT_NE(batch_statement_spans, batch_span.attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(batch_statement_spans->value));
+    EXPECT_EQ(std::get<std::int64_t>(batch_statement_spans->value), 0);
 
     const auto statistics = projection_store.statement_statistics();
-    // The project-created batch reuses five prepared statements instead of preparing SQL once per event.
-    EXPECT_EQ(statistics.execution_calls, 33U);
-    EXPECT_EQ(statistics.preparations, 5U);
-    EXPECT_EQ(statistics.cache_hits, 28U);
+    // Batched FTS writes use two additional prepared statements while eliminating five executions per event batch.
+    EXPECT_EQ(statistics.execution_calls, 28U);
+    EXPECT_EQ(statistics.preparations, 7U);
+    EXPECT_EQ(statistics.cache_hits, 21U);
     EXPECT_EQ(statistics.failure_count, 0U);
 
     const auto reader = storage::SqliteConnection::open_readonly(database_path);
@@ -1195,8 +1203,18 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto recovered_coordinator =
         projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
-    ASSERT_EQ(recovered_projection->instructions().size(), 1U);
-    EXPECT_EQ(recovered_projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    // Chunk payloads remain canonical after replay; opening them by address must not require duplicate instruction rows.
+    EXPECT_TRUE(recovered_projection->instructions().empty());
+    const auto recovered_instruction = recovered_projection->instruction_at(replacement.key.address);
+    ASSERT_TRUE(recovered_instruction);
+    EXPECT_EQ(recovered_instruction->mnemonic, "ret");
+    const auto recovered_rank_progress = recovered_store->backfill_listing_rank_batch(16U);
+    ASSERT_TRUE(recovered_rank_progress) << recovered_rank_progress.error().message;
+    EXPECT_TRUE(recovered_rank_progress->ready);
+    const auto recovered_listing = recovered_projection->listing_page(
+        0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(recovered_listing) << recovered_listing.error().message;
+    EXPECT_EQ(recovered_listing->total_count, 1U);
     const auto recovered_checkpoint = recovered_store->checkpoint_state(project);
     ASSERT_TRUE(recovered_checkpoint);
     ASSERT_TRUE(*recovered_checkpoint);
@@ -1267,9 +1285,14 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
         core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
     ASSERT_TRUE(next_scope_draft) << (next_scope_draft ? "" : next_scope_draft.error().message);
     ASSERT_TRUE(coordinator.commit(project, std::span{&*next_scope_draft, 1U}));
-    const auto old_snapshot_page = before_scope_commit->listing_page(
-        0U, 10U, core::contracts::ListingQueryDirection::forward);
-    ASSERT_TRUE(old_snapshot_page) << (old_snapshot_page ? "" : old_snapshot_page.error().message);
+    const auto next_scope_rank_progress = projection_store->backfill_listing_rank_batch(16U);
+    ASSERT_TRUE(next_scope_rank_progress) << next_scope_rank_progress.error().message;
+    EXPECT_TRUE(next_scope_rank_progress->ready);
+    const core::contracts::ListingQueryRange old_snapshot_range{
+        core::AddressSpaceId{"ram"}, next_scope_start, next_scope_end, 0U, 10U,
+        core::contracts::ListingQueryDirection::forward};
+    const auto old_snapshot_page = before_scope_commit->listing_range_page(old_snapshot_range);
+    ASSERT_TRUE(old_snapshot_page) << old_snapshot_page.error().message;
     EXPECT_EQ(old_snapshot_page->total_count, 0U);
     const auto current_snapshot_page = projection->listing_page(
         0U, 10U, core::contracts::ListingQueryDirection::forward);
@@ -1626,6 +1649,9 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
 
     const auto replayed = coordinator.rebuild(project);
     ASSERT_TRUE(replayed) << (replayed ? "" : replayed.error().message);
+    const auto rank_progress = projection_store->backfill_listing_rank_batch(16U);
+    ASSERT_TRUE(rank_progress) << rank_progress.error().message;
+    EXPECT_TRUE(rank_progress->ready);
     const auto replayed_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
     ASSERT_TRUE(replayed_page) << (replayed_page ? "" : replayed_page.error().message);
     EXPECT_EQ(replayed_page->total_count, 3U);
@@ -1849,6 +1875,53 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionTreatsUnaddressedSymbolsAsNullAd
     ASSERT_EQ(dirty_scopes->size(), 1U);
     ASSERT_EQ(dirty_scopes->front().size(), 1U);
     EXPECT_EQ(dirty_scopes->front()[0], "0");
+}
+
+/// Verifies bounded set-oriented FTS updates preserve every event row and the latest current-symbol name.
+TEST(RuntimeInfrastructureTest, SqliteProjectionBatchesSearchIndexUpdates) {
+    constexpr std::size_t event_count{405U};
+    const auto directory = temporary_project_path("sqlite-batched-search-indexes");
+    const core::ProjectId project{"sqlite-batched-search-indexes-project"};
+    const core::CorrelationId correlation{"sqlite-batched-search-indexes-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(event_count);
+    for (std::size_t index = 0U; index < event_count; ++index) {
+        core::Symbol symbol;
+        if (index == 0U || index == 400U) {
+            symbol.id = core::EntityId{"batch-symbol-renamed"};
+            symbol.name = index == 0U ? "legacy_marker" : "current_marker";
+        } else {
+            symbol.id = core::EntityId{"batch-symbol-" + std::to_string(index)};
+            symbol.name = "batch_marker_" + std::to_string(index);
+        }
+        events.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project, symbol, correlation), index + 1U,
+            "fts-symbol-event-" + std::to_string(index)));
+    }
+    const auto persisted = projection_store.persist_batch(events);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+
+    const auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    const auto history_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2;");
+    ASSERT_TRUE(history_search_rows);
+    EXPECT_EQ(*history_search_rows, event_count);
+    const auto current_symbol_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbol_search_fts;");
+    ASSERT_TRUE(current_symbol_rows);
+    EXPECT_EQ(*current_symbol_rows, event_count - 1U);
+    const std::array<std::string, 1> old_name{"legacy_marker"};
+    const auto stale_name_rows = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM symbol_search_fts WHERE name=?;", old_name);
+    ASSERT_TRUE(stale_name_rows);
+    EXPECT_EQ(*stale_name_rows, 0U);
+    const std::array<std::string, 1> current_name{"current_marker"};
+    const auto renamed_rows = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM symbol_search_fts WHERE name=?;", current_name);
+    ASSERT_TRUE(renamed_rows);
+    EXPECT_EQ(*renamed_rows, 1U);
 }
 
 /// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.

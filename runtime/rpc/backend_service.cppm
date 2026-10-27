@@ -791,6 +791,7 @@ private:
             .preferred_image_base = query_state_.preferred_image_base,
             .functions = &query_state_.functions,
             .instructions = &query_state_.instructions,
+            .project_query = query_state_.project_query,
             .function_instruction_indices = &query_state_.function_instruction_indices,
             .debugger_registry = &debug_sessions_,
         };
@@ -2229,10 +2230,40 @@ private:
                         apply_function_source_overlays(function);
                         functions.push_back(function_summary(function));
                     }
+                    std::vector<core::FunctionSnapshot> initial_function_probe;
+                    const auto* initial_function_candidates = std::addressof(function_page);
+                    if (function_page.empty() && function_limit == 0U && function_count != 0U) {
+                        // Keep the image-only page empty while still returning a bounded startup target. A small indexed
+                        // probe avoids coupling `initialFunction` to the caller's page size or walking the catalog.
+                        constexpr std::size_t initial_function_probe_limit{64U};
+                        const auto probe_size = std::min(function_count, initial_function_probe_limit);
+                        if (query) {
+                            const auto probe = query->project_model_enumeration_page(
+                                core::contracts::ProjectModelEnumeration{
+                                    core::contracts::ProjectModelEnumerationKind::functions},
+                                0U, probe_size);
+                            if (!probe)
+                                throw RpcError{-32001, "Unable to read the initial workspace function: " +
+                                                           probe.error().message};
+                            if (const auto* rows =
+                                    std::get_if<std::vector<core::FunctionSnapshot>>(&probe->rows); rows != nullptr)
+                                initial_function_probe = *rows;
+                            else
+                                throw RpcError{-32001, "Initial workspace function probe returned an invalid row family"};
+                        } else {
+                            const auto cached_size = std::min(probe_size, query_state_.functions.size());
+                            initial_function_probe.insert(
+                                initial_function_probe.end(), query_state_.functions.begin(),
+                                query_state_.functions.begin() + static_cast<std::ptrdiff_t>(cached_size));
+                        }
+                        initial_function_candidates = std::addressof(initial_function_probe);
+                    }
+                    for (auto& function : initial_function_probe)
+                        apply_function_source_overlays(function);
                     const auto initial_function = std::ranges::find_if(
-                        function_page, [](const auto& function) { return !function.blocks.empty(); });
+                        *initial_function_candidates, [](const auto& function) { return !function.blocks.empty(); });
                     JsonValue initial_function_summary;
-                    if (initial_function != function_page.end())
+                    if (initial_function != initial_function_candidates->end())
                         initial_function_summary = function_summary(*initial_function);
                     return WorkspaceSnapshot{
                         .project =

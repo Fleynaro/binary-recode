@@ -874,6 +874,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::string named_global_payload;
     bool normalized_void_type_found{};
     bool function_signature_link_found{};
+    bool one_byte_ret_body_range_found{};
     std::size_t default_return_sentinel_count{};
     bool imported_type_file_found{};
     std::size_t imported_type_file_members{};
@@ -901,6 +902,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         if (entity.kind == "function") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             const auto name = payload.value("name", std::string{});
+            if (name == "__NLG_Dispatch2") {
+                const auto& body_ranges = payload.at("body_ranges");
+                ASSERT_EQ(body_ranges.size(), 1U) << payload.dump();
+                EXPECT_EQ(body_ranges.front().at("start").get<std::string>(), "0x140007200") << payload.dump();
+                EXPECT_EQ(body_ranges.front().at("end").get<std::string>(), "0x140007200") << payload.dump();
+                one_byte_ret_body_range_found = true;
+            }
             const auto source_id = payload.value("source_function_id", std::string{});
             const auto source_function_fields = source_function_fields_by_id.find(source_id);
             const auto source_symbol_fields = source_symbol_fields_by_id.find(source_id);
@@ -1176,6 +1184,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(normalized_void_type_found);
     EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    EXPECT_TRUE(one_byte_ret_body_range_found)
+        << "Ghidra's one-byte RET function must retain its authoritative body range in the normalized snapshot";
     EXPECT_GT(default_return_sentinel_count, 0U)
         << "The fixture must exercise Ghidra's ID-0 default return-type sentinel";
     EXPECT_TRUE(imported_type_file_found);

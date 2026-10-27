@@ -281,6 +281,9 @@ struct SourceTreeContext final {
     bool function_materialization_pending{};
     /// True when a persisted manifest proves these source files match this revision.
     bool function_files_are_current{};
+    /// True only when the function span represents the complete project inventory.
+    /// Partial pages may be published, but must never delete files or replace a whole-project manifest.
+    bool function_inventory_complete{true};
     /// Number of valid process-local function artifacts present before this publication can materialize missing ones.
     std::size_t cached_function_artifact_count{};
     /// Number of function source/header pairs already known to be materialized before publication.
@@ -317,6 +320,7 @@ public:
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
         span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
         span.attribute("recode.source_tree.manifest_current", context.function_files_are_current);
+        span.attribute("recode.source_tree.function_inventory_complete", context.function_inventory_complete);
         span.attribute("recode.source_tree.cached_artifact_count_before_generation",
                        static_cast<std::int64_t>(context.cached_function_artifact_count));
         span.attribute("recode.source_tree.materialized_function_file_count_before_generation",
@@ -461,7 +465,8 @@ public:
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         const auto function_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "function_files";
-        if (!context.function_materialization_pending && context.function_generation.errors.empty())
+        if (context.function_inventory_complete && !context.function_materialization_pending &&
+            context.function_generation.errors.empty())
             append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                               root, root / "functions", function_extensions, active_function_paths,
                                               true, user_owned_function_directories));
@@ -516,7 +521,8 @@ public:
                        static_cast<double>(function_stage_elapsed_us) / 1000.0);
 
         const auto manifest_stage_started_at = std::chrono::steady_clock::now();
-        if (!context.function_materialization_pending && context.function_generation.errors.empty()) {
+        if (context.function_inventory_complete && !context.function_materialization_pending &&
+            context.function_generation.errors.empty()) {
             failure_stage = "manifest";
             GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions);
         }
@@ -580,6 +586,7 @@ public:
                        {"sourceVersion", static_cast<std::int64_t>(context.source_version)},
                        {"generationPending", context.function_generation.state == "running" ||
                                                  context.function_generation.state == "queued"},
+                       {"functionInventoryComplete", context.function_inventory_complete},
                        {"generation", JsonValue{std::move(generation)}},
                        {"removedFiles", std::move(removed_files)},
                        {"files", std::move(files)}});

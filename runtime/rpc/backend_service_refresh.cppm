@@ -38,7 +38,8 @@ void BackendService::refresh_model() {
 
     // Keep only a fixed-size function working set. Listing rows, instructions, and symbols are fetched from their
     // SQLite/chunk indexes by the request that needs them; opening a project never hydrates those catalogs.
-    constexpr std::size_t function_cache_page_size{256U};
+    // A small bounded cache covers the common integration and medium-project cases without scaling with project size.
+    constexpr std::size_t function_cache_page_size{512U};
     using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
     const auto function_page = query->project_model_enumeration_page(
         core::contracts::ProjectModelEnumeration{EnumerationKind::functions}, 0U, function_cache_page_size);

@@ -512,25 +512,35 @@ private:
             } else {
                 // A direct callee without a recovered prototype is inspected only after a concrete caller instruction
                 // identifies it; register reads before the first call can then recover the used Windows x64 slots.
-                std::vector<core::Instruction> callee_instructions;
-                if (const auto callee_owner = find_function_index_by_entry(context_.functions, callee->key.entry);
-                    callee_owner) {
-                    const auto instruction_indices =
-                        core::instruction_indices_in_function(*callee, context_.instructions);
-                    for (const auto index : instruction_indices) {
-                        if (index >= context_.instructions.size())
-                            continue;
-                        auto callee_instruction = context_.instructions[index];
-                        if (callee_instruction.pcode.operations.empty() && context_.facade &&
-                            !callee_instruction.bytes.empty()) {
-                            const core::contracts::DecodeRequest decode_request{
-                                callee_instruction.key.address, callee_instruction.bytes,
-                                context_.instruction_processor_context()};
-                            if (const auto decoded = context_.facade->decode_instruction(decode_request))
-                                callee_instruction =
-                                    core::materialize_decoded_instruction(*decoded, callee_instruction.key.address);
-                        }
-                        callee_instructions.push_back(std::move(callee_instruction));
+                // Listing instructions deliberately are not hydrated into the project-wide RPC snapshot. ABI
+                // inference stops trusting caller-saved registers at the first CALL, so query only the entry window
+                // instead of materializing a potentially huge callee body for this compatibility fallback.
+                constexpr std::uint64_t maximum_entry_evidence_bytes{4U * 1024U};
+                core::AddressRangeSet entry_evidence_ranges;
+                const auto entry_body_range = std::ranges::find_if(
+                    callee->body.ranges(), [&](const core::AddressRange& range) {
+                        return range.contains(callee->key.entry);
+                    });
+                if (entry_body_range != callee->body.ranges().end()) {
+                    const auto available_after_entry = entry_body_range->end.offset - callee->key.entry.offset;
+                    const auto evidence_end_offset =
+                        callee->key.entry.offset +
+                        std::min(available_after_entry, maximum_entry_evidence_bytes - 1U);
+                    entry_evidence_ranges.add(core::AddressRange{
+                        callee->key.entry, core::Address{callee->key.entry.space, evidence_end_offset}});
+                }
+                auto callee_instructions = entry_evidence_ranges.empty()
+                                               ? std::vector<core::Instruction>{}
+                                               : target_query->instructions_in(entry_evidence_ranges);
+                for (auto& callee_instruction : callee_instructions) {
+                    if (callee_instruction.pcode.operations.empty() && context_.facade &&
+                        !callee_instruction.bytes.empty()) {
+                        const core::contracts::DecodeRequest decode_request{
+                            callee_instruction.key.address, callee_instruction.bytes,
+                            context_.instruction_processor_context()};
+                        if (const auto decoded = context_.facade->decode_instruction(decode_request))
+                            callee_instruction =
+                                core::materialize_decoded_instruction(*decoded, callee_instruction.key.address);
                     }
                 }
                 const auto entry_parameters =

@@ -2461,6 +2461,23 @@ private:
     /// @param address Canonical address text to validate against the entry ID.
     void validate_entry(std::string_view entry, std::string_view address) const {
         const auto parsed = context_.parse_address(address);
+        if (context_.listing_candidate_address) {
+            const auto lookup = context_.listing_candidate_address(parsed, {});
+            if (!lookup)
+                throw RpcError{-32001, "Unable to validate Listing entry address: " + lookup.error().message};
+            const auto expected_entry = "entry." + context_.address_string(parsed);
+            const auto candidate_identity = entry.starts_with(expected_entry + ".")
+                                                ? entry.substr(expected_entry.size() + 1U)
+                                                : std::string_view{};
+            const auto exact_candidate = std::ranges::find_if(lookup->candidates, [&](const auto& candidate) {
+                return candidate.instruction.key.address == parsed &&
+                       (entry == expected_entry ||
+                        (!candidate_identity.empty() && candidate.candidate_identity == candidate_identity));
+            });
+            if (exact_candidate == lookup->candidates.end())
+                throw RpcError{-32602, "Listing entry and address do not identify the same instruction"};
+            return;
+        }
         const auto iterator = std::ranges::find_if(context_.instructions, [&](const auto& instruction) {
             return "entry." + context_.address_string(instruction.key.address) == entry &&
                    instruction.key.address == parsed;

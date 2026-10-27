@@ -156,6 +156,62 @@ private:
         std::uint64_t service_timestamp{};
     };
 
+    /// Keeps a fixed recent window of generated-function IDs for bounded source-tree publication.
+    /// Large projects never retain one presentation marker per project function in RAM.
+    class MaterializedFunctionIds final {
+    public:
+        /// Maximum number of recent identities retained for generated function files.
+        static constexpr std::size_t maximum_size{512U};
+
+        /// Records a newly materialized function and evicts the oldest identity when the window is full.
+        /// @param identity Stable project function ID whose source pair was published.
+        void insert(std::string identity) {
+            std::scoped_lock lock{mutex_};
+            if (!identities_.insert(identity).second)
+                return;
+            order_.push_back(std::move(identity));
+            while (order_.size() > maximum_size) {
+                identities_.erase(order_.front());
+                order_.pop_front();
+            }
+        }
+
+        /// Checks whether a function source pair is known to be materialized in the current revision.
+        /// @param identity Stable project function ID.
+        /// @return True when the identity remains in the recent window.
+        [[nodiscard]] bool contains(std::string_view identity) const {
+            std::scoped_lock lock{mutex_};
+            return identities_.contains(std::string{identity});
+        }
+
+        /// Removes one identity and its order entry after its source becomes stale.
+        /// @param identity Stable project function ID.
+        void erase(std::string_view identity) {
+            std::scoped_lock lock{mutex_};
+            const std::string key{identity};
+            identities_.erase(key);
+            std::erase(order_, key);
+        }
+
+        /// Releases the bounded window when the project or source revision changes.
+        void clear() {
+            std::scoped_lock lock{mutex_};
+            identities_.clear();
+            order_.clear();
+        }
+
+        /// Returns a stable copy of at most 512 recent function IDs.
+        [[nodiscard]] std::vector<std::string> snapshot() const {
+            std::scoped_lock lock{mutex_};
+            return {order_.begin(), order_.end()};
+        }
+
+    private:
+        mutable std::mutex mutex_;
+        std::set<std::string> identities_;
+        std::deque<std::string> order_;
+    };
+
     /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
     struct BackendSourceState final {
         /// Holds one recovered ABI together with the source revision whose native output supplied it.
@@ -217,7 +273,7 @@ private:
         /// Failures retained so callers can distinguish partial output from active generation.
         std::vector<source::SourceTreeGenerationError> generation_errors;
         /// Function source/header pairs already published in the current source revision.
-        std::set<std::string> materialized_function_ids;
+        MaterializedFunctionIds materialized_function_ids;
     };
 
  } // namespace recode::runtime::rpc::service

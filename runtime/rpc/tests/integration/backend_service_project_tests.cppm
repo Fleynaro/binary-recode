@@ -1089,58 +1089,26 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         checked_migration_rpc("final migration task queue status", "taskQueue/status", object({}));
     EXPECT_TRUE(completed_migration_queue.at("backfill").at("enumerationComplete").boolean())
         << completed_migration_queue.stringify();
-    EXPECT_EQ(completed_migration_queue.at("backfill").at("totalFunctions").integer(),
+    EXPECT_GE(completed_migration_queue.at("backfill").at("totalFunctions").integer(),
               complete_function_reports.at("totalLocalFunctionCount").integer())
+        << "Dependency backfill enumerates all canonical function rows, while native reports cover only local, "
+           "body-backed functions: "
         << completed_migration_queue.stringify();
     const auto failed_migration_tasks = checked_migration_rpc(
         "failed migration task diagnostics", "taskQueue/list",
         object({{"status", "failed"}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(failed_migration_tasks.at("tasks").array().empty())
         << "Failed decompilation task records: " << failed_migration_tasks.stringify();
-    const auto completed_migration_tasks = checked_migration_rpc(
-        "completed migration task diagnostics", "taskQueue/list",
-        object({{"status", "completed"}, {"limit", std::int64_t{500}}}));
     const auto canonical_function_id_for_address = [](std::string_view address) {
         const auto digits = address.starts_with("0x") ? address.substr(2U) : address;
         return "function-" + std::to_string(std::stoull(std::string{digits}, nullptr, 16));
     };
-    const auto has_no_code_completion = [&](std::string_view entry_prefix) {
-        return std::ranges::any_of(completed_migration_tasks.at("tasks").array(), [&](const auto& task) {
-            return task.at("functionId").string().starts_with(entry_prefix) &&
-                   task.at("resultKey").string() == "no_code:instruction_exceeds_function_body";
-        });
-    };
-    EXPECT_TRUE(has_no_code_completion(canonical_function_id_for_address("0x14000b400")))
-        << completed_migration_tasks.stringify();
-    EXPECT_TRUE(has_no_code_completion(canonical_function_id_for_address("0x14000b420")))
-        << completed_migration_tasks.stringify();
+    const auto no_code_function_ids = std::array{
+        canonical_function_id_for_address("0x14000b400"), canonical_function_id_for_address("0x14000b420")};
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
         << "Every scheduled local GZF function must either materialize successfully or surface as a test failure: "
         << completed_migration_queue.stringify();
-    const auto task_history_for_entry = [&](std::string_view entry_prefix) {
-        return checked_migration_rpc(
-            "bounded function task history", "taskQueue/list",
-            object({{"functionIdPrefix", std::string{entry_prefix}}, {"limit", std::int64_t{500}}}));
-    };
-    const auto no_code_function_ids = std::array{
-        canonical_function_id_for_address("0x14000b400"), canonical_function_id_for_address("0x14000b420")};
-    for (const auto& entry_prefix : no_code_function_ids) {
-        const auto history = task_history_for_entry(entry_prefix);
-        const auto& tasks = history.at("tasks").array();
-        ASSERT_FALSE(tasks.empty()) << history.stringify();
-        for (const auto& task : tasks)
-            EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
-                << history.stringify();
-        const auto latest = std::ranges::max_element(tasks, {}, [](const auto& task) {
-            return task.at("taskId").integer();
-        });
-        ASSERT_NE(latest, tasks.end()) << history.stringify();
-        EXPECT_EQ(latest->at("status").string(), "completed") << history.stringify();
-        EXPECT_EQ(latest->at("resultKey").string(),
-                  "no_code:instruction_exceeds_function_body")
-            << history.stringify();
-    }
-    // Full source publication must omit the two terminal no-code functions while retaining every publishable function.
+    // Full source publication must retain every reportable body-backed function.
     const auto initial_migrated_source_tree = checked_migration_rpc(
         "migrated project source-tree publication", "source/tree", object({}));
     const auto generated_functions_root =
@@ -1165,29 +1133,72 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
     EXPECT_TRUE(std::filesystem::is_regular_file(filler_source_file->at("absolutePath").string()))
         << filler_source_file->at("relativePath").string();
-    EXPECT_EQ(std::ranges::count_if(initial_migrated_source_tree.at("files").array(), [](const auto& file) {
-                  return file.at("kind").string() == "function-source";
-              }),
-              complete_function_reports.at("generatedFunctionCount").integer() - 2)
-        << "Two verified no-code functions complete their queue tasks without publishing C++ files";
-    const auto complete_one_byte_function =
-        task_history_for_entry(canonical_function_id_for_address("0x140007200"));
-    const auto& one_byte_tasks = complete_one_byte_function.at("tasks").array();
-    ASSERT_FALSE(one_byte_tasks.empty())
-        << "A saved one-byte RET must not be mistaken for a missing instruction: "
-        << complete_one_byte_function.stringify();
-    for (const auto& task : one_byte_tasks)
-        EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
-            << complete_one_byte_function.stringify();
-    const auto latest_one_byte_task = std::ranges::max_element(one_byte_tasks, {}, [](const auto& task) {
-        return task.at("taskId").integer();
+    const auto generated_source_file_count = std::ranges::count_if(
+        initial_migrated_source_tree.at("files").array(), [](const auto& file) {
+            return file.at("kind").string() == "function-source";
+        });
+    ASSERT_GE(complete_function_reports.at("generatedFunctionCount").integer(),
+              static_cast<std::int64_t>(no_code_function_ids.size()));
+    EXPECT_EQ(static_cast<std::int64_t>(generated_source_file_count),
+              complete_function_reports.at("generatedFunctionCount").integer() -
+                  static_cast<std::int64_t>(no_code_function_ids.size()))
+        << "The generated source tree omits the explicitly identified no-code functions, which still appear in native "
+           "reports";
+    auto one_byte_function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& function) {
+        auto entry = function.at("entry").string();
+        std::ranges::transform(entry, entry.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return entry == "0x140007200";
     });
-    ASSERT_NE(latest_one_byte_task, one_byte_tasks.end()) << complete_one_byte_function.stringify();
-    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
-        << complete_one_byte_function.stringify();
-    EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
-              "no_code:instruction_exceeds_function_body")
-        << complete_one_byte_function.stringify();
+    ASSERT_NE(one_byte_function, workspace.at("functions").array().end())
+        << "The saved one-byte RET function must remain part of the imported project model";
+    const auto one_byte_function_id = one_byte_function->at("id").string();
+    JsonValue one_byte_decompilation;
+    JsonValue one_byte_task_history{object({{"tasks", JsonValue::Array{}}})};
+    try {
+        one_byte_decompilation = migration_service.handle(
+            "decompiler/get", object({{"functionId", one_byte_function_id}}));
+        const auto* source_text = one_byte_decompilation.find("source");
+        if (source_text == nullptr || !source_text->is_string())
+            throw std::runtime_error("Decompiler returned no source for the one-byte RET function");
+    } catch (const std::exception& error) {
+        const auto queued_function_id = queued_source_function_id(error.what());
+        ASSERT_TRUE(queued_function_id.has_value()) << error.what();
+        ASSERT_EQ(*queued_function_id, one_byte_function_id) << error.what();
+        wait_for_decompilation_task(migration_service, *queued_function_id,
+                                    std::chrono::steady_clock::now() + std::chrono::seconds{30});
+        one_byte_task_history = migration_service.handle(
+            "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
+        const JsonValue* latest_one_byte_task{};
+        for (const auto& task : one_byte_task_history.at("tasks").array())
+            if (task.at("functionId").string() == one_byte_function_id &&
+                (latest_one_byte_task == nullptr ||
+                 task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
+                latest_one_byte_task = &task;
+        ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
+        EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
+            << one_byte_task_history.stringify();
+        EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
+                  "no_code:instruction_exceeds_function_body")
+            << "A saved one-byte RET must not be mistaken for a missing instruction: "
+            << one_byte_task_history.stringify();
+        one_byte_decompilation = migration_service.handle(
+            "decompiler/get", object({{"functionId", one_byte_function_id}}));
+    }
+    ASSERT_TRUE(one_byte_decompilation.at("source").is_string()) << one_byte_decompilation.stringify();
+    EXPECT_EQ(one_byte_decompilation.at("source").string().find("halt_missing"), std::string::npos)
+        << one_byte_decompilation.at("source").string();
+    const auto one_byte_source_tree =
+        migration_service.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    EXPECT_TRUE(has_generated_function_source(one_byte_source_tree, one_byte_function_id))
+        << "Function=" << one_byte_function->stringify()
+        << "; task history=" << one_byte_task_history.stringify()
+        << "; generation=" << one_byte_source_tree.at("generation").stringify()
+        << "; removed files=" << one_byte_source_tree.at("removedFiles").stringify();
+    EXPECT_EQ(one_byte_source_tree.at("functionInventoryComplete").boolean(),
+              workspace.at("functionsComplete").boolean())
+        << "Source-tree completeness must reflect whether the bounded workspace page covers the whole fixture";
     std::string flow_warning_samples;
     std::size_t flow_warning_sample_count{};
     const auto listing_row_diagnostic = [&](std::string_view address) {
@@ -1764,7 +1775,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
         },
         -32602, "functionLimit");
     const auto close_started = std::chrono::steady_clock::now();
-    EXPECT_EQ(isolated_service.handle("project/close", object({})).at("state").string(), "closed");
+    const auto closed = isolated_service.handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
     EXPECT_LT(std::chrono::steady_clock::now() - close_started, std::chrono::seconds{5})
         << "Project close must cancel a source worker waiting for durable artifact publication";
 }

@@ -513,33 +513,37 @@ public:
     /// @throws RpcError when the requested function identity is invalid.
     [[nodiscard]] JsonValue cfg_get(const JsonValue& params) const {
         const auto& function = context_.find_function(required_string(params, "functionId"));
+        std::vector<core::Instruction> owned_instructions;
+        const std::vector<core::Instruction>* function_instructions = std::addressof(context_.instructions);
+        if (context_.instructions.empty() && context_.project_query && !function.body.empty()) {
+            const auto query = context_.project_query->pinned_snapshot();
+            if (query) {
+                owned_instructions = query->instructions_in(function.body);
+                function_instructions = std::addressof(owned_instructions);
+            }
+        }
         std::vector<core::BasicBlock> recovered_blocks;
         if (function.blocks.empty() && !function.listing_state_stale) {
             // Resolve only this function's SQLite body ranges instead of searching the project-wide instruction
             // snapshot for its members. The range query uses the address index and is proportional to this body.
             const auto function_index = static_cast<std::size_t>(std::addressof(function) - context_.functions.data());
-            std::vector<core::Instruction> owned_instructions;
-            bool indexed_body_lookup{};
-            if (context_.project_query) {
-                const auto query = context_.project_query->pinned_snapshot();
-                if (query) {
-                    owned_instructions = query->instructions_in(function.body);
-                    indexed_body_lookup = true;
-                }
-            }
-            if (!indexed_body_lookup)
+            if (function_instructions == std::addressof(context_.instructions))
                 for (const auto index : core::instruction_indices_in_function(function, context_.instructions))
                     if (index < context_.instructions.size())
                         owned_instructions.push_back(context_.instructions[index]);
+            if (function_instructions == std::addressof(context_.instructions))
+                function_instructions = std::addressof(owned_instructions);
             telemetry::Span cfg_recovery_span{"rpc.backend.cfg.recover_missing_blocks",
                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                               "project"};
             cfg_recovery_span.attribute("recode.cfg.function_index", static_cast<std::int64_t>(function_index));
             cfg_recovery_span.attribute("recode.cfg.candidate_instruction_count",
-                                        static_cast<std::int64_t>(owned_instructions.size()));
+                                        static_cast<std::int64_t>(function_instructions->size()));
             cfg_recovery_span.attribute("recode.cfg.instruction_lookup",
-                                        indexed_body_lookup ? "sqlite_body_ranges" : "legacy_snapshot_scan");
-            recovered_blocks = core::build_basic_blocks(function, owned_instructions);
+                                        function_instructions != std::addressof(context_.instructions)
+                                            ? "sqlite_body_ranges"
+                                            : "legacy_snapshot_scan");
+            recovered_blocks = core::build_basic_blocks(function, *function_instructions);
             cfg_recovery_span.attribute("recode.cfg.block_count", static_cast<std::int64_t>(recovered_blocks.size()));
             cfg_recovery_span.result("recovered");
         }
@@ -558,16 +562,16 @@ public:
             // The sorted instruction vector is the canonical address index, so range traversal avoids a duplicate tree.
             for (const auto& range : block.ranges.ranges()) {
                 auto current = std::ranges::lower_bound(
-                    context_.instructions, range.start, std::ranges::less{},
+                    *function_instructions, range.start, std::ranges::less{},
                     [](const core::Instruction& instruction) -> const core::Address& {
                         return instruction.key.address;
                     });
-                while (current != context_.instructions.end() && current->key.address <= range.end) {
+                while (current != function_instructions->end() && current->key.address <= range.end) {
                     ++count;
                     last = std::addressof(*current);
                     const auto& current_address = current->key.address;
                     current = std::ranges::upper_bound(
-                        context_.instructions, current_address, std::ranges::less{},
+                        *function_instructions, current_address, std::ranges::less{},
                         [](const core::Instruction& instruction) -> const core::Address& {
                             return instruction.key.address;
                         });
@@ -1337,14 +1341,23 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
-    /// Selects immutable instruction references from the current snapshot without copying instruction payloads.
-    /// Sorting compact snapshot indices preserves address order and the first duplicate boundary while avoiding a
-    /// per-row tree allocation and copying potentially large P-Code vectors into each temporary Listing result.
+    /// Owns an indexed range read when the project listing is not present in the bounded RPC snapshot.
+    struct FunctionListingInstructionView final {
+        /// On-demand instruction rows returned from the project query for this function's body ranges.
+        std::vector<core::Instruction> owned_instructions;
+        /// Address-ordered pointers into either the bounded RPC snapshot or `owned_instructions`.
+        std::vector<const core::Instruction*> instructions;
+    };
+
+    /// Selects immutable instruction references from the bounded snapshot or reads only this function's body ranges.
+    /// Listing rows are intentionally absent from `refresh_model`; report and call-graph work therefore falls back to
+    /// the indexed SQLite/chunk query instead of silently treating an empty RAM cache as an empty function.
     /// @param function Function whose body ranges bound the indexed instruction rows.
     /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
-    [[nodiscard]] std::vector<const core::Instruction*>
+    [[nodiscard]] FunctionListingInstructionView
     function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
+        FunctionListingInstructionView result;
         const bool owner_index_available = function_index < context_.function_instruction_indices.size() &&
                                            function_index < context_.functions.size() &&
                                            context_.functions[function_index].key.entity == function.key.entity &&
@@ -1352,12 +1365,24 @@ private:
         std::vector<std::size_t> ordered_indices;
         if (owner_index_available) {
             ordered_indices = context_.function_instruction_indices[function_index];
+        } else if (context_.project_query) {
+            const auto query = context_.project_query->pinned_snapshot();
+            if (query)
+                result.owned_instructions = query->instructions_in(function.body);
+            result.instructions.reserve(result.owned_instructions.size());
+            std::optional<core::Address> previous_address;
+            for (const auto& instruction : result.owned_instructions) {
+                if (previous_address && *previous_address == instruction.key.address)
+                    continue;
+                previous_address = instruction.key.address;
+                result.instructions.push_back(std::addressof(instruction));
+            }
+            return result;
         } else {
             ordered_indices = core::instruction_indices_in_function(function, context_.instructions);
         }
 
-        std::vector<const core::Instruction*> result;
-        result.reserve(ordered_indices.size());
+        result.instructions.reserve(ordered_indices.size());
         std::optional<core::Address> previous_address;
         for (const auto instruction_index : ordered_indices) {
             if (instruction_index >= context_.instructions.size())
@@ -1366,7 +1391,7 @@ private:
             if (previous_address && *previous_address == instruction->key.address)
                 continue;
             previous_address = instruction->key.address;
-            result.push_back(instruction);
+            result.instructions.push_back(instruction);
         }
         return result;
     }
@@ -1396,7 +1421,8 @@ private:
             if (caller.external)
                 continue;
             const auto caller_id = caller.key.entity.value();
-            for (const auto* instruction : function_listing_instructions(caller, caller_index)) {
+            const auto caller_instructions = function_listing_instructions(caller, caller_index);
+            for (const auto* instruction : caller_instructions.instructions) {
                 const auto kind = instruction->flow.kind;
                 const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
                 const bool direct_branch_candidate = kind == core::FlowKind::branch;
@@ -1683,7 +1709,8 @@ private:
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
 
-        const auto owned_instructions = function_listing_instructions(function, function_index);
+        const auto instruction_view = function_listing_instructions(function, function_index);
+        const auto& owned_instructions = instruction_view.instructions;
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());

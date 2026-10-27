@@ -1166,6 +1166,13 @@ public:
             return std::unexpected(begun.error());
         }
 
+        // FTS5 maintenance is set-oriented within the transaction. Retain only a bounded list of entity IDs; event
+        // search text is read back from the just-updated event_history rows when the batch is flushed.
+        std::vector<std::string> pending_event_history_fts_ids;
+        std::vector<std::string> pending_symbol_fts_ids;
+        pending_event_history_fts_ids.reserve(search_index_batch_size);
+        pending_symbol_fts_ids.reserve(search_index_batch_size);
+
         // Preserve the original write error while making a rollback failure actionable to the recovery caller.
         const auto rollback = [&](const core::Error& error) -> core::Result<void> {
             if (const auto rolled_back = connection_->execute("ROLLBACK;"); !rolled_back) {
@@ -1184,7 +1191,9 @@ public:
         // Event encoding remains unchanged; already durable events are excluded from tail replay.
         for (std::size_t index = 0U; index < pending_events.size(); ++index) {
             const auto& event = *pending_events[index];
-            if (const auto persisted = persist_event_in_transaction(event); !persisted) {
+            if (const auto persisted = persist_event_in_transaction(
+                    event, pending_event_history_fts_ids, pending_symbol_fts_ids);
+                !persisted) {
                 span.attribute("recode.storage.sqlite.failure_event_index", static_cast<std::int64_t>(index));
                 span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
                 span.attribute("recode.event.type", event.event_type);
@@ -1193,6 +1202,34 @@ public:
                 span.fail(error.error(), "persist_event");
                 return error;
             }
+            if (pending_event_history_fts_ids.size() >= search_index_batch_size) {
+                if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids); !indexed) {
+                    auto error = rollback(indexed.error());
+                    record_statement_metrics();
+                    span.fail(error.error(), "index_event_history_search_batch");
+                    return error;
+                }
+            }
+            if (pending_symbol_fts_ids.size() >= search_index_batch_size) {
+                if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids); !indexed) {
+                    auto error = rollback(indexed.error());
+                    record_statement_metrics();
+                    span.fail(error.error(), "index_symbol_search_batch");
+                    return error;
+                }
+            }
+        }
+        if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids); !indexed) {
+            auto error = rollback(indexed.error());
+            record_statement_metrics();
+            span.fail(error.error(), "index_event_history_search_batch");
+            return error;
+        }
+        if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids); !indexed) {
+            auto error = rollback(indexed.error());
+            record_statement_metrics();
+            span.fail(error.error(), "index_symbol_search_batch");
+            return error;
         }
         if (const auto ranks = rebuild_dirty_listing_scope_row_counts(); !ranks) {
             span.attribute("recode.storage.sqlite.failure_stage", "rebuild_listing_scope_row_counts");
@@ -1467,6 +1504,74 @@ public:
     }
 
 private:
+    /// Maximum number of IDs retained while coalescing FTS5 updates inside one SQLite transaction.
+    static constexpr std::size_t search_index_batch_size = 400U;
+
+    /// Builds the bounded placeholder list used by the two batched trigram indexes.
+    [[nodiscard]] static std::string search_index_placeholders(std::size_t count) {
+        std::string result;
+        result.reserve(count * 2U);
+        for (std::size_t index = 0U; index < count; ++index) {
+            if (index != 0U)
+                result.push_back(',');
+            result.push_back('?');
+        }
+        return result;
+    }
+
+    /// Inserts the pending event-history FTS rows from indexed event metadata in one bounded statement.
+    [[nodiscard]] core::Result<void> flush_event_history_fts(std::vector<std::string>& event_ids) {
+        if (event_ids.empty())
+            return {};
+        if (!connection_ || !project_ || event_ids.size() > search_index_batch_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Event-history search batch exceeds its bounded write limit"));
+        std::string sql =
+            "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) "
+            "SELECT h.project_id,h.event_id,h.search_text FROM event_history h "
+            "WHERE h.project_id=? AND h.event_id IN (";
+        sql += search_index_placeholders(event_ids.size());
+        sql += ");";
+        std::vector<std::string> values;
+        values.reserve(event_ids.size() + 1U);
+        values.push_back(project_->value());
+        values.insert(values.end(), event_ids.begin(), event_ids.end());
+        const auto indexed = connection_->execute_cached(sql, values);
+        if (!indexed)
+            return std::unexpected(indexed.error());
+        event_ids.clear();
+        return {};
+    }
+
+    /// Replaces the selected current-symbol FTS rows in two set-oriented statements.
+    [[nodiscard]] core::Result<void> flush_symbol_search_fts(std::vector<std::string>& entity_ids) {
+        if (entity_ids.empty())
+            return {};
+        if (!connection_ || entity_ids.size() > search_index_batch_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Symbol search batch exceeds its bounded write limit"));
+        const auto placeholders = search_index_placeholders(entity_ids.size());
+        std::vector<std::string> values(entity_ids.begin(), entity_ids.end());
+        std::string delete_sql =
+            "DELETE FROM symbol_search_fts WHERE rowid IN "
+            "(SELECT rowid FROM symbols WHERE entity_id IN (";
+        delete_sql += placeholders;
+        delete_sql += "));";
+        const auto deleted = connection_->execute_cached(delete_sql, values);
+        if (!deleted)
+            return std::unexpected(deleted.error());
+        std::string insert_sql =
+            "INSERT INTO symbol_search_fts(rowid,name,global_text) "
+            "SELECT rowid,name,global_search_text FROM symbols WHERE entity_id IN (";
+        insert_sql += placeholders;
+        insert_sql += ");";
+        const auto inserted = connection_->execute_cached(insert_sql, values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        entity_ids.clear();
+        return {};
+    }
+
     /// Reads the durable state of the exact-rank compatibility worker.
     [[nodiscard]] core::Result<ListingRankBackfillProgress> listing_rank_backfill_state() const {
         if (!connection_ || !project_)
@@ -3206,7 +3311,9 @@ private:
 
     /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
     [[nodiscard]] core::Result<void>
-    persist_event_in_transaction(const core::events::EventEnvelope& event) {
+    persist_event_in_transaction(const core::events::EventEnvelope& event,
+                                 std::vector<std::string>& pending_event_history_fts_ids,
+                                 std::vector<std::string>& pending_symbol_fts_ids) {
         // Preserve the reducer's first write error until the batch owner can roll back its complete transaction.
         const auto fail = [](const core::Error& error) -> core::Result<void> {
             return std::unexpected(error);
@@ -3268,13 +3375,8 @@ private:
             "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
         if (!keyed)
             return fail(keyed.error());
-        if (*keyed > 0) {
-            const std::vector<std::string> search_values{project_->value(), event_id, searchable_text};
-            if (const auto indexed = connection_->execute_cached(
-                    "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) VALUES(?,?,?);", search_values);
-                !indexed)
-                return fail(indexed.error());
-        }
+        if (*keyed > 0)
+            pending_event_history_fts_ids.push_back(event_id);
         // Validate decimal fields before typed binding so malformed history cannot silently become SQLite text.
         const auto number = [&](std::string_view name) -> core::Result<std::string> {
             const auto value = field(name);
@@ -3420,17 +3522,8 @@ private:
                 "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
                 "source=excluded.source,global_search_text=excluded.global_search_text;",
                 values);
-            const std::vector<SqliteParameter> identity_values{entity_id};
-            // Keep the trigram row in the same event transaction so rename/classification changes cannot leave stale hits.
             if (entity_result)
-                entity_result = execute_entity(
-                    "DELETE FROM symbol_search_fts WHERE rowid=(SELECT rowid FROM symbols WHERE entity_id=?);",
-                    identity_values);
-            if (entity_result)
-                entity_result = execute_entity(
-                    "INSERT INTO symbol_search_fts(rowid,name,global_text) "
-                    "SELECT rowid,name,global_search_text FROM symbols WHERE entity_id=?;",
-                    identity_values);
+                pending_symbol_fts_ids.push_back(entity_id);
         } else if (event.event_type == "DataObjectStateChanged") {
             const auto start = number("start");
             const auto end = number("end");

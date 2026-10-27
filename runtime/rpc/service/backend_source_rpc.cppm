@@ -1505,6 +1505,8 @@ public:
                        static_cast<std::int64_t>(no_code_function_ids.size()));
         std::vector<core::FunctionSnapshot> source_functions;
         std::size_t source_function_count{};
+        bool function_inventory_complete =
+            context_.query_state.functions.size() >= context_.query_state.project_function_count;
         if (function_generation_allowed) {
             if (omit_function_inventory) {
                 // Keep large-project source inventory reads bounded and avoid retaining the full function catalog.
@@ -1543,14 +1545,85 @@ public:
                     }
                 }
             } else {
-                source_functions.reserve(context_.query_state.functions.size());
-                for (const auto& function : context_.query_state.functions)
-                    // A terminal no-code task is searchable but has no source artifact to publish.
-                    if (source::is_function_source_candidate(function) &&
-                        !std::ranges::binary_search(no_code_function_ids, function.key.entity.value()))
-                        source_functions.push_back(function);
+                // The interactive model keeps at most 256 functions. Small projects can still publish a complete,
+                // reusable source manifest by reading a strictly bounded inventory; large projects stay page-backed.
+                constexpr std::size_t bounded_complete_inventory_limit{512U};
+                if (!function_inventory_complete &&
+                    context_.query_state.project_function_count <= bounded_complete_inventory_limit) {
+                    constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
+                    std::size_t offset{};
+                    std::optional<std::size_t> expected_total;
+                    while (!expected_total || offset < *expected_total) {
+                        auto page = query->project_model_enumeration_page(
+                            {core::contracts::ProjectModelEnumerationKind::functions}, offset, page_size);
+                        if (!page)
+                            throw RpcError{-32000, page.error().message};
+                        if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                                *page, core::contracts::ProjectModelEnumerationKind::functions, offset, page_size,
+                                expected_total);
+                            !valid)
+                            throw RpcError{-32000, valid.error().message};
+                        auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows);
+                        if (functions == nullptr)
+                            throw RpcError{-32000, "Project function page returned a different row family"};
+                        expected_total = page->total_count;
+                        for (const auto& function : *functions)
+                            if (source::is_function_source_candidate(function) &&
+                                !std::ranges::binary_search(no_code_function_ids, function.key.entity.value()))
+                                source_functions.push_back(function);
+                        if (functions->empty())
+                            break;
+                        offset += functions->size();
+                    }
+                    function_inventory_complete = expected_total.has_value() &&
+                                                  *expected_total == context_.query_state.project_function_count;
+                } else {
+                    source_functions.reserve(context_.query_state.functions.size());
+                    for (const auto& function : context_.query_state.functions)
+                        // A terminal no-code task is searchable but has no source artifact to publish.
+                        if (source::is_function_source_candidate(function) &&
+                            !std::ranges::binary_search(no_code_function_ids, function.key.entity.value()))
+                            source_functions.push_back(function);
+                }
                 source_function_count = source_functions.size();
             }
+        }
+        // The interactive model intentionally retains only its first bounded function page. Preserve files recently
+        // emitted by queued requests by resolving their names/entries in set-oriented SQLite batches. The 512-ID
+        // window and 64-ID batches bound both memory and SQL work independently of project size.
+        if (function_generation_allowed && !omit_function_inventory) {
+            if (context_.source_state.generation_project_id != context_.project_state.descriptor.id)
+                context_.source_state.materialized_function_ids.clear();
+            std::unordered_set<std::string> represented_ids;
+            represented_ids.reserve(source_functions.size() + MaterializedFunctionIds::maximum_size);
+            for (const auto& function : source_functions)
+                represented_ids.insert(function.key.entity.value());
+            const auto materialized_ids = context_.source_state.materialized_function_ids.snapshot();
+            constexpr auto identity_batch_size = core::contracts::function_identity_metadata_read_batch_size;
+            for (std::size_t offset{}; offset < materialized_ids.size(); offset += identity_batch_size) {
+                const auto count = std::min(identity_batch_size, materialized_ids.size() - offset);
+                const auto batch = std::span<const std::string>{materialized_ids}.subspan(offset, count);
+                const auto metadata = query->function_metadata_by_identity(batch);
+                if (!metadata)
+                    throw RpcError{-32000, "Unable to resolve materialized function files: " + metadata.error().message};
+                for (const auto& item : *metadata) {
+                    if (represented_ids.contains(item.identity.value()))
+                        continue;
+                    // The queue only publishes source pairs for local, body-backed functions. For file inventory,
+                    // their canonical identity, name, and entry are sufficient; no function body is hydrated here.
+                    core::FunctionSnapshot function;
+                    function.key = core::FunctionKey{item.identity, item.entry};
+                    function.name = item.name;
+                    source_functions.push_back(std::move(function));
+                    represented_ids.insert(item.identity.value());
+                    ++source_function_count;
+                }
+            }
+            std::ranges::sort(source_functions, [](const auto& left, const auto& right) {
+                if (left.key.entry != right.key.entry)
+                    return left.key.entry < right.key.entry;
+                return left.key.entity < right.key.entity;
+            });
         }
         const std::span<const core::FunctionSnapshot> functions_to_publish =
             omit_function_inventory ? std::span<const core::FunctionSnapshot>{}
@@ -1559,9 +1632,13 @@ public:
         // Shared-header publication does not need source-map address intervals or the prototype-fallback spelling
         // catalog. Build those project-wide indices only when this pass can materialize function artifacts or a later
         // source-map/prototype request explicitly asks for them.
+        const auto generation_population = function_inventory_complete
+                                                ? source_function_count
+                                                : std::max(source_function_count,
+                                                           context_.query_state.project_function_count);
         const bool full_function_generation_allowed =
             source::should_generate_all_functions(
-                source_function_count, generate_all,
+                generation_population, generate_all,
                 context_.generation_configuration.automatic_full_generation_limit);
         const auto project_metadata = source_project_metadata(
             query, false, function_generation_allowed && full_function_generation_allowed && !omit_function_inventory);
@@ -1593,7 +1670,7 @@ public:
         span.attribute("recode.source.tree.generation_limit_invalid_override",
                        context_.generation_configuration.invalid_override);
         const bool manifest_current =
-            function_generation_allowed && !omit_function_inventory &&
+            function_generation_allowed && !omit_function_inventory && function_inventory_complete &&
             source::GeneratedSourceRepository::has_current_function_manifest(
                                               generated_root, current_source_version, functions_to_publish) &&
             std::ranges::all_of(functions_to_publish, function_files_exist);
@@ -1824,6 +1901,7 @@ public:
             .functions = functions_to_publish,
             .function_materialization_pending = defer_function_materialization,
             .function_files_are_current = function_generation_allowed && manifest_current,
+            .function_inventory_complete = function_inventory_complete,
             .cached_function_artifact_count = cached_function_artifact_count,
             .materialized_function_file_count = materialized_function_file_count,
             .generation_candidate_count = pending_function_count,
@@ -2723,30 +2801,30 @@ public:
     /// The lookup borrows query indexes protected by the backend request lock and returns a wire-formatted address.
     /// @param function Function identity or snapshot to process.
     /// @param address Address of the instruction whose preceding branch is inspected.
-    [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(const core::FunctionSnapshot& function,
-                                                                                std::uint64_t address) const {
+    [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(
+        const core::FunctionSnapshot& function, std::uint64_t address,
+        std::span<const core::Instruction> function_instructions) const {
         const core::Address branch_address{function.key.entry.space, address};
         const auto current = std::ranges::lower_bound(
-            context_.query_state.instructions, branch_address, std::ranges::less{},
+            function_instructions, branch_address, std::ranges::less{},
             [](const core::Instruction& instruction) -> const core::Address& { return instruction.key.address; });
-        if (current == context_.query_state.instructions.end() || current->key.address != branch_address)
+        if (current == function_instructions.end() || current->key.address != branch_address)
             return std::nullopt;
         const auto& branch = *current;
         if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
             return std::nullopt;
         std::optional<std::size_t> previous;
-        const auto instruction_indices = core::instruction_indices_in_function(function,
-                                                                               context_.query_state.instructions);
+        const auto instruction_indices = core::instruction_indices_in_function(function, function_instructions);
         for (const auto instruction_index : instruction_indices) {
-            const auto& candidate = context_.query_state.instructions[instruction_index];
+            const auto& candidate = function_instructions[instruction_index];
             if (candidate.key.address.offset < address &&
                 (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" || candidate.mnemonic == "TST") &&
-                (!previous || candidate.key.address.offset > context_.query_state.instructions[*previous].key.address.offset))
+                (!previous || candidate.key.address.offset > function_instructions[*previous].key.address.offset))
                 previous = instruction_index;
         }
         if (!previous)
             return std::nullopt;
-        return context_.address_string(context_.query_state.instructions[*previous].key.address);
+        return context_.address_string(function_instructions[*previous].key.address);
     }
 
     /// Resolves one function artifact against its durable native generation before applying the process-local cache.
@@ -2868,6 +2946,9 @@ public:
             throw RpcError{-32001, "Unable to pin project metadata for generated function source."};
         const auto metadata = source_project_metadata(query);
         const auto data_objects = query->data_objects();
+        // One indexed function-body read supplies source-map neighbor facts without restoring a project-wide listing
+        // snapshot or issuing a query per decoded branch instruction.
+        const auto source_map_instructions = query->instructions_in(function.body);
         const source::GeneratedFunctionArtifactBuildContext context{
             .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
             .data_objects = std::span<const core::DataObject>{data_objects},
@@ -2965,8 +3046,8 @@ public:
             .function_source_name =
                 [](const auto& target) { return GeneratedSourceRepository::function_source_name(target); },
             .preceding_branch_condition_address =
-                [this](const auto& target, std::uint64_t address) {
-                    return preceding_branch_condition_address(target, address);
+                [this, &source_map_instructions](const auto& target, std::uint64_t address) {
+                    return preceding_branch_condition_address(target, address, source_map_instructions);
                 },
             .append_declaration_entries =
                 [this, metadata](auto& entries, const auto& target, const auto& signature, std::string_view source_text,

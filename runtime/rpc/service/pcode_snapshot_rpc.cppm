@@ -41,6 +41,8 @@ struct PcodeSnapshotRpcContext final {
     const std::vector<core::FunctionSnapshot>* functions{};
     /// Canonical decoded instructions pinned by the current backend request lock.
     const std::vector<core::Instruction>* instructions{};
+    /// Live project query used to load only the selected function body when the bounded snapshot omits instructions.
+    std::shared_ptr<const core::contracts::IProjectQuery> project_query;
     /// Function-to-instruction index map matching the canonical query snapshots.
     const std::vector<std::vector<std::size_t>>* function_instruction_indices{};
     /// Shared debugger registry used to adopt VM sessions into the existing DAP lifecycle.
@@ -572,13 +574,22 @@ void add_schema_registers(const PcodeSnapshotRpcContext& context,
                                                  const core::FunctionSnapshot& function) {
     if (context.instructions == nullptr || context.functions == nullptr)
         throw rpc::RpcError{-32001, "The active project instruction index is unavailable"};
-    const auto instruction_indices = core::instruction_indices_in_function(function, *context.instructions);
+    std::vector<core::Instruction> owned_instructions;
+    const std::vector<core::Instruction>* function_instructions = context.instructions;
+    if (context.instructions->empty() && context.project_query && !function.body.empty()) {
+        const auto query = context.project_query->pinned_snapshot();
+        if (query) {
+            owned_instructions = query->instructions_in(function.body);
+            function_instructions = std::addressof(owned_instructions);
+        }
+    }
+    const auto instruction_indices = core::instruction_indices_in_function(function, *function_instructions);
     std::vector<core::DecodedInstruction> decoded;
     decoded.reserve(instruction_indices.size());
     for (const auto index : instruction_indices) {
-        if (index >= context.instructions->size())
+        if (index >= function_instructions->size())
             throw rpc::RpcError{-32001, "The selected function contains an invalid instruction index"};
-        const auto& instruction = context.instructions->at(index);
+        const auto& instruction = function_instructions->at(index);
         core::DecodedInstruction item;
         item.address = instruction.key.address.offset;
         item.length = instruction.length;

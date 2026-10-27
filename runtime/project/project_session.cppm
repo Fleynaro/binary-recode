@@ -1710,8 +1710,12 @@ public:
                 core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
                 "Verify temporary-file access and retry the migration."));
         const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
+        // Larger event batches reduce log and projection transaction commits while the byte cap keeps temporary
+        // migration state bounded independently of the number or size of imported entities.
+        constexpr std::size_t maximum_event_batch_count{1024U};
+        constexpr std::size_t maximum_event_batch_payload_bytes{4U * 1024U * 1024U};
         std::vector<core::events::EventDraft> event_batch;
-        event_batch.reserve(128U);
+        event_batch.reserve(maximum_event_batch_count);
         std::size_t event_batch_payload_bytes{};
         std::uint64_t materialized_entity_count{};
         std::uint64_t unsupported_entity_count{};
@@ -1755,9 +1759,6 @@ public:
         instruction_scope.reserve(listing::instruction_chunk_scope_size);
         std::optional<std::uint64_t> active_instruction_scope;
         std::optional<core::Address> previous_instruction_address;
-        constexpr std::size_t maximum_event_batch_count{128U};
-        constexpr std::size_t maximum_event_batch_payload_bytes{4U * 1024U * 1024U};
-
         const auto flush_events = [&]() -> core::Result<void> {
             if (event_batch.empty())
                 return {};
