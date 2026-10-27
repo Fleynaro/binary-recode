@@ -7,8 +7,8 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v24-4374686916ddd9506c980bccec236a16889c392d8e9a64445ba8ea6d62eab5c3` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-a4147fe82f0c293416fc2f1508b969a2445b7e3a0c24152b29aa0a11ac8920dc` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -17,7 +17,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 4 |
-| Relations / fields / type uses / frontiers | 66 / 6 / 69 / 1 |
+| Relations / fields / type uses / frontiers | 65 / 6 / 65 / 2 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -231,10 +231,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728)))<br/>data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `true` | must | machine observation |
-| G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728)))<br/>data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `(true && register:16:4 == const:1:4)` | must | machine observation |
-| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728)))<br/>data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O3 / actual O13 / delta 0 |
-| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728)))<br/>data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `true` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:4 == const:1:4)` via call O8 / actual O9 / delta 0 |
+| G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))) | `true` | must | machine observation |
+| G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `(true && register:16:4 == const:1:4)` | must | machine observation |
+| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C4: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O3 / actual O13 / delta 0 |
+| G9 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C7: callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))) | `true` | may | prior row #3 / original machine field #3 / source guard context C2 `(true && register:16:4 == const:1:4)` via call O8 / actual O9 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -348,10 +348,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (s1_4_child_return_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
 | `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `(true && register:16:4 == const:1:4)` | `O44 (s1_4_choose_next_or_self / op5)` |
 | `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C14 / `(callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))) && ((true && register:16:4 == const:1:4))` | `O44 (s1_4_choose_next_or_self / op5)` |
-| `O52 (s1_4_choose_next_or_self / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
-| `O35 (s1_4_get_next / V2)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O2 (s1_4_child_return_caller / op3)` |
-| `O52 (s1_4_choose_next_or_self / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
-| `O35 (s1_4_get_next / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O2 (s1_4_child_return_caller / op3)` |
 
 ## Invocation-context field views
 
@@ -485,7 +481,6 @@ flowchart LR
   O11 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O17
   O14 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O8| O21
   O14 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O8| O21
-  O35 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O52
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -555,7 +550,6 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O11 | unspecified | O17 | unspecified | 0 | `true` | must | 3 |
 | subobject / delta +8 bytes | address calculation | O14 | unspecified | O21 | unspecified | 0 | `true` | must | 8 |
 | subobject / delta +8 bytes | address calculation | O14 | unspecified | O21 | unspecified | 8 | `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | may | 8 |
-| compatible type | unspecified | O35 | unspecified | O52 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 
@@ -577,3 +571,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_return_incomplete** at `s1_4_child_return_caller/V3` / context C6 / bits [0,32): Callee return binding includes an unresolved target, clobber, or execution path.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `s1_4_choose_next_or_self/V4` / G9 / bits [0,64): An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands across every call hop. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.

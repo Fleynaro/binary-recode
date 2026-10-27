@@ -7,8 +7,8 @@ Derive a load-base-independent identity for two complete modules using every kno
 | Item | Value |
 |---|---|
 | Program identity | `relocation-stable-image-set-v1` |
-| Model identity | `psm-model-sha256-v24-2874c7c309777ac3b3b641fb54311438b9b516899f232f4cc925ac03a3dcf7d2` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-3297f0e95bc90b651b7e8ca932929f9b5307050bdd789a9d10a7777d165ba320` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ Replacing the receiver adjustment with -0x18 changes the net field offset to +0x
 | Item | Value |
 |---|---|
 | Program identity | `m14-thunk-delta-mutation-v1` |
-| Model identity | `psm-model-sha256-v24-8c2642073aee9f386f8411ee09460d38b85ebf0d534b4786e0d09ece3accd1a0` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-1ca355fae86bf553c30a40db9d5ad139fc39bb0fef252bfa7a72e5b7037df672` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

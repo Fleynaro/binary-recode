@@ -7,8 +7,8 @@ The report contrasts a same-object `kind != 1` payload guard with a payload read
 | Item | Value |
 |---|---|
 | Program identity | `s1-7-guard-subjects-v1` |
-| Model identity | `psm-model-sha256-v24-b7791ced313c39e4ef02886f1491d04a6906e2de0d4d5c6166d39a4771e6dccf` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-36e14fbe334fe92ba55deaf34dc6340490fdb6bf90a4b675097551c58192abcb` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

@@ -7,8 +7,8 @@ This parser reads a 16-bit opcode at +0x02, then reads the same payload start at
 | Item | Value |
 |---|---|
 | Program identity | `s1-8-packet-overlay-layouts-v1` |
-| Model identity | `psm-model-sha256-v24-007ef4d1137313a909d278ef44e18c8e5a89e2a634b687c78f863e07a38748ab` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-2ce147db372eab02d8634a8f93f21466e43644eb156af2fde1c242d402dfa132` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

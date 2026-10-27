@@ -7,8 +7,8 @@ An eight-byte memory word is copied intact to a second offset. Later SUBPIECE us
 | Item | Value |
 |---|---|
 | Program identity | `wide-word-copy-subpiece-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-e7914e7b7242b393eb710b545f7217043214750beebd0dee06231f5067fdd7ec` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-a7801021ac7e27d62c2532ba68d086530469314d0b968990be6554760b213b46` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ The Global DFG source snapshot and the semantic model were loaded by fresh servi
 | Item | Value |
 |---|---|
 | Program identity | `graph-and-semantic-cache-reload-v1` |
-| Model identity | `psm-model-sha256-v24-fe2ab97024f7af5f4cfaec6284b526bf4304e6ad971c2b5ad67398be3f6b1e75` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-324f7e3a9e9a6fbe7c467a30aea1754cbc1f2ed25e35dbef943810af056f7df2` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

@@ -226,24 +226,38 @@ not themselves the semantic evidence or the authority for a recovered type.
   pre-directional symmetric behavior, while new snapshots serialize the bound polarity explicitly. The bounded walk
   reports direction-specific counts, context mismatches, and depth frontiers through aggregate OpenTelemetry telemetry.
   Its bounded shared-field-slot pass connects exact full-width or canonically mapped packed observations on one
-  caller-owned owner view. Unguarded observations may connect across functions; guarded local observations connect
-  within one function when their complete typed context matches. A direct projected helper field may connect to a
-  caller-local observation only when an exact full-width receiver call-argument relation binds the same caller object,
-  the original helper field is unguarded, and both rows carry the same complete typed caller DNF. Transitive guarded
-  projections and different caller routes remain separate. Same-direction pairs produce `compatible_type` MAY
-  constraints; STORE-to-LOAD pairs produce directed `type_assignability` MAY constraints. Distinct guard routes and
-  packed lanes remain separate. The lower/upper value-use worklist keys states
+  caller-owned owner view. Exact affine array-element observations also connect when owner, base offset, value width,
+  packed-bit map, and the canonical sorted byte-stride shape match. Dynamic index occurrences remain separate runtime
+  instances and are retained in relation provenance; matching stride shape is not SameObject or ExactBits evidence.
+  Unguarded observations may connect across functions; guarded local observations connect within one function when
+  their complete typed context matches. A projected helper field may connect to a caller-local observation only when
+  projection provenance ties the caller view to its actual and an exact full-width receiver call-argument relation
+  binds that actual to the source owner. The actual can be a COPY alias rather than a literal caller-group root.
+  For every guarded row in a projection ancestry, the solver rebases exact field operands through each call hop and
+  checks that every complete caller guard route implies a source route. Matching discriminator guards can therefore
+  constrain a field slot across multiple functions, while an unguarded or mismatched caller route cannot erase the
+  source guard and receives a partial frontier. Context identities remain function-local; composition compares
+  canonical predicate structure, owner-relative byte/bit coordinates, and stable constants instead. Field evidence
+  and call provenance remain available in either case. Same-direction
+  pairs produce `compatible_type` MAY constraints; STORE-to-LOAD pairs produce directed `type_assignability` MAY
+  constraints. Distinct guard routes and packed lanes remain separate. The lower/upper value-use worklist keys states
   without certainty and retains the strongest known route for each otherwise identical interpretation, bound, capability,
   and context. This prevents MAY edges around recursive SCCs from adding redundant weaker copies of an existing MUST
   fact while still reprocessing a state when a stronger route arrives. Aggregate telemetry includes processed states,
-  candidate and deduplicated transitions, stale queued states, and depth frontiers. The pass excludes affine accesses,
-  constants, incomplete guards, unknown widths, and packed observations whose complete mapping is invalid or unsupported.
+  candidate and deduplicated transitions, stale queued states, and depth frontiers. The shared-slot pass now admits
+  affine element observations under a separate 1,000,000-term scan cap. It groups by owner-relative base, width, and
+  sorted strides while retaining every source index as support; an exact-value or object-identity edge is never inferred
+  from array shape. Guarded affine field operands are still unsupported and remain outside slot-guard composition.
+  Constants, incomplete guards, unknown widths, and packed observations whose complete mapping is invalid or unsupported
+  remain excluded.
   A guarded slot relation is accepted only when every DNF route compares a value observed in a field owned by that same
   view and function; unrelated local conditions cannot make a field-type constraint appear discriminant-specific.
   These constraints never create exact-bit or nominal-type identity. At most 2,000,000 field rows and 2,000,000
   bit-mapping rows are inspected,
   250,000 fixed-size candidates (10,000,000 row-payload bytes) are retained, and 100,000 relations are emitted per
-  build. Caller work budgets further cap each scan; a frontier marks truncated analysis. These payload figures exclude
+  build. The candidate width is 48 bytes (12,000,000 bytes at the 250,000-row cap); affine shape indexing retains at
+  most 1,000,000 64-bit strides (8 MiB payload). Caller work budgets further cap each scan; a frontier marks truncated
+  analysis. These payload figures exclude
   vector and allocator overhead. The guarded call-projection lookup independently scans at most 2,000,000 relation
   rows and retains at most 1,000,000 exact argument tuples (16 MiB of tuple payload). Guard canonicalization inspects
   at most 1,000,000 64-bit tokens (8 MiB of token payload); map/vector and allocator overhead is additional and is not
@@ -261,7 +275,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   induced by pointer field assignability remain a separate directed relation. A bounded monotone closure matches
   corresponding nested pointer fields only when byte offsets, access widths, logical lanes, and complete value-to-memory
   bit maps agree; it carries the root relation and every parent/field/points-to/capability support into explicit
-  constraint dependencies. Canonical query-local type variables close recursive equations instead of expanding an
+  constraint dependencies. Dependency source/destination fields and pointee facts follow the normalized variance
+  direction together, so contravariant write requirements retain provenance for the reversed field pair. Canonical
+  query-local type variables close recursive equations instead of expanding an
   infinite tree. Separate iterative SCC passes label structural layout cycles, variance-constraint cycles, and recursive
   field-decomposition equations. Per-query closure work is capped at four times the selected type-constraint budget,
   packed-map inspection is capped at 1,048,576 rows (16 MiB of mapping payload), and dependencies cannot outnumber the

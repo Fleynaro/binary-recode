@@ -7,8 +7,8 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v24-cff34f72ab617eaa5b3a16792af53e41d0f3ce562f63d61cd0a88f59b2149b83` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-7ea98408252c1b01777419cbed66fc22e699706da1711970c8aa2b7fb23442f8` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

@@ -18,6 +18,10 @@ Markdown golden snapshot comparison.
   follows a guarded f32 STORE through an unguarded relay to a shared field reader. The MAY type-assignability keeps
   the writer's guard and both callsite bindings without asserting value identity; paired raw graphs are under
   `global_dfg/interprocedural/`.
+- [Guarded intermediate field-slot composition](semantic_model/GuardedIntermediateFieldSlotProjectionComposition.md)
+  proves that `type == 1` composes from writer through guarded relay to reader, while a `type == 2` writer through
+  the same relay keeps a frontier and receives no slot relation. The relation is MAY assignability with both call
+  hops as provenance; paired raw CFG/DFG reports are under `global_dfg/control_flow/`.
 - [Call-only relay input report](semantic_model/CallOnlyRelayDiscoversImplicitAbiFormals.md) starts with a leaf field
   read, discovers the otherwise unread RCX formal of an intermediate relay, and shows both caller-to-relay and
   relay-to-leaf bindings before projecting the field into the outer caller. The paired raw call graph and local DFGs
@@ -71,6 +75,11 @@ Markdown golden snapshot comparison.
 - [Multidimensional grid and SOA snapshot](semantic_model/MultidimensionalGridAndSoaUseIndependentAffinePaths.md)
   shows the two independent grid strides, both unsigned extent guards on the same route, and three distinct
   pointer-backed SOA element owners; its paired Low P-code and local graphs are under `global_dfg/control_flow/`.
+- [Two-dimensional array element type-shape report](semantic_model/TwoDimensionalArrayElementTypeShapeAcrossIndices.md)
+  compares two Low P-code `PTRADD` chains with swapped row/column values. The semantic report groups their common
+  owner/base/width/stride shape, retains all index occurrences as provenance, and shows only a MAY compatible-type
+  relation; it adds no ExactBits, SameType, or SameObject claim. The paired raw Low P-code/DFG report is under
+  `global_dfg/control_flow/`.
 - [Disjunctive typed-guard snapshot](semantic_model/DisjunctiveTypedGuardRoutes.md) distinguishes the direct
   `first == 1` route from the nested `first != 1 AND second == 2` route, retaining the OR/AND structure in a durable
   snapshot; its raw Low P-code and CFG are under `global_dfg/control_flow/`.

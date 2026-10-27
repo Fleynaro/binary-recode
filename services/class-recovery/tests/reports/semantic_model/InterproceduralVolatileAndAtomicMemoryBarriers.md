@@ -7,8 +7,8 @@ Each caller seeds Record::payload, calls a direct writer whose STORE is annotate
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-volatile-atomic-memory-v1` |
-| Model identity | `psm-model-sha256-v24-7b8a623c4d5f31bb217106df9201c2b0d22d46552abf521bc3837b97a1b1fd53` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-ad1630cd52e8d9a7e0b4671836568436282cb2afadd5f291ba3e4cca90711523` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

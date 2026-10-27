@@ -7,8 +7,8 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v24-d884cd780c670f8708143b17b4312b3a7b6fa2459fa84aa9a1492b654fa9eadb` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-2ff45f0d9c80afbce3a7f8f8879429ff6bf3e26a5a90e3e075f8278ac5c66e0d` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

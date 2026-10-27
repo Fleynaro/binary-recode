@@ -1805,6 +1805,48 @@ records each call operation, actual, and formal; the outer caller's DNF guard re
  reports. Rule set v39 records this derivation change. Indirect-call relays and unbounded whole-program demand are not
  covered; P5 and its complete gate remain open.
 
+2026-10-27 P5 guarded intermediate projection frontier: the type-slot solver now emits
+`guarded_interprocedural_field_slot_type_constraint_unsupported` when an exact projected field ancestry contains a
+function-local guard and the complete call-chain guard cannot be composed. The frontier marks the result partial and
+preserves field/call provenance without claiming compatibility, `SameType`, or `ExactBits`.
+`ReportsGuardedIntermediateFieldSlotProjectionFrontier` covers a guarded writer → guarded relay → reader with paired
+reports and telemetry; the focused 17-case regular-type suite and Mermaid validation pass in VERIFY mode. This
+identifies and tests the unsupported boundary only; cross-function guard composition and the P5 gate remain open.
+
+2026-10-27 P5 guarded-ancestry soundness: field-slot candidate classification now checks every exact projection
+ancestor before admitting a projected row, even when the outer callsite itself is unguarded. A guarded or incomplete
+source context can no longer be dropped to create an unconditional STORE/LOAD type relation; the row stays in the
+field and regular-type views while a partial `guarded_interprocedural_field_slot_type_constraint_unsupported`
+frontier records the missing composition. `RejectsUnconditionalTypeConstraintThroughGuardedIntermediateRelay`
+reproduces the prior false relation, and `ProjectsGuardedSharedHelperFieldsWithSeparateContexts` now asserts the
+explicit frontier while preserving both caller views. Paired reports were reviewed and updated; all 18 regular-type
+graph tests passed in VERIFY and Mermaid validation passed. This closes the unsound-unconditional-projection case,
+not general cross-function guard composition or the P5 gate.
+
+2026-10-27 P5 bounded interprocedural guard composition: the field-slot type pass now walks each exact projected
+field ancestry and normalizes complete typed DNF routes in the corresponding owner view. Guard atoms compare the
+predicate and widths/masks, owner-relative fixed byte coordinates and packed bit mappings, and canonical constants;
+non-field symbolic operands remain function-local. A caller route must imply a source route at every guarded hop
+before a contextual MAY constraint is emitted. An unguarded, mismatched, unsupported, or incomplete route keeps the
+explicit partial frontier, so field evidence remains queryable without inventing compatibility. The regression now
+covers `type == 1` writer → `type == 1` relay → reader and a second `type == 2` writer through that relay; only the
+matching writer receives directed MAY assignability, both exact call hops are retained, and the mismatch has no
+field-slot relation. Paired Global DFG and semantic-model reports visualize both paths. During validation, a sorted
+node-directory access bug was found and fixed: stable occurrence handles must use the occurrence-to-row permutation
+(`operator[]`), not sorted-row `view()` positions, when reading canonical identities. Focused VERIFY and all 18
+`ClassRecoveryRegularTypeGraph.*` cases passed; Mermaid validation is recorded in the execution report. This closes
+the exact guarded-field projection case only; affine/array guard operands, unsupported predicate forms, broader
+recursive context composition, and other P5 requirements remain open.
+
+2026-10-27 P5 contravariant nested-provenance correction: the regular type graph now normalizes dependency field-row
+handles in the same direction as its points-to facts and content occurrences. A focused regression found that nested
+write capability constraints correctly reversed pointee nodes, but their `constraint_dependencies` still named the
+physical source/destination fields in covariance order. The query now reverses those field handles for write
+contravariance and includes the normalized pair in dependency deduplication. The regression checks the parent read
+constraint, nested write direction, both normalized field handles and occurrences, capability evidence, telemetry,
+and the absence of `SameType`/`ExactBits`. This fixes provenance consistency for represented nested write constraints;
+it does not implement the remaining lower/upper structural compatibility solver or complete P5.
+
 ### P6 — Packed/SIMD logical fields
 
 - [x] Integrate transparent range cursors and multi-consumer demand propagation.
@@ -3052,3 +3094,7 @@ Resource estimate for this table: at the planning baseline's 500,000 references,
 2026-10-27 P12 scoped-stage and no-LOAD scale correction: the 200k sparse VERIFY profile exposed model-stage spans that stayed alive past their actual completion. Explicitly closed the ABI-demand, recursion-SCC, compact-field-index, packed-value, virtual-metadata, memory-call-index, memory-source, memory-state, and interprocedural field-projection spans; the 200k test now requires thirteen captured stage spans to remain within explicit time bounds. It also revealed that memory-effect projection queried call targets for every callsite even when the model had no read fields. The service now skips this effect scan only when no non-write field exists; with any LOAD field, the original conservative target-resolution path remains active. The regression asserts the skip reason and zero memory target queries for the no-LOAD fixture. Two consecutive VERIFY runs measured memory-state projection at 82,561.4 ms before the gate and 435.726 ms after it; the filtered test fell from 327.30 to 231.15 seconds on this machine, with the same 200,000 functions, 999,999 occurrences, 399,999 relations, and 199,999 contexts. A first build of the query gate failed after 10.7 seconds due to an extra brace; the corrected build and 200k VERIFY passed. This is a narrow sparse no-LOAD optimization and scoped telemetry correction, not the representative-density 10-million-operation resource gate. P2/P4/P5/P8/P10/P11/P12 and the overall objective remain open.
 
 2026-10-27 P12 no-LOAD gate focused validation: `ClassRecoveryScale.EntryOnlyCallInputProofSurvivesCfgReleaseAndRejectsNonEntryCalls` now checks the no-LOAD skip with two real direct-call boundaries in a small fixture, so that semantic guard does not require rerunning the 200k case. Focused VERIFY passed CTest 2/2; direct execution passed 1/1. The complementary `ClassRecoveryMemoryStateIntegration.*` filter passed CTest 2/2 and direct execution passed all fourteen tests, covering ordinary and packed LOADs, direct/transitive stores, residual targets, volatile/atomic writes, loops, and guarded routes. The original call-target query path therefore remains exercised whenever memory LOAD fields exist. These checks validate the narrow optimization only; the full mandatory program matrix and large representative-density gate remain open.
+
+2026-10-27 P5 affine field-slot type views: the bounded shared-slot solver now accepts canonical affine array observations and groups element type views by owner, base offset, value width, packed mapping, and sorted byte-stride shape. Index occurrences remain distinct runtime values and are retained in relation support; equal shape emits only MAY type compatibility/assignability and never ExactBits, SameType, or SameObject. The independent stride arena scans at most 1,000,000 64-bit terms (8 MiB payload); fixed candidate rows are 48 bytes and remain capped at 250,000 (12 MB payload). In-place sorting avoids a per-field temporary vector. The 1D/2D synthetic constraints test checks same-stride aggregation, different-stride separation, permuted multidimensional stride order, index provenance, type-bound propagation, and a forced budget frontier. `RelatesTwoDimensionalArrayElementTypesAcrossIndices` exercises real Low P-code `PTRADD` chains with swapped row/column values and publishes paired semantic/raw-DFG Markdown reports. The wider 14-case type-capability filter and 19-case regular-type graph filter pass; the Mermaid report validator passes. Corrected exact projection validation to allow a call actual that is a COPY alias of the caller object-group root while still requiring the materialized projection provenance and exact full-width call-argument edge to a source-owner root. Affine array fields used as guard operands are still rejected by guard normalization; exact dynamic-index rebasing through calls and guard-specific array element contexts remain open. P5 and the full PSM plan remain incomplete.
+
+2026-10-27 P5 rule-set version follow-up: The affine element-slot inference and exact multi-hop guard-composition changes alter derived semantic facts, so the default rule vocabulary advances to `program-semantic-model.rules.v40`. The snapshot schema stays unchanged because no serialized row layout changed; the codec continues accepting older rule versions and recognizes v40 wherever current implicit-entry and fragmented-memory contracts apply. Reports are regenerated because both semantic model identities and the model IDs embedded in raw Global DFG reports depend on the rule vocabulary. The 100,000-callsite telemetry test now asserts that memory call-target resolution is skipped when the fixture has no LOAD fields, matching the service's existing no-LOAD optimization. Full Class Recovery VERIFY exposed two stale reports whose prior type-compatibility links crossed unrelated function-local scalar guards; after exact rebasing failed to prove those guards equivalent, the new result conservatively retains an explicit frontier instead of a speculative type relation. Reviewed rewritten reports, all snapshot migration tests, and the full Class Recovery VERIFY now pass (273 test cases: 272 passed, one process-isolated case skipped; 5,233 Mermaid diagrams parsed across 738 reports). P5 and the complete plan remain open.

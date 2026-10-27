@@ -8478,7 +8478,7 @@ TEST(ClassRecoveryStress, ScalarComparisonsProduceBooleanResultsAndTypedOperands
     EXPECT_TRUE(has_type(boolean_xor->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(boolean_negate->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(conditional_branch->inputs[1], SemanticTypeKind::boolean_value));
-    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v39");
+    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v40");
 
     const auto encoded_model = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model) << encoded_model.error().message;
@@ -9427,10 +9427,21 @@ TEST(ClassRecoveryScale, HundredThousandCallerSitesFeedSharedHandler) {
         return span.name == "class_recovery.bind_call_boundaries.batch";
     }), expected_progress_batch_count)
         << "Call-binding progress telemetry should emit one aggregate span per 10,000 boundaries.";
+    const auto memory_state_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto memory_target_skip = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state_projection.call_target_query_skipped",
+        &telemetry::Field::key);
+    ASSERT_NE(memory_target_skip, memory_state_span->attributes.end());
+    const auto* skipped_memory_target_queries = std::get_if<bool>(&memory_target_skip->value);
+    ASSERT_NE(skipped_memory_target_queries, nullptr);
+    EXPECT_TRUE(*skipped_memory_target_queries)
+        << "This call-fan-in fixture has no LOAD fields, so memory-effect target resolution must be skipped.";
     EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.project_memory_call_targets.batch";
-    }), expected_progress_batch_count)
-        << "Memory call-target projection should expose one bounded progress span per 10,000 boundaries.";
+    }), 0U)
+        << "Do not emit progress spans for the intentionally skipped memory call-target projection.";
     EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.index_memory_call_site_occurrences.batch";
     }), expected_progress_batch_count)

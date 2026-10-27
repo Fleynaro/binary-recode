@@ -1006,7 +1006,10 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
         const bool read_covariance = variance == SemanticRegularTypeGraphVarianceKind::read_covariant;
         const auto& normalized_source = read_covariance ? slot_source : slot_destination;
         const auto& normalized_destination = read_covariance ? slot_destination : slot_source;
-        const auto key = std::tuple{parent_index, child_index, source_field_index, destination_field_index,
+        const auto& normalized_source_field = read_covariance ? source_field_index : destination_field_index;
+        const auto& normalized_destination_field = read_covariance ? destination_field_index : source_field_index;
+        const auto key = std::tuple{parent_index, child_index, normalized_source_field,
+                                    normalized_destination_field,
                                     normalized_source.points_to_fact_index,
                                     normalized_destination.points_to_fact_index, capability_evidence_index,
                                     context_id};
@@ -1023,7 +1026,7 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
         }
         const auto dependency_index = static_cast<std::uint32_t>(graph.constraint_dependencies.size());
         graph.constraint_dependencies.push_back(SemanticRegularTypeGraphConstraintDependency{
-            parent_index, child_index, source_field_index, destination_field_index,
+            parent_index, child_index, normalized_source_field, normalized_destination_field,
             normalized_source.points_to_fact_index, normalized_destination.points_to_fact_index,
             capability_evidence_index, normalized_source.content_occurrence,
             normalized_destination.content_occurrence, context_id, strength});

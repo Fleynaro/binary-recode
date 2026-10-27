@@ -7,8 +7,8 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-e2b42c6e6a717a7e28147de32a461215b3a9e722c096d1ced69b0f02ce17168c` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-ab10eafa7d8f4b3c6135f503981868b6d1a74559e9175b5372dcb46213e62f16` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 18 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -17,7 +17,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Memory accesses / transparent queries | 30 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 20 / 8 |
-| Relations / fields / type uses / frontiers | 439 / 74 / 372 / 15 |
+| Relations / fields / type uses / frontiers | 439 / 74 / 372 / 16 |
 | Source instructions / exact encodings / observed bytes | 32 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -2751,6 +2751,7 @@ flowchart LR
 - **stale_local_discriminator_evidence** at `psm_ped_adjusted_relay_caller/V1` / G13: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `psm_vehicle_guarded_caller/V1` / G20: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `psm_tool_guarded_caller/V1` / G22: Same-object discriminator and caller-context analysis returned an open frontier.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `psm_recursive_B/V3` / G6: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands across every call hop. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
 
 
 ## Transitive invocation-context routes

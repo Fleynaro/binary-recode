@@ -7,8 +7,8 @@ S3.1 stage T5_ActionBOnly: T5 removes action_C; its write and +0x10 read disappe
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-4325a6e58ab5c15c6a97b3d9672bb9ff84da548c0d399ca63b03e6ff7982fa82` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-d3774e341dc46aa5fb089e372d4a06510a7e9b163e5d0a24fca7d26d5bf62142` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

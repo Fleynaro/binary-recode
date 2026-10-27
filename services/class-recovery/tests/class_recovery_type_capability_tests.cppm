@@ -728,6 +728,156 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossF
          "particular runtime value or that the two source values have nominally equal types."});
 }
 
+/// Groups homogeneous 2D-array element types across independently selected row/column coordinates.
+/// @invariants Stride shape is retained as layout provenance while runtime indices stay distinct values and never
+///             become exact-copy, SameObject, or SameType evidence.
+TEST(ClassRecoveryTypeCapabilityIntegration, RelatesTwoDimensionalArrayElementTypesAcrossIndices) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    constexpr std::uint64_t entry = 0x847000U;
+    const std::string name{"read_two_dimensional_grid"};
+    const auto row_address_a = storage("unique", entry + 0x100U, 8U);
+    const auto element_address_a = storage("unique", entry + 0x108U, 8U);
+    const auto value_a = storage("unique", entry + 0x110U, 4U);
+    const auto integer_result = storage("unique", entry + 0x118U, 4U);
+    const auto row_address_b = storage("unique", entry + 0x120U, 8U);
+    const auto element_address_b = storage("unique", entry + 0x128U, 8U);
+    const auto value_b = storage("unique", entry + 0x130U, 4U);
+    const auto floating_result = storage("unique", entry + 0x138U, 4U);
+    auto function = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::ptradd, row_address_a,
+                      {storage("register", 0x08U, 8U), storage("register", 0x10U, 4U),
+                       storage("const", 16U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::ptradd, element_address_a,
+                      {row_address_a, storage("register", 0x40U, 4U), storage("const", 4U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::load, value_a,
+                      {storage("const", 1U, 8U), element_address_a},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::int_add, integer_result,
+                      {value_a, storage("const", 1U, 4U)})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::ptradd, row_address_b,
+                      {storage("register", 0x08U, 8U), storage("register", 0x40U, 4U),
+                       storage("const", 16U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::ptradd, element_address_b,
+                      {row_address_b, storage("register", 0x10U, 4U), storage("const", 4U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::load, value_b,
+                      {storage("const", 1U, 8U), element_address_b},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::float_add, floating_result,
+                      {value_b, storage("const", 0x3f800000U, 4U)})),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    function.calling_convention_profile = **profile_result;
+
+    const auto graph_result = global_dfg->build_function(function);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto model_result = service->build(*global_dfg, "two-dimensional-array-element-type-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    std::vector<std::uint32_t> array_field_indexes;
+    for (std::uint32_t index = 0U; index < model.fields.size(); ++index) {
+        const auto field = model.fields.view(index);
+        if (!field.is_write && field.byte_offset == 0 && field.access_width_bytes == 4U &&
+            field.address_terms.size() == 2U)
+            array_field_indexes.push_back(index);
+    }
+    ASSERT_EQ(array_field_indexes.size(), 2U)
+        << "Both Low P-code address equations must survive as indexed field observations.";
+    const auto first_field = model.fields.view(array_field_indexes[0]);
+    const auto second_field = model.fields.view(array_field_indexes[1]);
+    ASSERT_TRUE(first_field.content_occurrence);
+    ASSERT_TRUE(second_field.content_occurrence);
+    const auto stride_shape = [](const SemanticFieldObservationView& field) {
+        std::vector<std::int64_t> strides;
+        for (const auto& term : field.address_terms)
+            strides.push_back(term.stride_bytes);
+        std::ranges::sort(strides);
+        return strides;
+    };
+    EXPECT_EQ(stride_shape(first_field), (std::vector<std::int64_t>{4, 16}));
+    EXPECT_EQ(stride_shape(second_field), (std::vector<std::int64_t>{4, 16}));
+
+    const auto slot_relation = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::compatible_type &&
+               ((relation.source_occurrence == *first_field.content_occurrence &&
+                 relation.destination_occurrence == *second_field.content_occurrence) ||
+                (relation.source_occurrence == *second_field.content_occurrence &&
+                 relation.destination_occurrence == *first_field.content_occurrence));
+    });
+    ASSERT_NE(slot_relation, model.relations.end())
+        << "Homogeneous element reads with the same owner/base/width/stride shape need a type-only relation.";
+    for (const auto& field : {first_field, second_field})
+        for (const auto& term : field.address_terms)
+            EXPECT_TRUE(std::ranges::find(slot_relation->support_occurrences, term.index_occurrence) !=
+                        slot_relation->support_occurrences.end())
+                << "Every row/column index remains visible as relation provenance.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const bool connects_values =
+            (relation.source_occurrence == *first_field.content_occurrence &&
+             relation.destination_occurrence == *second_field.content_occurrence) ||
+            (relation.source_occurrence == *second_field.content_occurrence &&
+             relation.destination_occurrence == *first_field.content_occurrence);
+        return connects_values && (relation.kind == SemanticRelationKind::same_type ||
+                                   relation.kind == SemanticRelationKind::exact_bits ||
+                                   relation.kind == SemanticRelationKind::same_object);
+    })) << "Array index shape compatibility is not a value or object identity proof.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_affine_candidate_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) >= 2;
+               });
+    })) << "Telemetry must report bounded affine candidates.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "affine_candidate_count" &&
+                          std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) >= 2;
+               });
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {function, *graph_result,
+         "uint32_t grid[rows][columns];\n"
+         "void read_two_dimensional_grid(uint32_t grid[][columns], uint32_t row, uint32_t column) {\n"
+         "    uint32_t integer_use = grid[row][column];\n"
+         "    float floating_use = reinterpret_as_float(grid[column][row]);\n"
+         "    consume(integer_use, floating_use);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "TwoDimensionalArrayElementTypeShapeAcrossIndices",
+        "Two Low P-code loads select the same scalar element type through independent two-dimensional address "
+        "equations. The model may relate their element type uses by owner, base, width, and stride shape while keeping "
+        "the row/column values as separate runtime indices.",
+        report_functions, model,
+        {"Both LOAD addresses contain independent row and column terms with byte strides 16 and 4.",
+         "The model emits a MAY compatible-type relation between the loaded values and retains all index occurrences "
+         "as provenance.",
+         "The relation does not claim ExactBits, SameType, or SameObject."},
+        {"The selected runtime element differs between the two formulas because row and column inputs are swapped."},
+        {"Stride-shape equality supports an element-type view only; it proves neither bounds nor a particular "
+         "runtime array element."});
+}
+
 /// Keeps field-slot type use inside one complete typed guard route and separates a sibling guard alternative.
 /// The synthetic fact model isolates the rule boundary: matching contexts may share a MAY type constraint, while
 /// another branch's value must receive neither that relation nor the resulting type-use requirement.
@@ -735,6 +885,7 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
     recode::runtime::telemetry::SpanCaptureScope spans;
     recode::runtime::telemetry::DiagnosticCaptureScope logs;
     ProgramSemanticModel model;
+    model.functions.push_back(SemanticFunctionManifest{});
     SemanticObjectGroup owner;
     owner.id = 0U;
     model.object_groups.push_back(std::move(owner));
@@ -750,7 +901,13 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
     const auto append_occurrence = [&](SemanticNodeKind kind, GlobalDfgId local_id,
                                        std::uint32_t width_bits = 0U, bool is_constant = false) {
         const auto index = static_cast<std::uint32_t>(model.occurrences.size());
-        model.occurrences.push_back(SemanticOccurrence{0U, kind, local_id});
+        if (is_constant) {
+            model.occurrences.push_back(SemanticNodeIndexEntry{
+                0U, kind, local_id, index, {}, "constant-bit-vector:synthetic:" + std::to_string(local_id),
+                SemanticIdentityStability::canonical});
+        } else {
+            model.occurrences.push_back(SemanticOccurrence{0U, kind, local_id});
+        }
         value_widths.push_back(width_bits);
         constant_values.push_back(static_cast<std::uint8_t>(is_constant));
         return index;
@@ -851,7 +1008,12 @@ TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinT
 
     const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
         model, value_widths, constant_values, 8U, 8U);
-    ASSERT_EQ(summary.candidate_count, 4U);
+    ASSERT_EQ(summary.candidate_count, 4U)
+        << "scanned=" << summary.scanned_field_count
+        << " unsupported=" << summary.unsupported_rejection_count
+        << " guarded=" << summary.guarded_rejection_count
+        << " unrelated=" << summary.unrelated_guard_rejection_count
+        << " budget=" << summary.budget_exhausted;
     ASSERT_EQ(summary.shared_slot_count, 1U);
     ASSERT_EQ(summary.relation_count, 1U);
     ASSERT_EQ(summary.assignability_relation_count, 1U);
@@ -1045,6 +1207,173 @@ TEST(ClassRecoveryTypeCapabilityConstraints, RelatesRepeatedUnguardedFieldReadsW
                           *std::get_if<std::int64_t>(&field.value) == 1;
                });
     }));
+
+}
+
+/// Relates element type uses of one affine array while keeping a distinct stride as a separate shape.
+/// @invariants Index occurrences identify dynamic instances and are retained as support, never as SameObject or
+///             ExactBits evidence; only equal owner/base/width/stride shapes share an element type constraint.
+TEST(ClassRecoveryTypeCapabilityConstraints, RelatesAffineArrayElementTypesByStride) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-affine-array-element-types";
+    model.complete = true;
+    SemanticObjectGroup owner;
+    owner.id = 0U;
+    model.object_groups.push_back(std::move(owner));
+
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    const auto append_occurrence = [&](SemanticNodeKind kind, GlobalDfgId local_id,
+                                       std::uint32_t width_bits = 0U) {
+        const auto index = static_cast<std::uint32_t>(model.occurrences.size());
+        model.occurrences.push_back(SemanticOccurrence{0U, kind, local_id});
+        value_widths.push_back(width_bits);
+        constant_values.push_back(0U);
+        return index;
+    };
+    const auto first_index = append_occurrence(SemanticNodeKind::value, 0x10U, 32U);
+    const auto second_index = append_occurrence(SemanticNodeKind::value, 0x20U, 32U);
+    const auto first_load = append_occurrence(SemanticNodeKind::operation, 0x100U);
+    const auto first_value = append_occurrence(SemanticNodeKind::value, 0x101U, 32U);
+    const auto second_load = append_occurrence(SemanticNodeKind::operation, 0x200U);
+    const auto second_value = append_occurrence(SemanticNodeKind::value, 0x201U, 32U);
+    const auto different_stride_load = append_occurrence(SemanticNodeKind::operation, 0x300U);
+    const auto different_stride_value = append_occurrence(SemanticNodeKind::value, 0x301U, 32U);
+    const auto two_dimensional_load_a = append_occurrence(SemanticNodeKind::operation, 0x400U);
+    const auto two_dimensional_value_a = append_occurrence(SemanticNodeKind::value, 0x401U, 32U);
+    const auto two_dimensional_load_b = append_occurrence(SemanticNodeKind::operation, 0x500U);
+    const auto two_dimensional_value_b = append_occurrence(SemanticNodeKind::value, 0x501U, 32U);
+
+    const auto append_array_read = [&](std::uint32_t operation, std::uint32_t value,
+                                       std::uint32_t index, std::int64_t stride) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = 0x40;
+        field.access_width_bytes = 4U;
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = "true";
+        field.strength = SemanticEvidenceStrength::must;
+        field.context_id = std::numeric_limits<std::uint32_t>::max();
+        field.array_stride_bytes = stride;
+        field.address_terms.push_back(SemanticAddressIndexTerm{index, stride});
+        model.fields.push_back(std::move(field));
+    };
+    append_array_read(first_load, first_value, first_index, 4);
+    append_array_read(second_load, second_value, second_index, 4);
+    append_array_read(different_stride_load, different_stride_value, first_index, 8);
+    const auto append_two_dimensional_array_read = [&](std::uint32_t operation, std::uint32_t value,
+                                                        std::vector<SemanticAddressIndexTerm> terms) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = 0x80;
+        field.access_width_bytes = 4U;
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = "true";
+        field.strength = SemanticEvidenceStrength::must;
+        field.context_id = std::numeric_limits<std::uint32_t>::max();
+        field.address_terms = std::move(terms);
+        model.fields.push_back(std::move(field));
+    };
+    append_two_dimensional_array_read(two_dimensional_load_a, two_dimensional_value_a,
+                                      {{first_index, 4}, {second_index, 16}});
+    append_two_dimensional_array_read(two_dimensional_load_b, two_dimensional_value_b,
+                                      {{second_index, 16}, {first_index, 4}});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        first_value, SemanticTypeKind::integer, 32U, first_load, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        second_value, SemanticTypeKind::floating_point, 32U, second_load, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        two_dimensional_value_a, SemanticTypeKind::integer, 32U, two_dimensional_load_a,
+        SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(),
+        SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        two_dimensional_value_b, SemanticTypeKind::floating_point, 32U, two_dimensional_load_b,
+        SemanticEvidenceStrength::must, std::numeric_limits<std::uint32_t>::max(),
+        SemanticTypeBoundKind::upper_requirement});
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 8U);
+    EXPECT_EQ(summary.candidate_count, 5U);
+    EXPECT_EQ(summary.affine_candidate_count, 5U);
+    EXPECT_EQ(summary.scanned_affine_term_count, 7U);
+    EXPECT_EQ(summary.shared_slot_count, 2U);
+    EXPECT_EQ(summary.relation_count, 2U);
+    ASSERT_EQ(model.relations.size(), 2U);
+    const auto relation = model.relations.view(0U);
+    EXPECT_EQ(relation.kind, SemanticRelationKind::compatible_type);
+    EXPECT_EQ(relation.source_occurrence, first_value);
+    EXPECT_EQ(relation.destination_occurrence, second_value);
+    EXPECT_TRUE(std::ranges::find(relation.support_occurrences, first_index) != relation.support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(relation.support_occurrences, second_index) != relation.support_occurrences.end());
+    const auto two_dimensional_relation = model.relations.view(1U);
+    EXPECT_EQ(two_dimensional_relation.kind, SemanticRelationKind::compatible_type);
+    EXPECT_EQ(two_dimensional_relation.source_occurrence, two_dimensional_value_a);
+    EXPECT_EQ(two_dimensional_relation.destination_occurrence, two_dimensional_value_b);
+    EXPECT_TRUE(std::ranges::find(two_dimensional_relation.support_occurrences, first_index) !=
+                two_dimensional_relation.support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(two_dimensional_relation.support_occurrences, second_index) !=
+                two_dimensional_relation.support_occurrences.end());
+    EXPECT_FALSE(std::ranges::find(relation.support_occurrences, different_stride_value) !=
+                 relation.support_occurrences.end());
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& candidate) {
+        return (candidate.source_occurrence == different_stride_value ||
+                candidate.destination_occurrence == different_stride_value) &&
+            (candidate.kind == SemanticRelationKind::compatible_type ||
+             candidate.kind == SemanticRelationKind::type_assignability ||
+             candidate.kind == SemanticRelationKind::same_type ||
+             candidate.kind == SemanticRelationKind::exact_bits);
+    })) << "A different affine stride remains a separate element shape.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& candidate) {
+        return candidate.kind == SemanticRelationKind::exact_bits || candidate.kind == SemanticRelationKind::same_type;
+    })) << "Array-element type compatibility does not assert value or nominal identity.";
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == second_value && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == first_value && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_affine_candidate_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) == 5;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "affine_candidate_count" &&
+                          std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 5;
+               });
+    }));
+
+    auto bounded_model = model;
+    bounded_model.relations.clear();
+    bounded_model.frontiers.clear();
+    bounded_model.complete = true;
+    const auto bounded = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        bounded_model, value_widths, constant_values, 8U, 10U, 2'000'000U,
+        1'000'000U, 1U);
+    EXPECT_EQ(bounded.scanned_affine_term_count, 1U);
+    EXPECT_TRUE(bounded.budget_exhausted);
+    EXPECT_FALSE(bounded_model.complete);
+    EXPECT_TRUE(std::ranges::any_of(bounded_model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_slot_type_constraint_budget";
+    })) << "Affine shape indexing stops at its independent work budget with an explicit frontier.";
 }
 
 /// Verifies slot assignability polarity while preserving older symmetric compatible-type rules.

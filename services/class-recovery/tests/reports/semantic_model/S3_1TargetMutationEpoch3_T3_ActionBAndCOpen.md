@@ -7,8 +7,8 @@ S3.1 stage T3_ActionBAndCOpen: T3 removes action_A and adds action_C; its call b
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-daeb9e41479f6e056b668a936f05389b4e1a43c9932a0f2c763a68a34b8d054c` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-a7f81990e8509f1d2b4f264ac50cfc983c0f2f92d00b9888baf8f7822bb8211f` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

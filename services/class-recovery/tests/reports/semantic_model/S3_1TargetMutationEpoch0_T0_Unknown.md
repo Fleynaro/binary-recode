@@ -7,8 +7,8 @@ S3.1 stage T0_Unknown: T0 begins with no known candidate and an open remainder. 
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-9e2a1b53cbb6d9a1e6f4214cb00ec706514feada21042b676472c4540287fe7a` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-90fca9e35923ed653d3ff39fcc3968aa23f6b3288541a924ff2a6d9d32d346f7` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

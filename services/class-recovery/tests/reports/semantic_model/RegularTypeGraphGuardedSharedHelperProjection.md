@@ -7,17 +7,17 @@ Two independent caller functions pass unadjusted object pointers to one helper. 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-helper-type-views-v1` |
-| Model identity | `psm-model-sha256-v24-5e3eebdae534416a4745a7ab4b856e617c8882abfe62f1a6c9eea62b7f1bd804` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-cb0373c51e115aa35f802778a93cb052b9f71e5af52a612e510586f367dbe6e6` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
-| Completeness | complete |
+| Completeness | partial |
 | Functions / operations / values | 3 / 19 / 30 |
 | Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 5 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 67 / 9 / 74 / 0 |
+| Relations / fields / type uses / frontiers | 67 / 9 / 74 / 1 |
 | Source instructions / exact encodings / observed bytes | 19 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -548,7 +548,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
-No unresolved frontiers were returned.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `guarded_shared_helper/V5` / G0: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands across every call hop. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
 
 ### Caller one view
 
@@ -556,7 +556,7 @@ No unresolved frontiers were returned.
 
 Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. Projected routes display caller and callee source contexts separately because their predicates belong to different function scopes. An annotation may use a different context ID when it duplicates the source field's exact local CFG route; it is never joined by display text alone. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
 
-Graph status: **complete evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0.
+Graph status: **partial evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0; frontier: source_model_partial.
 
 ```mermaid
 graph TD
@@ -610,7 +610,7 @@ Repeated field routes retain separate operation and context provenance; they are
 
 Each box is a candidate object view, not a nominal type declaration. Field nodes retain the exact memory observation; value nodes retain the stored or loaded contents; points-to arrows refer to candidate views without merging their identity. Dashed type-use arrows are annotations on a value, not value transfers; the connected field route supplies their context and certainty. Projected routes display caller and callee source contexts separately because their predicates belong to different function scopes. An annotation may use a different context ID when it duplicates the source field's exact local CFG route; it is never joined by display text alone. A cycle is represented by a reference to an already drawn node, so recursive shapes remain finite.
 
-Graph status: **complete evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0.
+Graph status: **partial evidence slice**; nodes: 1; field routes: 3; type-use fact links: 15; recursive components: 0; frontier: source_model_partial.
 
 ```mermaid
 graph TD

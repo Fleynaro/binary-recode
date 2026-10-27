@@ -7,8 +7,8 @@ Mutually exclusive caller branches invoke the same relay and writer, which store
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-memory-routes-v1` |
-| Model identity | `psm-model-sha256-v24-7f2090a0d8a605e8e5eb84c47bd0211dc30444350fffd1957163314a54fe3068` |
-| Rule set | `program-semantic-model.rules.v39` |
+| Model identity | `psm-model-sha256-v24-a628d83eb8bd53415ac4cfa676781b204531e3a3446bb3dd3398f900e8070797` |
+| Rule set | `program-semantic-model.rules.v40` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

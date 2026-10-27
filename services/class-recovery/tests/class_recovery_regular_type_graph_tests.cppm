@@ -294,6 +294,38 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Builds an unguarded field writer and call to the supplied relay.
+/// @param name Stable function name used to scope the writer's local P-code identities.
+/// @param entry Function entry address for the writer and its temporary values.
+/// @param callee_entry Direct target address of the relay function.
+/// @return Low P-code that stores to +0x10 and calls the relay without a local guard.
+/// @invariants The receiver is passed unchanged in RCX; the STORE and CALL execute on the unconditional route.
+[[nodiscard]] GlobalDfgFunctionInput unguarded_field_slot_caller_fixture(
+    std::string name, std::uint64_t entry, std::uint64_t callee_entry) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto source_address = storage("unique", entry + 0x100U, 8U);
+    const auto source_value = storage("unique", entry + 0x108U, 4U);
+    const auto field_address = storage("unique", entry + 0x110U, 8U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, source_address,
+                      {receiver, storage("const", 0x18U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, source_value,
+                      {storage("const", 1U, 8U), source_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, source_value}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Builds an unguarded relay function that forwards its implicit first pointer argument to one callee.
 /// @param name Stable function name used in reports and Low-P-code identities.
 /// @param entry Function entry address for the relay's code and temporary identities.
@@ -1304,6 +1336,81 @@ TEST(ClassRecoveryRegularTypeGraph, RecursivelyDecomposesPointerFieldsWithComple
     }));
 }
 
+/// Keeps a nested pointer write requirement contravariant while preserving the matched field-slot provenance.
+TEST(ClassRecoveryRegularTypeGraph, PreservesContravarianceInNestedPointerFieldConstraint) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    auto model = recursive_pointer_shape_model();
+    model.type_evidence.clear();
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        .subject_occurrence = 1U,
+        .kind = SemanticTypeKind::data_pointer,
+        .bit_width = 64U,
+        .provenance_occurrence = 1U,
+        .strength = SemanticEvidenceStrength::must,
+        .context_id = std::numeric_limits<std::uint32_t>::max(),
+        .bound_kind = SemanticTypeBoundKind::upper_requirement,
+        .pointer_capability = SemanticPointerAccessCapability::read_pointee});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        .subject_occurrence = 3U,
+        .kind = SemanticTypeKind::data_pointer,
+        .bit_width = 64U,
+        .provenance_occurrence = 3U,
+        .strength = SemanticEvidenceStrength::must,
+        .context_id = std::numeric_limits<std::uint32_t>::max(),
+        .bound_kind = SemanticTypeBoundKind::upper_requirement,
+        .pointer_capability = SemanticPointerAccessCapability::write_pointee});
+    rebuild_semantic_query_index(model);
+
+    const auto graph = service->query_regular_type_graph(model, SemanticRegularTypeGraphQuery{0U});
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ(graph->type_constraints.size(), 2U);
+    ASSERT_EQ(graph->constraint_dependencies.size(), 1U);
+
+    const auto& root = graph->type_constraints[0];
+    EXPECT_EQ(root.variance, SemanticRegularTypeGraphVarianceKind::read_covariant);
+    EXPECT_EQ(root.parent_constraint_index, std::nullopt);
+
+    const auto& nested = graph->type_constraints[1];
+    EXPECT_EQ(nested.variance, SemanticRegularTypeGraphVarianceKind::write_contravariant);
+    EXPECT_EQ(nested.parent_constraint_index, 0U);
+    EXPECT_EQ(graph->nodes[nested.source_node_index].object_group_id, 4U)
+        << "A nested write requirement reverses the pointee-target constraint direction.";
+    EXPECT_EQ(graph->nodes[nested.destination_node_index].object_group_id, 3U);
+    EXPECT_EQ(nested.source_field_index, 3U)
+        << "The contravariant source is supported by the destination-side field observation.";
+    EXPECT_EQ(nested.destination_field_index, 2U)
+        << "The contravariant destination is supported by the source-side field observation.";
+    EXPECT_EQ(nested.destination_content_occurrence, 2U);
+    EXPECT_EQ(nested.capability_evidence_index, 1U);
+    ASSERT_EQ(graph->constraint_dependencies.front().source_constraint_index, 0U);
+    EXPECT_EQ(graph->constraint_dependencies.front().destination_constraint_index, 1U);
+    EXPECT_EQ(graph->constraint_dependencies.front().source_field_index, 3U);
+    EXPECT_EQ(graph->constraint_dependencies.front().destination_field_index, 2U);
+    EXPECT_EQ(graph->constraint_dependencies.front().source_content_occurrence, 3U);
+    EXPECT_EQ(graph->constraint_dependencies.front().destination_content_occurrence, 2U);
+    EXPECT_EQ(graph->recursive_type_constraint_component_count, 0U)
+        << "One nested contravariant requirement is directional and does not itself create a recursive knot.";
+    EXPECT_TRUE(graph->complete);
+    EXPECT_TRUE(std::ranges::none_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
+    })) << "Nested variance remains a shape constraint and never fabricates value or nominal identity.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.query_regular_type_graph" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.regular_type_graph_type_constraint_count" &&
+                       std::get_if<std::int64_t>(&attribute.value) &&
+                       *std::get_if<std::int64_t>(&attribute.value) == 2;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        const auto field = std::ranges::find(log.fields, "constraint_dependency_count", &telemetry::Field::key);
+        return log.message == "Built a finite contextual type-shape graph" && field != log.fields.end() &&
+               std::get_if<std::int64_t>(&field->value) && *std::get_if<std::int64_t>(&field->value) == 1;
+    }));
+}
+
 /// Refuses recursive decomposition when packed lanes occupy different physical coordinates despite equal bit width.
 TEST(ClassRecoveryRegularTypeGraph, PackedNestedPointerFieldsRequireIdenticalBitCoordinates) {
     auto service = recode::services::class_recovery::make_class_recovery_service();
@@ -1515,6 +1622,9 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
         << "An exact zero-adjustment call must still project the helper's guarded field into caller one.";
     ASSERT_NE(second_projected, model.fields.end())
         << "The same helper field must be independently projected into caller two.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported";
+    })) << "Projecting the guarded helper route must not erase its function-local guard from slot typing.";
     ASSERT_LT(first_projected->context_id, model.contexts.size());
     ASSERT_LT(second_projected->context_id, model.contexts.size());
     EXPECT_NE(first_projected->context_id, second_projected->context_id)
@@ -2479,6 +2589,425 @@ TEST(ClassRecoveryRegularTypeGraph, PropagatesGuardedFieldConstraintsThroughTwoC
          "The relation support includes both call operations and the leaf memory access."},
         {"The emitted relation is MAY type assignability under the writer context, not SameType or ExactBits."},
         {"The field-slot constraint loses the guard or omits either callsite from its proof provenance."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, std::move(route_report));
+}
+
+/// Composes matching discriminator guards across an exact intermediate call projection.
+/// @invariants Matching guards produce only MAY assignability with both call hops; mismatched guards retain a frontier.
+TEST(ClassRecoveryRegularTypeGraph, ComposesGuardedFieldSlotContextAcrossIntermediateRelay) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t reader_entry = 0x9f0000U;
+    constexpr std::uint64_t relay_entry = 0x9f1000U;
+    constexpr std::uint64_t writer_entry = 0x9f2000U;
+    constexpr std::uint32_t discriminator = 1U;
+    auto reader = shared_guard_projection_callee_fixture(reader_entry);
+    auto relay = guarded_shared_callee_caller_fixture(
+        "guarded_field_slot_relay", relay_entry, reader_entry, discriminator);
+    auto writer = guarded_field_slot_caller_fixture(
+        "guarded_field_slot_writer", writer_entry, relay_entry, discriminator, true);
+    auto mismatched_writer = guarded_field_slot_caller_fixture(
+        "mismatched_guard_field_slot_writer", 0x9f3000U, relay_entry, discriminator + 1U, true);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    reader.calling_convention_profile = **profile_result;
+    relay.calling_convention_profile = **profile_result;
+    writer.calling_convention_profile = **profile_result;
+    mismatched_writer.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    const auto relay_graph = global_dfg->build_function(relay);
+    ASSERT_TRUE(relay_graph) << relay_graph.error().message;
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto mismatched_writer_graph = global_dfg->build_function(mismatched_writer);
+    ASSERT_TRUE(mismatched_writer_graph) << mismatched_writer_graph.error().message;
+    ASSERT_EQ((*relay_graph)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*writer_graph)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*mismatched_writer_graph)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*relay_graph)->call_boundaries.front().id, {reader.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*writer_graph)->call_boundaries.front().id, {relay.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*mismatched_writer_graph)->call_boundaries.front().id, {relay.function.key}, false));
+    const auto model_result = semantic_service->build(*global_dfg, "guarded-intermediate-field-slot-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index = [&](const GlobalDfgFunctionInput& input) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find_if(model.functions, [&](const auto& candidate) {
+            return candidate.function == input.function.key;
+        });
+        return found == model.functions.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(found - model.functions.begin())};
+    };
+    const auto operation_occurrence = [&](std::uint32_t owner, const GlobalDfgLocalGraph& graph,
+                                          PcodeOpcode opcode) -> std::optional<std::uint32_t> {
+        const auto operation = std::ranges::find_if(graph.operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == opcode;
+        });
+        if (operation == graph.operations.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.function_index == owner && candidate.kind == SemanticNodeKind::operation &&
+                   candidate.local_id == operation->id;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto reader_index = function_index(reader);
+    const auto relay_index = function_index(relay);
+    const auto writer_index = function_index(writer);
+    const auto mismatched_writer_index = function_index(mismatched_writer);
+    ASSERT_TRUE(reader_index);
+    ASSERT_TRUE(relay_index);
+    ASSERT_TRUE(writer_index);
+    ASSERT_TRUE(mismatched_writer_index);
+    const auto reader_load = operation_occurrence(*reader_index, **reader_graph, PcodeOpcode::load);
+    const auto relay_call = operation_occurrence(*relay_index, **relay_graph, PcodeOpcode::call);
+    const auto writer_call = operation_occurrence(*writer_index, **writer_graph, PcodeOpcode::call);
+    const auto writer_store = operation_occurrence(*writer_index, **writer_graph, PcodeOpcode::store);
+    const auto mismatched_writer_call = operation_occurrence(
+        *mismatched_writer_index, **mismatched_writer_graph, PcodeOpcode::call);
+    const auto mismatched_writer_store = operation_occurrence(
+        *mismatched_writer_index, **mismatched_writer_graph, PcodeOpcode::store);
+    ASSERT_TRUE(reader_load);
+    ASSERT_TRUE(relay_call);
+    ASSERT_TRUE(writer_call);
+    ASSERT_TRUE(writer_store);
+    ASSERT_TRUE(mismatched_writer_call);
+    ASSERT_TRUE(mismatched_writer_store);
+
+    const auto reader_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == *reader_load && !field.is_write && field.byte_offset == 0x10 &&
+               !field.projection_source_field;
+    });
+    ASSERT_NE(reader_field, model.fields.end());
+    const auto reader_field_index = static_cast<std::uint32_t>(reader_field - model.fields.begin());
+    const auto relay_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == reader_field_index &&
+               field.projection_call_occurrence == relay_call && !field.is_write && field.byte_offset == 0x10;
+    });
+    ASSERT_NE(relay_field, model.fields.end());
+    const auto relay_field_index = static_cast<std::uint32_t>(relay_field - model.fields.begin());
+    const auto writer_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == *writer_store && field.is_write && field.byte_offset == 0x10 &&
+               !field.projection_source_field;
+    });
+    ASSERT_NE(writer_field, model.fields.end());
+    ASSERT_TRUE(writer_field->content_occurrence);
+    const auto mismatched_writer_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == *mismatched_writer_store && field.is_write &&
+               field.byte_offset == 0x10 && !field.projection_source_field;
+    });
+    ASSERT_NE(mismatched_writer_field, model.fields.end());
+    ASSERT_TRUE(mismatched_writer_field->content_occurrence);
+    const auto writer_projection = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == relay_field_index &&
+               field.projection_call_occurrence == writer_call && field.owner_group == writer_field->owner_group &&
+               !field.is_write && field.byte_offset == 0x10;
+    });
+    ASSERT_NE(writer_projection, model.fields.end());
+    ASSERT_TRUE(writer_projection->content_occurrence);
+    const auto mismatched_writer_projection = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == relay_field_index &&
+               field.projection_call_occurrence == mismatched_writer_call &&
+               field.owner_group == mismatched_writer_field->owner_group && !field.is_write &&
+               field.byte_offset == 0x10;
+    });
+    ASSERT_NE(mismatched_writer_projection, model.fields.end());
+    ASSERT_TRUE(mismatched_writer_projection->content_occurrence);
+
+    const auto guarded_frontier = std::ranges::find_if(model.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
+               frontier.occurrence == writer_projection->content_occurrence &&
+               frontier.object_group == writer_projection->owner_group;
+    });
+    EXPECT_EQ(guarded_frontier, model.frontiers.end())
+        << (guarded_frontier == model.frontiers.end() ? "" : guarded_frontier->explanation);
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
+               frontier.occurrence == mismatched_writer_projection->content_occurrence &&
+               frontier.object_group == mismatched_writer_projection->owner_group;
+    })) << "The relay's type==1 guard must not compose with the writer's type==2 guard.";
+    const auto composed_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == *writer_field->content_occurrence &&
+               relation.destination_occurrence == *reader_field->content_occurrence;
+    });
+    ASSERT_NE(composed_relation, model.relations.end())
+        << "Matching type==1 guards on the writer and relay should compose through the exact call chain.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == *mismatched_writer_field->content_occurrence &&
+               relation.destination_occurrence == *reader_field->content_occurrence;
+    })) << "Different discriminator values must not create cross-function field-slot compatibility.";
+    EXPECT_EQ(composed_relation->strength, SemanticEvidenceStrength::may);
+    EXPECT_EQ(composed_relation->context_id, writer_field->context_id);
+    EXPECT_TRUE(std::ranges::contains(composed_relation->support_occurrences, *writer_call));
+    EXPECT_TRUE(std::ranges::contains(composed_relation->support_occurrences, *relay_call));
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return (relation.kind == SemanticRelationKind::same_type ||
+                relation.kind == SemanticRelationKind::exact_bits) &&
+               relation.source_occurrence == *writer_field->content_occurrence &&
+               relation.destination_occurrence == *reader_field->content_occurrence;
+    })) << "Guard composition establishes a contextual type constraint, never value or nominal identity.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted" &&
+                          std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "guarded_projection_chain_frontier_emitted" &&
+                          std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+               });
+    }));
+
+    std::string route_report{
+        "## Matching discriminator guards compose across the relay\n\n"
+        "The writer and relay both require `type == 1` on the same receiver field. Exact call bindings rebase the "
+        "relay guard's field path into the writer's object view, allowing the writer STORE to constrain the reader "
+        "LOAD under the writer's complete local guard.\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "  writer_guard[\"writer guard: type equals 1\"] --> writer_store[\"STORE f32 at plus 0x10\"]\n"
+        "  writer_guard --> writer_call[\"CALL guarded relay\"]\n"
+        "  writer_call --> relay_guard[\"relay guard: type equals 1\"]\n"
+        "  relay_guard --> relay_call[\"CALL field reader\"]\n"
+        "  relay_call --> reader_load[\"reader LOAD at plus 0x10\"]\n"
+        "  writer_store -->|MAY type_assignability under type equals 1| reader_load\n"
+        "  mismatch_guard[\"mismatched writer guard: type equals 2\"] --> mismatch_store[\"STORE f32 at plus 0x10\"]\n"
+        "  mismatch_guard --> mismatch_call[\"CALL guarded relay\"]\n"
+        "  mismatch_call --> relay_guard\n"
+        "  mismatch_store -.->|guard mismatch frontier| mismatch_frontier[\"No field-slot relation\"]\n"
+        "```\n\n"
+        "The relation is contextual and directed from stored value to loaded value. It does not merge the two "
+        "values with SameType or ExactBits."};
+    const std::vector<SemanticReportFunction> report_functions{
+        {reader, *reader_graph,
+         "unsigned int field_reader(Record *p) {\n"
+         "    return p->field_0x10;\n"
+         "}"},
+        {relay, *relay_graph,
+         "unsigned int guarded_relay(Record *p) {\n"
+         "    if (p->type == 1) return field_reader(p);\n"
+         "    return 0;\n"
+         "}"},
+        {writer, *writer_graph,
+         "void guarded_writer(Record *p) {\n"
+         "    if (p->type == 1) {\n"
+         "        p->field_0x10 = p->source_0x18 * 2.0f;\n"
+         "        guarded_relay(p);\n"
+         "    }\n"
+         "}"},
+        {mismatched_writer, *mismatched_writer_graph,
+         "void mismatched_guard_field_slot_writer(Record *p) {\n"
+         "    if (p->type == 2) {\n"
+         "        p->field_0x10 = p->source_0x18 * 2.0f;\n"
+         "        guarded_relay(p);\n"
+         "    }\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "GuardedIntermediateFieldSlotProjectionComposition",
+        "A type==1 writer calls a type==1 guarded relay and may constrain the leaf reader's field slot. A second "
+        "writer guarded by type==2 reaches the same relay but must remain separated by an explicit frontier.",
+        report_functions, model,
+        {"The writer STORE and reader LOAD remain distinct machine values."},
+        {"Both call boundaries and the matching type==1 guard are retained as relation provenance."},
+        {"The mismatched type==2 route retains a frontier and emits no field-slot relation.",
+         "The contextual relation remains MAY assignability and cannot become SameType/ExactBits."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, std::move(route_report));
+}
+
+/// A guard on an intermediate relay must not disappear when the outer caller is unconditional.
+/// @invariants The relay's exact type guard remains part of the projected read route and cannot become unconditional.
+TEST(ClassRecoveryRegularTypeGraph, RejectsUnconditionalTypeConstraintThroughGuardedIntermediateRelay) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t reader_entry = 0x9f3000U;
+    constexpr std::uint64_t relay_entry = 0x9f4000U;
+    constexpr std::uint64_t writer_entry = 0x9f5000U;
+    auto reader = shared_guard_projection_callee_fixture(reader_entry);
+    auto relay = guarded_shared_callee_caller_fixture(
+        "guarded_field_slot_relay_to_reader", relay_entry, reader_entry, 1U);
+    auto writer = unguarded_field_slot_caller_fixture(
+        "unguarded_writer_through_guarded_relay", writer_entry, relay_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    reader.calling_convention_profile = **profile_result;
+    relay.calling_convention_profile = **profile_result;
+    writer.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    const auto relay_graph = global_dfg->build_function(relay);
+    ASSERT_TRUE(relay_graph) << relay_graph.error().message;
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    ASSERT_EQ((*relay_graph)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*writer_graph)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*relay_graph)->call_boundaries.front().id, {reader.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*writer_graph)->call_boundaries.front().id, {relay.function.key}, false));
+    const auto model_result = semantic_service->build(*global_dfg, "unguarded-writer-guarded-relay-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index = [&](const GlobalDfgFunctionInput& input) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find_if(model.functions, [&](const auto& candidate) {
+            return candidate.function == input.function.key;
+        });
+        return found == model.functions.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(found - model.functions.begin())};
+    };
+    const auto operation_occurrence = [&](std::uint32_t owner, const GlobalDfgLocalGraph& graph,
+                                          PcodeOpcode opcode) -> std::optional<std::uint32_t> {
+        const auto operation = std::ranges::find_if(graph.operations, [&](const auto& candidate) {
+            return candidate.low_pcode.opcode == opcode;
+        });
+        if (operation == graph.operations.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.function_index == owner && candidate.kind == SemanticNodeKind::operation &&
+                   candidate.local_id == operation->id;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto reader_index = function_index(reader);
+    const auto relay_index = function_index(relay);
+    const auto writer_index = function_index(writer);
+    ASSERT_TRUE(reader_index);
+    ASSERT_TRUE(relay_index);
+    ASSERT_TRUE(writer_index);
+    const auto reader_load = operation_occurrence(*reader_index, **reader_graph, PcodeOpcode::load);
+    const auto relay_call = operation_occurrence(*relay_index, **relay_graph, PcodeOpcode::call);
+    const auto writer_call = operation_occurrence(*writer_index, **writer_graph, PcodeOpcode::call);
+    const auto writer_store = operation_occurrence(*writer_index, **writer_graph, PcodeOpcode::store);
+    ASSERT_TRUE(reader_load);
+    ASSERT_TRUE(relay_call);
+    ASSERT_TRUE(writer_call);
+    ASSERT_TRUE(writer_store);
+
+    const auto reader_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == *reader_load && !field.is_write && field.byte_offset == 0x10 &&
+               !field.projection_source_field;
+    });
+    ASSERT_NE(reader_field, model.fields.end());
+    const auto reader_field_index = static_cast<std::uint32_t>(reader_field - model.fields.begin());
+    const auto relay_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == reader_field_index &&
+               field.projection_call_occurrence == relay_call && !field.is_write && field.byte_offset == 0x10;
+    });
+    ASSERT_NE(relay_field, model.fields.end());
+    const auto relay_field_index = static_cast<std::uint32_t>(relay_field - model.fields.begin());
+    const auto writer_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == *writer_store && field.is_write && field.byte_offset == 0x10 &&
+               !field.projection_source_field;
+    });
+    ASSERT_NE(writer_field, model.fields.end());
+    ASSERT_TRUE(writer_field->content_occurrence);
+    const auto writer_projection = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == relay_field_index &&
+               field.projection_call_occurrence == writer_call && field.owner_group == writer_field->owner_group &&
+               !field.is_write && field.byte_offset == 0x10;
+    });
+    ASSERT_NE(writer_projection, model.fields.end());
+    ASSERT_TRUE(writer_projection->content_occurrence);
+
+    const auto guarded_frontier = std::ranges::find_if(model.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
+               frontier.occurrence == writer_projection->content_occurrence &&
+               frontier.object_group == writer_projection->owner_group;
+    });
+    EXPECT_NE(guarded_frontier, model.frontiers.end())
+        << "The relay's local discriminator context must remain visible at the unconditional outer call.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return (relation.kind == SemanticRelationKind::type_assignability ||
+                relation.kind == SemanticRelationKind::compatible_type ||
+                relation.kind == SemanticRelationKind::same_type ||
+                relation.kind == SemanticRelationKind::exact_bits) &&
+               ((relation.source_occurrence == *writer_field->content_occurrence &&
+                 relation.destination_occurrence == *writer_projection->content_occurrence) ||
+                (relation.source_occurrence == *writer_projection->content_occurrence &&
+                 relation.destination_occurrence == *writer_field->content_occurrence));
+    })) << "An intermediate function-local guard cannot be dropped to create an unconditional slot relation.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted" &&
+                          std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
+                   return field.key == "guarded_projection_chain_frontier_emitted" &&
+                          std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+               });
+    }));
+
+    std::string route_report{
+        "## Guarded relay uncertainty must survive an unconditional outer call\n\n"
+        "The outer writer calls the relay without a local condition. The relay calls the field reader only when "
+        "the object's tag equals one. The reader's field access therefore cannot be treated as an unconditional "
+        "type-slot observation in the writer.\n\n"
+        "```mermaid\n"
+        "flowchart LR\n"
+        "  writer_store[\"unconditional STORE at +0x10\"] --> writer_call[\"unconditional CALL relay\"]\n"
+        "  writer_call --> relay_guard[\"relay guard: tag equals 1\"]\n"
+        "  relay_guard --> relay_call[\"guarded CALL reader\"]\n"
+        "  relay_call --> reader_load[\"reader LOAD at +0x10\"]\n"
+        "  relay_guard -.->|retained uncertainty| frontier[\"No unconditional type relation\"]\n"
+        "```\n\n"
+        "The projected read and exact call provenance remain in the model, while the type-slot relation is withheld."};
+    const std::vector<SemanticReportFunction> report_functions{
+        {reader, *reader_graph,
+         "unsigned int field_reader(Record *p) {\n"
+         "    return p->field_0x10;\n"
+         "}"},
+        {relay, *relay_graph,
+         "unsigned int guarded_relay(Record *p) {\n"
+         "    if (p->type == 1) return field_reader(p);\n"
+         "    return 0;\n"
+         "}"},
+        {writer, *writer_graph,
+         "void unguarded_writer(Record *p) {\n"
+         "    p->field_0x10 = p->source_0x18;\n"
+         "    guarded_relay(p);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "UnguardedWriterThroughGuardedRelayKeepsFrontier",
+        "A guarded field reader is reached through an intermediate relay, but the outer caller is unconditional. "
+        "The intermediate discriminator guard must not be discarded to create an unconditional field-slot type "
+        "constraint.",
+        report_functions, model,
+        {"Both exact call boundaries and the projected field row remain represented."},
+        {"The intermediate guard is visible as an explicit unsupported-composition frontier."},
+        {"No unconditional assignability or compatibility relation is emitted for the writer and projected read."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true, std::move(route_report));
 }
 
