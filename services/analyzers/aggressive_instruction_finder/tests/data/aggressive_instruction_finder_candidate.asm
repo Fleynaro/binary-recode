@@ -118,4 +118,38 @@ aggressive_second_candidate PROC
     ret
 aggressive_second_candidate ENDP
 
+; These starts deliberately leave the byte after the CALL undefined in Listing. Ghidra's AIF signature-frequency
+; table hashes only the first instruction for such function entries, while candidate scanning still hashes the next
+; instruction from memory. The matching undefined candidate must therefore not borrow this sparse start frequency.
+ALIGN 16
+aif_sparse_signature_seed_00 PROC
+    call seed_00
+    nop
+    ret
+aif_sparse_signature_seed_00 ENDP
+
+aif_sparse_signature_seed_01 PROC
+    call seed_00
+    nop
+    ret
+aif_sparse_signature_seed_01 ENDP
+
+aif_sparse_signature_seed_02 PROC
+    call seed_00
+    nop
+    ret
+aif_sparse_signature_seed_02 ENDP
+
+aif_sparse_signature_seed_03 PROC
+    call seed_00
+    nop
+    ret
+aif_sparse_signature_seed_03 ENDP
+
+aif_sparse_suffix_candidate PROC
+    call seed_00
+    nop
+    ret
+aif_sparse_suffix_candidate ENDP
+
 END

@@ -111,6 +111,39 @@ an additional structured JSONL stream containing analyzer lifecycle and
 filtered function mutation events; use `--differential-address-filter` with a
 small functions inventory when tracing a large executable.
 
+For a detailed per-invocation trace that can be compared with the native
+analyzer CLI, set `RECODE_ANALYZER_JSONL_TRACE_DIR` before starting PyGhidra.
+The script initializes Ghidra's `AnalyzerJsonlTrace` immediately before
+`project.analyze()` and closes it after analysis. Ghidra creates a unique
+`run-*` directory with `analyzer-invocations.jsonl` and one detail JSONL file
+per analyzer callback. This option requires a Ghidra 12.3 runtime that contains
+the trace writer; the comparator pairs start/finish rows by invocation ID so
+nested callbacks retain their true start order. Use the repository wrapper to
+select the intended runtime:
+
+```powershell
+$env:GHIDRA_INSTALL_DIR = 'C:\path\to\ghidra-12.3-runtime'
+$env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'C:\analysis\traces\ghidra'
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py `
+  --analyzers default `
+  --exclude-analyzers 'Apply Data Archives,Call Convention ID,Decompiler Parameter ID,Function Start Search After Code,Function Start Search After Data,PDB MSDIA,PDB Universal,Variadic Function Signature Override' `
+  --max-functions 0 --skip-function-reports
+```
+
+The trace writer is imported only when this environment variable is set. It
+records scheduler inputs, detail events, progress, and analyzer completion;
+normal oracle runs retain their existing output and overhead.
+
+Compare two `run-*` directories with
+[`data/compare_analyzer_jsonl.py`](data/compare_analyzer_jsonl.py). The default
+mode stops at the first callback or raw detail-record divergence. To inspect
+one analyzer despite earlier differences, pass `--only-analyzer` with its exact
+display name; the optional `--reference-edge-diff` and `--code-range-diff`
+flags compare those semantic sets while ignoring edge order and code-range
+coalescing. A matching semantic set does not imply raw callback or mutation
+order parity, and a zero oracle-error count only validates the final oracle
+state.
+
 ## Export from an already-open Ghidra MCP program
 
 Use this path when the executable is already open and analyzed in the Ghidra
@@ -221,8 +254,8 @@ early-only thunk companion analyzer.
 ### Analyzer catalog
 
 The table lists every top-level Boolean analyzer toggle exposed for the
-repository's default integration executable by the installed Ghidra 12.1.3
-build, plus default-set analyzers that this particular executable/build does
+repository's default integration executable by the Ghidra 12.3 source build,
+plus default-set analyzers that this particular executable/build does
 not expose. Ghidra can expose a different analyzer set for another processor,
 file format, or release. `Default` means the oracle's curated `default` preset,
 not Ghidra's own installation defaults. `Available` describes this catalog
@@ -236,7 +269,6 @@ run against the reference executable.
 | Call Convention ID | Yes | Yes |
 | Call-Fixup Installer | Yes | Yes |
 | Condense Filler Bytes | Yes | Yes |
-| Constant Propagation | Yes | No |
 | Create Address Tables | Yes | Yes |
 | Data Reference | Yes | Yes |
 | Decompiler Parameter ID | Yes | Yes |
@@ -271,7 +303,11 @@ run against the reference executable.
 For a different `.exe`, the actual set is determined by that program's loader,
 processor language, and installed Ghidra extensions. Check the generated
 `SUMMARY.md` to see exactly which analyzers were enabled and which requested
-names were unavailable for that run.
+names were unavailable for that run. On x86, Ghidra registers the
+`ConstantPropagationAnalyzer` base implementation through `X86Analyzer`; its
+toggle is `x86 Constant Reference Analyzer`. There is no separate
+`Constant Propagation` toggle for this PE, so the oracle preset does not request
+one.
 
 ## Select a function sample
 
@@ -344,6 +380,18 @@ results.
   exact parity for a family requires comparing its row-level inventory when
   available. Native-only transient facts such as constant propagation values
   and function-candidate proposals have no matching persistent Ghidra table.
+- `--instruction-addresses-json <path>` optionally exports every final Listing
+  instruction start and decoded length. This can be compared with addresses
+  captured in native analyzer JSONL when aggregate instruction totals differ.
+- `--stack-variables-json <path>` optionally exports stack-variable rows by
+  function entry, including stack offset, storage size, name, parameter flag,
+  datatype, and Ghidra storage spelling. Use it for focused analyzer
+  comparisons; the row-level file is opt-in because large programs can have
+  many stack-variable records.
+- `--stack-references-json <path>` optionally exports each final stack
+  reference with its owning function and source instruction. This can identify
+  the instruction-level evidence behind a stack variable and is also opt-in for
+  large programs.
 
 The JSON object also records `schema_version`, generation time, input path,
 SHA-256, executable format, language ID, and total function count. Function

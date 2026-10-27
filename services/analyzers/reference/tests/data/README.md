@@ -82,6 +82,9 @@ existing instruction rows from the newly observed data-source string behavior.
 - [`reference_pdata_code_target.cpp`](reference_pdata_code_target.cpp) and [`build_pdata_code_target.bat`](build_pdata_code_target.bat) create an unwind-backed exported target and a mixed code/string pointer table. Ghidra starts with a one-byte `.pdata` function placeholder, then `Reference` decodes twelve Listing instructions from the CTA pointer while preserving the one-byte function body.
 - [`run_ghidra_pdata_code_target.py`](run_ghidra_pdata_code_target.py) runs exactly `Create Address Tables`, `Reference`, and `ASCII Strings`; before analysis it records the imported 12-byte `_IMAGE_RUNTIME_FUNCTION_ENTRY` and the `DEFAULT DATA` references emitted by its IBO32 fields at offsets 0 and 8. It then verifies that the mixed table points to the provider target and that Ghidra decodes its body. [`ImportsPdataFunctionReferencesBeforeAnalyzerCallbacks`](../reference_tests.cppm) checks the loader-owned Listing facts in native before any analyzer callback, while [`DiscoversUnwindBackedCodeFromCreateAddressTablePointerCell`](../reference_tests.cppm) checks the later instruction discovery with `Data Reference` disabled.
 - [`test_reference_pdata_code_target.exe`](test_reference_pdata_code_target.exe) is the deterministic executable used by the provider-stub regression.
+- [`reference_cta_late_reference.cpp`](reference_cta_late_reference.cpp) and [`build_cta_late_reference.bat`](build_cta_late_reference.bat) build a two-entry relocation-backed table with one code target and one string. The target's ordinary RIP-relative byte read must be revisited by `Reference` after CTA discovers and decodes the code target; the native manager test also keeps `Data Reference` and `ASCII Strings` disabled to isolate this callback path.
+- [`run_ghidra_cta_late_reference.py`](run_ghidra_cta_late_reference.py) runs exactly `Create Address Tables` and `Reference`, then verifies that Ghidra lists the target instruction and creates the 19-byte string with a `READ` reference from the target. The native counterpart is [`ReprocessesReferencesFromLateAddressTableDisassembly`](../reference_tests.cppm).
+- [`test_reference_cta_late_reference.exe`](test_reference_cta_late_reference.exe) is the deterministic executable used by the late-CTA callback regression.
 - [`reference_callback_order.cpp`](reference_callback_order.cpp) and [`build_callback_order.bat`](build_callback_order.bat) produce two distinct relocatable tables: the first reaches a code reader and the second reaches the bytes it reads. This distinguishes Ghidra's per-table `codeDefined` callbacks from the native manager's initially coalesced CTA event.
 - [`run_ghidra_callback_order.py`](run_ghidra_callback_order.py) runs exactly `Create Address Tables`, `Reference`, and `ASCII Strings`, then records both tables, reader instructions, and the string extent. The resulting 24-byte extent is asserted by [`ProcessesSeparateCtaCallbacksBeforeTheLaterStringTable`](../reference_tests.cppm).
 - [`test_reference_callback_order.exe`](test_reference_callback_order.exe) is the deterministic executable used by the separate-table callback regression.
@@ -130,6 +133,13 @@ To reproduce the unseeded-target companion, run `build_shared_return_gap.bat`, t
 
 To reproduce the backward-target boundary case, run `build_shared_return_boundary.bat`, then invoke
 `scripts\\run_ghidra_python.bat services\\analyzers\\reference\\tests\\data\\run_ghidra_shared_return.py services\\analyzers\\reference\\tests\\data\\test_reference_shared_return_boundary.exe tests\\ghidra_analysis_oracle\\data\\run_ghidra.py build\\reference_shared_return_boundary_default.json default "Aggressive Instruction Finder,Decompiler Parameter ID,Call Convention ID,PDB MSDIA,PDB Universal,Apply Data Archives,Function Start Search After Code,Function Start Search After Data"`.
+
+To reproduce late Reference work from CTA-discovered code on Ghidra 12.3, run
+`build_cta_late_reference.bat`, then invoke:
+
+```bat
+scripts\\run_ghidra_python.bat services\\analyzers\\reference\\tests\\data\\run_ghidra_cta_late_reference.py services\\analyzers\\reference\\tests\\data\\test_reference_cta_late_reference.exe tests\\ghidra_analysis_oracle\\data\\run_ghidra.py build\\reference_cta_late_reference_ghidra.json
+```
 
 To inspect the GTA5 import-time reference/relocation state without running analyzers, invoke
 `scripts\\run_ghidra_python.bat services\\analyzers\\reference\\tests\\data\\inspect_gta5_reference_cells.py "C:\\path\\to\\GTA5.exe" build\\gta5_reference_cells_import.json`.

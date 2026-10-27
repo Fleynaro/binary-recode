@@ -6,8 +6,9 @@
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/FindNoReturnFunctionsAnalyzer.java.
 //
 // This CRT-free PE exports local catalog names and includes an imported ExitProcess caller with observable code after
-// its IAT call. The Known analyzer marks the imported symbol no-return, while Ghidra retains a READ-only slot
-// reference and keeps the caller continuation. The fixture runner never executes this binary.
+// its IAT call. Ghidra retains a READ-only slot reference and keeps the indirect instruction as a computed call; the
+// native fixture verifies that its imported operand does not become a call edge when the external function is marked
+// no-return. The fixture runner never executes this binary.
 extern "C" volatile unsigned int non_returning_known_sink = 0;
 
 /// Declares the imported API without a noreturn annotation so its post-call continuation remains in the PE.
@@ -33,8 +34,8 @@ extern "C" __declspec(dllexport) __declspec(noinline) void returning_control() {
     non_returning_known_sink = 0xcd;
 }
 
-// An imported IAT call is known not to return by name, but Ghidra has only a READ reference to its slot and does not
-// attach a call flow reference. Preserve an observable continuation to test that the native port keeps that boundary.
+// Keep observable bytes after an imported IAT call so the analyzer can verify that the computed-call fall-through
+// remains in the caller body while the IAT operand is represented by a separate READ reference.
 extern "C" __declspec(dllexport) __declspec(noinline) void exit_process_import_caller() {
     ExitProcess(0U);
     non_returning_known_sink += 1U;

@@ -952,11 +952,6 @@ MicrosoftDemangledSymbol MicrosoftDemangler::demangle(std::string_view name,
     MicrosoftDemangledSymbol result;
     result.mangled = std::string(name);
     if (!name.starts_with('?')) {
-        if (name.starts_with('_') && name.size() > 1U) {
-            result.short_name = std::string(name.substr(1));
-            result.qualified_name = result.short_name;
-            result.valid = true;
-        }
         return result;
     }
     std::size_t special_offset = 1U;
@@ -1293,7 +1288,18 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
             return;
         }
         if (primary) {
-            names_applied += context.set_function_name(*address, parsed.short_name, SymbolSource::analysis) ? 1U : 0U;
+            const auto* function = context.function_at(*address);
+            // Ghidra creates a new preferred analysis label and may make it
+            // primary over the imported decorated export name. The native
+            // function model stores that primary-label source on the function
+            // itself, so use equal imported priority only when replacing this
+            // exact mangled primary label. Imported/user signatures were
+            // already filtered above, and unrelated imported names stay protected.
+            const bool replaces_own_imported_mangled_name =
+                function && function->name_source == SymbolSource::imported && function->name == mangled;
+            const auto name_source = replaces_own_imported_mangled_name ? SymbolSource::imported
+                                                                        : SymbolSource::analysis;
+            names_applied += context.set_function_name(*address, parsed.short_name, name_source) ? 1U : 0U;
         } else {
             // Ghidra passes secondary demangled objects through with `isPrimary=false`; they add aliases but must not
             // replace the function's primary symbol, since that would create name-change feedback with Function ID.
@@ -1323,7 +1329,14 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
         }
         ++existing_symbols_seen;
         if (!symbol.external && !symbol.mangled_name.empty()) {
-            apply(symbol.mangled_name, symbol.address, false, symbol.primary, symbol.source, symbol.namespace_name);
+            // Function ID stores the label exposed to Ghidra's symbol table in demangled_name;
+            // mangled_name retains the function's pre-FID name for provenance. Ghidra's base
+            // demangler sees the label, so use that candidate when it is an MSVC decoration.
+            const std::string_view visible_fid_label =
+                symbol.kind == "function_id" && symbol.demangled_name.starts_with('?')
+                    ? std::string_view{symbol.demangled_name}
+                    : std::string_view{symbol.mangled_name};
+            apply(visible_fid_label, symbol.address, false, symbol.primary, symbol.source, symbol.namespace_name);
         }
     }
     for (const auto& symbol : context.image().exported_symbols()) {

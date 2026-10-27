@@ -53,6 +53,8 @@ export namespace recode::analyzer::cli {
             return "external";
         case ReferenceKind::parameter:
             return "parameter";
+        case ReferenceKind::indirection:
+            return "indirection";
     }
     return "unknown";
 }

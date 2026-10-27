@@ -67,6 +67,7 @@ Rebuild it with `cmd /c build_repair_flow.bat` from this directory. Run PyGhidra
 - [`test_non_returning_functions_discovered.exe`](test_non_returning_functions_discovered.exe) is the generated PE input when available.
 - [`test_non_returning_functions_discovered.md`](test_non_returning_functions_discovered.md) is the generated report.
 - [`test_non_returning_repair_flow.asm`](test_non_returning_repair_flow.asm) and [`build_repair_flow.bat`](build_repair_flow.bat) define the Ghidra `Repair Flow Damage` provider-removal regression.
+- That repair fixture includes a chained call/fallthrough tail. Ghidra's Listing omits the post-call body instructions after the terminal call; the native test checks the entire chain is removed and that saved instructions and references can be restored after no-return evidence is retracted.
 - [`../README.md`](../README.md) describes the analyzer fixture collection.
 
 ## Reproduction

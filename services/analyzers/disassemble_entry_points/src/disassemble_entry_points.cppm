@@ -83,8 +83,7 @@ namespace {
 
 /// Returns the EntryPointAnalyzer name and its byte-analysis priority.
 AnalyzerDescriptor DisassembleEntryPointsAnalyzer::descriptor() const {
-    return {"Disassemble Entry Points", 200,
-            {EventKind::memory_added, EventKind::external_added, EventKind::external_entry_added}, {}};
+    return {"Disassemble Entry Points", 200, {EventKind::memory_added, EventKind::external_entry_added}, {}};
 }
 
 /// Disassembles newly covered seeds and promotes decoded external entries into functions.
@@ -218,6 +217,30 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 ++function;
             }
         }
+        const auto included_in_memory_set = [&event](Address address) {
+            return std::ranges::any_of(event.memory_ranges, [address](const AddressRange& range) {
+                return address >= range.start && address <= range.end;
+            });
+        };
+        // Ghidra's EntryPointAnalyzer searches the full imported AddressSet for code labels instead of receiving
+        // PE metadata as extra point events. Recover the equivalent native seeds from image metadata here.
+        if (const auto entry = context.image().entry_point_va(); entry &&
+            context.image().is_executable(*entry) && included_in_memory_set(*entry)) {
+            seeds.insert(*entry);
+        }
+        for (const auto& symbol : context.image().exported_symbols()) {
+            if (!symbol.forwarded && context.image().is_executable(symbol.address_va) &&
+                included_in_memory_set(symbol.address_va)) {
+                seeds.insert(symbol.address_va);
+            }
+        }
+        if (const auto& tls = context.image().tls(); tls) {
+            for (const Address callback : tls->callback_addresses) {
+                if (context.image().is_executable(callback) && included_in_memory_set(callback)) {
+                    seeds.insert(callback);
+                }
+            }
+        }
     }
 
     // Point events can name a placeholder outside a bulk range; Ghidra still places its one-byte body on the redo set.
@@ -229,15 +252,70 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             placeholder_function_entries.push_back(candidate);
         }
     }
+
+    // Ghidra fully disassembles its dummy-function set before it gathers and validates code-label seeds. Preserve
+    // that phase boundary so an export reached from an existing placeholder flow is not promoted as a fresh entry.
+    std::vector<Address> ordered_seeds;
+    ordered_seeds.reserve(seeds.size());
+    for (const Address entry : placeholder_function_entries) {
+        if (seeds.contains(entry)) {
+            ordered_seeds.push_back(entry);
+        }
+    }
+    const std::size_t placeholder_seed_count = ordered_seeds.size();
+    for (const Address entry : seeds) {
+        if (!std::binary_search(placeholder_function_entries.begin(), placeholder_function_entries.end(), entry)) {
+            ordered_seeds.push_back(entry);
+        }
+    }
+    std::set<Address> predecoded_external_entries;
+    const auto capture_predecoded_external_entries = [&context, &external_entry_candidates,
+                                                      &predecoded_external_entries]() {
+        for (const Address candidate : external_entry_candidates) {
+            if (context.instructions().contains(candidate)) {
+                predecoded_external_entries.insert(candidate);
+            }
+        }
+    };
+    bool predecoded_entries_captured = false;
     std::vector<Address> completed_placeholder_flow_entries;
     completed_placeholder_flow_entries.reserve(placeholder_function_entries.size());
     auto last_progress_update = std::chrono::steady_clock::now();
-    for (auto seed_iterator = seeds.begin(); seed_iterator != seeds.end(); ++seed_iterator) {
-        const Address seed = *seed_iterator;
+    for (std::size_t seed_position = 0; seed_position < ordered_seeds.size(); ++seed_position) {
+        if (!predecoded_entries_captured && seed_position == placeholder_seed_count) {
+            capture_predecoded_external_entries();
+            predecoded_entries_captured = true;
+        }
+        const Address seed = ordered_seeds[seed_position];
         const std::size_t seed_index = seeds_completed;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
+        }
+        if (seed_position >= placeholder_seed_count && external_entry_candidates.contains(seed) &&
+            predecoded_external_entries.contains(seed)) {
+            // EntryPointAnalyzer.moveSuspectSymbolsToDoLaterSet removes a label whose instruction is already defined.
+            context.report_function_candidate_decision(seed, "Disassemble Entry Points", "rejected",
+                                                       "entry_already_defined_before_seed_disassembly");
+            ++seeds_completed;
+            const auto now = std::chrono::steady_clock::now();
+            if ((seeds_completed % 512U) == 0U || seed_position + 1U == ordered_seeds.size() ||
+                now - last_progress_update >= std::chrono::seconds{1}) {
+                context.report_disassembly_progress(DisassemblyProgressSnapshot{
+                    .seeds_completed = seeds_completed,
+                    .seed_count = ordered_seeds.size(),
+                    .reused_seed_flows = reused_seed_flows,
+                    .seeds_with_new_instructions = seeds_with_new_instructions,
+                    .current_seed = seed,
+                    .addresses_examined = flow_addresses_examined,
+                    .current_seed_addresses_examined = 0U,
+                    .current_seed_instructions_decoded = 0U,
+                    .pending_addresses = 0U,
+                });
+                last_progress_update = now;
+                ++progress_checkpoint_count;
+            }
+            continue;
         }
         bool seed_progress_published{};
         if (context.can_disassemble_entry_seed(seed)) {
@@ -264,7 +342,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 // Flow checkpoints can be frequent on large graphs; write and render at most once per second.
                 const bool seed_batch_checkpoint = flow_progress.finished &&
                                                     ((seed_index + 1U) % 512U == 0U ||
-                                                     std::next(seed_iterator) == seeds.end());
+                                                     seed_position + 1U == ordered_seeds.size());
                 if (!flow_progress.cancelled && !seed_batch_checkpoint &&
                     now - last_progress_update < std::chrono::seconds{1}) {
                     return;
@@ -316,11 +394,11 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         ++seeds_completed;
         const auto now = std::chrono::steady_clock::now();
         if (!seed_progress_published &&
-            ((seeds_completed % 512U) == 0U || std::next(seed_iterator) == seeds.end() ||
+            ((seeds_completed % 512U) == 0U || seed_position + 1U == ordered_seeds.size() ||
              now - last_progress_update >= std::chrono::seconds{1})) {
             context.report_disassembly_progress(DisassemblyProgressSnapshot{
                 .seeds_completed = seeds_completed,
-                .seed_count = seeds.size(),
+                .seed_count = ordered_seeds.size(),
                 .reused_seed_flows = reused_seed_flows,
                 .seeds_with_new_instructions = seeds_with_new_instructions,
                 .current_seed = seed,
@@ -332,6 +410,9 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             last_progress_update = now;
             ++progress_checkpoint_count;
         }
+    }
+    if (!predecoded_entries_captured) {
+        capture_predecoded_external_entries();
     }
     if (!cancelled) {
         // Ghidra's SymbolTable gives an exported label to the promoted Function. Keep the lookup linear in the number
@@ -348,6 +429,11 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         std::vector<Address> entries_to_create;
         entries_to_create.reserve(external_entry_candidates.size());
         for (const Address entry : external_entry_candidates) {
+            if (predecoded_external_entries.contains(entry) && exported_names.contains(entry)) {
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
+                                                           "entry_already_defined_before_seed_disassembly");
+                continue;
+            }
             // Ghidra promotes only an exact decoded external entry that no current function body owns.
             if (!context.instructions().contains(entry)) {
                 context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
@@ -374,8 +460,12 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         }
         for (const Address entry : entries_to_create) {
             // EntryPointAnalyzer creates a function only after disassembly produced an instruction at the export.
-            if (context.create_function(entry)) {
-                external_entry_function_names_applied += apply_exported_name(entry) ? 1U : 0U;
+            const auto exported_name = exported_names.find(entry);
+            const bool has_exported_name = exported_name != exported_names.end();
+            if (context.create_function(entry, has_exported_name ? std::string{exported_name->second} : std::string{},
+                                        {}, 0U, 0U, {},
+                                        has_exported_name ? SymbolSource::imported : SymbolSource::default_source)) {
+                external_entry_function_names_applied += has_exported_name ? 1U : 0U;
                 ++external_entry_functions_created;
             }
         }

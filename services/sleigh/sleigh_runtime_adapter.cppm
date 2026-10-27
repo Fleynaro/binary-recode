@@ -262,7 +262,7 @@ private:
 
 /// Maps emitted p-code operations to instruction flow, honoring Ghidra's constructor-template classification for
 /// internal conditional branches such as the skip used to implement x86 CMOV and CMPXCHG semantics.
-[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations,
+[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations, std::uint64_t instruction_address,
                                  std::span<const std::uint8_t> conditional_branch_roles = {}) {
     std::optional<Varnode> conditional_target;
     bool has_conditional_branch = false;
@@ -273,6 +273,13 @@ private:
         FlowKind kind = FlowKind::none;
         switch (operation.opcode) {
             case PcodeOpcode::branch:
+                if (has_branch_to_end && !operation.inputs.empty() && operation.inputs.front().space == "ram" &&
+                    operation.inputs.front().offset == instruction_address) {
+                    // x86 REP string semantics emit a CBRANCH to J_NEXT followed by a p-code-injected BRANCH to
+                    // J_START. Ghidra's SleighInstructionPrototype treats that pair as internal template control
+                    // flow whose net FlowType is FALL_THROUGH; the injected back edge must not become a Listing ref.
+                    break;
+                }
                 kind = has_conditional_branch ? FlowKind::conditional_branch : FlowKind::branch;
                 break;
             case PcodeOpcode::cbranch:
@@ -347,7 +354,7 @@ private:
         }
     }
     if (!conditional_branch_roles.empty() && conditional_branch_index != conditional_branch_roles.size()) {
-        return find_flow(operations);
+        return find_flow(operations, instruction_address);
     }
     if (has_conditional_branch) {
         // A cbranch without a following call or branch is itself the first
@@ -761,10 +768,11 @@ void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
         const auto parent_handle = parent_state->hand;
         const bool whole_scalar =
             parent_handle.space != nullptr && parent_handle.space->getType() == sleigh_runtime::ghidra::IPTR_CONSTANT;
-        const bool address_scalar =
-            parent_handle.space != nullptr && parent_handle.offset_space == nullptr &&
-            parent_handle.space->getType() != sleigh_runtime::ghidra::IPTR_CONSTANT &&
-            translator.getRegisterName(parent_handle.space, parent_handle.offset_offset, parent_handle.size).empty();
+        // A dynamic operand may contain a small Scalar object (for example LEA [R8 + 1]), but Ghidra's
+        // Instruction.getOperandType reports DYNAMIC for that operand. It does not mark the scalar as an address.
+        // Listing references can add ADDRESS to a whole scalar later; the Function ID analyzer applies that overlay
+        // from its operand-indexed reference model. Do not infer ADDRESS|SCALAR from the resolved FixedHandle shape.
+        constexpr bool address_scalar = false;
         for (const auto& handle : handles) {
             if (x86)
                 append_hash_handle(translator, parser->getAddr(), handle, whole_scalar, address_scalar,
@@ -1039,9 +1047,9 @@ public:
                 std::ranges::count_if(result.pcode, [](const PcodeOp& operation) {
                     return operation.opcode == PcodeOpcode::cbranch;
                 }) == static_cast<std::ptrdiff_t>(conditional_branch_roles.size())) {
-                result.flow = find_flow(result.pcode, conditional_branch_roles);
+                result.flow = find_flow(result.pcode, address, conditional_branch_roles);
             } else {
-                result.flow = find_flow(result.pcode);
+                result.flow = find_flow(result.pcode, address);
             }
             return result;
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {

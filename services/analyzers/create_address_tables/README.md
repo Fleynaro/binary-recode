@@ -32,11 +32,14 @@ other overlap checks. Dynamically created pointer cells retain their individual
 unit starts so later tables distinguish a pointer-cell start from its interior.
 The PE Load Config directory is also treated as a defined Listing range during
 candidate validation. The context imports selected CFG pointer fields but does
-not model Ghidra's parent `IMAGE_LOAD_CONFIG_DIRECTORY64` CodeUnit, so CTA adds
-the Ghidra 12.1.3 datatype span to its private collision index to prevent its
-relocation-backed fields from becoming a false table. Bytes beyond that datatype
-remain available for other analysis even when the PE directory declares them.
-Incoming reference destinations are indexed in sorted order and extended after
+ not model Ghidra's parent `IMAGE_LOAD_CONFIG_DIRECTORY64` CodeUnit, so CTA adds
+the parsed, bounded record extent to its private collision index. Ghidra 12.3
+uses the full 0x140-byte record in the integration fixture; the prior 12.1.3
+fixed 0x100-byte span exposed its final 0x40 bytes incorrectly. Ghidra's PE
+import also exposes default references from full-width relocations before
+analyzers run. CTA indexes resolved DIR64 and HIGHLOW destinations privately
+until `Data Reference` creates native reference entities. Incoming reference
+destinations are indexed in sorted order and extended after
 each newly materialized table and any table-driven disassembly. This makes data
 references created by an earlier table visible to later candidates in the same
 callback, matching Ghidra's live `ReferenceManager` boundary check without
@@ -80,6 +83,15 @@ accepted table and index ranges so it does not create shifted overlapping
 records. The analyzer also skips candidate starts carrying an existing `Address Table` bookmark,
 matching the original duplicate-detection guard. Association with a switch instruction and case-label/body repair
 remain pending.
+
+Full-image scheduling can combine adjacent PE sections into one changed memory
+range. CTA intersects that range with every initialized PE region before scanning,
+so a range beginning in `.text` still covers later `.rdata` bytes without reading
+past a region's initialized boundary. When CTA decodes targets from an all-code
+table, it also allows newly committed instructions to re-enter earlier
+`Reference`/`Data Reference` callbacks, matching Ghidra's late Listing updates.
+The focused regression fixture is [`test_reference_cta_late_reference.exe`](../reference/tests/data/test_reference_cta_late_reference.exe),
+with its source and build instructions in that folder.
 
 Implementation: [`src/create_address_tables.cppm`](src/create_address_tables.cppm)
 Build/tests: [`CMakeLists.txt`](CMakeLists.txt)

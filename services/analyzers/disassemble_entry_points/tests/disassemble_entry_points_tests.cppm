@@ -13,6 +13,14 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
+/// Verifies ordinary external namespace changes do not schedule an analyzer that only scans executable memory.
+TEST(DisassembleEntryPointsAnalyzerTest, TriggersOnlyOnMemoryAndExternalEntryChanges) {
+    const auto descriptor = DisassembleEntryPointsAnalyzer{}.descriptor();
+
+    EXPECT_EQ(descriptor.triggers,
+              (std::set<EventKind>{EventKind::memory_added, EventKind::external_entry_added}));
+}
+
 /// Verifies that registry insertion rejects duplicate analyzer identities.
 TEST(AnalyzerRegistryTest, RejectsDuplicateNames) {
     auto context = load_fixture("disassemble_entry_points");
@@ -144,6 +152,35 @@ TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
     }));
 }
 
+/// Verifies the disassembler attaches Ghidra's default write reference for an absolute memory operand.
+TEST(AnalyzerPipelineTest, CreatesDefaultMemoryOperandReferencesDuringEntryPointDisassembly) {
+    auto context = load_fixture("disassemble_entry_points");
+    auto& options = context.options();
+    options.seed_provider_functions = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.reference = false;
+    options.data_reference = false;
+    options.scalar_operand_references = false;
+    options.stack = false;
+    options.constant_propagation = false;
+    options.non_returning_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    const auto write_reference = std::find_if(
+        context.references().begin(), context.references().end(), [](const Reference& reference) {
+            return reference.source == 0x140001000ULL && reference.target == 0x140003000ULL &&
+                   reference.kind == ReferenceKind::data && reference.operand_index == 0U &&
+                   reference.access == ReferenceAccess::write;
+        });
+    EXPECT_NE(write_reference, context.references().end())
+        << "Ghidra's CodeManager creates the operand WRITE reference when EntryPointAnalyzer disassembles this store";
+}
+
 /// Verifies all unowned decoded external entries are selected before the first function body is materialized.
 TEST(AnalyzerPipelineTest, CreatesAdjacentExternalEntriesFromOneCandidateSnapshot) {
     auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
@@ -212,6 +249,29 @@ TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
     EXPECT_FALSE(function->body_ranges.empty());
 }
 
+/// Verifies Ghidra skips an external code label already decoded during placeholder handling.
+TEST(AnalyzerPipelineTest, DoesNotPromoteAnExternalEntryAlreadyDecodedBeforeItsSeedPass) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    constexpr Address entry = 0x140001000ULL;
+    ASSERT_TRUE(context.external_entries().contains(entry));
+    ASSERT_EQ(context.function_at(entry), nullptr);
+
+    // EntryPointAnalyzer.findDummyFunctions() runs before code-label seed collection. When that phase has already
+    // defined an instruction at an export label, moveSuspectSymbolsToDoLaterSet removes it from doNowSet rather than
+    // promoting the label into a function during Disassemble Entry Points.
+    ASSERT_GT(context.disassemble_flow(entry), 0U);
+    ASSERT_TRUE(context.instructions().contains(entry));
+    ASSERT_EQ(context.function_at(entry), nullptr);
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{AnalysisEvent{.kind = EventKind::external_entry_added, .addresses = {entry}}};
+    analyzer.analyze(context, events, cancellation);
+
+    EXPECT_EQ(context.function_at(entry), nullptr);
+}
+
 /// Verifies a decoded PE export keeps its imported symbol name so name-based analyzers can match compiler rules.
 TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
     auto context = load_fixture("call_fixup_installer");
@@ -222,6 +282,24 @@ TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
                                        });
     ASSERT_NE(exported, context.image().exported_symbols().end());
     ASSERT_EQ(context.function_at(exported->address_va), nullptr);
+    const auto named_functions_before = context.artifact_statistics().named_functions;
+
+    std::size_t function_added_with_imported_name{};
+    std::size_t late_function_name_mutations{};
+    context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
+        if (mutation.address != exported->address_va) {
+            return;
+        }
+        if (mutation.kind == EventKind::function_added) {
+            const Function* function = observed.function_at(exported->address_va);
+            ASSERT_NE(function, nullptr);
+            EXPECT_EQ(function->name, "__security_check_cookie");
+            EXPECT_EQ(function->name_source, SymbolSource::imported);
+            ++function_added_with_imported_name;
+        } else if (mutation.kind == EventKind::function_name_changed) {
+            ++late_function_name_mutations;
+        }
+    });
 
     DisassembleEntryPointsAnalyzer analyzer;
     CancellationToken cancellation;
@@ -233,6 +311,9 @@ TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "__security_check_cookie");
     EXPECT_EQ(function->name_source, SymbolSource::imported);
+    EXPECT_EQ(function_added_with_imported_name, 1U);
+    EXPECT_EQ(late_function_name_mutations, 0U);
+    EXPECT_EQ(context.artifact_statistics().named_functions, named_functions_before + 1U);
 }
 
 /// Verifies Ghidra's call queue keeps caller fall-through work ahead of a discovered callee entry.

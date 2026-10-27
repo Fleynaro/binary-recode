@@ -14,7 +14,7 @@ This analyzer infers no-return behavior from repeated call-site indicators and r
 
 ## Inputs and behavior
 
-The analyzer consumes code, external-symbol, reference, function, PDB-symbol, and flow-change events. It evaluates post-call indicators, counts distinct caller evidence against `AnalysisOptions::non_return_threshold` (default `3`), marks accepted targets, updates call flow, optionally adds bookmarks, and revisits its own evidence when later listing changes invalidate an earlier heuristic result.
+The analyzer consumes code, external-symbol, reference, function, PDB-symbol, and flow-change events. It evaluates post-call indicators, counts distinct caller evidence against `AnalysisOptions::non_return_threshold` (default `3`), marks accepted targets, updates call flow, optionally adds bookmarks, and revisits its own evidence when later listing changes invalidate an earlier heuristic result. The priority-302 pass requests re-entry for later `code_added` and `flow_changed` events. Ghidra maps flow-override and fallthrough changes back to code-analysis callbacks, so this keeps call evidence current after lower-priority analyses change control flow. With `non_returning_repair_flow_damage` enabled, it also clears bounded decoded jump/fallthrough paths made unreachable by terminal calls, retaining enough state to restore removed Listing code if the inferred no-return result is retracted.
 
 The production target depends on `ReCode::AnalyzerShared`. It uses the shared call-fixup properties and reference/body indexes; its tests also link the call-fixup, entry-point disassembly, and subroutine-reference modules. It adds no third-party package.
 

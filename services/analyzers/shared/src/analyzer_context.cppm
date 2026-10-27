@@ -305,7 +305,7 @@ private:
     /// Pointer-bearing indexes and observers are excluded because restore rebuilds or preserves them from live context.
     struct CacheSnapshot final {
         /// Schema marker that rejects snapshots from incompatible state layouts.
-        std::uint32_t schema_version{7U};
+        std::uint32_t schema_version{8U};
         /// Current manager-run tag used to distinguish callbacks within one analysis from later manual phases.
         std::uint8_t analysis_run_generation{};
         /// Flow traversal generation used to keep visit stamps unique across resumed work.
@@ -524,10 +524,10 @@ private:
         return end && address <= *end;
     }
 
-    /// Formats addresses the same way Ghidra's default function names are printed.
+    /// Formats default function names with Ghidra's lowercase hexadecimal address spelling.
     [[nodiscard]] static std::string address_name(Address address) {
         std::ostringstream stream;
-        stream << "FUN_" << std::uppercase << std::hex << address;
+        stream << "FUN_" << std::nouppercase << std::hex << address;
         return stream.str();
     }
 
@@ -549,6 +549,118 @@ private:
             default:
                 return std::nullopt;
         }
+    }
+
+    /// Returns whether a p-code value names the decoded memory operand at one mapped address.
+    [[nodiscard]] static bool is_target_memory_location(const sleigh_runtime::Varnode& location, Address target) {
+        const std::string_view space = location.space.name();
+        return location.offset == target && space != "const" && space != "register" && space != "unique";
+    }
+
+    /// Derives the read/write access Ghidra records for one decoded operand reference.
+    [[nodiscard]] static ReferenceAccess operand_reference_access(const sleigh_runtime::Instruction& instruction,
+                                                                  std::size_t operand_index, Address target) {
+        ReferenceAccess access = ReferenceAccess::unspecified;
+        for (const auto& operation : instruction.pcode) {
+            ReferenceAccess current = ReferenceAccess::unspecified;
+            if (operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                operation.opcode == sleigh_runtime::PcodeOpcode::store) {
+                const std::size_t source_operand =
+                    operation.source_operand.value_or(operation.opcode == sleigh_runtime::PcodeOpcode::load ? 1U : 0U);
+                if (source_operand != operand_index) {
+                    continue;
+                }
+                current = operation.opcode == sleigh_runtime::PcodeOpcode::load ? ReferenceAccess::read
+                                                                                : ReferenceAccess::write;
+            } else {
+                const bool reads_target =
+                    std::ranges::any_of(operation.inputs, [target](const auto& input) {
+                        return is_target_memory_location(input, target);
+                    });
+                const bool writes_target =
+                    operation.output && is_target_memory_location(*operation.output, target);
+                if (reads_target && writes_target) {
+                    current = ReferenceAccess::read_write;
+                } else if (reads_target) {
+                    current = ReferenceAccess::read;
+                } else if (writes_target) {
+                    current = ReferenceAccess::write;
+                }
+            }
+            if (current == ReferenceAccess::unspecified) {
+                continue;
+            }
+            if (access == ReferenceAccess::unspecified || access == current) {
+                access = current;
+            } else {
+                access = ReferenceAccess::read_write;
+            }
+        }
+        return access;
+    }
+
+    /// Resolves a mapped target encoded by an instruction's structured operand objects.
+    [[nodiscard]] std::optional<Address> operand_memory_target(const sleigh_runtime::Instruction& instruction,
+                                                               std::size_t operand_index) const {
+        const auto& operand = instruction.operands[operand_index];
+        if (operand.kind != sleigh_runtime::OperandKind::memory && operand.kind != sleigh_runtime::OperandKind::address) {
+            return std::nullopt;
+        }
+        if (operand.value && image_.find_memory_region(*operand.value)) {
+            return *operand.value;
+        }
+        for (const auto& object : operand.objects) {
+            if (object.kind != sleigh_runtime::Operand::HashObject::Kind::address || object.value < 0) {
+                continue;
+            }
+            const Address target = static_cast<Address>(object.value);
+            if (image_.find_memory_region(target)) {
+                return target;
+            }
+        }
+        // On x86, Sleigh exposes an absolute memory operand such as [0x140003000] as a scalar hash object, while the
+        // emitted p-code directly names ram[0x140003000]. A displacement in [RAX+0x3000] must not become a reference:
+        // require both a mapped target and a matching non-constant memory-space p-code varnode.
+        for (const auto& object : operand.objects) {
+            if (object.kind != sleigh_runtime::Operand::HashObject::Kind::scalar || object.value < 0) {
+                continue;
+            }
+            const Address target = static_cast<Address>(object.value);
+            if (!image_.find_memory_region(target)) {
+                continue;
+            }
+            const bool names_target = std::ranges::any_of(instruction.pcode, [target](const auto& operation) {
+                if (operation.output && is_target_memory_location(*operation.output, target)) {
+                    return true;
+                }
+                return std::ranges::any_of(operation.inputs, [target](const auto& input) {
+                    return is_target_memory_location(input, target);
+                });
+            });
+            if (names_target) {
+                return target;
+            }
+        }
+        for (const auto& operation : instruction.pcode) {
+            if (operation.opcode != sleigh_runtime::PcodeOpcode::load &&
+                operation.opcode != sleigh_runtime::PcodeOpcode::store) {
+                continue;
+            }
+            const std::size_t source_operand =
+                operation.source_operand.value_or(operation.opcode == sleigh_runtime::PcodeOpcode::load ? 1U : 0U);
+            if (source_operand != operand_index || operation.inputs.empty()) {
+                continue;
+            }
+            const std::size_t address_input = operation.opcode == sleigh_runtime::PcodeOpcode::store &&
+                                                      operation.inputs.size() >= 2U
+                                                  ? operation.inputs.size() - 2U
+                                                  : operation.inputs.size() - 1U;
+            const Address target = operation.inputs[address_input].offset;
+            if (image_.find_memory_region(target)) {
+                return target;
+            }
+        }
+        return std::nullopt;
     }
 
     /// Returns whether a reference is a call reference.
@@ -808,9 +920,9 @@ private:
                 bool suppressed_call_return = false;
                 for (const auto reference_index : instruction->second.reference_indices) {
                     const auto& reference = context.references()[reference_index];
-                    suppressed_call_return =
-                        suppressed_call_return ||
-                        (is_call_reference(reference.kind) && reference.flow_override == FlowOverride::call_return);
+                    suppressed_call_return = suppressed_call_return ||
+                                             (is_call_reference(reference.kind) &&
+                                              reference.flow_override == FlowOverride::call_return);
                     // CreateFunctionCmd/FollowFlow follows control-flow references only. Data, scalar, stack, and
                     // external operands must not expand a body merely because their target has a decoded instruction.
                     if (!is_flow_reference(reference.kind)) {
@@ -2007,7 +2119,11 @@ private:
     /// eight-byte local-branch rule only after the initial instruction shortcut, accepts a resolved direct jump only
     /// when no wide register side effect remains, and maps indirect jumps through known PE pointer CodeUnits to their
     /// target. Unmodeled indirect RAM operands remain unresolved rather than being guessed from raw bytes.
-    [[nodiscard]] std::optional<Address> simple_thunk_target(Address entry) const {
+    [[nodiscard]] std::optional<Address> simple_thunk_target(Address entry,
+                                                            bool* unresolved_indirect_candidate = nullptr) const {
+        if (unresolved_indirect_candidate != nullptr) {
+            *unresolved_indirect_candidate = false;
+        }
         Address cursor = entry;
         std::set<Address> visited;
         ThunkRegisterState register_state;
@@ -2057,6 +2173,18 @@ private:
                     return indirect_target;
                 }
             }
+            if (flow.kind == sleigh_runtime::FlowKind::indirect_branch) {
+                // Ghidra returns Address.NO_ADDRESS for a side-effect-free register-indirect tail jump when the
+                // terminal instruction has no reference that resolves its destination. CreateThunkAnalyzer still
+                // schedules that call target at priority 202; CreateFunctionCmd later keeps it ordinary because
+                // there is no concrete thunk destination. Preserve that distinction from an unresolved RAM slot,
+                // which Ghidra rejects when its indirect reference cannot be followed.
+                if ((!flow.target || flow.target->space != "ram") && unresolved_indirect_candidate != nullptr &&
+                    !has_unconsumed_thunk_register_writes(register_state)) {
+                    *unresolved_indirect_candidate = true;
+                }
+                return std::nullopt;
+            }
             const bool has_direct_terminal_flow =
                 flow.kind == sleigh_runtime::FlowKind::branch ||
                 (flow.kind == sleigh_runtime::FlowKind::call && flow.terminal);
@@ -2097,8 +2225,21 @@ private:
     /// change commits, so real-time oracle checks retain their original granularity without a per-event vector.
     /// Observer exceptions propagate.
     void emit(EventKind kind, Address address, bool removed = false,
-              std::optional<AddressRange> memory_range = std::nullopt) {
-        const AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
+              std::optional<AddressRange> memory_range = std::nullopt, bool external_space_address = false,
+              const Reference* reference_details = nullptr, std::optional<Address> address_end = std::nullopt,
+              std::optional<std::string_view> external_function_name = std::nullopt) {
+        AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
+        mutation.address_end = address_end;
+        mutation.external_space_address = external_space_address;
+        if (external_function_name) {
+            mutation.external_function_name = std::string{*external_function_name};
+        }
+        if (reference_details != nullptr) {
+            mutation.reference_target = reference_details->target;
+            mutation.reference_kind = reference_details->kind;
+            mutation.reference_operand_index = reference_details->operand_index;
+            mutation.reference_access = reference_details->access;
+        }
         const auto key = std::tuple{kind, removed, pending_event_priority_floor_};
         if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
             auto& batch = pending_events_[pending->second];
@@ -2125,6 +2266,12 @@ private:
                 std::ranges::find(batch.memory_ranges, *memory_range) == batch.memory_ranges.end()) {
                 batch.memory_ranges.push_back(*memory_range);
             }
+            if (external_space_address) {
+                const AddressRange range{address, address};
+                if (std::ranges::find(batch.external_memory_ranges, range) == batch.external_memory_ranges.end()) {
+                    batch.external_memory_ranges.push_back(range);
+                }
+            }
             ++batch.source_event_count;
             batch.last_sequence = mutation.sequence;
         } else {
@@ -2139,6 +2286,9 @@ private:
             if (kind == EventKind::memory_added && memory_range) {
                 batch.memory_ranges.push_back(*memory_range);
             }
+            if (external_space_address) {
+                batch.external_memory_ranges.push_back(AddressRange{address, address});
+            }
             batch.last_sequence = mutation.sequence;
             pending_events_.push_back(std::move(batch));
             pending_event_index_.emplace(key, index);
@@ -2151,6 +2301,69 @@ private:
         }
         if (event_observer_) {
             event_observer_(*this, mutation);
+        }
+    }
+
+    /// Assigns the existing Ghidra external location address for an imported library/name pair, or the next ID.
+    /// Ghidra's ExternalManager reuses a library/name location and allocates new external addresses from 1 upward.
+    [[nodiscard]] Address external_space_address_for_import(std::string_view library,
+                                                            std::string_view name) const noexcept {
+        const auto same_library = [](std::string_view left, std::string_view right) noexcept {
+            if (left.size() != right.size()) {
+                return false;
+            }
+            return std::ranges::equal(left, right, [](char first, char second) noexcept {
+                const auto upper = [](char value) noexcept {
+                    return value >= 'a' && value <= 'z' ? static_cast<char>(value - ('a' - 'A')) : value;
+                };
+                return upper(first) == upper(second);
+            });
+        };
+
+        Address next_address{1U};
+        for (const ExternalSymbol& existing : external_symbols_) {
+            if (same_library(existing.library, library) && existing.name == name) {
+                return existing.external_space_address;
+            }
+            if (existing.external_space_address >= next_address &&
+                existing.external_space_address != std::numeric_limits<Address>::max()) {
+                next_address = existing.external_space_address + 1U;
+            }
+        }
+        return next_address;
+    }
+
+    /// Queues one bulk memory-add event for an imported address set.
+    /// @param range_starts Minimum loaded addresses represented by the memory set.
+    /// @param memory_ranges Inclusive loaded-memory ranges; adjacent ranges are already coalesced by the caller.
+    /// @param external_memory_ranges External-space ranges retained separately from PE memory bytes.
+    /// @remarks Ghidra's byte-analyzer scheduler receives the initial imported memory as one AddressSet. Keeping
+    /// this as one source event avoids fabricating one callback mutation per section or metadata seed. The observer
+    /// receives one representative mutation because AnalysisMutation currently models a single address.
+    void emit_memory_added_set(std::span<const Address> range_starts, std::span<const AddressRange> memory_ranges,
+                               std::span<const AddressRange> external_memory_ranges) {
+        if (range_starts.empty()) {
+            return;
+        }
+        const auto sequence = next_event_sequence_++;
+        AnalysisEvent event{EventKind::memory_added, std::vector<Address>{range_starts.begin(), range_starts.end()},
+                            sequence, false};
+        event.source_event_count = 1U;
+        event.memory_ranges.assign(memory_ranges.begin(), memory_ranges.end());
+        event.external_memory_ranges.assign(external_memory_ranges.begin(), external_memory_ranges.end());
+        event.last_sequence = sequence;
+        const auto key = std::tuple{EventKind::memory_added, false, pending_event_priority_floor_};
+        if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
+            // The initial image callback is emitted before dispatch; a pre-existing memory batch would mean the
+            // manager mixed imported state with a genuine analysis mutation and cannot preserve Ghidra semantics.
+            throw std::logic_error("A bulk initial memory set cannot be merged with pending memory mutations.");
+        }
+        const auto index = pending_events_.size();
+        pending_events_.push_back(std::move(event));
+        pending_event_index_.emplace(key, index);
+        last_pending_event_key_ = key;
+        if (event_observer_) {
+            event_observer_(*this, AnalysisMutation{EventKind::memory_added, range_starts.front(), sequence, false});
         }
     }
 
@@ -2200,7 +2413,7 @@ private:
     }
 
     /// Seeds provisional functions from PE exception/unwind metadata.
-    void seed_provider_functions() {
+    void seed_provider_functions(bool notify_analyzers = true) {
         // Index the exact PE rows because chained unwind records name their parent by its complete table tuple.
         const auto& runtime_functions = image_.exception_functions();
         std::map<pe::Rva, const pe::RuntimeFunction*> runtime_by_begin;
@@ -2281,7 +2494,9 @@ private:
                 function_entry_index_.emplace(runtime.begin_va, &inserted_function->second);
                 add_function_body_index(runtime.begin_va, function_body_index_pages(inserted_function->second));
             }
-            emit(EventKind::function_added, runtime.begin_va);
+                if (notify_analyzers) {
+                    emit(EventKind::function_added, runtime.begin_va);
+                }
         }
     }
 
@@ -2745,6 +2960,28 @@ private:
     friend class AutoAnalysisManager;
 
 public:
+    /// Temporarily replaces the callback's event floor when an analyzer schedules work for another analyzer phase.
+    class ScopedEventPriorityFloor final {
+    public:
+        /// Starts an explicit event reanalysis scope.
+        /// @param context Mutable context whose future events receive the requested floor.
+        /// @param minimum_analyzer_priority Lowest analyzer priority allowed to consume emitted events.
+        explicit ScopedEventPriorityFloor(AnalysisContext& context, std::int32_t minimum_analyzer_priority) noexcept
+            : context_(context), previous_priority_floor_(context.pending_event_priority_floor_) {
+            context_.pending_event_priority_floor_ = minimum_analyzer_priority;
+        }
+
+        ScopedEventPriorityFloor(const ScopedEventPriorityFloor&) = delete;
+        ScopedEventPriorityFloor& operator=(const ScopedEventPriorityFloor&) = delete;
+
+        /// Restores the enclosing callback's event floor.
+        ~ScopedEventPriorityFloor() { context_.pending_event_priority_floor_ = previous_priority_floor_; }
+
+    private:
+        AnalysisContext& context_;
+        std::int32_t previous_priority_floor_{};
+    };
+
     /// Queues one compound disassembly request for manager execution at a later priority boundary.
     /// @param targets Instruction addresses that should seed the deferred flow disassembly; an empty range is ignored.
     /// @param priority Manager priority that must be reached before the requested decode may mutate the Listing.
@@ -2766,7 +3003,7 @@ public:
             AnalysisDeferredDisassembly{priority, std::vector<Address>{targets.begin(), targets.end()}});
     }
 
-    /// Decodes one flow seed while tagging its mutations for analyzers at or after a requested phase priority.
+    /// Decodes one flow seed while tagging its mutations with an explicit minimum analyzer priority.
     /// @param seed Address at which flow disassembly begins.
     /// @param minimum_analyzer_priority Lowest descriptor priority allowed to consume the resulting events.
     /// @param cancellation Optional cooperative cancellation signal checked by the flow walk.
@@ -2774,14 +3011,15 @@ public:
     /// @param instruction_handler Optional observer for each instruction committed by this seed.
     /// @return Number of instructions newly decoded by the flow walk.
     /// @sideeffects Commits Listing facts and emits scheduler events carrying the requested priority floor.
-    /// @remarks The previous floor is restored even when decoding throws, so unrelated later mutations keep their
-    /// ordinary dispatch behavior.
+    /// @remarks The requested floor replaces the enclosing analyzer callback's floor. This permits a late analyzer
+    /// to schedule newly discovered code for the earlier analyzers that must process that code. The prior floor is
+    /// restored even when decoding throws, so unrelated later mutations keep their ordinary dispatch behavior.
     [[nodiscard]] std::size_t disassemble_flow_at_priority(
         Address seed, std::int32_t minimum_analyzer_priority, CancellationToken* cancellation = nullptr,
         const DisassemblyFlowProgressHandler& progress_handler = {},
         const DisassemblyFlowInstructionHandler& instruction_handler = {}) {
         const std::int32_t previous_priority_floor = pending_event_priority_floor_;
-        pending_event_priority_floor_ = std::max(previous_priority_floor, minimum_analyzer_priority);
+        pending_event_priority_floor_ = minimum_analyzer_priority;
         try {
             const std::size_t decoded = disassemble_flow(seed, cancellation, progress_handler, instruction_handler);
             pending_event_priority_floor_ = previous_priority_floor;
@@ -2825,8 +3063,9 @@ public:
             for (const auto& symbol : descriptor.symbols) {
                 const std::string name =
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
-                external_symbols_.push_back(
-                    ExternalSymbol{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, false});
+                ExternalSymbol imported{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, false};
+                imported.external_space_address = external_space_address_for_import(descriptor.dll_name, name);
+                external_symbols_.push_back(std::move(imported));
                 external_iat_addresses_.insert(symbol.iat_slot_va);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
@@ -2835,8 +3074,9 @@ public:
             for (const auto& symbol : descriptor.symbols) {
                 const std::string name =
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
-                external_symbols_.push_back(
-                    ExternalSymbol{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, true});
+                ExternalSymbol imported{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, true};
+                imported.external_space_address = external_space_address_for_import(descriptor.dll_name, name);
+                external_symbols_.push_back(std::move(imported));
                 external_iat_addresses_.insert(symbol.iat_slot_va);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
@@ -3448,9 +3688,6 @@ public:
                 return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
                        operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
             });
-        if (!options_.retain_decoded_pcode) {
-            std::vector<sleigh_runtime::PcodeOp>{}.swap(instruction.pcode);
-        }
         const Address address = instruction.address;
         const auto kind = reference_kind(instruction.flow.kind);
         auto [inserted_instruction, inserted] =
@@ -3494,7 +3731,39 @@ public:
             inserted_instruction->second.reference_indices = std::move(pending->second);
             pending_reference_indices_by_source_.erase(pending);
         }
-        emit(EventKind::code_added, address);
+        emit(EventKind::code_added, address, false, std::nullopt, false, nullptr, instruction_end_address);
+        // CodeManager.addReferencesForInstruction creates default memory operand references as part of Listing
+        // disassembly, before the separately scheduled OperandReferenceAnalyzer runs. Preserve that write/read
+        // evidence here so entry-point disassembly has the same immediate side effects on a cold analysis.
+        if (inserted_instruction->second.instruction.mnemonic != "LEA") {
+            const auto& decoded = inserted_instruction->second.instruction;
+            const auto flow_target = has_concrete_decoded_flow_target(inserted_instruction->second)
+                                         ? concrete_target(*this, decoded.flow.target)
+                                         : std::nullopt;
+            for (std::size_t operand_index = 0; operand_index < decoded.operands.size(); ++operand_index) {
+                const auto target = operand_memory_target(decoded, operand_index);
+                if (!target || (flow_target && *target == *flow_target)) {
+                    continue;
+                }
+                // Ghidra's operand-reference resolver preserves RefType.INDIRECTION for a pointer cell used by
+                // BRANCHIND, even when the indirect destination itself is unresolved. CALLIND memory operands are
+                // ordinary reads in this listing model, so keep their access and category unchanged.
+                const bool indirect_branch_operand = decoded.flow.kind == sleigh_runtime::FlowKind::indirect_branch;
+                const bool indirect_call_operand = decoded.flow.kind == sleigh_runtime::FlowKind::indirect_call;
+                Reference operand_reference{address, *target,
+                                            indirect_branch_operand ? ReferenceKind::indirection : ReferenceKind::data,
+                                            operand_index, std::nullopt, FlowOverride::none, false};
+                if (!indirect_branch_operand) {
+                    // CALLIND consumes the pointer cell to obtain its destination. Ghidra's CodeManager records
+                    // this as RefType.READ; unrelated p-code uses of the same address must not upgrade it to
+                    // read_write.
+                    operand_reference.access = indirect_call_operand
+                                                   ? ReferenceAccess::read
+                                                   : operand_reference_access(decoded, operand_index, *target);
+                }
+                static_cast<void>(add_reference(std::move(operand_reference)));
+            }
+        }
         if (kind) {
             const auto target = has_concrete_decoded_flow_target(inserted_instruction->second)
                                     ? concrete_target(*this, inserted_instruction->second.instruction.flow.target)
@@ -3504,12 +3773,18 @@ public:
                 // Reference analyzer records imported calls with operand identity; retaining no computed flow here
                 // avoids both decoding IAT bytes and duplicating that richer external relation.
             } else if (target && can_disassemble(*target)) {
-                Reference reference{address, *target, *kind, std::nullopt, std::nullopt, FlowOverride::none, false};
                 const auto next = checked_add(address, inserted_instruction->second.instruction.length);
-                if (is_call_reference(*kind)) {
+                const bool branch_to_fallthrough =
+                    (kind == ReferenceKind::conditional_jump || kind == ReferenceKind::unconditional_jump) &&
+                    inserted_instruction->second.instruction.flow.has_fallthrough &&
+                    next && *next == *target;
+                Reference reference{address, *target, *kind, std::nullopt, std::nullopt, FlowOverride::none, false};
+                if (!branch_to_fallthrough && is_call_reference(*kind)) {
                     reference.fallthrough = next;
                 }
-                static_cast<void>(add_reference(std::move(reference)));
+                if (!branch_to_fallthrough) {
+                    static_cast<void>(add_reference(std::move(reference)));
+                }
             }
             const auto next = checked_add(address, inserted_instruction->second.instruction.length);
             if (inserted_instruction->second.instruction.flow.has_fallthrough && next && can_disassemble(*next)) {
@@ -3517,6 +3792,9 @@ public:
                     address, *next, ReferenceKind::fallthrough, std::nullopt, std::nullopt, FlowOverride::none, false};
                 static_cast<void>(add_reference(std::move(fallthrough)));
             }
+        }
+        if (!options_.retain_decoded_pcode) {
+            std::vector<sleigh_runtime::PcodeOp>{}.swap(inserted_instruction->second.instruction.pcode);
         }
         mutation.finish("applied");
         return true;
@@ -3585,7 +3863,8 @@ public:
     /// to the analyzer that invoked this operation.
     [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
                                        std::size_t work_item_index = 0U, std::size_t work_item_total = 0U,
-                                       std::vector<Address> referring_thunk_addresses = {}) {
+                                       std::vector<Address> referring_thunk_addresses = {},
+                                       SymbolSource name_source = SymbolSource::default_source) {
         MutationScope mutation{*this, "function"};
         const auto candidate_started = std::chrono::steady_clock::now();
         const std::string_view decision_producer =
@@ -4191,6 +4470,12 @@ public:
         }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
+        if (!name.empty()) {
+            function.name_source = name_source;
+            if (name_source != SymbolSource::default_source) {
+                ++artifact_statistics_.named_functions;
+            }
+        }
         if (is_one_byte_overlap_placeholder) {
             // Ghidra can retain a one-byte function entry when an existing function starts inside the candidate's
             // first decoded instruction. The entry remains a valid body byte even though no complete instruction
@@ -4434,8 +4719,10 @@ public:
                              old_simple_blocks != function->second.simple_blocks || old_thunk != function->second.thunk ||
                              old_thunk_target != function->second.thunk_target;
         if (changed) {
-            const bool body_changed = old_body != function->second.body || old_ranges != function->second.body_ranges ||
-                                      old_instruction_starts != function->second.instruction_starts;
+            // Ghidra's FUNCTION_BODY_CHANGED describes the function address set, not the native byte-set materialization
+            // or decoded-instruction index. Range-only contexts intentionally clear the expanded byte set when a
+            // placeholder is rebuilt, so the canonical exact body membership is the range vector alone.
+            const bool body_changed = old_ranges != function->second.body_ranges;
             if (old_ranges != function->second.body_ranges ||
                 (old_ranges.empty() && old_body != function->second.body)) {
                 const auto old_pages = function_body_index_pages(old_ranges, old_body);
@@ -4541,7 +4828,7 @@ public:
                     existing.access = merged_access;
                     existing.x86_constant_reference_source =
                         existing.x86_constant_reference_source || reference.x86_constant_reference_source;
-                    emit(EventKind::reference_added, existing.source);
+                    emit(EventKind::reference_added, existing.source, false, std::nullopt, false, &existing);
                     mutation.finish("merged");
                     return true;
                 }
@@ -4560,7 +4847,7 @@ public:
                 existing.access = merged_access;
                 existing.x86_constant_reference_source =
                     existing.x86_constant_reference_source || reference.x86_constant_reference_source;
-                emit(EventKind::reference_added, existing.source);
+                emit(EventKind::reference_added, existing.source, false, std::nullopt, false, &existing);
                 mutation.finish("merged");
                 return true;
             }
@@ -4592,7 +4879,7 @@ public:
             // A small deferred index preserves references emitted before their source instruction exists.
             pending_reference_indices_by_source_[source].push_back(index);
         }
-        emit(EventKind::reference_added, source);
+        emit(EventKind::reference_added, source, false, std::nullopt, false, &references_.back());
         mutation.finish("applied");
         return true;
     }
@@ -5430,23 +5717,110 @@ public:
         return true;
     }
 
-    /// Adds one stack variable to a function unless its storage already exists.
+    /// Adds a stack variable, merging intersecting storage ranges as Ghidra does.
     [[nodiscard]] bool add_stack_variable(Address function_entry, StackVariable variable) {
         MutationScope mutation{*this, "stack_variable"};
         auto function = functions_.find(function_entry);
         if (function == functions_.end()) {
             return false;
         }
-        const auto duplicate =
-            std::find_if(function->second.stack_variables.begin(), function->second.stack_variables.end(),
-                         [&](const StackVariable& existing) {
-                             return existing.offset == variable.offset && existing.size == variable.size;
-                         });
-        if (duplicate != function->second.stack_variables.end()) {
-            mutation.finish("duplicate_noop");
+        if (variable.size == 0U) {
+            variable.size = 1U;
+        }
+        const auto last_byte = [](const StackVariable& item) -> std::optional<std::int64_t> {
+            if (item.size == 0U) {
+                return std::nullopt;
+            }
+            const auto span = static_cast<std::int64_t>(item.size - 1U);
+            if (item.offset > std::numeric_limits<std::int64_t>::max() - span) {
+                return std::nullopt;
+            }
+            return item.offset + span;
+        };
+        auto merged_last = last_byte(variable);
+        if (!merged_last) {
+            mutation.finish("invalid_range");
             return false;
         }
+
+        // NewFunctionStackAnalysisCmd.getVariablesIntersecting() returns the
+        // first existing variable touched by the new access. Its caller keeps
+        // that variable unchanged when its length already equals the access
+        // width, even if the access starts at another byte within the range.
+        // Preserve that behavior before the native fixed-point range merge.
+        const StackVariable* first_direct_overlap{};
+        for (const auto& existing : function->second.stack_variables) {
+            const auto existing_last = last_byte(existing);
+            if (!existing_last || existing.offset > *merged_last || *existing_last < variable.offset) {
+                continue;
+            }
+            if (first_direct_overlap == nullptr || existing.offset < first_direct_overlap->offset) {
+                first_direct_overlap = &existing;
+            }
+        }
+        if (first_direct_overlap != nullptr && first_direct_overlap->size == variable.size) {
+            mutation.finish("same_width_overlap_noop");
+            return false;
+        }
+
+        // Ghidra's NewFunctionStackAnalysisCmd.accumulateVariable() merges every
+        // existing variable touched by a new stack reference into one undefined
+        // storage range. Expand to a fixed point so a new range that bridges two
+        // prior ranges also merges both of them.
+        auto merged_first = variable.offset;
+        std::vector<std::size_t> overlapping_indices;
+        std::vector<bool> included(function->second.stack_variables.size(), false);
+        bool expanded = true;
+        while (expanded) {
+            expanded = false;
+            for (std::size_t index = 0; index < function->second.stack_variables.size(); ++index) {
+                if (included[index]) {
+                    continue;
+                }
+                const auto& existing = function->second.stack_variables[index];
+                const auto existing_last = last_byte(existing);
+                if (!existing_last || existing.offset > *merged_last || *existing_last < merged_first) {
+                    continue;
+                }
+                included[index] = true;
+                overlapping_indices.push_back(index);
+                if (existing.offset < merged_first) {
+                    merged_first = existing.offset;
+                    variable.name = existing.name;
+                    variable.parameter = existing.parameter;
+                }
+                *merged_last = std::max(*merged_last, *existing_last);
+                expanded = true;
+            }
+        }
+
+        const auto merged_span = static_cast<std::uint64_t>(*merged_last) -
+                                 static_cast<std::uint64_t>(merged_first);
+        if (merged_span >= std::numeric_limits<std::uint32_t>::max()) {
+            mutation.finish("invalid_range");
+            return false;
+        }
+        const auto merged_width = merged_span + 1U;
+        variable.offset = merged_first;
+        variable.size = static_cast<std::uint32_t>(merged_width);
+
+        if (overlapping_indices.size() == 1U) {
+            const auto& existing = function->second.stack_variables[overlapping_indices.front()];
+            if (existing.offset == variable.offset && existing.size == variable.size) {
+                mutation.finish("duplicate_noop");
+                return false;
+            }
+        }
+
         const bool had_frame_metadata = has_stack_frame_metadata(function->second);
+        std::ranges::sort(overlapping_indices, std::greater<>{});
+        for (const auto index : overlapping_indices) {
+            function->second.stack_variables.erase(function->second.stack_variables.begin() +
+                                                   static_cast<std::ptrdiff_t>(index));
+            if (artifact_statistics_.stack_variables != 0U) {
+                --artifact_statistics_.stack_variables;
+            }
+        }
         function->second.stack_variables.push_back(std::move(variable));
         ++artifact_statistics_.stack_variables;
         if (!had_frame_metadata) {
@@ -5541,6 +5915,431 @@ public:
             mutation.finish("duplicate_noop");
         }
         return changed;
+    }
+
+    /// Clears Listing flow reachable from unreferenced fall-throughs after calls whose target is known not to return.
+    /// @param repaired_call_fallthroughs Pairs of call source and its no-return fall-through address.
+    /// @return Number of removed instruction starts; zero when every candidate remains reachable or protected.
+    /// @sideeffects Removes each accepted instruction and its outgoing Listing relations, emits removal events, then
+    /// rebuilds the affected function bodies and stable reference indexes once for the complete callback batch.
+    /// @remarks This follows decoded jump and fall-through edges like ClearFlowAndRepairCmd's SimpleBlockModel walk.
+    /// The flow working set is capped at 65,536 instructions and causal pairs plus 262,144 edges; an over-budget batch
+    /// is left intact so malformed or unusually broad flow cannot retain an unbounded graph or rollback snapshot.
+    [[nodiscard]] std::size_t clear_unreferenced_call_fallthrough_instructions(
+        std::span<const std::pair<Address, Address>> repaired_call_fallthroughs,
+        std::vector<Address>* removed_instruction_addresses = nullptr,
+        std::vector<Reference>* removed_references = nullptr,
+        std::map<Address, sleigh_runtime::Instruction>* removed_instruction_snapshots = nullptr,
+        std::map<Address, std::set<Address>>* removed_instruction_no_return_targets = nullptr,
+        std::map<Address, std::optional<Address>>* removed_instruction_owners = nullptr) {
+        if (removed_instruction_addresses != nullptr) {
+            removed_instruction_addresses->clear();
+        }
+        if (removed_references != nullptr) {
+            removed_references->clear();
+        }
+        if (removed_instruction_snapshots != nullptr) {
+            removed_instruction_snapshots->clear();
+        }
+        if (removed_instruction_no_return_targets != nullptr) {
+            removed_instruction_no_return_targets->clear();
+        }
+        if (removed_instruction_owners != nullptr) {
+            removed_instruction_owners->clear();
+        }
+        MutationScope mutation{*this, "no_return_flow_repair"};
+        std::map<Address, std::set<Address>> call_sources_by_fallthrough;
+        std::map<Address, std::set<Address>> no_return_targets_by_fallthrough;
+        for (const auto& [call_source, fallthrough] : repaired_call_fallthroughs) {
+            if (const auto* outgoing = reference_indices_from(call_source)) {
+                for (const std::size_t reference_index : *outgoing) {
+                    const Reference& reference = references_[reference_index];
+                    if (is_call_reference(reference.kind) &&
+                        reference.flow_override == FlowOverride::call_return &&
+                        reference.fallthrough == fallthrough) {
+                        call_sources_by_fallthrough[fallthrough].insert(call_source);
+                        no_return_targets_by_fallthrough[fallthrough].insert(reference.target);
+                    }
+                }
+            }
+        }
+        if (call_sources_by_fallthrough.empty()) {
+            mutation.finish("duplicate_noop");
+            return 0U;
+        }
+
+        const auto skip_nops = [&](Address start) {
+            Address cursor = start;
+            for (std::size_t count = 0U; count < 16U; ++count) {
+                const auto instruction = instructions_.find(cursor);
+                if (instruction == instructions_.end() ||
+                    instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::none ||
+                    !instruction->second.instruction.flow.has_fallthrough) {
+                    return cursor;
+                }
+                const auto& decoded = instruction->second.instruction;
+                bool is_nop = true;
+                if (decoded.pcode.empty()) {
+                    // Benchmark compaction can discard p-code; keep this fallback conservative and mnemonic-based.
+                    is_nop = decoded.mnemonic == "NOP" || decoded.mnemonic == "nop";
+                } else {
+                    for (const auto& operation : decoded.pcode) {
+                        if (operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                            operation.opcode == sleigh_runtime::PcodeOpcode::store ||
+                            operation.opcode == sleigh_runtime::PcodeOpcode::call_other ||
+                            operation.opcode == sleigh_runtime::PcodeOpcode::segment_op ||
+                            (operation.output && operation.output->space.name() != "unique")) {
+                            is_nop = false;
+                            break;
+                        }
+                    }
+                }
+                if (!is_nop) {
+                    return cursor;
+                }
+                const auto next = checked_add(cursor, decoded.length);
+                if (!next) {
+                    return cursor;
+                }
+                cursor = *next;
+            }
+            return cursor;
+        };
+        const auto has_flow_reference_into = [&](Address target, const std::set<Address>& suppressed_sources) {
+            const auto* incoming = reference_indices_to(target);
+            if (incoming == nullptr) {
+                return false;
+            }
+            return std::any_of(incoming->begin(), incoming->end(), [&](std::size_t reference_index) {
+                const Reference& reference = references_[reference_index];
+                const bool flow = is_call_reference(reference.kind) || is_flow_reference(reference.kind) ||
+                                  reference.kind == ReferenceKind::fallthrough;
+                if (!flow) {
+                    return false;
+                }
+                // Ghidra no longer has a fall-through relation after assigning CALL_RETURN; this model stores that
+                // relation separately, so ignore only the call edges that this batch just made terminal.
+                return !(reference.kind == ReferenceKind::fallthrough && suppressed_sources.contains(reference.source));
+            });
+        };
+
+        std::set<Address> repair_roots;
+        for (const auto& [fallthrough, call_sources] : call_sources_by_fallthrough) {
+            if (external_entries_.contains(fallthrough) || functions_.contains(fallthrough) ||
+                !instructions_.contains(fallthrough)) {
+                continue;
+            }
+            const Address after_nops = skip_nops(fallthrough);
+            if (external_entries_.contains(after_nops) || has_flow_reference_into(fallthrough, call_sources) ||
+                has_flow_reference_into(after_nops, call_sources)) {
+                continue;
+            }
+            repair_roots.insert(fallthrough);
+        }
+        if (repair_roots.empty()) {
+            mutation.finish("duplicate_noop");
+            return 0U;
+        }
+
+        constexpr std::size_t maximum_repair_flow_work_items = 65'536U;
+        constexpr std::size_t maximum_repair_flow_edges = 262'144U;
+        std::set<Address> reachable_instructions;
+        std::map<Address, std::vector<Address>> flow_successors;
+        std::deque<Address> pending_flow{repair_roots.begin(), repair_roots.end()};
+        bool exceeded_flow_budget = false;
+        std::size_t flow_edge_work_items{};
+        while (!pending_flow.empty()) {
+            const Address address = pending_flow.front();
+            pending_flow.pop_front();
+            if (reachable_instructions.contains(address)) {
+                continue;
+            }
+            const auto instruction = instructions_.find(address);
+            if (instruction == instructions_.end() || data_.contains(address) || external_entries_.contains(address)) {
+                continue;
+            }
+            if (const auto function = functions_.find(address); function != functions_.end()) {
+                const bool protected_function = function->second.no_return ||
+                    symbol_source_priority(function->second.name_source) >= symbol_source_priority(SymbolSource::imported);
+                if (protected_function) {
+                    continue;
+                }
+            }
+            if (reachable_instructions.size() >= maximum_repair_flow_work_items) {
+                exceeded_flow_budget = true;
+                break;
+            }
+            reachable_instructions.insert(address);
+
+            const auto& decoded = instruction->second.instruction;
+            std::vector<Address>& successors = flow_successors[address];
+            bool stops_at_nonreturning_call = false;
+            for (const std::size_t reference_index : instruction->second.reference_indices) {
+                if (reference_index >= references_.size()) {
+                    continue;
+                }
+                const Reference& reference = references_[reference_index];
+                if (is_flow_reference(reference.kind)) {
+                    if (flow_edge_work_items >= maximum_repair_flow_edges) {
+                        exceeded_flow_budget = true;
+                        break;
+                    }
+                    successors.push_back(reference.target);
+                    ++flow_edge_work_items;
+                } else if (is_call_reference(reference.kind) &&
+                           reference.flow_override == FlowOverride::call_return) {
+                    // Calls are block boundaries. A CALL_RETURN override marks the call as terminal in this Listing;
+                    // its fall-through is handled by the separate no-return repair root for that call site.
+                    stops_at_nonreturning_call = true;
+                }
+            }
+            if (exceeded_flow_budget) {
+                break;
+            }
+            if (!decoded.flow.terminal && !stops_at_nonreturning_call && decoded.flow.has_fallthrough) {
+                if (const auto next = checked_add(address, decoded.length)) {
+                    if (flow_edge_work_items >= maximum_repair_flow_edges) {
+                        exceeded_flow_budget = true;
+                        break;
+                    }
+                    successors.push_back(*next);
+                    ++flow_edge_work_items;
+                }
+            }
+            std::ranges::sort(successors);
+            successors.erase(std::unique(successors.begin(), successors.end()), successors.end());
+            for (const Address successor : successors) {
+                if (instructions_.contains(successor)) {
+                    pending_flow.push_back(successor);
+                }
+            }
+        }
+        if (exceeded_flow_budget) {
+            mutation.finish("flow_repair_work_budget_exceeded");
+            return 0U;
+        }
+
+        // ClearFlowAndRepairCmd prunes a block and its descendants when a flow reference enters from outside the
+        // candidate graph. Keep those Listing nodes and follow any alternate path that reaches other candidates.
+        std::set<Address> blocked_instructions;
+        for (const Address address : reachable_instructions) {
+            if (const auto function = functions_.find(address); function != functions_.end()) {
+                const auto* incoming = reference_indices_to(address);
+                if (incoming == nullptr || incoming->empty()) {
+                    blocked_instructions.insert(address);
+                    continue;
+                }
+            }
+            const auto* incoming = reference_indices_to(address);
+            if (incoming == nullptr) {
+                continue;
+            }
+            for (const std::size_t reference_index : *incoming) {
+                const Reference& reference = references_[reference_index];
+                const bool flow = is_call_reference(reference.kind) || is_flow_reference(reference.kind) ||
+                                  reference.kind == ReferenceKind::fallthrough;
+                if (!flow || (reference.kind == ReferenceKind::fallthrough &&
+                              call_sources_by_fallthrough.contains(address) &&
+                              call_sources_by_fallthrough.at(address).contains(reference.source))) {
+                    continue;
+                }
+                if (!reachable_instructions.contains(reference.source)) {
+                    blocked_instructions.insert(address);
+                    break;
+                }
+            }
+        }
+
+        std::set<Address> removable_instructions;
+        std::deque<Address> pending_removal{repair_roots.begin(), repair_roots.end()};
+        while (!pending_removal.empty()) {
+            const Address address = pending_removal.front();
+            pending_removal.pop_front();
+            if (blocked_instructions.contains(address) ||
+                !reachable_instructions.contains(address) ||
+                !removable_instructions.insert(address).second) {
+                continue;
+            }
+            if (const auto successors = flow_successors.find(address); successors != flow_successors.end()) {
+                for (const Address successor : successors->second) {
+                    pending_removal.push_back(successor);
+                }
+            }
+        }
+        if (removable_instructions.empty()) {
+            mutation.finish("duplicate_noop");
+            return 0U;
+        }
+
+        std::map<Address, std::set<Address>> no_return_causes_by_instruction;
+        std::deque<std::pair<Address, Address>> pending_causes;
+        std::set<std::pair<Address, Address>> scheduled_cause_work;
+        bool exceeded_cause_budget = false;
+        const auto schedule_cause = [&](Address address, Address target) {
+            if (!removable_instructions.contains(address)) {
+                return;
+            }
+            const auto cause = std::pair{address, target};
+            if (scheduled_cause_work.contains(cause)) {
+                return;
+            }
+            if (scheduled_cause_work.size() >= maximum_repair_flow_work_items) {
+                exceeded_cause_budget = true;
+                return;
+            }
+            scheduled_cause_work.insert(cause);
+            pending_causes.push_back(cause);
+        };
+        for (const Address root : repair_roots) {
+            if (!removable_instructions.contains(root)) {
+                continue;
+            }
+            const auto targets = no_return_targets_by_fallthrough.find(root);
+            if (targets == no_return_targets_by_fallthrough.end()) {
+                continue;
+            }
+            for (const Address target : targets->second) {
+                schedule_cause(root, target);
+            }
+        }
+        while (!pending_causes.empty() && !exceeded_cause_budget) {
+            const auto [address, target] = pending_causes.front();
+            pending_causes.pop_front();
+            if (!no_return_causes_by_instruction[address].insert(target).second) {
+                continue;
+            }
+            if (const auto successors = flow_successors.find(address); successors != flow_successors.end()) {
+                for (const Address successor : successors->second) {
+                    schedule_cause(successor, target);
+                }
+            }
+        }
+        if (exceeded_cause_budget) {
+            mutation.finish("flow_repair_cause_budget_exceeded");
+            return 0U;
+        }
+
+        std::set<Address> affected_functions;
+        for (const Address address : removable_instructions) {
+            if (const Function* owner = function_containing(address)) {
+                affected_functions.insert(owner->entry);
+            }
+        }
+
+        std::set<Address> suppressed_fallthrough_sources;
+        for (const Address fallthrough : repair_roots) {
+            if (const auto call_sources = call_sources_by_fallthrough.find(fallthrough);
+                call_sources != call_sources_by_fallthrough.end()) {
+                suppressed_fallthrough_sources.insert(call_sources->second.begin(), call_sources->second.end());
+            }
+        }
+        std::vector<Address> removed_reference_sources;
+        std::vector<Reference> retained_references;
+        retained_references.reserve(references_.size());
+        std::size_t removed_flow_override_count{};
+        for (const Reference& reference : references_) {
+            const bool source_removed = removable_instructions.contains(reference.source);
+            const bool disabled_call_fallthrough = reference.kind == ReferenceKind::fallthrough &&
+                                                   removable_instructions.contains(reference.target) &&
+                                                   suppressed_fallthrough_sources.contains(reference.source);
+            if (!source_removed && !disabled_call_fallthrough) {
+                retained_references.push_back(reference);
+                continue;
+            }
+            removed_reference_sources.push_back(reference.source);
+            if (removed_references != nullptr) {
+                removed_references->push_back(reference);
+            }
+            removed_flow_override_count += reference.flow_override != FlowOverride::none ? 1U : 0U;
+        }
+
+        std::vector<std::pair<Address, Address>> removed_code_ranges;
+        removed_code_ranges.reserve(removable_instructions.size());
+        for (const Address address : removable_instructions) {
+            const auto instruction = instructions_.find(address);
+            if (instruction == instructions_.end()) {
+                continue;
+            }
+            const Address end = instruction_end(address, instruction->second.instruction.length).value_or(address);
+            removed_code_ranges.emplace_back(address, end);
+            if (removed_instruction_snapshots != nullptr) {
+                removed_instruction_snapshots->try_emplace(address, instruction->second.instruction);
+            }
+            if (removed_instruction_no_return_targets != nullptr) {
+                auto& targets = (*removed_instruction_no_return_targets)[address];
+                if (const auto causes = no_return_causes_by_instruction.find(address);
+                    causes != no_return_causes_by_instruction.end()) {
+                    targets.insert(causes->second.begin(), causes->second.end());
+                }
+            }
+            if (removed_instruction_owners != nullptr) {
+                const Function* owner = function_containing(address);
+                (*removed_instruction_owners)[address] = owner != nullptr ? std::optional<Address>{owner->entry}
+                                                                         : std::nullopt;
+            }
+            instruction_byte_count_ -= instruction->second.instruction.bytes.size();
+            shared_return_instruction_iterator_cache_.erase(address);
+            instructions_.erase(instruction);
+        }
+        if (removed_instruction_addresses != nullptr) {
+            removed_instruction_addresses->assign(removable_instructions.begin(), removable_instructions.end());
+        }
+        references_ = std::move(retained_references);
+        if (removed_flow_override_count > artifact_statistics_.flow_overrides) {
+            artifact_statistics_.flow_overrides = 0U;
+        } else {
+            artifact_statistics_.flow_overrides -= removed_flow_override_count;
+        }
+
+        // Compaction changes relation positions; rebuild each stable lookup once for this whole repair batch.
+        reference_identity_index_.clear();
+        reference_source_index_.clear();
+        pending_reference_indices_by_source_.clear();
+        reference_target_indices_.clear();
+        if (reference_target_index_built_) {
+            reference_target_indices_.reserve(references_.size());
+        }
+        for (auto& [address, instruction] : instructions_) {
+            static_cast<void>(address);
+            instruction.reference_indices.clear();
+        }
+        for (std::size_t reference_index = 0; reference_index < references_.size(); ++reference_index) {
+            const Reference& reference = references_[reference_index];
+            reference_identity_index_.try_emplace(
+                ReferenceIdentity{reference.source, reference.target, reference.kind,
+                                  reference.operand_index, reference.stack_offset},
+                reference_index);
+            if (!reference.analysis_source) {
+                reference_source_index_.try_emplace(
+                    ReferenceSourceKey{reference.source, reference.target, reference.operand_index}, reference_index);
+            }
+            if (reference_target_index_built_) {
+                reference_target_indices_[reference.target].push_back(reference_index);
+            }
+            if (auto source = instructions_.find(reference.source); source != instructions_.end()) {
+                source->second.reference_indices.push_back(reference_index);
+            } else {
+                pending_reference_indices_by_source_[reference.source].push_back(reference_index);
+            }
+        }
+        if (instruction_overlap_index_built_) {
+            instruction_ranges_by_page_.clear();
+            instruction_overlap_index_built_ = false;
+            instruction_overlap_indexed_interval_count_ = 0U;
+        }
+
+        for (const Address source : removed_reference_sources) {
+            emit(EventKind::reference_added, source, true);
+        }
+        for (const auto& [address, end] : removed_code_ranges) {
+            emit(EventKind::code_added, address, true, std::nullopt, false, nullptr, end);
+        }
+        for (const Address entry : affected_functions) {
+            static_cast<void>(rebuild_function_body(entry));
+        }
+
+        mutation.finish("applied");
+        return removable_instructions.size();
     }
 
     /// Sets the no-return property and emits a function-change event if needed.
@@ -5644,17 +6443,43 @@ public:
         MutationScope mutation{*this, "external_symbol_no_return"};
         auto symbol = std::find_if(external_symbols_.begin(), external_symbols_.end(),
                                    [&](const ExternalSymbol& item) { return item.iat_address == iat_address; });
-        if (symbol == external_symbols_.end() || symbol->no_return == no_return) {
+        if (symbol == external_symbols_.end()) {
+            mutation.finish("rejected");
+            return false;
+        }
+        const bool create_external_function = no_return && !symbol->function;
+        const bool no_return_changed = symbol->no_return != no_return;
+        if (!create_external_function && !no_return_changed) {
             mutation.finish(symbol != external_symbols_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
-        if (no_return) {
-            ++artifact_statistics_.external_no_return_symbols;
-        } else {
-            --artifact_statistics_.external_no_return_symbols;
+
+        const Address external_address = symbol->external_space_address;
+        if (external_address == 0U) {
+            mutation.finish("external_location_missing");
+            return false;
         }
-        symbol->no_return = no_return;
-        emit(EventKind::external_changed, iat_address);
+
+        if (no_return_changed) {
+            if (no_return) {
+                ++artifact_statistics_.external_no_return_symbols;
+            } else {
+                --artifact_statistics_.external_no_return_symbols;
+            }
+            symbol->no_return = no_return;
+        }
+        if (create_external_function) {
+            symbol->function = true;
+            // ExternalManagerDB replaces the external label with a function at the same external-space location.
+            emit(EventKind::symbol_added, external_address, true, std::nullopt, true);
+            emit(EventKind::symbol_added, external_address, false, std::nullopt, true);
+            emit(EventKind::function_added, external_address, false, std::nullopt, true, nullptr, std::nullopt,
+                 symbol->name);
+        }
+        if (no_return_changed) {
+            emit(EventKind::function_changed, external_address, false, std::nullopt, true, nullptr, std::nullopt,
+                 symbol->name);
+        }
         mutation.finish("applied");
         return true;
     }
@@ -6035,6 +6860,16 @@ public:
     /// FunctionAnalyzer's optional createOnlyThunks mode.
     [[nodiscard]] std::optional<Address> thunk_target(Address entry) const {
         return simple_thunk_target(entry);
+    }
+
+    /// Returns whether Ghidra's early thunk-only pass would schedule this entry, including unknown register-indirect jumps.
+    /// @param entry Function candidate whose first few decoded instructions are checked for a thunk-shaped flow.
+    /// @return True when the flow resolves to a target or is a side-effect-free register-indirect terminal flow whose
+    /// target is unknown; the latter is created as an ordinary function, matching Ghidra's `Address.NO_ADDRESS` path.
+    [[nodiscard]] bool is_thunk_candidate(Address entry) const {
+        bool unresolved_indirect_candidate = false;
+        return simple_thunk_target(entry, &unresolved_indirect_candidate).has_value() ||
+               unresolved_indirect_candidate;
     }
 };
 

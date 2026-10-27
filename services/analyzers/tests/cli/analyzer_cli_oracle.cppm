@@ -330,6 +330,7 @@ public:
         std::size_t entries_with_incoming_jumps{};
         std::size_t entries_with_incoming_data_references{};
         std::size_t entries_with_incoming_external_references{};
+        std::size_t entries_with_incoming_indirection_references{};
         constexpr std::size_t missing_entry_sample_limit = 32U;
         nlohmann::json missing_entry_sample = nlohmann::json::array();
         for (const auto& [entry, expected_ranges] : functions_by_entry_) {
@@ -358,6 +359,7 @@ public:
                 nlohmann::json reference_sample = nlohmann::json::array();
                 std::size_t incoming_call_count{};
                 std::size_t incoming_jump_count{};
+                std::size_t incoming_indirection_count{};
                 if (incoming != nullptr) {
                     for (const std::size_t reference_index : *incoming) {
                         if (reference_index >= context.references().size()) {
@@ -384,6 +386,9 @@ public:
                             case ReferenceKind::external:
                             case ReferenceKind::parameter:
                                 break;
+                            case ReferenceKind::indirection:
+                                ++incoming_indirection_count;
+                                break;
                         }
                         if (reference_sample.size() < 4U) {
                             reference_sample.push_back({{"source", address_text(reference.source)},
@@ -403,6 +408,7 @@ public:
                     {"incoming_reference_count", incoming == nullptr ? 0U : incoming->size()},
                     {"incoming_call_reference_count", incoming_call_count},
                     {"incoming_jump_reference_count", incoming_jump_count},
+                    {"incoming_indirection_reference_count", incoming_indirection_count},
                     {"incoming_reference_sample", std::move(reference_sample)},
                 });
             }
@@ -414,6 +420,7 @@ public:
             bool has_jump{};
             bool has_data{};
             bool has_external{};
+            bool has_indirection{};
             for (const std::size_t reference_index : *incoming) {
                 // A stale index would indicate an internal context invariant violation; exclude it defensively from
                 // category counts instead of dereferencing it while formatting a diagnostic summary.
@@ -441,6 +448,9 @@ public:
                         // External destinations lack a reliable call/data classification in the compact relation kind.
                         has_external = true;
                         break;
+                    case ReferenceKind::indirection:
+                        has_indirection = true;
+                        break;
                     case ReferenceKind::fallthrough:
                         break;
                 }
@@ -449,6 +459,7 @@ public:
             entries_with_incoming_jumps += has_jump ? 1U : 0U;
             entries_with_incoming_data_references += has_data ? 1U : 0U;
             entries_with_incoming_external_references += has_external ? 1U : 0U;
+            entries_with_incoming_indirection_references += has_indirection ? 1U : 0U;
         }
 
         nlohmann::json proposals_by_analyzer = nlohmann::json::object();
@@ -467,6 +478,7 @@ public:
             {"with_incoming_jump_reference", entries_with_incoming_jumps},
             {"with_incoming_data_reference", entries_with_incoming_data_references},
             {"with_incoming_external_reference", entries_with_incoming_external_references},
+            {"with_incoming_indirection_reference", entries_with_incoming_indirection_references},
             {"candidate_proposals_by_analyzer", std::move(proposals_by_analyzer)},
             {"sampled_missing_entries", std::move(missing_entry_sample)},
         };
@@ -502,6 +514,8 @@ private:
                 return "external";
             case ReferenceKind::parameter:
                 return "parameter";
+        case ReferenceKind::indirection:
+            return "indirection";
         }
         return "unknown";
     }
@@ -545,7 +559,8 @@ private:
                     reference.kind == ReferenceKind::unconditional_jump ||
                     reference.kind == ReferenceKind::conditional_call ||
                     reference.kind == ReferenceKind::unconditional_call || reference.kind == ReferenceKind::computed_jump ||
-                    reference.kind == ReferenceKind::computed_call || reference.kind == ReferenceKind::external;
+                    reference.kind == ReferenceKind::computed_call || reference.kind == ReferenceKind::external ||
+                    reference.kind == ReferenceKind::indirection;
                 if (!flow_reference) {
                     continue;
                 }

@@ -380,6 +380,34 @@ TEST(AggressiveInstructionFinderIntegrationTest, RejectsCandidateWhosePseudoFlow
     EXPECT_FALSE(context.instructions().contains(candidate_entry));
 }
 
+/// Verifies Ghidra rejects a candidate when an existing reference lands inside one pseudo-instruction's bytes.
+/// PseudoDisassembler.checkPseudoBody treats references to non-instruction-start bytes as offcut-entry evidence.
+TEST(AggressiveInstructionFinderIntegrationTest, RejectsCandidateWithOffcutReferenceIntoPseudoBody) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    context.options().create_analysis_bookmarks = true;
+    seed_repeated_functions(context);
+
+    constexpr Address candidate_entry = 0x1400013D0ULL;
+    const auto first = context.decode(candidate_entry);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_GT(first->length, 1U);
+    ASSERT_TRUE(context.add_reference(Reference{.source = 0x140001000ULL,
+                                                .target = candidate_entry + 1U,
+                                                .kind = ReferenceKind::data,
+                                                .analysis_source = true}));
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(candidate_entry));
+    EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == candidate_entry && bookmark.category == "Aggressive Instruction Finder";
+    }));
+}
+
 /// Verifies that a mapped terminal jump is still validated but does not satisfy Ghidra's adds-information gate.
 TEST(AggressiveInstructionFinderIntegrationTest, RejectsTerminalJumpAsAdditionalInformation) {
     auto context = load_fixture("aggressive_instruction_finder");
@@ -438,6 +466,75 @@ TEST(AggressiveInstructionFinderIntegrationTest, RejectsWeaklyRepeatedCandidateW
         return bookmark.address == no_information_entry && bookmark.category == "Aggressive Instruction Finder";
     }));
 }
+
+/// Verifies known-function frequency ignores raw suffix bytes when Listing has no following instruction.
+/// Ghidra hashes one instruction for such a function, but still hashes two instructions when scanning an undefined
+/// candidate. Counting the raw suffix would incorrectly make this informative CALL candidate pass AIF's start gate.
+TEST(AggressiveInstructionFinderIntegrationTest, DoesNotCountUndisassembledFollowingBytesInFunctionStartFrequency) {
+    auto context = load_fixture("aggressive_instruction_finder");
+    context.options().seed_provider_functions = false;
+    context.options().aggressive_instruction_finder = true;
+    context.options().create_analysis_bookmarks = true;
+    seed_repeated_functions(context);
+
+    constexpr std::array<std::string_view, 4> sparse_seed_names{
+        "aif_sparse_signature_seed_00",
+        "aif_sparse_signature_seed_01",
+        "aif_sparse_signature_seed_02",
+        "aif_sparse_signature_seed_03",
+    };
+    const auto raw_signature = [&](Address entry) {
+        const auto first = context.decode(entry);
+        EXPECT_TRUE(first) << (first ? "" : first.error().message);
+        if (!first || first->length == 0U) {
+            return std::vector<std::uint8_t>{};
+        }
+        const auto second = context.decode(entry + first->length);
+        EXPECT_TRUE(second) << (second ? "" : second.error().message);
+        if (!second) {
+            return std::vector<std::uint8_t>{};
+        }
+        auto signature = AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(*first);
+        const auto suffix = AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(*second);
+        signature.insert(signature.end(), suffix.begin(), suffix.end());
+        return signature;
+    };
+    std::optional<std::vector<std::uint8_t>> expected_signature;
+    for (const std::string_view name : sparse_seed_names) {
+        const auto entry = exported_address(context, name);
+        ASSERT_TRUE(entry) << name;
+        const auto signature = raw_signature(*entry);
+        ASSERT_FALSE(signature.empty());
+        if (expected_signature) {
+            EXPECT_EQ(signature, *expected_signature) << name;
+        } else {
+            expected_signature = signature;
+        }
+        ASSERT_TRUE(context.disassemble(*entry)) << std::format("failed to define CALL at 0x{:X}", *entry);
+        ASSERT_TRUE(context.create_function_placeholder(*entry, std::string{name}));
+        EXPECT_FALSE(context.instructions().contains(*entry + 5U))
+            << std::format("fixture suffix unexpectedly became a Listing instruction at 0x{:X}", *entry + 5U);
+        const auto suffix = context.decode(*entry + 5U);
+        ASSERT_TRUE(suffix) << (suffix ? "" : suffix.error().message);
+        EXPECT_EQ(suffix->bytes, (std::vector<std::uint8_t>{0x90U}));
+    }
+
+    const auto candidate = exported_address(context, "aif_sparse_suffix_candidate");
+    ASSERT_TRUE(candidate);
+    ASSERT_TRUE(expected_signature);
+    EXPECT_EQ(raw_signature(*candidate), *expected_signature);
+    EXPECT_FALSE(context.instructions().contains(*candidate));
+
+    CancellationToken cancellation;
+    AggressiveInstructionFinderAnalyzer analyzer{128U, 1U};
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(*candidate));
+    EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == *candidate && bookmark.category == "Aggressive Instruction Finder";
+    }));
+}
+
 /// Verifies the Java minimum-function safety guard suppresses the heuristic on a small program.
 TEST(AggressiveInstructionFinderIntegrationTest, RequiresTwentyKnownFunctions) {
     auto context = load_fixture("aggressive_instruction_finder");

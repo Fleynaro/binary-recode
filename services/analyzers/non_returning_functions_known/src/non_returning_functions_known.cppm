@@ -50,7 +50,7 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
         if (context.set_function_no_return(address, true)) {
             if (context.options().create_analysis_bookmarks) {
                 static_cast<void>(context.add_bookmark(
-                    Bookmark{address, "Non-Returning Function", "Known no-return function"}));
+                    Bookmark{address, "Non-Returning Function", "Non-Returning Function Identified"}));
             }
             repair_target_callers(address);
         }
@@ -58,9 +58,6 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
 
     const bool has_memory_added = std::ranges::any_of(events, [](const AnalysisEvent& event) {
         return event.kind == EventKind::memory_added;
-    });
-    const bool has_external_added = std::ranges::any_of(events, [](const AnalysisEvent& event) {
-        return event.kind == EventKind::external_added;
     });
     if (has_memory_added) {
         // Ghidra's byte analyzer receives memory ranges, not individual addresses. Scan complete PE providers when a
@@ -82,13 +79,13 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
             }
         }
         // Initial-memory callers may already have imported or synthesized local functions before this manager starts.
-        // Inspect that existing set once here; later name changes use the dedicated address-bearing event below.
+        // Inspect that existing set as part of the one address-set pass supplied to Ghidra's byte analyzer.
         for (const auto& [entry, function] : context.functions()) {
             mark_function(entry, function.name, false);
         }
-    }
-
-    if (has_external_added) {
+        // Ghidra's BYTE_ANALYZER gets external symbols through its initial address set (which includes the external
+        // address space), not through a separate external-added callback. PE imports are represented separately in
+        // the native context, so inspect them as part of this same memory-added pass.
         for (const auto& symbol : context.external_symbols()) {
             if (cancellation.is_cancelled()) {
                 return;
@@ -102,15 +99,14 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
             }
         }
     }
+
 }
 
 } // namespace
 
 /// Returns the early known no-return analyzer contract.
 AnalyzerDescriptor KnownNoReturnFunctionsAnalyzer::descriptor() const {
-    return {"Non-Returning Functions - Known", 97,
-            {EventKind::memory_added, EventKind::external_added},
-            {}};
+    return {"Non-Returning Functions - Known", 97, {EventKind::memory_added}, {}};
 }
 
 /// Marks known names before disassembly/function discovery scheduling.

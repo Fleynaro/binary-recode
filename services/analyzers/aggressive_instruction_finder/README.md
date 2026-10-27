@@ -12,9 +12,14 @@ The native implementation materializes up to 128 candidates per callback so the
 manager can coalesce code changes before rerunning dependent analyzers. The
 bound yields regularly so function-start frequencies can refresh between waves.
 Known-start frequencies refresh when the function count grows by more than ten
-percent, matching Ghidra's cache rule. Candidate pseudo-flow is bounded to
+percent, matching Ghidra's cache rule. A known function contributes its second
+signature instruction only when that instruction already exists in Listing;
+otherwise its frequency key contains only the first instruction. Candidate
+scanning still decodes two raw instructions, so bytes beyond an undisassembled
+known-function entry cannot inflate a candidate's frequency. Candidate pseudo-flow is bounded to
 4000 instructions; unreadable or all-zero 8-byte entry prefixes, data overlap,
-and short non-informative routines are rejected. Calls add mapped-flow evidence
+references into the middle of a pseudo-instruction, and short non-informative
+routines are rejected. Calls add mapped-flow evidence
 and continue through the caller's fallthrough without including the callee in
 the candidate body, matching Ghidra's pseudo-flow walker. Accepted candidates
 are disassembled and bookmarked. ARM filler and duplicate-instruction guards

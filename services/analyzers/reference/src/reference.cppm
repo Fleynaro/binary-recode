@@ -60,7 +60,9 @@ struct ReferencedStringResult final {
 /// @param context Analysis listing, mapped image bytes, references, and nested Reference options.
 /// @param target Mapped address reached by an operand or data-origin memory reference.
 /// @return Which encoding was recognized and whether AnalysisContext accepted the resulting string record.
-[[nodiscard]] ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target);
+[[nodiscard]] ReferencedStringResult probe_referenced_string(
+    AnalysisContext& context, Address target,
+    std::uint64_t reference_sequence_cutoff = std::numeric_limits<std::uint64_t>::max());
 
 /// Applies Reference's bounded Ghidra-style pseudo-disassembly proof to one code address reached from a data unit.
 /// @param context Listing, ownership, incoming-reference, memory, and Sleigh state used by the proof.
@@ -91,8 +93,9 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
 /// @param target First byte of the candidate string or pointer cell.
 /// @param range_length Number of bytes covered by the candidate unit.
 /// @return True if at least one reference targets target+1 through target+range_length-1.
-[[nodiscard]] bool has_reference_inside_range(const AnalysisContext& context, Address target,
-                                              std::size_t range_length) {
+[[nodiscard]] bool has_reference_inside_range(
+    const AnalysisContext& context, Address target, std::size_t range_length,
+    std::uint64_t reference_sequence_cutoff = std::numeric_limits<std::uint64_t>::max()) {
     if (range_length <= 1U || range_length - 1U > std::numeric_limits<Address>::max() - target) {
         return false;
     }
@@ -100,8 +103,15 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     for (std::size_t offset = 1U; offset <= interior_count; ++offset) {
         const Address interior = target + static_cast<Address>(offset);
         const auto* incoming = context.reference_indices_to(interior);
-        if (incoming != nullptr && !incoming->empty()) {
-            return true;
+        if (incoming == nullptr) {
+            continue;
+        }
+        const auto& references = context.references();
+        for (const std::size_t reference_index : *incoming) {
+            if (reference_index < references.size() &&
+                references[reference_index].reference_added_sequence <= reference_sequence_cutoff) {
+                return true;
+            }
         }
     }
     return false;
@@ -113,7 +123,8 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
 /// @param relocation_targets Sorted nonzero relocation target VAs indexed from the loaded PE image.
 /// @return Resolved destination when the cell passes Ghidra's size, relocation, alignment, and offcut gates.
 [[nodiscard]] std::optional<Address> referenced_pointer_target(const AnalysisContext& context, Address cell,
-                                                               std::span<const Address> relocation_targets) {
+                                                               std::span<const Address> relocation_targets,
+                                                               std::uint64_t reference_sequence_cutoff) {
     if (!context.options().reference_pointer_references) {
         return std::nullopt;
     }
@@ -122,7 +133,7 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     if (pointer_size > std::numeric_limits<std::size_t>::max() - cell ||
         (context.options().reference_relocation_guide && !relocation_targets.empty() &&
          !std::binary_search(relocation_targets.begin(), relocation_targets.end(), cell)) ||
-        has_reference_inside_range(context, cell, pointer_size)) {
+         has_reference_inside_range(context, cell, pointer_size, reference_sequence_cutoff)) {
         return std::nullopt;
     }
 
@@ -303,13 +314,16 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
 /// @param context Listing, memory mappings, references, and nested OperandReferenceAnalyzer options.
 /// @param target Mapped destination of an instruction memory reference.
 /// @return Recognized encoding and whether a new defined string was accepted into the Listing.
-[[nodiscard]] ReferencedStringResult probe_reference_string_target(AnalysisContext& context, Address target) {
+[[nodiscard]] ReferencedStringResult probe_reference_string_target(
+    AnalysisContext& context, Address target,
+    std::uint64_t reference_sequence_cutoff = std::numeric_limits<std::uint64_t>::max()) {
     if (context.options().reference_ascii_strings) {
         auto candidate = reference_ascii_candidate(context, target);
         if (candidate) {
             // The Java check treats a referenced interior as an already-handled ASCII candidate only when its
             // reported length exceeds four; a shorter match can still fall through to the Unicode check.
-            const bool interior_reference = has_reference_inside_range(context, target, candidate->size);
+            const bool interior_reference =
+                has_reference_inside_range(context, target, candidate->size, reference_sequence_cutoff);
             if (!interior_reference || candidate->size > 4U) {
                 const bool added = interior_reference ? false : context.add_string(std::move(*candidate));
                 return {ReferencedStringEncoding::ascii, added};
@@ -321,7 +335,7 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
         auto candidate = reference_unicode_candidate(context, target);
         if (candidate) {
             // OperandReferenceAnalyzer passes the visible code-unit count (not byte count) to this interior check.
-            if (has_reference_inside_range(context, target, candidate->value.size())) {
+            if (has_reference_inside_range(context, target, candidate->value.size(), reference_sequence_cutoff)) {
                 return {};
             }
             const bool added = context.add_string(std::move(*candidate));
@@ -431,12 +445,15 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     return resolve_memory_value(context, source, operation.inputs[index], constant_fact_index);
 }
 
-/// Resolves an explicit instruction operand as an address already mapped in the program space.
+/// Resolves an explicit operand as a mapped program address or a loader-indexed external IAT slot.
 /// @param context PE-backed Listing used to validate direct program addresses.
 /// @param value Numeric address value supplied by the decoded operand.
-/// @return The same address when it is mapped, or no value; scalar operands are never converted from RVA to VA.
+/// @return The same address when it is mapped or names an imported IAT slot, or no value; scalar operands are never
+///         converted from RVA to VA.
 [[nodiscard]] std::optional<Address> operand_address(const AnalysisContext& context, std::uint64_t value) {
-    return context.image().find_memory_region(value) ? std::optional<Address>{value} : std::nullopt;
+    return context.image().find_memory_region(value) || context.is_external_iat_address(value)
+               ? std::optional<Address>{value}
+               : std::nullopt;
 }
 
 /// Resolves a concrete hexadecimal address embedded in a printed memory operand.
@@ -532,7 +549,19 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
             operation.opcode == sleigh_runtime::PcodeOpcode::store) {
             const std::size_t source_operand =
                 operation.source_operand.value_or(operation.opcode == sleigh_runtime::PcodeOpcode::load ? 1U : 0U);
-            if (source_operand != operand_index) {
+            const std::size_t address_operand = operation.opcode == sleigh_runtime::PcodeOpcode::store &&
+                                                        operation.inputs.size() >= 2U
+                                                    ? operation.inputs.size() - 2U
+                                                    : operation.inputs.empty() ? 0U : operation.inputs.size() - 1U;
+            if (source_operand != operand_index || operation.inputs.empty()) {
+                continue;
+            }
+            const auto& address_varnode = operation.inputs[address_operand];
+            // Absolute LOAD/STORE operands are often represented by a constant-space address varnode. Require the
+            // actual address to match the candidate, while rejecting register/unique addresses that are not resolved
+            // by this explicit operand.
+            if (address_varnode.offset != target || address_varnode.space == "register" ||
+                address_varnode.space == "unique") {
                 continue;
             }
             current =
@@ -912,8 +941,9 @@ struct ReferenceCodeProof final {
 /// @param context Analysis listing, mapped image bytes, references, and nested Reference options.
 /// @param target Mapped address reached by an operand or data-origin memory reference.
 /// @return Which encoding was recognized and whether a new string record was accepted.
-ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target) {
-    return probe_reference_string_target(context, target);
+ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target,
+                                               std::uint64_t reference_sequence_cutoff) {
+    return probe_reference_string_target(context, target, reference_sequence_cutoff);
 }
 
 /// Applies Ghidra's `PseudoDisassembler.isValidSubroutine(target, true)` gates to data-origin code references.
@@ -1220,20 +1250,23 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         }
         return false;
     };
-    const auto probe_string_target = [&](Address target) -> ReferencedStringResult {
+    const auto probe_string_target = [&](
+        Address target,
+        std::uint64_t reference_sequence_cutoff = std::numeric_limits<std::uint64_t>::max()) -> ReferencedStringResult {
         // Ghidra's checkedTargets set ensures all references to one location share a single probe in one callback.
         if (!checked_string_targets.insert(target).second) {
             return {};
         }
         ++string_reference_targets_checked;
-        const auto result = probe_referenced_string(context, target);
+        const auto result = probe_referenced_string(context, target, reference_sequence_cutoff);
         ascii_string_candidates += result.encoding == ReferencedStringEncoding::ascii ? 1U : 0U;
         unicode_string_candidates += result.encoding == ReferencedStringEncoding::unicode ? 1U : 0U;
         reference_strings_added += result.added ? 1U : 0U;
         if (result.encoding == ReferencedStringEncoding::none && !subroutine_targets.contains(target) &&
             context.options().reference_pointer_references) {
             ++reference_pointer_targets_examined;
-            const auto pointer_target = referenced_pointer_target(context, target, pointer_relocation_targets_);
+            const auto pointer_target = referenced_pointer_target(context, target, pointer_relocation_targets_,
+                                                                  reference_sequence_cutoff);
             if (pointer_target) {
                 ++reference_pointer_targets_accepted;
                 const std::size_t pointer_size = context.image().optional_header().pe32_plus ? 8U : 4U;
@@ -1291,6 +1324,26 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     const auto process_instruction_sources = [&](std::span<const Address> callback_addresses,
                                                   std::uint64_t reference_sequence_cutoff) {
         checked_string_targets.clear();
+        const std::size_t reference_count_before_callback = context.references().size();
+        std::uint64_t string_probe_sequence_cutoff = reference_sequence_cutoff;
+        // CodeManager attaches default operand references while it creates a CodeUnit, after publishing the
+        // CODE_ADDED sequence. Those relations are nevertheless part of that source callback's initial Listing state.
+        // Include only default relations from this callback's own sources so unrelated later references remain hidden.
+        for (const Address address : callback_addresses) {
+            const auto* outgoing = context.reference_indices_from(address);
+            if (outgoing == nullptr) {
+                continue;
+            }
+            const auto& references = context.references();
+            for (const std::size_t reference_index : *outgoing) {
+                if (reference_index < references.size() && references[reference_index].source == address &&
+                    !references[reference_index].analysis_source) {
+                    string_probe_sequence_cutoff =
+                        std::max(string_probe_sequence_cutoff,
+                                  references[reference_index].reference_added_sequence);
+                }
+            }
+        }
         std::vector<Address> pending_instruction_string_targets;
         for (const Address address : callback_addresses) {
         if (cancelled) {
@@ -1349,7 +1402,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                            flow_kind == sleigh_runtime::FlowKind::conditional_branch ||
                                            flow_kind == sleigh_runtime::FlowKind::indirect_branch;
                     // Ghidra consumes address references already attached to an instruction but skips flow references.
-                    if (address_operand && (call_flow || jump_flow)) {
+                    if (address_operand && (call_flow || jump_flow) && flow_kind != sleigh_runtime::FlowKind::indirect_call) {
                         continue;
                     }
                     std::optional<Address> fallthrough;
@@ -1489,6 +1542,18 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         }
         }
 
+        // References created by this callback also participate in its final string-overlap check. Keep the extension
+        // source-local and append-only: pre-existing relations from later callbacks remain excluded by the event cut.
+        const auto& references_after_callback = context.references();
+        for (std::size_t reference_index = reference_count_before_callback;
+             reference_index < references_after_callback.size(); ++reference_index) {
+            const auto& reference = references_after_callback[reference_index];
+            if (std::ranges::find(callback_addresses, reference.source) != callback_addresses.end()) {
+                string_probe_sequence_cutoff =
+                    std::max(string_probe_sequence_cutoff, reference.reference_added_sequence);
+            }
+        }
+
         // Every source edge from this callback is committed before the interior-reference probe runs, matching
         // `OperandReferenceAnalyzer.addedCore()` over one Ghidra AddressSet.
         for (const Address target : pending_instruction_string_targets) {
@@ -1496,7 +1561,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 cancelled = true;
                 return;
             }
-            static_cast<void>(probe_string_target(target));
+            static_cast<void>(probe_string_target(target, string_probe_sequence_cutoff));
         }
         // Commit callback consumption only after its references and string candidates are complete, so a cancelled
         // callback remains eligible for resumption when a later mapped edge arrives.
@@ -1852,6 +1917,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 continue;
             }
             const auto& table = *table_iterator->second;
+            const std::uint64_t table_reference_sequence_cutoff =
+                step.last_sequence != 0U
+                    ? step.last_sequence
+                    : step.sequence == 0U ? std::numeric_limits<std::uint64_t>::max() : step.sequence;
             checked_string_targets.clear();
             std::set<Address> table_subroutine_targets;
             std::vector<Address> table_string_targets;
@@ -1882,7 +1951,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             }
             // As in Ghidra, all valid code destinations in this source set are known before string or pointer probes.
             for (const Address target : table_string_targets) {
-                const auto result = probe_string_target(target);
+                const auto result = probe_string_target(target, table_reference_sequence_cutoff);
                 cta_pointer_strings_added += result.added ? 1U : 0U;
             }
             if (!cancelled) {

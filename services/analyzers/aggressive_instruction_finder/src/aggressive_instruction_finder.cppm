@@ -226,28 +226,22 @@ struct ShapeDecodeWorkerMeasurements {
     return masked_bytes(instruction.bytes, instruction.instruction_mask);
 }
 
-/// Appends the masked bytes of two adjacent instructions to one hash key.
+/// Builds the masked Listing-byte key used by Ghidra's known-function start-frequency table.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> start_key(AnalysisContext& context, Address entry) {
     const auto first = context.instructions().find(entry);
-    const auto first_decoded =
-        first == context.instructions().end()
-            ? context.decode(entry)
-            : std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>(first->second.instruction);
-    if (!first_decoded || first_decoded->length == 0U ||
-        first_decoded->address > std::numeric_limits<Address>::max() - first_decoded->length) {
+    if (first == context.instructions().end() || first->second.instruction.length == 0U ||
+        first->first > std::numeric_limits<Address>::max() - first->second.instruction.length) {
         return std::nullopt;
     }
-    const Address second_address = first_decoded->address + first_decoded->length;
+    const Address second_address = first->first + first->second.instruction.length;
     const auto second = context.instructions().find(second_address);
-    const auto second_decoded =
-        second == context.instructions().end()
-            ? context.decode(second_address)
-            : std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>(second->second.instruction);
-    if (!second_decoded || second_decoded->length == 0U) {
-        return std::nullopt;
+    auto key = masked_bytes(first->second.instruction);
+    if (second == context.instructions().end() || second->second.instruction.length == 0U) {
+        // Ghidra stores a one-instruction key when the next Listing unit is missing. Candidate keys still contain two
+        // masked instructions, so an ordinary length-sensitive key cannot borrow that partial frequency.
+        return key;
     }
-    auto key = masked_bytes(*first_decoded);
-    const auto suffix = masked_bytes(*second_decoded);
+    const auto suffix = masked_bytes(second->second.instruction);
     key.insert(key.end(), suffix.begin(), suffix.end());
     return key;
 }
@@ -617,6 +611,36 @@ private:
     return false;
 }
 
+/// Returns whether an existing reference targets a byte inside the pseudo-flow body but not an instruction start.
+/// @param context Analysis state whose destination index contains committed code, data, and scalar references.
+/// @param instructions Instruction extents accepted during candidate proof.
+/// @return True when an offcut destination would make Ghidra's `checkPseudoBody()` reject the candidate.
+/// @remarks Reuses AnalysisContext's exact-destination index rather than rescanning every reference for each candidate.
+[[nodiscard]] bool body_has_offcut_reference(const AnalysisContext& context,
+                                             std::span<const InstructionExtent> instructions) {
+    std::unordered_set<Address> instruction_starts;
+    instruction_starts.reserve(instructions.size());
+    for (const auto& instruction : instructions) {
+        instruction_starts.insert(instruction.start);
+    }
+    for (const auto& instruction : instructions) {
+        for (std::uint32_t offset = 1U; offset < instruction.length; ++offset) {
+            if (offset > std::numeric_limits<Address>::max() - instruction.start) {
+                break;
+            }
+            const Address interior = instruction.start + offset;
+            if (instruction_starts.contains(interior)) {
+                continue;
+            }
+            const auto* incoming = context.reference_indices_to(interior);
+            if (incoming != nullptr && !incoming->empty()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Collects repeated two-instruction start keys from already known functions.
 [[nodiscard]] std::map<std::vector<std::uint8_t>, std::size_t> function_start_frequencies(AnalysisContext& context) {
     std::map<std::vector<std::uint8_t>, std::size_t> frequencies;
@@ -712,6 +736,7 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     std::size_t short_body_rejections = 0;
     std::size_t insufficient_information_rejections = 0;
     std::size_t data_overlap_rejections = 0;
+    std::size_t offcut_reference_rejections = 0;
     std::size_t disassembly_rejections = 0;
     bool candidate_found = false;
     std::size_t candidates_materialized = 0U;
@@ -1004,6 +1029,10 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                 ++data_overlap_rejections;
                 continue;
             }
+            if (body_has_offcut_reference(context, proof.instructions)) {
+                ++offcut_reference_rejections;
+                continue;
+            }
             std::unordered_set<Address> disassembled_addresses;
             const DisassemblyFlowInstructionHandler record_continuation_address =
                 [&](Address address, std::uint32_t) { disassembled_addresses.insert(address); };
@@ -1075,6 +1104,8 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     span.attribute("recode.analyzer.insufficient_information_rejections",
                    static_cast<std::int64_t>(insufficient_information_rejections));
     span.attribute("recode.analyzer.data_overlap_rejections", static_cast<std::int64_t>(data_overlap_rejections));
+    span.attribute("recode.analyzer.offcut_reference_rejections",
+                   static_cast<std::int64_t>(offcut_reference_rejections));
     span.attribute("recode.analyzer.disassembly_rejections", static_cast<std::int64_t>(disassembly_rejections));
     span.attribute("recode.analyzer.candidates_materialized", static_cast<std::int64_t>(candidates_materialized));
     span.attribute("recode.analyzer.cancelled", cancellation.is_cancelled());
@@ -1084,10 +1115,12 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                         : scan_complete_ ? "executable residual set exhausted" : "executable residual scan";
     const std::string scan_detail = std::format(
         "scan bytes {}; signature starts {}; shape decodes serial/parallel {}/{}; look-ahead hits {}; "
-        "parallel windows/addresses/workers {}/{}/{}; parallel decode time {} ms; flow proofs {}",
+        "parallel windows/addresses/workers {}/{}/{}; parallel decode time {} ms; flow proofs {}; "
+        "offcut-reference rejections {}",
         bytes_scanned, shape_candidates, shape_decode_cache.decode_attempts, parallel_decode_attempts,
         shape_decode_cache.hits + parallel_cache_hits, parallel_prefetch_batches, parallel_prefetch_addresses,
-        shape_decode_worker_count_, parallel_decode_microseconds / 1000U, proofs_attempted);
+        shape_decode_worker_count_, parallel_decode_microseconds / 1000U, proofs_attempted,
+        offcut_reference_rejections);
     context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
         .analyzer = "Aggressive Instruction Finder",
         .phase = work_phase + " | " + scan_detail,

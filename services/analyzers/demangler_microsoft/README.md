@@ -19,6 +19,12 @@ trailing-text rejection is the default. The analyzer also preserves Ghidra's def
 imported/user signature priority through the shared symbol model.
 Demangled aliases from secondary symbols preserve the function's primary name, matching Ghidra's `isPrimary` handling
 and preventing same-address Function ID labels from causing repeated name-change callbacks.
+For an existing primary exported function, the analyzer can replace that function's exact imported decorated label
+with the parsed name when no imported/user signature blocks Ghidra-style demangling; unrelated imported/user names
+and their signatures remain protected.
+After Function ID analysis, decorated labels are read from the Function ID symbol's visible-name field, while the
+original pre-FID function name remains provenance. This lets the later Demangler pass produce the readable primary
+name, matching Ghidra's symbol-table traversal order.
 Vftable parsing accepts the Java-tested simple suffix and the anonymous-namespace owner-backreference suffix, and
 rejects missing or unrelated suffix text; the full vftable qualifier grammar is still pending.
 Non-static member parsing consumes this-pointer qualifiers before

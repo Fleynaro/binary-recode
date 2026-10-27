@@ -40,6 +40,17 @@ EXTERN provider_shared_owner_cold:PROC
 EXTERN provider_thunk_chain_middle:PROC
 EXTERN provider_thunk_flow_middle:PROC
 EXTERN __imp_GetCurrentProcess:QWORD
+EXTERN __imp_ExitProcess:QWORD
+
+; A runtime-function row includes an INT3 immediately after a no-return imported call. The byte analyzer stops at the
+; call, while the pre-existing provider body retains that final Listing instruction in the Ghidra oracle.
+PUBLIC body_known_noreturn_provider_tail
+body_known_noreturn_provider_tail PROC FRAME
+    .endprolog
+    xor ecx, ecx
+    call QWORD PTR [__imp_ExitProcess]
+    int 3
+body_known_noreturn_provider_tail ENDP
 
 ; Emits a runtime-function row ending at the unconditional jump. Ghidra's
 ; FollowFlow should still include the directly reached block in another code

@@ -1546,7 +1546,7 @@ def iter_references(iterator):
 
 
 def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
-    """Check that an earlier conditional sibling does not hide a boundary-seeding jump from Java.
+    """Check that Java filters a conditional-sibling destination before updating its boundary cache.
 
     @param project Ghidra project that owns the isolated analyzer fixture program.
     @param input_path PE fixture whose exported previous, owner, and next functions bound the test scan.
@@ -1556,14 +1556,13 @@ def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
     """
     from ghidra.app.cmd.analysis import SharedReturnAnalysisCmd
     from ghidra.app.cmd.function import CreateFunctionCmd
+    from ghidra.app.cmd.disassemble import DisassembleCommand
     from ghidra.framework.options import OptionType
     from ghidra.program.model.address import AddressSet
     from ghidra.util.task import TaskMonitor
 
     program = import_and_reopen(project, input_path)
     try:
-        prepare_disassembly(program)
-
         def symbol_address(name: str):
             """Resolve one required exported fixture symbol.
 
@@ -1579,6 +1578,42 @@ def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
         previous_entry = symbol_address("shared_return_cache_previous")
         owner_entry = symbol_address("shared_return_cache_owner")
         next_entry = symbol_address("shared_return_cache_next")
+        final_target = symbol_address("shared_return_cache_final_target")
+        seed_target = symbol_address("shared_return_cache_seed_target")
+        conditional_source = symbol_address("shared_return_cache_conditional_source")
+        seed_source = symbol_address("shared_return_cache_seed_source")
+        forward_source = symbol_address("shared_return_cache_forward_source")
+        later_source = symbol_address("shared_return_cache_later_source")
+        terminal_target = symbol_address("shared_return_cache_terminal_target")
+
+        # Disassemble only the fixture's intended code ranges. Sweeping every executable byte also decodes linker
+        # padding before final_target, creating a synthetic fallthrough that masks the boundary-cache decision.
+        decode_ranges = [
+            (previous_entry, previous_entry),
+            (owner_entry, owner_entry),
+            (next_entry, next_entry),
+            (final_target, seed_target.add(1)),
+            (conditional_source, seed_source.add(4)),
+            (forward_source, next_entry),
+            (terminal_target, terminal_target),
+        ]
+        decode_set = AddressSet()
+        for start, end in decode_ranges:
+            decode_set.add(start, end)
+        listing = program.getListing()
+        transaction = program.startTransaction("Decode isolated cache-history fixture ranges")
+        committed = False
+        try:
+            for start, end in decode_ranges:
+                listing.clearCodeUnits(start, end, False)
+            disassemble = DisassembleCommand(decode_set, decode_set, False)
+            disassemble.enableCodeAnalysis(False)
+            if not disassemble.applyTo(program):
+                raise RuntimeError(f"Unable to disassemble cache-history fixture: {disassemble.getStatusMsg()}")
+            committed = True
+        finally:
+            program.endTransaction(transaction, committed)
+
         function_manager = program.getFunctionManager()
         for entry in (previous_entry, owner_entry, next_entry):
             if function_manager.getFunctionAt(entry) is None and not CreateFunctionCmd(entry).applyTo(program):
@@ -1639,7 +1674,7 @@ def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
                 "Unexpected cache-history flow shape: "
                 f"seed_sources={seed_sources}, final_edges={final_edges}, forward_edges={forward_edges}"
             )
-        final_source, final_target = final_edges[0]
+        final_source, discovered_final_target = final_edges[0]
         forward_source, forward_target = forward_edges[0]
 
         options = project.getAnalysisOptions(program)
@@ -1664,9 +1699,9 @@ def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
 
         # Draining the deferred analysis manager reveals whether Java actually queued a new function command.
         project.analyze(program)
-        if function_manager.getFunctionAt(final_target) is not None:
+        if function_manager.getFunctionAt(discovered_final_target) is None:
             raise RuntimeError(
-                "Ghidra created the later back-jump target; the earlier candidate did not seed its boundary cache"
+                "Ghidra failed to create the later back-jump target after filtering the conditional sibling"
             )
         if function_manager.getFunctionAt(seed_target) is not None:
             raise RuntimeError("Ghidra unexpectedly created the earlier shared destination")
@@ -1680,18 +1715,18 @@ def run_cached_boundary_history_case(project, input_path: Path) -> list[str]:
             f"conditional sibling present; forward=0x{int(forward_source.getOffset()):X}"
             f"->0x{int(forward_target.getOffset()):X}; "
             f"later=0x{int(final_source.getOffset()):X}->0x{int(final_target.getOffset()):X}; "
-            "final target function absent",
+            "later target function created",
             flush=True,
         )
         return [
             "",
-            "## Cached Boundary History With a Conditional Sibling",
+            "## Conditional Destination Filter Before Boundary-Cache Update",
             "",
             f"- Earlier unconditional seed jump: `0x{int(seed_sources[0].getOffset()):016X}` to `0x{int(seed_target.getOffset()):016X}`.",
-            "- The seed destination also has a conditional incoming jump; the default Java command still processes the unconditional source for boundary-cache state.",
+            "- The seed destination also has a conditional incoming jump; the default Java command skips the unconditional candidate before updating boundary-cache state.",
             f"- Intervening forward jump: `0x{int(forward_source.getOffset()):016X}` to terminal target `0x{int(forward_target.getOffset()):016X}`.",
             f"- Later backward jump: `0x{int(final_source.getOffset()):016X}` to `0x{int(final_target.getOffset()):016X}`.",
-            "- After queued analysis drains, the later target remains without a function because the cached previous boundary is still the earlier entry.",
+            "- After queued analysis drains, the later target has a function because the filtered seed did not move the cached previous boundary to the older entry.",
         ]
     finally:
         project.close(program)

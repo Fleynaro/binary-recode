@@ -67,6 +67,7 @@ def prepare_undefined_candidates(program, target_names: list[str]):
             executable.add(block.getStart(), block.getEnd())
     transaction = program.startTransaction("Prepare aggressive undefined candidate")
     committed = False
+    sparse_signature_entries = []
     try:
         command = DisassembleCommand(executable, executable, False)
         command.enableCodeAnalysis(False)
@@ -79,9 +80,12 @@ def prepare_undefined_candidates(program, target_names: list[str]):
             symbol = symbols.next()
             address = symbol.getAddress()
             name = str(symbol.getName(False))
-            if executable.contains(address) and (name.startswith("seed_") or name in selected_targets):
+            is_seed = name.startswith("seed_") or name.startswith("aif_sparse_signature_seed_")
+            if executable.contains(address) and (is_seed or name in selected_targets):
                 if program.getFunctionManager().getFunctionAt(address) is None:
                     CreateFunctionCmd(address).applyTo(program)
+                if name.startswith("aif_sparse_signature_seed_"):
+                    sparse_signature_entries.append(address)
         candidate_entries = []
         for target_name in target_names:
             function = find_target(program, target_name)
@@ -90,6 +94,19 @@ def prepare_undefined_candidates(program, target_names: list[str]):
             program.getListing().clearCodeUnits(start, end, False)
             program.getFunctionManager().removeFunction(start)
             candidate_entries.append(start)
+        # Keep these four seed entries as functions with their first CALL instruction, but remove the sequential NOP
+        # from Listing. Java's AIF frequency map then has no two-instruction key for them, while its byte scanner still
+        # reads the candidate's CALL+NOP signature from raw memory.
+        for entry in sparse_signature_entries:
+            first_instruction = program.getListing().getInstructionAt(entry)
+            if first_instruction is None:
+                continue
+            suffix_address = first_instruction.getMaxAddress().add(1)
+            suffix_instruction = program.getListing().getInstructionAt(suffix_address)
+            if suffix_instruction is not None:
+                program.getListing().clearCodeUnits(
+                    suffix_instruction.getMinAddress(), suffix_instruction.getMaxAddress(), False
+                )
         committed = True
     finally:
         program.endTransaction(transaction, committed)
@@ -127,13 +144,13 @@ def candidate_instruction_rows(program, entry) -> list[tuple[str, int, str, str]
     return rows
 
 
-def aif_signature_rows(program, target_name: str) -> list[tuple[str, str, str, str, str, str]]:
+def aif_signature_rows(program, target_name: str) -> list[tuple[str, str, str, str, str, str, str]]:
     """Capture the exact signed BigInteger keys Ghidra builds for exported fixture starts.
 
     @param program Imported Ghidra fixture whose memory contains the candidate and exported seed functions.
     @param target_name Exported candidate name whose start signature is compared with the seed population.
-    @return Sorted rows containing symbol, entry, two masked instruction encodings, concatenated key, and its signed
-        two's-complement integer value; malformed signatures are recorded explicitly rather than omitted.
+    @return Sorted rows containing symbol, entry, whether the second instruction is in Listing, the raw two-instruction
+        candidate key, and its signed two's-complement integer value; malformed signatures are recorded explicitly.
     """
     from ghidra.app.plugin.processors.sleigh import SleighDebugLogger
     from ghidra.app.plugin.processors.sleigh.SleighDebugLogger import SleighDebugMode
@@ -143,13 +160,15 @@ def aif_signature_rows(program, target_name: str) -> list[tuple[str, str, str, s
     while symbols.hasNext():
         symbol = symbols.next()
         name = str(symbol.getName(False))
-        if not (name.startswith("seed_") or name == target_name):
+        if not (
+            name.startswith("seed_") or name.startswith("aif_sparse_signature_seed_") or name == target_name
+        ):
             continue
         entry = symbol.getAddress()
         try:
             first = SleighDebugLogger(program, entry, SleighDebugMode.MASKS_ONLY)
             if first.parseFailed():
-                rows.append((name, str(entry), "parse-failed", "-", "-", "-"))
+                rows.append((name, str(entry), "-", "parse-failed", "-", "-", "-"))
                 continue
             first_mask = first.getInstructionMask()
             if len(first_mask) == 1:
@@ -157,9 +176,11 @@ def aif_signature_rows(program, target_name: str) -> list[tuple[str, str, str, s
             first_bytes = bytes(first.getMaskedBytes(first_mask))
 
             second_entry = entry.add(len(first_bytes))
+            second_listing_defined = program.getListing().getInstructionAt(second_entry) is not None
             second = SleighDebugLogger(program, second_entry, SleighDebugMode.MASKS_ONLY)
             if second.parseFailed():
-                rows.append((name, str(entry), first_bytes.hex(), "parse-failed", "-", "-"))
+                rows.append((name, str(entry), "yes" if second_listing_defined else "no", first_bytes.hex(),
+                             "parse-failed", "-", "-"))
                 continue
             second_mask = second.getInstructionMask()
             if len(second_mask) == 1:
@@ -167,9 +188,10 @@ def aif_signature_rows(program, target_name: str) -> list[tuple[str, str, str, s
             second_bytes = bytes(second.getMaskedBytes(second_mask))
             signature = first_bytes + second_bytes
             signed_key = int.from_bytes(signature, byteorder="big", signed=True)
-            rows.append((name, str(entry), first_bytes.hex(), second_bytes.hex(), signature.hex(), str(signed_key)))
+            rows.append((name, str(entry), "yes" if second_listing_defined else "no", first_bytes.hex(),
+                         second_bytes.hex(), signature.hex(), str(signed_key)))
         except Exception as error:
-            rows.append((name, str(entry), "error", "-", "-", type(error).__name__))
+            rows.append((name, str(entry), "-", "error", "-", "-", type(error).__name__))
     return sorted(rows)
 
 
@@ -238,7 +260,7 @@ def delta_section(before, after) -> list[str]:
 
 def write_report(output_path: Path, input_path: Path, candidate_entries: list, enabled: list[str], before, after,
                  candidate_instructions_before, candidate_instructions_after, additional_candidate_listings,
-                 signatures) -> None:
+                 signatures, injected_offcut_reference: bool) -> None:
     """Write observed function, bookmark, and exact candidate Listing changes.
 
     @param output_path Markdown destination created by the caller with its parent directory.
@@ -251,6 +273,7 @@ def write_report(output_path: Path, input_path: Path, candidate_entries: list, e
     @param candidate_instructions_after Candidate Listing rows captured after AIF.
     @param additional_candidate_listings Other selected entries and their before/after Listing rows.
     @param signatures Ghidra-compatible masked start signatures and signed BigInteger values for fixture exports.
+    @param injected_offcut_reference Whether the harness added a data reference into a candidate instruction interior.
     @return None; writes a deterministic behavioral report containing discovered instruction addresses and bytes.
     """
     before_count = sum(row[0] == "function" for row in before)
@@ -262,6 +285,7 @@ def write_report(output_path: Path, input_path: Path, candidate_entries: list, e
         "## Input", "", f"- **File:** `{input_path.name}`", f"- **File size:** `{input_path.stat().st_size}` bytes", "",
         "- **Candidate entries:** " + ", ".join(f"`0x{int(entry.getOffset()):X}`" for entry in candidate_entries), "",
         "## Analysis Configuration", "", f"- **Enabled boolean analyzers:** `{', '.join(enabled)}`", "- **Create Analysis Bookmarks:** `true`", "- **Minimum function count required by Java:** `20`", "",
+        f"- **Injected offcut reference:** `{'yes' if injected_offcut_reference else 'no'}`", "",
         "## Before target analysis", "", "| Kind | Address | Value | Comment |", "| --- | --- | --- | --- |",
     ]
     lines.extend(f"| `{kind}` | `{address}` | `{value}` | `{comment}` |" for kind, address, value, comment in before)
@@ -306,17 +330,18 @@ def write_report(output_path: Path, input_path: Path, candidate_entries: list, e
     lines.extend(["", f"- **Bookmarks before target analysis:** `{len(before_bookmarks)}`.", f"- **Aggressive-discovery bookmarks:** `{len(after_bookmarks)}`.", ""])
     lines.extend([
         "## AIF masked signature keys", "",
-        "The Java analyzer concatenates the first two masked instruction encodings and constructs a signed "
-        "`BigInteger`; these rows expose the exact bytes and key values used by this fixture.", "",
-        "| Export | Entry | First masked instruction | Second masked instruction | Concatenated bytes | Signed key |",
-        "| --- | --- | --- | --- | --- | ---: |",
+        "The candidate scan always decodes two masked instructions from raw bytes. Ghidra's known-function frequency "
+        "map adds the second instruction only when `Second Listing instruction` is `yes`; otherwise its stored key "
+        "contains only the first instruction. The signed candidate key below shows the two-instruction lookup value.", "",
+        "| Export | Entry | Second Listing instruction | First masked instruction | Second raw instruction | Candidate key bytes | Candidate signed key |",
+        "| --- | --- | --- | --- | --- | --- | ---: |",
     ])
     lines.extend(
-        f"| `{name}` | `{entry}` | `{first}` | `{second}` | `{signature}` | `{signed_key}` |"
-        for name, entry, first, second, signature, signed_key in signatures
+        f"| `{name}` | `{entry}` | `{second_listed}` | `{first}` | `{second}` | `{signature}` | `{signed_key}` |"
+        for name, entry, second_listed, first, second, signature, signed_key in signatures
     )
     key_groups = {}
-    for name, entry, first, second, signature, signed_key in signatures:
+    for name, entry, second_listed, first, second, signature, signed_key in signatures:
         if signed_key not in {"-", "error", "parse-failed"}:
             key_groups.setdefault(signed_key, []).append(name)
     collisions = [names for names in key_groups.values() if len(names) > 1]
@@ -331,7 +356,11 @@ def main() -> int:
     fixture_dir = Path(__file__).resolve().parent
     input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_aggressive_instruction_finder.exe"
     output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_aggressive_instruction_finder.md"
-    candidate_arguments = sys.argv[3:] if len(sys.argv) > 3 else [TARGET_NAME]
+    raw_arguments = sys.argv[3:] if len(sys.argv) > 3 else [TARGET_NAME]
+    injected_offcut_reference = "--inject-offcut-reference" in raw_arguments
+    candidate_arguments = [argument for argument in raw_arguments if argument != "--inject-offcut-reference"]
+    if not candidate_arguments:
+        candidate_arguments = [TARGET_NAME]
     target_names = [name for argument in candidate_arguments for name in argument.split(";") if name]
     if not target_names:
         print("At least one exported candidate name is required", file=sys.stderr)
@@ -361,6 +390,15 @@ def main() -> int:
         candidate_entries = prepare_undefined_candidates(program, target_names)
         candidate_entry = candidate_entries[0]
         print("[+] Cleared candidate entries: " + ", ".join(str(entry) for entry in candidate_entries))
+        if injected_offcut_reference:
+            from ghidra.program.model.symbol import RefType, SourceType
+
+            source_function = find_target(program, "seed_00")
+            offcut_target = candidate_entry.add(1)
+            program.getReferenceManager().addMemoryReference(
+                source_function.getEntryPoint(), offcut_target, RefType.DATA, SourceType.ANALYSIS, 0
+            )
+            print(f"[+] Injected fixture data reference into candidate instruction interior: {offcut_target}")
         enabled = configure_analysis(project, program)
         if ANALYZER_NAME not in enabled:
             raise RuntimeError(f"Target analyzer was not enabled: {enabled}")
@@ -380,7 +418,7 @@ def main() -> int:
         ]
         write_report(output_path, input_path, candidate_entries, enabled, before, after,
                      candidate_instructions_before, candidate_instructions_after,
-                     additional_candidate_listings, signatures)
+                     additional_candidate_listings, signatures, injected_offcut_reference)
         project.save(program)
         print(f"[+] Wrote {output_path}")
     finally:

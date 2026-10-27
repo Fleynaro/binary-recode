@@ -60,6 +60,9 @@ enum class EventKind : std::uint8_t {
     function_body_changed,
 };
 
+enum class ReferenceKind : std::uint8_t;
+enum class ReferenceAccess : std::uint8_t;
+
 /// Carries one committed mutation to synchronous observers without allocating an address vector.
 struct AnalysisMutation {
     /// Stable mutation family that changed in the context.
@@ -70,6 +73,20 @@ struct AnalysisMutation {
     std::uint64_t sequence{};
     /// True when the mutation removes state instead of adding or updating it.
     bool removed{};
+    /// Inclusive end for an affected code unit, when the mutation describes one instruction.
+    std::optional<Address> address_end;
+    /// Destination for reference mutations; absent for mutations without a relation endpoint.
+    std::optional<Address> reference_target;
+    /// Native reference category for relation mutations.
+    std::optional<ReferenceKind> reference_kind;
+    /// Operand index for an operand-scoped relation; absent for non-operand references.
+    std::optional<std::size_t> reference_operand_index;
+    /// Read/write access evidence for a relation when available.
+    std::optional<ReferenceAccess> reference_access;
+    /// True when this mutation's address belongs to Ghidra's EXTERNAL address space rather than PE RAM.
+    bool external_space_address{};
+    /// Primary name for an external function mutation, which is not stored in the local function map.
+    std::optional<std::string> external_function_name;
 };
 
 /// Describes a consecutive source callback represented inside one coalesced event-family batch.
@@ -100,6 +117,8 @@ struct AnalysisEvent {
     std::uint64_t last_sequence{};
     /// Inclusive memory blocks covered by a bulk memory-added event; point seeds leave this empty.
     std::vector<AddressRange> memory_ranges;
+    /// Inclusive ranges in the external address space; kept separate so image analyzers never scan them as PE bytes.
+    std::vector<AddressRange> external_memory_ranges;
     /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
     std::vector<AnalysisEventAddressBatch> address_batches;
     /// Lowest analyzer priority allowed to consume events emitted by a phase-delayed operation.
@@ -147,7 +166,7 @@ struct AnalyzerPhaseCacheDisassembly final {
 /// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
 struct AnalyzerPhaseCacheSchedulerState final {
     /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
-    std::uint32_t schema_version{4U};
+    std::uint32_t schema_version{5U};
     /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
     std::string cache_key;
     /// Next sequence number assigned to a newly scheduled callback after restore.
@@ -191,6 +210,8 @@ enum class ReferenceKind : std::uint8_t {
     external,
     /// Ghidra parameter-storage reference proving a propagated value reaches a call argument.
     parameter,
+    /// Ghidra flow reference from a computed transfer instruction to the pointer cell it dereferences.
+    indirection,
 };
 
 /// Distinguishes the memory access modes exposed by Ghidra's ReferenceType predicates.
@@ -415,6 +436,8 @@ struct ExternalSymbol {
     bool function{};
     bool external_entry{};
     std::string demangled_name;
+    /// Ghidra external-space identity assigned in import-location creation order; zero means no location exists.
+    Address external_space_address{};
 };
 
 /// Stores one string model result, including the terminator and encoding rules.
@@ -613,6 +636,8 @@ struct AnalysisOptions {
     bool restrict_disassembly_to_execute_memory{};
     bool disassemble_entry_points{true};
     bool function_start_search{true};
+    /// Ghidra exposes the pre-disassembly byte-pattern analyzer separately from Function Start Search.
+    bool function_start_pre_search{true};
     bool function_start_after_code{};
     bool function_start_after_data{};
     bool subroutine_references{true};
@@ -720,7 +745,10 @@ struct AnalysisOptions {
     bool address_table_allow_offcuts{};
     /// Allows Function ID to apply labels and bookmarks despite imported or user-defined entry symbols.
     bool function_id_always_apply_labels{};
-    std::uint32_t function_id_minimum_instructions{10};
+    /// Enables Ghidra's default-off `Ignore Database Filters` option for Function ID libraries.
+    bool function_id_ignore_database_filters{};
+    /// Minimum body instruction count before a function is hashed; Ghidra's default FID short-hash floor is four.
+    std::uint32_t function_id_minimum_instructions{4};
     std::uint32_t function_id_maximum_matches{3};
     std::chrono::milliseconds decompiler_timeout{std::chrono::seconds(30)};
     std::vector<std::filesystem::path> data_archive_paths;
@@ -800,6 +828,9 @@ struct AnalyzerDescriptor {
     std::vector<std::string> prerequisites;
     /// Source file captured at the descriptor call site for automatic cache invalidation.
     std::string implementation_file;
+    /// Event families that may reschedule this analyzer after an earlier-priority callback emits them.
+    /// This is for explicit late metadata facts that Ghidra's category-specific queues revisit out of order.
+    std::set<EventKind> priority_reentry_triggers;
 };
 
 /// Reports the result of a deterministic event-driven analysis run.

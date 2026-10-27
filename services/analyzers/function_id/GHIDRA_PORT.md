@@ -9,12 +9,21 @@
 ## Preserved Behavior
 
 The native module retains priority `799`, packed `.fidb` opening, x86 language filtering,
-Sleigh-derived instruction hashing, PE relocation masking for HIGH/LOW/HIGHLOW/HIGHADJ/DIR64 fields, the four-unit hasher minimum, the 14.6
-default score threshold, 30-point multiple-name threshold, name deduplication, and Function ID
-bookmark category/comment shape. External and thunk functions are skipped, matching the explicit
-thunk guard in `ApplyFidEntriesCommand`; tests use the real fixture database to verify thunk exclusion
-and imported-name/primary-symbol retention. Database paths may be files or directories and are
-processed in deterministic order.
+Sleigh-derived instruction hashing, PE relocation masking for HIGH/LOW/HIGHLOW/HIGHADJ/DIR64 fields, the four-unit
+hasher minimum, and the 14.6 default score threshold. If multiple best-score names remain ambiguous, a score below 30
+now suppresses all native labels, name changes, and bookmarks, matching the early return in
+`ApplyFidEntriesCommand.processMatches()`. The current gate compares exact names, leading-underscore variants, and
+balanced template-stripped MSVC-decorated names. A Ghidra 12.3 fixture verifies that two unrelated names scoring 25.4
+do not receive markup. Name analysis remains partial: Java uses the program demangler, common-base handling, and
+demangled base-name strategies to choose labels and bookmark wording. The native approximation can still classify or
+name some tied matches differently. Function ID bookmark category/comment shape is retained for handled cases.
+The analyzer constructs the same call-family evidence used by `FidProgramSeeker`: unique
+child hashes from calls in a function body, unique parent hashes from calls to a function entry and its direct thunk
+entries, and thunk following for child hashes. Matches from all loaded databases are culled together at the global
+best score, as `FidProgramSeeker.lookupFamily()` does across the combined query service. External and thunk functions
+are skipped for markup, matching the explicit thunk guard in `ApplyFidEntriesCommand`; tests use the real fixture
+database to verify thunk exclusion and imported-name/primary-symbol retention. Database paths may be files or
+directories and are processed in deterministic order.
 
 The native analyzer builds one immutable sorted [`RelocationIndex`](../../../services/function_id/src/types.cppm)
 per pass and shares it across function hashes. This replaces repeated full relocation-table scans while retaining
@@ -30,15 +39,19 @@ analysis context, options, and database generation remain stable. A matching sig
 cached answer through the same symbol/name APIs without rebuilding the instruction vector or querying the database.
 This is a native scheduling optimization, not a new Ghidra-visible matching rule. Context/database/option changes,
 removal events, absent event coverage, or cancellation force a full scan so stale answers cannot survive invalidation.
-The real-database regression test verifies that a metadata-only event inspects zero instruction records and preserves
-a higher-priority user-defined name.
+The real-database regression tests verify that a metadata-only event inspects zero instruction records and preserves
+a higher-priority user-defined name. The cache also retains neighbor hashes and relation signatures; an affected
+function rechecks its direct callers and callees so a changed relation score cannot leave a stale cached match.
 
 ## Public API Boundaries
 
 `AnalysisOptions.function_id_always_apply_labels` maps Ghidra's `Always Apply FID Labels` option and defaults to
 false. With the default, any imported or user-defined symbol at the exact function entry suppresses all FID labels
 and bookmarks, as `ApplyFidEntriesCommand.hasUserOrImportedSymbols()` does; the override test covers the opt-in path.
-`Ignore Database Filters`, score-threshold, and multiple-name-threshold settings remain pending and the adapter still
-uses the current database defaults. `AnalysisContext` has no plate-comment or source-type mutation, so Java's detailed
-function comments are not represented. The function name, aliases, and bookmark remain the native markup forms. No
-alternate parser, hasher, or FID database is introduced.
+`AnalysisOptions.function_id_ignore_database_filters` maps Ghidra's default-off filter override. By default, matching
+uses the PE's `windows` compiler specification and the configured source-language ID set, as `FidProgramID` does.
+`function_id_minimum_instructions` defaults to four to avoid the previous native-only ten-instruction prefilter.
+Score-threshold and multiple-name-threshold values remain the Ghidra service defaults rather than user-configurable
+native options. `AnalysisContext` has no plate-comment or source-type mutation, so Java's detailed function comments
+are not represented. The function name, aliases, and bookmark remain the native markup forms. No alternate parser,
+hasher, or FID database is introduced.

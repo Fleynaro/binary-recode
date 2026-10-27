@@ -42,6 +42,15 @@ namespace {
 
 } // namespace
 
+/// Verifies the registered scheduling priority matches Ghidra's FORMAT_ANALYSIS.after() priority.
+TEST(PdbUniversal, DescriptorMatchesGhidraFormatAnalysisAfterPriority) {
+    const auto descriptor = recode::analyzer::PdbUniversalAnalyzer{}.descriptor();
+
+    EXPECT_EQ(descriptor.name, "PDB Universal");
+    EXPECT_EQ(descriptor.priority, 101);
+    EXPECT_EQ(descriptor.triggers, (std::set<recode::analyzer::EventKind>{recode::analyzer::EventKind::memory_added}));
+}
+
 /// Verifies identity, named records, procedure symbols, and global data symbols from the real fixture.
 TEST(PdbUniversal, ParsesSupportedMsfCodeViewRecords) {
     const auto parsed = recode::pdb::universal::PdbReader::parse(fixture_path());
@@ -507,8 +516,37 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_FALSE(global->function);
     EXPECT_EQ(global->address, 0x140003000ULL);
     EXPECT_NE(global->type_index, 0U);
+    const auto global_data = context.data().find(global->address);
+    ASSERT_NE(global_data, context.data().end())
+        << "Ghidra's DataSymbolApplier creates a Listing data unit for this global PDB symbol";
+    EXPECT_EQ(global_data->second.size, 8U);
+    EXPECT_NE(global_data->second.type.find("unsigned"), std::string::npos);
     ASSERT_FALSE(context.bookmarks().empty());
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
+}
+
+/// Verifies PDB COFF-group section records become imported labels, matching Ghidra's section-symbol applier.
+TEST(PdbUniversal, AppliesCoffGroupSectionLabels) {
+    auto pdb = recode::pdb::universal::PdbReader::parse(fixture_path());
+    ASSERT_TRUE(pdb) << (pdb ? "" : pdb.error().message);
+    const auto section = std::ranges::find_if(pdb->symbols, [](const auto& symbol) {
+        return symbol.kind == "section" && symbol.name == ".text$mn";
+    });
+    ASSERT_NE(section, pdb->symbols.end()) << "the Ghidra behavioral fixture contains the .text$mn COFF group";
+
+    auto context = recode::analyzer::tests::load_fixture("pdb_universal");
+    const auto section_address = procedure_va(context.image(), *section);
+    context.options().pdb_universal = true;
+    context.options().pdb_path = fixture_path();
+
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [section_address, section_name = section->name](const auto& symbol) {
+        return symbol.address == section_address && symbol.demangled_name == section_name &&
+               symbol.source == recode::analyzer::SymbolSource::imported;
+    })) << "Ghidra's PeCoffGroupSymbolApplier creates the group label at its PDB address";
 }
 
 /// Verifies the default analyzer option imports a matching PDB found beside a file-loaded PE without an explicit path.
@@ -567,23 +605,11 @@ TEST(PdbUniversal, PreservesProviderSeededPlaceholdersWithoutDisassembling) {
     recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
     context.options().pdb_universal = true;
     context.options().pdb_path = pdb_path;
-    bool provider_placeholder_seen = false;
-    context.set_event_observer([&](const recode::analyzer::AnalysisContext& observed_context,
-                                   const recode::analyzer::AnalysisMutation& event) {
-        if (event.kind != recode::analyzer::EventKind::function_added ||
-            event.address != *seeded_entry) {
-            return;
-        }
-        const auto* seeded = observed_context.function_at(*seeded_entry);
-        // The manager emits this event while seeding PE unwind metadata, before the PDB analyzer decodes the body.
-        provider_placeholder_seen = seeded != nullptr && seeded->provider_end.has_value() && seeded->body.size() == 1U;
-    });
 
     recode::analyzer::AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<recode::analyzer::PdbUniversalAnalyzer>());
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
-    ASSERT_TRUE(provider_placeholder_seen);
 
     const auto* function = context.function_at(*seeded_entry);
     ASSERT_NE(function, nullptr);

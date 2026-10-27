@@ -36,6 +36,174 @@ namespace {
     return instruction;
 }
 
+/// Adds one call followed by an INT3 only after the priority-302 analyzer's initial pass.
+class LateNoReturnEvidenceProducerAnalyzer final : public Analyzer {
+public:
+    /// Creates a later-priority producer for one synthetic call-evidence site.
+    LateNoReturnEvidenceProducerAnalyzer(Address call_site, Address target)
+        : call_site_(call_site), target_(target) {}
+
+    /// Runs after the initial discovered-no-return pass when the manager publishes the input memory event.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Late No-Return Evidence Producer Fixture", 402, {EventKind::memory_added}, {}};
+    }
+
+    /// Publishes a new caller whose INT3 fallthrough is evidence that its target does not return.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        if (cancellation.is_cancelled() || produced_ ||
+            std::none_of(events.begin(), events.end(),
+                         [](const AnalysisEvent& event) { return event.kind == EventKind::memory_added; })) {
+            return;
+        }
+        auto call = synthetic_instruction(call_site_, sleigh_runtime::FlowKind::call, target_, true, false);
+        call.mnemonic = "CALL";
+        produced_ = context.define_instruction(std::move(call));
+        auto breakpoint = synthetic_instruction(call_site_ + 1U, sleigh_runtime::FlowKind::none, std::nullopt, false,
+                                                true);
+        breakpoint.mnemonic = "INT3";
+        breakpoint.assembly = "int3";
+        produced_ = context.define_instruction(std::move(breakpoint)) && produced_;
+        const bool has_call_reference =
+            std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+                return reference.source == call_site_ && reference.target == target_ &&
+                       reference.kind == ReferenceKind::unconditional_call;
+            });
+        if (!has_call_reference) {
+            produced_ = context.add_reference(Reference{call_site_, target_, ReferenceKind::unconditional_call,
+                                                        std::nullopt, call_site_ + 1U, FlowOverride::none, false}) &&
+                        produced_;
+        }
+        produced_ = context.create_function(call_site_, "late_no_return_evidence_caller") && produced_;
+    }
+
+    /// Reports whether all late evidence was added successfully.
+    [[nodiscard]] bool produced() const noexcept { return produced_; }
+
+private:
+    Address call_site_{};
+    Address target_{};
+    bool produced_{};
+};
+
+/// Changes the flow override of an existing call after the priority-302 pass has completed.
+class LateFlowOverrideProducerAnalyzer final : public Analyzer {
+public:
+    /// Creates a later-priority producer for one already-defined call reference.
+    LateFlowOverrideProducerAnalyzer(Address call_site, Address target) : call_site_(call_site), target_(target) {}
+
+    /// Runs after initial analysis starts and updates one call's flow override.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Late Flow Override Producer Fixture", 402, {EventKind::memory_added}, {}};
+    }
+
+    /// Publishes a flow change that should requeue the earlier discovered-no-return analyzer.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        if (cancellation.is_cancelled() || changed_ ||
+            std::none_of(events.begin(), events.end(),
+                         [](const AnalysisEvent& event) { return event.kind == EventKind::memory_added; })) {
+            return;
+        }
+        changed_ = context.set_flow_override(call_site_, FlowOverride::call_return, target_);
+    }
+
+    /// Reports whether the flow override was changed.
+    [[nodiscard]] bool changed() const noexcept { return changed_; }
+
+private:
+    Address call_site_{};
+    Address target_{};
+    bool changed_{};
+};
+
+/// Verifies late code evidence requeues the discovered no-return analyzer after priority 302 has passed.
+TEST(DiscoveredNoReturnSchedulingTest, ReentersAfterLaterCallEvidence) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().function_start_search = false;
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1U;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address call_site = region->start + 0x180U;
+    const Address target = call_site + 0x20U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "late_non_returning_candidate"));
+    ASSERT_FALSE(context.function_at(target)->no_return);
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
+    auto producer = std::make_unique<LateNoReturnEvidenceProducerAnalyzer>(call_site, target);
+    auto* producer_state = producer.get();
+    manager.register_analyzer(std::move(producer));
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(producer_state->produced());
+    ASSERT_NE(context.function_at(target), nullptr);
+    const auto producer_call = std::find(result.executed_analyzers.begin(), result.executed_analyzers.end(),
+                                         "Late No-Return Evidence Producer Fixture");
+    ASSERT_NE(producer_call, result.executed_analyzers.end());
+    const auto reentered_discovery =
+        std::find(producer_call + 1, result.executed_analyzers.end(), "Non-Returning Functions - Discovered");
+    EXPECT_NE(reentered_discovery, result.executed_analyzers.end());
+}
+
+/// Verifies flow-override changes requeue the instruction analyzer after priority 302.
+TEST(DiscoveredNoReturnSchedulingTest, ReentersAfterLaterFlowOverrideChange) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().function_start_search = false;
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address call_site = region->start + 0x180U;
+    const Address target = call_site + 0x20U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "late_flow_override_target"));
+    auto call = synthetic_instruction(call_site, sleigh_runtime::FlowKind::call, target, true, false);
+    call.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(call)));
+    auto breakpoint = synthetic_instruction(call_site + 1U, sleigh_runtime::FlowKind::none, std::nullopt, false, true);
+    breakpoint.mnemonic = "INT3";
+    breakpoint.assembly = "int3";
+    ASSERT_TRUE(context.define_instruction(std::move(breakpoint)));
+    ASSERT_TRUE(context.create_function(call_site, "late_flow_override_caller"));
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == call_site && reference.target == target &&
+               reference.kind == ReferenceKind::unconditional_call;
+    }));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
+    auto producer = std::make_unique<LateFlowOverrideProducerAnalyzer>(call_site, target);
+    auto* producer_state = producer.get();
+    manager.register_analyzer(std::move(producer));
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(producer_state->changed());
+    const auto producer_call = std::find(result.executed_analyzers.begin(), result.executed_analyzers.end(),
+                                         "Late Flow Override Producer Fixture");
+    ASSERT_NE(producer_call, result.executed_analyzers.end());
+    const auto reentered_discovery =
+        std::find(producer_call + 1, result.executed_analyzers.end(), "Non-Returning Functions - Discovered");
+    EXPECT_NE(reentered_discovery, result.executed_analyzers.end());
+}
+
 /// Verifies three independent post-call indicators mark a discovered no-return target.
 TEST(AnalyzerPipelineTest, DiscoversNoReturnFromCallEvidence) {
     auto context = load_fixture("non_returning_functions_discovered");
@@ -776,6 +944,11 @@ TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvide
                   return reference.target == target && reference.flow_override == FlowOverride::none;
               }),
               3);
+    for (const Address source : evidence_calls) {
+        EXPECT_TRUE(context.instructions().contains(source + 5U))
+            << "retracted no-return inference must restore the former call fall-through at 0x" << std::hex
+            << source + 5U;
+    }
 
     // Restoring caller flow can expose one additional evidence pass, so the self-triggered retry must still run.
     const auto scans_after_retraction = reference_index_checkpoints;
@@ -1019,6 +1192,42 @@ TEST(AnalyzerPipelineTest, TargetOnlyNoReturnResolvesInteriorSimpleBlockTargets)
         context, candidate, no_return_external_targets, cancellation));
 }
 
+/// Verifies a computed IAT call does not satisfy Ghidra's target-only no-return fallback.
+TEST(AnalyzerPipelineTest, TargetOnlyNoReturnDoesNotTreatIatCallAsResolvedFlow) {
+    auto context = load_fixture("non_returning_functions_known");
+    const auto imported_exit = std::find_if(
+        context.external_symbols().begin(), context.external_symbols().end(),
+        [](const ExternalSymbol& symbol) { return symbol.name == "ExitProcess"; });
+    ASSERT_NE(imported_exit, context.external_symbols().end());
+    ASSERT_TRUE(context.set_external_no_return(imported_exit->iat_address, true));
+
+    constexpr Address candidate = 0x140030000;
+    constexpr Address fallthrough = candidate + 5U;
+    auto indirect_call = synthetic_instruction(candidate, sleigh_runtime::FlowKind::indirect_call,
+                                               std::nullopt, true, false);
+    indirect_call.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(indirect_call)));
+    auto breakpoint = synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::none, std::nullopt, false, true);
+    breakpoint.mnemonic = "INT3";
+    breakpoint.assembly = "int3";
+    ASSERT_TRUE(context.define_instruction(std::move(breakpoint)));
+    ASSERT_TRUE(context.create_function(candidate, "iat_call_then_trap"));
+    ASSERT_TRUE(context.add_reference(Reference{candidate, imported_exit->iat_address, ReferenceKind::computed_call,
+                                                std::nullopt, fallthrough, FlowOverride::none, true}));
+    ASSERT_TRUE(context.set_flow_override(candidate, FlowOverride::call_return, imported_exit->iat_address));
+    ASSERT_TRUE(context.rebuild_function_body(candidate));
+    ASSERT_TRUE(context.is_external_iat_address(imported_exit->iat_address));
+
+    const Function* function = context.function_at(candidate);
+    ASSERT_NE(function, nullptr);
+    ASSERT_FALSE(function->simple_blocks.empty());
+    EXPECT_FALSE(function->body.contains(fallthrough));
+    const std::unordered_set<Address> no_return_external_targets{imported_exit->iat_address};
+    CancellationToken cancellation;
+    EXPECT_FALSE(DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(
+        context, *function, no_return_external_targets, cancellation));
+}
+
 /// Verifies a long reference-index phase observes cancellation and leaves call-flow state unchanged.
 TEST(AnalyzerPipelineTest, DiscoveredNoReturnIndexingStopsWhenProgressObserverCancels) {
     auto context = load_fixture("non_returning_functions_discovered");
@@ -1083,7 +1292,9 @@ TEST(AnalyzerPipelineTest, DoesNotOverrideFallthroughCallFixupWithNoReturnEviden
     CallFixupInstallerAnalyzer fixup_installer({CallFixupRule{target_name, "fixture_fallthrough_fixup", false, true}});
     DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
-    fixup_installer.analyze(context, {}, cancellation);
+    const std::array target_function_changed{
+        AnalysisEvent{EventKind::function_changed, {target}, context.latest_mutation_sequence(), false}};
+    fixup_installer.analyze(context, target_function_changed, cancellation);
     ASSERT_EQ(context.function_at(target)->call_fixup_name, std::optional<std::string>{"fixture_fallthrough_fixup"});
     analyzer.analyze(context, {}, cancellation);
 
@@ -1108,16 +1319,14 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
     options.non_returning_repair_flow_damage = true;
     options.non_return_threshold = 3;
 
-    // The hand-authored .pdata row is nested inside the victim caller's runtime range and becomes a provider function during manager setup.
+    // The fixture's hand-authored nested .pdata row starts at imagebase+0x1051. The added chain_victim PROC
+    // contributes its own runtime row inside that range, so selecting an arbitrary nested row is ambiguous.
     const auto& runtime_functions = context.image().exception_functions();
-    const auto nested_provider = std::find_if(runtime_functions.begin(), runtime_functions.end(), [&](const auto& inner) {
-        return std::any_of(runtime_functions.begin(), runtime_functions.end(), [&](const auto& outer) {
-            return outer.begin_va < inner.begin_va && inner.begin_va < outer.end_va &&
-                   inner.end_va <= outer.end_va;
-        });
-    });
-    ASSERT_NE(nested_provider, runtime_functions.end());
-    const Address provider_entry = nested_provider->begin_va;
+    constexpr Address provider_entry = 0x140001051U;
+    ASSERT_NE(std::find_if(runtime_functions.begin(), runtime_functions.end(), [](const auto& range) {
+                  return range.begin_va == provider_entry;
+              }),
+              runtime_functions.end());
     AutoAnalysisManager listing_manager(context);
     listing_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     listing_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
@@ -1137,7 +1346,30 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
     EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
                   return reference.flow_override == FlowOverride::call_return;
               }),
-              4);
+              5);
+    std::size_t repaired_post_call_sites{};
+    for (const Reference& reference : context.references()) {
+        if (reference.flow_override != FlowOverride::call_return || !reference.fallthrough) {
+            continue;
+        }
+        ++repaired_post_call_sites;
+        // Ghidra's Repair Flow Damage clears each unreferenced fall-through instruction after a no-return call.
+        // The oracle fixture confirms all four witness/victim fall-through starts are absent from the final Listing.
+        EXPECT_FALSE(context.instructions().contains(*reference.fallthrough))
+            << "no-return call fall-through instruction remains at 0x" << std::hex << *reference.fallthrough;
+    }
+    EXPECT_EQ(repaired_post_call_sites, 5U);
+    const auto chain_call = std::find_if(context.references().begin(), context.references().end(), [&](const auto& ref) {
+          // The fixture's .map file fixes chain_victim at imagebase+0x1053. It is a
+          // public COFF symbol, not a PE export, so it does not appear in exported_symbols().
+          return ref.source == 0x140001053U && ref.flow_override == FlowOverride::call_return && ref.fallthrough;
+    });
+    ASSERT_NE(chain_call, context.references().end());
+    const Address chain_fallthrough = *chain_call->fallthrough;
+    EXPECT_FALSE(context.instructions().contains(chain_fallthrough + 5U))
+        << "Ghidra repair should clear the instruction after the initial fall-through block";
+    EXPECT_FALSE(context.instructions().contains(chain_fallthrough + 8U))
+        << "Ghidra repair should clear the whole unreachable linear block, including its return";
     EXPECT_FALSE(context.functions().contains(provider_entry));
 }
 } // namespace

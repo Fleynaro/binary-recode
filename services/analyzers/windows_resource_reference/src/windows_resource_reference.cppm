@@ -477,7 +477,11 @@ void WindowsResourceReferenceAnalyzer::analyze(AnalysisContext& context, std::sp
             break;
         }
         ++references_inspected;
-        if (reference.kind != ReferenceKind::external) {
+        const auto instruction = context.instructions().find(reference.source);
+        const bool imported_indirect_call_read =
+            reference.kind == ReferenceKind::data && instruction != context.instructions().end() &&
+            instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_call;
+        if (reference.kind != ReferenceKind::external && !imported_indirect_call_read) {
             continue;
         }
         ++external_calls;

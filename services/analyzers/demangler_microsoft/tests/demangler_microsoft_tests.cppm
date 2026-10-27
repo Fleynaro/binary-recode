@@ -349,6 +349,13 @@ TEST(MicrosoftDemanglerTest, RejectsIncompleteFunctionEncoding) {
     EXPECT_FALSE(incomplete.function);
 }
 
+/// Verifies ordinary C-linkage names are not normalized as Microsoft-decorated symbols.
+TEST(MicrosoftDemanglerTest, RejectsUndecoratedLeadingUnderscoreNames) {
+    const MicrosoftDemangler demangler;
+    EXPECT_FALSE(demangler.demangle("_guard_check_icall").valid);
+    EXPECT_FALSE(demangler.demangle("__chkstk").valid);
+}
+
 /// Verifies namespace output follows the analyzer option while preserving the leaf symbol name.
 TEST(MicrosoftDemanglerAnalyzerTest, HonorsNamespaceApplicationOption) {
     auto context = load_fixture("demangler_microsoft");
@@ -397,6 +404,61 @@ TEST(MicrosoftDemanglerAnalyzerTest, CreatesDecoratedFunctionsAndAppliesFixtureS
     }));
 }
 
+/// Verifies the primary demangled name can replace its own imported decorated export label.
+TEST(MicrosoftDemanglerAnalyzerTest, DemanglesExistingImportedPrimaryExportName) {
+    auto context = load_fixture("demangler_microsoft");
+    context.options().seed_provider_functions = false;
+    const auto exported = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "?add@Calculator@fixture@@QEAAHHH@Z"; });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.disassemble_flow(exported->address_va));
+    ASSERT_TRUE(context.create_function(exported->address_va, *exported->name));
+    ASSERT_TRUE(context.set_function_name(exported->address_va, *exported->name, SymbolSource::imported));
+
+    const auto* before = context.function_at(exported->address_va);
+    ASSERT_NE(before, nullptr);
+    EXPECT_EQ(before->name_source, SymbolSource::imported);
+    EXPECT_EQ(before->signature_source, SymbolSource::default_source);
+
+    CancellationToken cancellation;
+    DemanglerMicrosoftAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* after = context.function_at(exported->address_va);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(after->name, "add");
+    EXPECT_EQ(after->name_source, SymbolSource::imported);
+    EXPECT_EQ(after->signature_source, SymbolSource::analysis);
+    EXPECT_EQ(after->calling_convention, "__cdecl");
+}
+
+/// Verifies Demangler uses the Function ID label name that Ghidra exposes in its symbol table.
+TEST(MicrosoftDemanglerAnalyzerTest, DemanglesFunctionIdDecoratedPrimaryLabel) {
+    auto context = load_fixture("demangler_microsoft");
+    context.options().seed_provider_functions = false;
+    const auto entry = context.image().entry_point_va();
+    ASSERT_TRUE(entry.has_value());
+    ASSERT_GT(context.disassemble_flow(*entry), 0U);
+    ASSERT_TRUE(context.create_function(*entry));
+    ASSERT_TRUE(context.set_function_name(*entry, "FUN_140001000", SymbolSource::analysis));
+    constexpr std::string_view fid_mangled_name = "?getSystemCP@@YAHH@Z";
+    ASSERT_TRUE(context.add_symbol(SymbolRecord{*entry, "FUN_140001000", std::string(fid_mangled_name), {},
+                                                "function_id", false, true, SymbolSource::analysis}));
+
+    CancellationToken cancellation;
+    DemanglerMicrosoftAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(*entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "getSystemCP");
+    EXPECT_TRUE(std::any_of(context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
+        return symbol.address == *entry && symbol.kind == "demangler_microsoft" &&
+               symbol.mangled_name == fid_mangled_name && symbol.demangled_name == "getSystemCP";
+    }));
+}
+
 /// Verifies local mangled listing symbols are processed even when the PE does not expose them as exports.
 TEST(MicrosoftDemanglerAnalyzerTest, DemanglesKnownLocalDataSymbols) {
     auto context = load_fixture("demangler_microsoft");
@@ -430,20 +492,19 @@ TEST(MicrosoftDemanglerAnalyzerTest, DemanglesKnownLocalDataSymbols) {
 /// The fixture models Ghidra's `DemangledFunction.applyTo()` path, which preserves `isPrimary` when applying a label;
 /// the function name must remain stable so name-only events cannot make Function ID and Demangler reschedule forever.
 TEST(MicrosoftDemanglerAnalyzerTest, PreservesFunctionNameWhenDemanglingSecondarySymbol) {
-    auto context = load_fixture("function_id");
+    auto context = load_fixture("demangler_microsoft");
     context.options().seed_provider_functions = false;
-    constexpr Address entry = 0x140001000ULL;
-    for (const auto& exported : context.image().exported_symbols()) {
-        if (!exported.forwarded && exported.address_va == entry) {
-            ASSERT_TRUE(context.disassemble_flow(entry));
-            ASSERT_TRUE(context.create_function(entry));
-            break;
-        }
-    }
+    const auto exported = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "?add@Calculator@fixture@@QEAAHHH@Z"; });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    const Address entry = exported->address_va;
+    ASSERT_TRUE(context.disassemble_flow(entry));
+    ASSERT_TRUE(context.create_function(entry));
     ASSERT_NE(context.function_at(entry), nullptr);
-    ASSERT_TRUE(context.set_function_name(entry, "__chkstk", SymbolSource::analysis));
-    ASSERT_TRUE(context.add_symbol(SymbolRecord{entry, "__chkstk", "__chkstk", {}, "function_id", false, false,
-                                                SymbolSource::analysis}));
+    ASSERT_TRUE(context.set_function_name(entry, "user_name", SymbolSource::user_defined));
+    ASSERT_TRUE(context.add_symbol(SymbolRecord{entry, "?add@Calculator@fixture@@QEAAHHH@Z", {}, {},
+                                                "function_id", false, false, SymbolSource::analysis}));
 
     CancellationToken cancellation;
     DemanglerMicrosoftAnalyzer analyzer;
@@ -451,11 +512,11 @@ TEST(MicrosoftDemanglerAnalyzerTest, PreservesFunctionNameWhenDemanglingSecondar
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
-    EXPECT_EQ(function->name, "__chkstk");
+    EXPECT_EQ(function->name, "user_name");
     const auto demangled_label = std::find_if(
         context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
-            return symbol.address == entry && symbol.mangled_name == "__chkstk" &&
-                   symbol.demangled_name == "_chkstk" && symbol.kind == "demangler_microsoft";
+            return symbol.address == entry && symbol.mangled_name == "?add@Calculator@fixture@@QEAAHHH@Z" &&
+                   symbol.demangled_name == "add" && symbol.kind == "demangler_microsoft";
         });
     ASSERT_NE(demangled_label, context.symbols().end());
     EXPECT_FALSE(demangled_label->primary);

@@ -14,13 +14,15 @@ namespace {
 /// Verifies target, underscore fallback, fixup evidence, and no-return state use the Java rules.
 TEST(CallFixupInstallerAnalyzerTest, AppliesCompilerSpecRule) {
     auto context = load_fixture("call_fixup_installer");
+    context.options().call_fixup_installer = true;
     const auto entry = context.image().entry_point_va();
     ASSERT_TRUE(entry.has_value());
     ASSERT_GT(context.disassemble_flow(*entry), 0U);
     ASSERT_TRUE(context.create_function(*entry, "fixture_target"));
     CallFixupInstallerAnalyzer analyzer({CallFixupRule{"__fixture_target", "fixture_fixup", true, false}});
     CancellationToken cancellation;
-    analyzer.analyze(context, {}, cancellation);
+    const std::array events{AnalysisEvent{EventKind::function_added, {*entry}}};
+    analyzer.analyze(context, events, cancellation);
 
     ASSERT_NE(context.function_at(*entry), nullptr);
     EXPECT_TRUE(context.function_at(*entry)->no_return);
@@ -32,6 +34,7 @@ TEST(CallFixupInstallerAnalyzerTest, AppliesCompilerSpecRule) {
 /// Verifies the built-in rule snapshot can install the same exported PE target mapping observed in the Ghidra fixture.
 TEST(CallFixupInstallerAnalyzerTest, ReadsCompilerSpecMappingFromAnalysisOptions) {
     auto context = load_fixture("call_fixup_installer");
+    context.options().call_fixup_installer = true;
     const auto target = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
                                      [](const pe::ExportedSymbol& symbol) {
                                          return symbol.name && *symbol.name == "__security_check_cookie";
@@ -44,7 +47,8 @@ TEST(CallFixupInstallerAnalyzerTest, ReadsCompilerSpecMappingFromAnalysisOptions
 
     CallFixupInstallerAnalyzer analyzer;
     CancellationToken cancellation;
-    analyzer.analyze(context, {}, cancellation);
+    const std::array events{AnalysisEvent{EventKind::function_added, {target->address_va}}};
+    analyzer.analyze(context, events, cancellation);
 
     const Function* function = context.function_at(target->address_va);
     ASSERT_NE(function, nullptr);

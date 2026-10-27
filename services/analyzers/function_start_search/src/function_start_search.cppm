@@ -548,18 +548,32 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         }
         constexpr std::uint64_t scan_chunk_size = 1U << 20U;
         std::uint64_t total_scan_bytes{};
+        const auto event_touches_region = [&events](const auto& region) {
+            if (events.empty()) {
+                return true;
+            }
+            if (region.size == 0U ||
+                region.start > std::numeric_limits<Address>::max() - static_cast<Address>(region.size - 1U)) {
+                return false;
+            }
+            const Address region_end = region.start + static_cast<Address>(region.size - 1U);
+            return std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
+                const bool point_touches = std::any_of(event.addresses.begin(), event.addresses.end(),
+                                                       [&](Address address) {
+                                                           return address >= region.start && address <= region_end;
+                                                       });
+                const bool range_touches = std::any_of(event.memory_ranges.begin(), event.memory_ranges.end(),
+                                                       [&](const AddressRange& range) {
+                                                           return range.start <= region_end && range.end >= region.start;
+                                                       });
+                return point_touches || range_touches;
+            });
+        };
         for (const auto& region : context.image().memory_regions()) {
             if (!region.executable) {
                 continue;
             }
-            const bool touched = events.empty() ||
-                                 std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
-                                     return std::any_of(event.addresses.begin(), event.addresses.end(),
-                                                        [&](Address address) {
-                                                            return address >= region.start &&
-                                                                   address - region.start < region.size;
-                                                        });
-                                 });
+            const bool touched = event_touches_region(region);
             if (touched && region.size <= std::numeric_limits<std::uint64_t>::max() - total_scan_bytes) {
                 total_scan_bytes += region.size;
             }
@@ -569,14 +583,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
             if (!region.executable) {
                 continue;
             }
-            const bool touched = events.empty() ||
-                                 std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
-                                     return std::any_of(event.addresses.begin(), event.addresses.end(),
-                                                        [&](Address address) {
-                                                            return address >= region.start &&
-                                                                   address - region.start < region.size;
-                                                        });
-                                 });
+            const bool touched = event_touches_region(region);
             if (!touched) {
                 continue;
             }

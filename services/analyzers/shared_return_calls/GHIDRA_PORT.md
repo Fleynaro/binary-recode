@@ -117,6 +117,12 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   regression
   [`ProcessesFunctionBodyChangedCallbackForContiguousTargetDiscovery`](tests/shared_return_calls_tests.cppm)
   protects the body-change callback contract.
+- Priority-398 native work opts into reentry for late `function_added` and
+  `code_added` events. The latter mirrors the separate instruction analyzer
+  when a later priority decodes a jump source; the focused
+  [`ReentersAfterLaterCodeAddition`](tests/shared_return_calls_tests.cppm)
+  regression verifies that a late jump to an existing function receives the
+  `CALL_RETURN` override.
 - [`QueuedSharedReturnFunctionCallbackSeesLaterJumpReference`](../reference/tests/reference_tests.cppm)
   and the Ghidra fixture [`run_ghidra_shared_return.py`](../reference/tests/data/run_ghidra_shared_return.py)
   verify the queued-task timing directly: after `functionDefined()` queues a function callback, the fixture republishes
@@ -250,7 +256,7 @@ the recorded Java ranges are in
   to `computed_call` and restores the original kind when the override is reset.
 - Function body ownership uses a sorted base interval snapshot plus a small mutation overlay. `FunctionBodyMutationObserver` reports committed additions and body changes synchronously; batches are periodically rebuilt from the live function map. The index resolves entries against current bodies and preserves the lowest-entry owner rule for overlapping ranges.
 - The invocation-local page index uses a hash lookup only for the queried page key. Owner entry vectors remain sorted, and every candidate is checked against exact live body ranges, preserving deterministic lowest-entry ownership for overlap.
-- The contiguous-target phase reports selected scan ranges, instruction counts, accepted targets, and rejection reasons through analyzer progress and OpenTelemetry stage spans. It reconstructs the ordered Java add/delete interval set and reads the ordered instruction map only within those ranges. Conditional-flow policy excludes conditional candidate sources; it does not reject an unconditional contiguous target merely because a separate conditional flow also reaches that address. The known-target phase applies the option while filtering conditional jump sources.
+- The contiguous-target phase reports selected scan ranges, instruction counts, accepted targets, and rejection reasons through analyzer progress and OpenTelemetry stage spans. It reconstructs the ordered Java add/delete interval set and reads the ordered instruction map only within those ranges. With conditional jumps disabled, the phase also caches target eligibility: any visible conditional flow reference to a destination suppresses unconditional candidates for that destination before boundary-cache updates. The known-target phase applies the same option while filtering conditional jump sources.
 - Candidate function-body traversal uses a contiguous work vector and an address hash set marked at enqueue time. This preserves sorted output while preventing duplicate work items from inflating memory and traversal cost on large control-flow graphs. During the contiguous-target pass, the shared context additionally caches positive stable instruction-map iterators up to a fixed entry cap. It does not cache misses, bypass current function-entry guards, or change reference kinds; cache hit and uncached lookup counts are included in progress snapshots.
 
 ## Backward target already owned by a disjoint body range

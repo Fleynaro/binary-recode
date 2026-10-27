@@ -121,6 +121,22 @@ TEST(FunctionIdHash, HashesAbstractInstructionMetadata) {
     EXPECT_EQ(result->specific_hash_additional_size, 0);
 }
 
+/// Verifies FID treats the small displacement in a dynamic LEA operand like Ghidra's DYNAMIC operand type.
+TEST(FunctionIdHash, CountsSmallScalarInDynamicLeaOperand) {
+    const auto function = bytes("48 83 ec 28 b9 17 00 00 00 ff 15 dd 96 00 00 85 c0 74 07 b9 05 00 00 00 cd 29 "
+                                "41 b8 01 00 00 00 ba 17 04 00 c0 41 8d 48 01 e8 ee fc ff ff ff 15 a8 96 00 00 "
+                                "48 8b c8 ba 17 04 00 c0 48 83 c4 28 48 ff 25 9d 96 00 00");
+    sleigh_runtime::Decoder decoder("x86-64.sla");
+    const auto instructions = decode_function(decoder, function, 0x14000299cULL);
+    const auto result = fid::Hasher::hash_sleigh(instructions);
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    EXPECT_EQ(result->code_unit_size, 12);
+    EXPECT_EQ(result->full_hash, 0xe74e9d39535b07a9ULL);
+    EXPECT_EQ(result->specific_hash_additional_size, 9);
+    EXPECT_EQ(result->specific_hash, 0x467db7a8ced04cf5ULL);
+}
+
 /// Verifies relocations preserve the full digest while replacing the specific scalar value.
 TEST(FunctionIdHash, RelocationOnlyAffectsSpecificDigest) {
     std::vector<fid::Instruction> plain(4);

@@ -899,44 +899,84 @@ TEST(CreateAddressTablesIntegrationTest, DoesNotClaimPeLoadConfigDirectoryAsAddr
     ASSERT_TRUE(context.image().load_config().has_value());
     ASSERT_EQ(context.image().load_config()->available_size, 0x140U);
     ASSERT_GT(context.image().load_config()->available_size, 0U);
-    ASSERT_TRUE(context.image().find_memory_region(*load_config_start, 0x100U));
+    ASSERT_TRUE(context.image().find_memory_region(*load_config_start, context.image().load_config()->available_size));
 
     context.options().create_address_tables = true;
     CreateAddressTablesAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
-    // The oracle's runtime datatype is 0x100 bytes although the PE Size field declares 0x140 bytes.
-    const Address load_config_end = *load_config_start + 0x100U - 1U;
+    // Ghidra 12.3's IMAGE_LOAD_CONFIG_DIRECTORY64 CodeUnit spans the complete 0x140-byte declared record.
+    const Address load_config_end = *load_config_start + context.image().load_config()->available_size - 1U;
     EXPECT_FALSE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
                              [&](const AddressTableRecord& table) {
                                  return table.address >= *load_config_start && table.address <= load_config_end;
                              })) << "the Load Config fields are already owned by Ghidra's loader-defined CodeUnit";
-    EXPECT_TRUE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
-                            [&](const AddressTableRecord& table) {
-                                return table.address == *load_config_start + 0x118U;
-                            })) << "the untyped Load Config suffix remains eligible for the adjacent address table";
+    EXPECT_FALSE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                             [&](const AddressTableRecord& table) {
+                                 return table.address == *load_config_start + 0x118U;
+                             })) << "the PE32+ Load Config record owns its +0x118 field in Ghidra 12.3";
 }
 
-/// Verifies a relocated pointer CodeUnit can be retained as one cell of a Ghidra-observed address table.
-TEST(CreateAddressTablesIntegrationTest, AcceptsRelocatedPointerDataInTableBody) {
-    // The Ghidra fixture has a four-entry table at 0x14000C1E8; an incoming edge to the prior cell rejects 0xC1E0.
+/// Verifies CTA uses the PE loader's relocation-derived references before Data Reference defines their source data.
+TEST(CreateAddressTablesIntegrationTest, RejectsRunSplitByRelocatedInteriorReference) {
     const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
                             "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(image_path);
     ASSERT_TRUE(image.has_value()) << image.error().message;
     auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+
+    constexpr Address load_config_field = 0x140013958ULL;
+    constexpr Address interior_table_cell = 0x14000C1F0ULL;
+    constexpr Address false_table_start = 0x14000C1E8ULL;
+    const bool source_relocated = std::ranges::any_of(context.image().relocations(), [&](const auto& block) {
+        return std::ranges::any_of(block.entries, [](const auto& relocation) {
+            return relocation.type == 10U && relocation.target_va == load_config_field;
+        });
+    });
+    ASSERT_TRUE(source_relocated) << "the load-config table pointer must have a DIR64 relocation";
+    const auto pointer_bytes = context.image().read_memory(load_config_field, 8U);
+    ASSERT_TRUE(pointer_bytes.has_value()) << pointer_bytes.error().message;
+    std::uint64_t pointer_target{};
+    for (std::size_t index = 0; index < pointer_bytes->size(); ++index) {
+        pointer_target |= static_cast<std::uint64_t>((*pointer_bytes)[index]) << (index * 8U);
+    }
+    ASSERT_EQ(pointer_target, interior_table_cell);
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == load_config_field && reference.target == interior_table_cell;
+    })) << "the native PE import has not materialized this loader-owned reference yet";
+
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_FALSE(std::ranges::any_of(context.address_tables(), [&](const AddressTableRecord& table) {
+        return table.address == false_table_start || table.address == interior_table_cell;
+    })) << "Ghidra's imported reference into the run prevents either aligned suffix from meeting the minimum";
+}
+
+/// Verifies a relocated pointer CodeUnit can be retained as one cell of a Ghidra-observed address table.
+TEST(CreateAddressTablesIntegrationTest, AcceptsRelocatedPointerDataInTableBody) {
+    auto context = load_fixture("create_address_tables");
     context.options().create_address_tables = true;
     context.options().address_table_minimum_entries = 4U;
-    ASSERT_TRUE(context.add_data(DataObject{0x14000C1F0ULL, 8U, "relocated pointer"}));
-    ASSERT_TRUE(context.add_reference(Reference{0x1400138B8ULL, 0x14000C1E8ULL, ReferenceKind::data,
+    context.options().address_table_alignment = 8U;
+    context.options().address_table_pointer_alignment = 1U;
+    context.options().address_table_relocation_guide = true;
+    ASSERT_TRUE(context.add_data(DataObject{0x140002040ULL, 8U, "relocated pointer"}));
+    ASSERT_TRUE(context.add_reference(Reference{0x140001000ULL, 0x140002038ULL, ReferenceKind::data,
                                                 std::nullopt, std::nullopt, FlowOverride::none, true}));
 
     CreateAddressTablesAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
 
-    const auto table = std::ranges::find(context.address_tables(), 0x14000C1E8ULL, &AddressTableRecord::address);
+    const auto table = std::ranges::find(context.address_tables(), 0x140002038ULL, &AddressTableRecord::address);
     ASSERT_NE(table, context.address_tables().end())
         << "Ghidra permits pointer-compatible data cells while materializing the address table";
     EXPECT_EQ(table->targets.size(), 4U);

@@ -93,6 +93,7 @@
                                                                                       "external_entry_references",
                                                                                       "function_id",
                                                                                       "function_start_search",
+                                                                                      "function_start_pre_search",
                                                                                       "function_start_after_code",
                                                                                       "function_start_after_data",
                                                                                       "non_returning_functions_known",
@@ -187,6 +188,10 @@
                                                                                                             "type":  "boolean",
                                                                                                             "description":  "Whether Function Start Search is enabled for the analysis."
                                                                                                         },
+                                                                              "function_start_pre_search":  {
+                                                                                                                 "type":  "boolean",
+                                                                                                                 "description":  "Whether the separately selectable Function Start Pre Search analyzer is enabled."
+                                                                                                             },
                                                                               "function_start_after_code":  {
                                                                                                                 "type":  "boolean",
                                                                                                                 "description":  "Whether Function Start After Code is enabled for the analysis."
@@ -286,6 +291,12 @@
                                                                                         "type":  "boolean",
                                                                                         "description":  "Boolean AnalysisOptions setting for Function Start Search. true enables this setting; false disables it."
                                                                                     },
+                                                          "function_start_pre_search":  {
+                                                                                           "title":  "Function Start Pre Search",
+                                                                                           "default":  true,
+                                                                                           "type":  "boolean",
+                                                                                           "description":  "Separately controls Ghidra's pre-disassembly byte-pattern scan. Set false when the oracle selection omits Function Start Pre Search."
+                                                                                       },
                                                           "function_start_after_code":  {
                                                                                             "title":  "Function Start After Code",
                                                                                             "default":  false,
@@ -811,7 +822,7 @@
                                                                                           },
                                                           "function_id_minimum_instructions":  {
                                                                                                    "title":  "Function Id Minimum Instructions",
-                                                                                                   "default":  10,
+                                                                                                   "default":  4,
                                                                                                    "type":  "integer",
                                                                                                    "minimum":  0,
                                                                                                    "maximum":  4294967295,
@@ -825,6 +836,12 @@
                                                                                               "maximum":  4294967295,
                                                                                               "description":  "Non-negative integer value for Function Id Maximum Matches, limited by the corresponding AnalysisOptions storage type."
                                                                                           },
+                                                          "function_id_ignore_database_filters":  {
+                                                                                                      "title":  "Function Id Ignore Database Filters",
+                                                                                                      "default":  false,
+                                                                                                      "type":  "boolean",
+                                                                                                      "description":  "Ghidra Function ID option. When true, match libraries without checking their compiler and source-language filters."
+                                                                                                  },
                                                           "function_id_always_apply_labels":  {
                                                                                                   "title":  "Function Id Always Apply Labels",
                                                                                                   "default":  false,

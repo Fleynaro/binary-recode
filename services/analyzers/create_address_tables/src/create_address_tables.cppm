@@ -310,13 +310,9 @@ struct ListingConflictIndex {
         if (load_config != context.image().data_directories().end() && parsed_load_config &&
             parsed_load_config->available_size != 0U) {
             const auto start = context.image().rva_to_va(load_config->rva);
-            // Ghidra 12.1.3's LoadConfigDirectory.toDataType() ends after Reserved3: 0x100 bytes for PE32+ and
-            // 0xA0 bytes for PE32. The PE declaration can be larger, but those trailing bytes are not part of its
-            // loader-created CodeUnit and remain eligible for other analysis, as in the GTA5 integration fixture.
-            const std::uint32_t ghidra_data_type_size =
-                context.image().optional_header().pe32_plus ? 0x100U : 0xA0U;
-            const auto length = static_cast<Address>(std::min(parsed_load_config->available_size,
-                                                               ghidra_data_type_size));
+            // Ghidra 12.3 lays out the Load Config CodeUnit through the bounded versioned record size. Do not
+            // hardcode the shorter 12.1.3 structure: a 0x140-byte PE32+ record owns bytes through +0x13f.
+            const auto length = static_cast<Address>(parsed_load_config->available_size);
             if (start && length != 0U && context.image().find_memory_region(*start, length) &&
                 length - 1U <= std::numeric_limits<Address>::max() - *start) {
                 // Native analysis only imports selected CFG pointer fields, so represent the parent CodeUnit here.
@@ -678,7 +674,11 @@ struct CreateAddressTablesSnapshotState {
             }
             break;
         }
-        if (targets.size() > 1U && references.destinations.contains(cursor)) {
+        const bool referenced_interior = references.destinations.contains(cursor) ||
+                                         std::binary_search(references.sorted_destinations.begin(),
+                                                            references.sorted_destinations.end(), cursor) ||
+                                         references.incremental_sorted_destinations.contains(cursor);
+        if (targets.size() > 1U && referenced_interior) {
             // Ghidra rejects an interior table cell once two entries establish a candidate run.
             if (counters != nullptr) ++counters->referenced_interiors;
             break;
@@ -943,6 +943,9 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                        std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
     }
+    // Ghidra's late CTA mutations re-enter earlier analyzers such as Reference and Data Reference. Keep that
+    // callback behavior explicit for table, data, reference, and instruction events emitted by this pass.
+    AnalysisContext::ScopedEventPriorityFloor reanalysis_priority{context, 0};
     const std::uint32_t pointer_size = context.image().optional_header().pe32_plus ? 8U : 4U;
     auto snapshot_state = std::static_pointer_cast<CreateAddressTablesSnapshotState>(reusable_snapshot_state_);
     if (!snapshot_state || snapshot_state->context_identity != &context ||
@@ -1010,7 +1013,34 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 event.kind != EventKind::code_added) {
                 continue;
             }
+            if (event.kind == EventKind::memory_added && !event.memory_ranges.empty()) {
+                // The manager coalesces adjacent PE sections into AddressSet ranges. Their range start may belong
+                // only to the first section, so resolving just event.addresses would silently omit every later
+                // memory region in that coalesced interval. AddressTableAnalyzer receives the whole changed set;
+                // intersect each supplied range with every initialized PE region to preserve that coverage.
+                for (const AddressRange& memory_range : event.memory_ranges) {
+                    for (const auto& region : context.image().memory_regions()) {
+                        if (!region.initialized || region.size < pointer_size) {
+                            continue;
+                        }
+                        const Address region_last_start = region.start + region.size - pointer_size;
+                        if (memory_range.end < region.start || memory_range.start > region_last_start) {
+                            continue;
+                        }
+                        scan_ranges.emplace(std::max(memory_range.start, region.start),
+                                            std::min(memory_range.end, region_last_start));
+                    }
+                }
+            }
             for (const Address address : event.addresses) {
+                const bool covered_by_bulk_memory_range =
+                    event.kind == EventKind::memory_added &&
+                    std::ranges::any_of(event.memory_ranges, [address](const AddressRange& range) {
+                        return address >= range.start && address <= range.end;
+                    });
+                if (covered_by_bulk_memory_range) {
+                    continue;
+                }
                 const auto region = context.image().find_memory_region(address);
                 if (!region || !region->initialized || region->size < pointer_size ||
                     address - region->start > region->size - pointer_size) {
@@ -1209,6 +1239,41 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
             refresh_reference_index();
             snapshot_state->listing_conflicts.rebuild(context);
         }
+        auto& indexed_references = snapshot_state->incoming_references;
+        std::size_t relocation_reference_destinations{};
+        for (const auto& block : context.image().relocations()) {
+            for (const auto& relocation : block.entries) {
+                // The PE loader creates default DATA references for full-width DIR64/HIGHLOW relocations before
+                // analyzers run. Native Reference materializes some of these later, so include their immutable
+                // destinations in CTA's boundary view even when the source data is not yet typed in the Listing.
+                const std::uint32_t cell_size = relocation.type == 10U ? 8U : relocation.type == 3U ? 4U : 0U;
+                if (cell_size == 0U || cell_size > pointer_size || !relocation.target_file_offset) {
+                    continue;
+                }
+                const auto raw = read_pointer(context, relocation.target_va, cell_size);
+                if (!raw) {
+                    continue;
+                }
+                const auto target = CreateAddressTablesAnalyzer::resolve_pointer_target(
+                    context.image(), *raw, cell_size, context.options().address_table_pointer_shift);
+                if (!target) {
+                    continue;
+                }
+                indexed_references.sorted_destinations.push_back(*target);
+                const auto* function = context.function_containing(*target);
+                if (function != nullptr && function->entry != *target) {
+                    // Relocation-generated pointers are data references; Ghidra allows them to mark shared routines.
+                    indexed_references.shared_function_destinations.insert(*target);
+                }
+                ++relocation_reference_destinations;
+            }
+        }
+        std::sort(indexed_references.sorted_destinations.begin(), indexed_references.sorted_destinations.end());
+        indexed_references.sorted_destinations.erase(
+            std::unique(indexed_references.sorted_destinations.begin(), indexed_references.sorted_destinations.end()),
+            indexed_references.sorted_destinations.end());
+        span.attribute("recode.analyzer.relocation_reference_destination_count",
+                       static_cast<std::int64_t>(relocation_reference_destinations));
         snapshot_state->initial_reference_index_ready = true;
         snapshot_state->snapshot_indexes_ready = true;
         snapshot_state->existing_address_table_bookmarks.reserve(context.bookmarks().size());
@@ -1473,7 +1538,11 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                         }
                         if (!context.instructions().contains(target)) {
                             ++disassembly_attempts;
-                            if (context.disassemble_flow(target, nullptr, {}, index_disassembled_instruction) != 0U) {
+                            // CTA runs late, but Ghidra reprocesses newly decoded Listing code with earlier
+                            // reference analyzers. Requeue its code events from the start of the analyzer priority
+                            // range instead of inheriting CTA's late callback floor.
+                            if (context.disassemble_flow_at_priority(target, 0, &cancellation, {},
+                                                                     index_disassembled_instruction) != 0U) {
                                 ++disassembly_successes;
                             }
                         }

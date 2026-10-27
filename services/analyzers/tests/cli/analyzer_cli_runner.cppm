@@ -120,6 +120,136 @@ private:
         }
     }
 
+    /// Writes an opt-in row-level stack inventory for comparisons that need more than the summary cardinality.
+    /// @param context Completed or partially completed native analysis context.
+    /// @param output_path Destination JSON file replaced after the inventory is assembled.
+    /// @param executable_path Input executable named in the inventory metadata.
+    /// @param enabled_analyzers Analyzer names active in the current pass.
+    /// @param run_index One-based analysis pass number for repeated runs.
+    static void write_native_stack_variable_inventory(const AnalysisContext& context,
+                                                      const std::filesystem::path& output_path,
+                                                      const std::filesystem::path& executable_path,
+                                                      const std::vector<std::string>& enabled_analyzers,
+                                                      std::size_t run_index) {
+        const auto format_address = [](Address address) {
+            std::ostringstream formatted;
+            formatted << "0x" << std::uppercase << std::hex << address;
+            return formatted.str();
+        };
+        nlohmann::json functions = nlohmann::json::array();
+        std::size_t variable_count{};
+        for (const auto& [entry, function] : context.functions()) {
+            if (function.external || function.stack_variables.empty()) {
+                continue;
+            }
+            auto ordered_variables = function.stack_variables;
+            std::ranges::sort(ordered_variables, [](const StackVariable& left, const StackVariable& right) {
+                return std::tuple{left.offset, left.size, left.name, left.parameter} <
+                       std::tuple{right.offset, right.size, right.name, right.parameter};
+            });
+            nlohmann::json variables = nlohmann::json::array();
+            for (const auto& variable : ordered_variables) {
+                variables.push_back({{"offset", variable.offset},
+                                     {"size", variable.size},
+                                     {"name", variable.name},
+                                     {"parameter", variable.parameter}});
+            }
+            variable_count += ordered_variables.size();
+            functions.push_back({{"entry_address", format_address(entry)},
+                                 {"name", function.name},
+                                 {"stack_frame_size", function.stack_frame_size},
+                                 {"stack_pointer_delta", function.stack_pointer_delta},
+                                 {"frame_pointer", function.frame_pointer
+                                                       ? nlohmann::json(*function.frame_pointer)
+                                                       : nlohmann::json(nullptr)},
+                                 {"variables", std::move(variables)}});
+        }
+        const nlohmann::json inventory{
+            {"schema_version", 1},
+            {"input_executable", executable_path.filename().string()},
+            {"run", run_index},
+            {"enabled_analyzers", enabled_analyzers},
+            {"variable_count", variable_count},
+            {"functions", std::move(functions)},
+        };
+        const auto parent = output_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write native stack-variable inventory to '" + output_path.string() + "'.");
+        }
+        output << inventory.dump(2) << '\n';
+        if (!output) {
+            throw std::runtime_error("Native stack-variable inventory write failed for '" + output_path.string() + "'.");
+        }
+    }
+
+    /// Writes per-instruction native stack references in the same row shape as the Ghidra diagnostic exporter.
+    /// @param context Completed or partially completed native analysis context.
+    /// @param output_path Destination JSON file replaced after the rows are assembled.
+    /// @param executable_path Input executable named in the inventory metadata.
+    /// @param enabled_analyzers Analyzer names active in the current pass.
+    /// @param run_index One-based analysis pass number for repeated runs.
+    static void write_native_stack_reference_inventory(const AnalysisContext& context,
+                                                       const std::filesystem::path& output_path,
+                                                       const std::filesystem::path& executable_path,
+                                                       const std::vector<std::string>& enabled_analyzers,
+                                                       std::size_t run_index) {
+        const auto format_address = [](Address address) {
+            std::ostringstream formatted;
+            formatted << "0x" << std::uppercase << std::hex << address;
+            return formatted.str();
+        };
+        const auto format_stack_offset = [](std::int64_t offset) {
+            const bool negative = offset < 0;
+            const auto magnitude = negative ? static_cast<std::uint64_t>(-(offset + 1)) + 1U
+                                            : static_cast<std::uint64_t>(offset);
+            std::ostringstream formatted;
+            formatted << "Stack[" << (negative ? "-0x" : "0x") << std::uppercase << std::hex << magnitude << ']';
+            return formatted.str();
+        };
+        std::vector<nlohmann::json> references;
+        for (const auto& reference : context.references()) {
+            if (reference.kind != ReferenceKind::stack || !reference.stack_offset) {
+                continue;
+            }
+            const auto* function = context.function_containing(reference.source);
+            references.push_back({
+                {"function_entry", function == nullptr ? nlohmann::json(nullptr)
+                                                         : nlohmann::json(format_address(function->entry))},
+                {"function_name", function == nullptr ? nlohmann::json(nullptr) : nlohmann::json(function->name)},
+                {"source_address", format_address(reference.source)},
+                {"target", format_stack_offset(*reference.stack_offset)},
+            });
+        }
+        std::ranges::sort(references, [](const nlohmann::json& left, const nlohmann::json& right) {
+            return std::tuple{left.at("source_address").get<std::string>(), left.at("target").get<std::string>()} <
+                   std::tuple{right.at("source_address").get<std::string>(), right.at("target").get<std::string>()};
+        });
+        const nlohmann::json inventory{
+            {"schema_version", 1},
+            {"input_executable", executable_path.filename().string()},
+            {"run", run_index},
+            {"enabled_analyzers", enabled_analyzers},
+            {"reference_count", references.size()},
+            {"references", std::move(references)},
+        };
+        const auto parent = output_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write native stack-reference inventory to '" + output_path.string() + "'.");
+        }
+        output << inventory.dump(2) << '\n';
+        if (!output) {
+            throw std::runtime_error("Native stack-reference inventory write failed for '" + output_path.string() + "'.");
+        }
+    }
+
     /// Loads the executable, executes one isolated analysis pass, and returns only aggregate measurements.
     /// @param run_index One-based pass number used by the progress and summary reports.
     /// @return Compact run record with timings, entity counts, oracle status, and diagnostics.
@@ -557,6 +687,8 @@ private:
         }
 
         std::vector<std::string> analyzer_names;
+        std::optional<std::filesystem::path> stack_variables_inventory_path;
+        std::optional<std::filesystem::path> stack_references_inventory_path;
         if (latest_progress) {
             for (const auto& analyzer : latest_progress->analyzers) {
                 const bool internal_function_start_phase =
@@ -574,6 +706,40 @@ private:
                 failure_message = std::string{"Native bookmark inventory export failed: "} + error.what();
                 pass_status = "failed";
                 progress_monitor_->record_error("native_bookmark_export", failure_message);
+            }
+        }
+        if (configuration_.stack_variables_override && context != nullptr) {
+            try {
+                auto output_path = *configuration_.stack_variables_override;
+                if (configuration_.repeat_count > 1U) {
+                    const std::string run_filename = output_path.stem().string() + ".run-" +
+                                                     std::to_string(run_index) + output_path.extension().string();
+                    output_path.replace_filename(run_filename);
+                }
+                write_native_stack_variable_inventory(*context, output_path, configuration_.executable_path,
+                                                      analyzer_names, run_index);
+                stack_variables_inventory_path = std::move(output_path);
+            } catch (const std::exception& error) {
+                failure_message = std::string{"Native stack-variable inventory export failed: "} + error.what();
+                pass_status = "failed";
+                progress_monitor_->record_error("stack_variable_export", failure_message);
+            }
+        }
+        if (configuration_.stack_references_override && context != nullptr) {
+            try {
+                auto output_path = *configuration_.stack_references_override;
+                if (configuration_.repeat_count > 1U) {
+                    const std::string run_filename = output_path.stem().string() + ".run-" +
+                                                     std::to_string(run_index) + output_path.extension().string();
+                    output_path.replace_filename(run_filename);
+                }
+                write_native_stack_reference_inventory(*context, output_path, configuration_.executable_path,
+                                                       analyzer_names, run_index);
+                stack_references_inventory_path = std::move(output_path);
+            } catch (const std::exception& error) {
+                failure_message = std::string{"Native stack-reference inventory export failed: "} + error.what();
+                pass_status = "failed";
+                progress_monitor_->record_error("stack_reference_export", failure_message);
             }
         }
         if (differential_trace != nullptr && differential_pass_directory && context != nullptr && oracle != nullptr) {
@@ -672,6 +838,21 @@ private:
                                             strings_oracle.get(), latest_progress, latest_disassembly_progress,
                                             latest_analyzer_work_progress, observer_overhead_by_analyzer,
                                             analysis_result, failure_message, pass_timed_out);
+        if (stack_variables_inventory_path) {
+            run_summary["stack_variables_inventory"] = {
+                {"path", stack_variables_inventory_path->string()},
+                {"variable_count", context == nullptr ? 0U : context->artifact_statistics().stack_variables},
+            };
+        }
+        if (stack_references_inventory_path) {
+            run_summary["stack_references_inventory"] = {
+                {"path", stack_references_inventory_path->string()},
+                {"reference_count", context == nullptr ? 0U : static_cast<std::size_t>(std::count_if(
+                    context->references().begin(), context->references().end(), [](const Reference& reference) {
+                        return reference.kind == ReferenceKind::stack && reference.stack_offset.has_value();
+                    }))},
+            };
+        }
         if (differential_pass_directory) {
             run_summary["differential_report"] = {
                 {"directory", differential_pass_directory->string()},
@@ -736,6 +917,7 @@ private:
             case ReferenceKind::stack: return "STACK";
             case ReferenceKind::external: return "EXTERNAL";
             case ReferenceKind::parameter: return "PARAM";
+            case ReferenceKind::indirection: return "INDIRECTION";
         }
         return "UNKNOWN";
     }

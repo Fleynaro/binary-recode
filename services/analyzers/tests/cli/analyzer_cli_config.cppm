@@ -92,6 +92,10 @@ struct CliConfiguration final {
     std::optional<std::filesystem::path> summary_override;
     /// Optional standalone native bookmark inventory used for exact entity comparison with Ghidra.
     std::optional<std::filesystem::path> native_bookmarks_override;
+    /// Optional final native stack-variable rows used to diagnose per-function Stack analyzer differences.
+    std::optional<std::filesystem::path> stack_variables_override;
+    /// Optional native stack reference rows used to compare the exact instruction and stack offset with Ghidra.
+    std::optional<std::filesystem::path> stack_references_override;
     /// Explicit command-line differential report directory.
     std::optional<std::filesystem::path> differential_report_override;
     /// Explicit command-line string differential report directory.
@@ -194,6 +198,7 @@ void set_all_analyzers(AnalysisOptions& options, bool enabled) {
     options.external_entry_references = enabled;
     options.function_id = enabled;
     options.function_start_search = enabled;
+    options.function_start_pre_search = enabled;
     options.function_start_after_code = enabled;
     options.function_start_after_data = enabled;
     options.non_returning_functions = enabled;
@@ -427,6 +432,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(retain_decoded_pcode) \
     X(disassemble_entry_points) \
     X(function_start_search) \
+    X(function_start_pre_search) \
     X(function_start_after_code) \
     X(function_start_after_data) \
     X(subroutine_references) \
@@ -464,6 +470,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(external_entry_references) \
     X(function_id) \
     X(function_id_always_apply_labels) \
+    X(function_id_ignore_database_filters) \
     X(pdb_msdia) \
     X(pdb_universal) \
     X(shared_return_calls) \
@@ -553,7 +560,7 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
 
     static const std::set<std::string, std::less<>> known{
         "respect_execute_flag", "restrict_disassembly_to_execute_memory", "disassemble_entry_points",
-        "function_start_search", "function_start_after_code",
+        "function_start_search", "function_start_pre_search", "function_start_after_code",
         "function_start_after_data", "subroutine_references", "reference", "data_reference",
         "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
         "known_non_returning_functions", "discovered_non_returning_functions", "non_returning_repair_flow_damage",
@@ -566,7 +573,8 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
         "call_convention_id", "call_fixup_installer", "call_fixup_rules", "condense_filler_bytes", "create_address_tables",
         "decompiler_parameter_id", "decompiler_switch_analysis", "demangler_microsoft", "embedded_media",
-        "external_entry_references", "function_id", "function_id_always_apply_labels", "pdb_msdia", "pdb_universal", "shared_return_calls",
+        "external_entry_references", "function_id", "function_id_always_apply_labels", "function_id_ignore_database_filters",
+        "pdb_msdia", "pdb_universal", "shared_return_calls",
         "shared_return_assume_contiguous_functions_only", "shared_return_allow_conditional_jumps",
         "variadic_function_signature_override", "windows_pe_x86_propagate_external_parameters",
         "windows_resource_reference", "x86_constant_reference", "aggressive_minimum_functions",
@@ -631,6 +639,7 @@ void validate_pcode_retention_options(const AnalysisOptions& options) {
     else if (name == "external_entry_references") options.external_entry_references = enabled;
     else if (name == "function_id") options.function_id = enabled;
     else if (name == "function_start_search") options.function_start_search = enabled;
+    else if (name == "function_start_pre_search") options.function_start_pre_search = enabled;
     else if (name == "function_start_after_code") options.function_start_after_code = enabled;
     else if (name == "function_start_after_data") options.function_start_after_data = enabled;
     else if (name == "non_returning_functions_known") {
@@ -883,6 +892,16 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
                 std::filesystem::path{required_value(argc, argv, index, argument)};
             continue;
         }
+        if (argument == "--stack-variables-json") {
+            configuration.stack_variables_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
+        if (argument == "--stack-references-json") {
+            configuration.stack_references_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
         if (argument == "--differential-report") {
             configuration.differential_report_override =
                 std::filesystem::path{required_value(argc, argv, index, argument)};
@@ -1084,6 +1103,14 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
         configuration.native_bookmarks_override = std::filesystem::absolute(
             std::filesystem::current_path() / *configuration.native_bookmarks_override);
     }
+    if (configuration.stack_variables_override && configuration.stack_variables_override->is_relative()) {
+        configuration.stack_variables_override = std::filesystem::absolute(
+            std::filesystem::current_path() / *configuration.stack_variables_override);
+    }
+    if (configuration.stack_references_override && configuration.stack_references_override->is_relative()) {
+        configuration.stack_references_override = std::filesystem::absolute(
+            std::filesystem::current_path() / *configuration.stack_references_override);
+    }
     if (configuration.differential_report_override) {
         configuration.differential_report_directory = *configuration.differential_report_override;
     }
@@ -1169,6 +1196,8 @@ Options:
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
       --native-bookmarks-json <path> Export final native bookmark rows for address/category comparison.
+      --stack-variables-json <path> Export final native stack-variable rows for per-function comparison.
+      --stack-references-json <path> Export native stack references with instruction addresses and offsets.
       --differential-report <dir> Write function and, with --strings-oracle, string differential dossiers.
       --strings-differential-report <dir> Write string mismatch dossiers without requiring a function oracle.
       --ghidra-trace <path>     Correlate Java-side differential events from the paired Ghidra run.

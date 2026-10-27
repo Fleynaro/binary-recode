@@ -5,11 +5,22 @@ module;
 export module function_id_analyzer_tests;
 
 import analyzer_function_id;
+import analyzer_call_fixup_installer;
+import analyzer_manager;
 import analyzer_test_support;
 import std;
 
 namespace recode::analyzer::tests {
 namespace {
+
+/// Returns the fixture function entry exported under a stable test name.
+[[nodiscard]] Address fixture_export(const AnalysisContext& context, std::string_view name) {
+    const auto& exports = context.image().exported_symbols();
+    const auto exported = std::ranges::find_if(exports, [&](const auto& symbol) {
+        return !symbol.forwarded && symbol.name == name;
+    });
+    return exported == exports.end() ? Address{} : exported->address_va;
+}
 
 /// Verifies a real checked-in packed FID database labels the byte-identical fixture function.
 TEST(FunctionIdAnalyzerTest, AppliesRealDatabaseMatch) {
@@ -33,6 +44,102 @@ TEST(FunctionIdAnalyzerTest, AppliesRealDatabaseMatch) {
     EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
         return bookmark.address == 0x140001000ULL && bookmark.category == "Function ID Analyzer";
     }));
+}
+
+/// Verifies Ghidra's default four-code-unit floor and call-family relation evidence identify a short caller.
+/// `fixture_entry` is intentionally shorter than the old native ten-instruction prefilter. Its FID record relies on
+/// the hash of `known_library_function`, which is called from the fixture entry and contributes relation score.
+TEST(FunctionIdAnalyzerTest, MatchesShortFunctionUsingDefaultHashFloorAndCallRelation) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    ASSERT_EQ(context.options().function_id_minimum_instructions, 4U);
+
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    constexpr Address short_entry = 0x1400010E4ULL;
+    ASSERT_NE(context.function_at(short_entry), nullptr);
+    EXPECT_EQ(context.function_at(short_entry)->name, "fixture_entry");
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
+        return bookmark.address == short_entry && bookmark.category == "Function ID Analyzer" &&
+               bookmark.comment.find("fixture_entry") != std::string::npos;
+    }));
+}
+
+/// Verifies Java's multi-name score threshold suppresses every FID mutation for ambiguous low-score matches.
+TEST(FunctionIdAnalyzerTest, SuppressesAmbiguousMatchesBelowTheMultipleNameThreshold) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+
+    constexpr std::array ambiguous_names{"fid_ambiguous_alpha", "fid_ambiguous_beta"};
+    std::array<Address, ambiguous_names.size()> entries{};
+    std::array<std::string, ambiguous_names.size()> original_names{};
+    for (std::size_t index = 0; index < ambiguous_names.size(); ++index) {
+        entries[index] = fixture_export(context, ambiguous_names[index]);
+        ASSERT_NE(entries[index], Address{}) << ambiguous_names[index] << " export is missing from the PE fixture";
+        ASSERT_NE(context.function_at(entries[index]), nullptr);
+        original_names[index] = context.function_at(entries[index])->name;
+    }
+
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        const auto* function = context.function_at(entries[index]);
+        ASSERT_NE(function, nullptr);
+        EXPECT_EQ(function->name, original_names[index]);
+        EXPECT_TRUE(std::none_of(context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
+            return symbol.address == entries[index] && symbol.kind == "function_id";
+        })) << ambiguous_names[index] << " received an FID symbol below the multiple-name score threshold";
+        EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+            return bookmark.address == entries[index] && bookmark.category == "Function ID Analyzer";
+        })) << ambiguous_names[index] << " received an FID bookmark below the multiple-name score threshold";
+    }
+}
+
+/// Verifies FID name changes can re-enter the earlier Call-Fixup phase, as Ghidra's functionModifierChanged does.
+TEST(FunctionIdAnalyzerTest, FIDNameChangeRequeuesCallFixupInstaller) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    context.options().call_fixup_rules = {
+        CallFixupRule{"known_library_function", "fixture_call_fixup", false, true},
+    };
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<CallFixupInstallerAnalyzer>(context.options().call_fixup_rules));
+    manager.register_analyzer(std::make_unique<FunctionIdAnalyzer>());
+    const auto result = manager.analyze(std::array<Address, 1>{entry});
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_NE(context.function_at(entry), nullptr);
+    EXPECT_EQ(context.function_at(entry)->name, "known_library_function");
+    EXPECT_EQ(context.function_at(entry)->call_fixup_name.value_or(""), "fixture_call_fixup");
 }
 
 /// Verifies metadata-only function events reuse a database result without hashing the unchanged body again.
@@ -70,7 +177,7 @@ TEST(FunctionIdAnalyzerTest, ReusesUnchangedBodyForFunctionChangeEvent) {
     EXPECT_EQ(context.function_at(entry)->name, "trusted_user_alias");
     ASSERT_FALSE(progress.empty());
     EXPECT_EQ(progress.back().instructions_examined, 0U);
-    EXPECT_EQ(progress.back().functions_examined, 1U);
+    EXPECT_EQ(progress.back().functions_examined, 2U);
     EXPECT_EQ(progress.back().phase, "affected function identification complete");
 }
 

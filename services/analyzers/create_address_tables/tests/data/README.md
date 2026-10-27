@@ -14,6 +14,8 @@ The companion [`test_create_address_tables_offcut.cpp`](test_create_address_tabl
 
 The companion [`test_create_address_tables_reference_boundary.cpp`](test_create_address_tables_reference_boundary.cpp) fixture first makes an earlier pointer table reference the third cell of a later four-entry table. The same fixture also has a table-reached function read a volatile pointer from the third cell of a separate later run. [`run_ghidra_reference_boundary.py`](run_ghidra_reference_boundary.py) proves Ghidra's instruction reference exists before CTA starts and that CTA splits both later runs into two two-entry tables. The native tests check both the table-created data-reference boundary and the instruction-read boundary within one CTA pass; the latter ensures table-driven disassembly updates CTA's private boundary index before later candidates are scanned.
 
+The integration-focused native tests also verify that relocation-derived loader references split a candidate before native `Data Reference` defines the source, and that the complete Ghidra 12.3 Load Config extent is excluded from CTA scanning.
+
 ## Why This C++ Code Was Chosen
 Exported no-inline targets and an exported const pointer array produce real relocations and undefined imported data without predefining the table in Ghidra. Exported boundaries let extraction exclude unrelated loader/linker pointers.
 

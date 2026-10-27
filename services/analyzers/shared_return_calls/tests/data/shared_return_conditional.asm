@@ -1,7 +1,9 @@
 ; Module purpose: provide a deterministic pair of branch sources that reach an
-; unseeded executable target through unconditional and conditional jumps. The
-; target lives in its own executable section so no preceding instruction can
-; fall through into it.
+; unseeded executable target through unconditional and conditional jumps. With
+; conditional jumps disabled, Ghidra rejects the shared destination before it
+; evaluates the unconditional candidate's function-boundary state. The target
+; lives in its own executable section so no preceding instruction can fall
+; through into it.
 
 OPTION CASEMAP:NONE
 OPTION DOTNAME

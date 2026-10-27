@@ -40,6 +40,18 @@ public:
     void analysis_ended(AnalysisContext& context, bool cancelled) override;
 
 private:
+    /// Keeps enough Listing state to roll back a repair if later native callbacks retract its heuristic no-return fact.
+    struct ClearedCallFallthrough final {
+        /// Decoded instruction removed from the Listing at the former call fall-through.
+        sleigh_runtime::Instruction instruction;
+        /// Function body that owned the instruction before it was cleared, if any.
+        std::optional<Address> owner_function_entry;
+        /// Flow and operand references removed with the instruction or its disabled call fall-through edge.
+        std::vector<Reference> removed_references;
+        /// No-return destinations whose terminal calls justified this clearing decision.
+        std::set<Address> no_return_targets;
+    };
+
     /// Captures the exact context and settings whose accumulated state was completely checked by a prior invocation.
     /// The context pointer prevents a reused analyzer from applying one binary's revision to another binary.
     struct CompletedAnalysisCheckpoint {
@@ -94,6 +106,9 @@ private:
     /// Context whose append-only reference vector is represented by the persistent target index below.
     const AnalysisContext* indexed_reference_context_{};
 
+    /// Reversible Listing removals are retained by address until every terminal call that caused them remains valid.
+    std::map<Address, ClearedCallFallthrough> cleared_call_fallthroughs_;
+
     /// Number of reference records already copied into the target index and call-site list.
     std::size_t indexed_reference_count_{};
 
@@ -120,11 +135,16 @@ using namespace recode::analyzer::non_returning_support;
 
 /// Returns the FindNoReturnFunctionsAnalyzer priority and code-event contract.
 AnalyzerDescriptor DiscoveredNoReturnFunctionsAnalyzer::descriptor() const {
-    return {"Non-Returning Functions - Discovered",
-            302,
-            {EventKind::code_added, EventKind::external_added, EventKind::external_changed, EventKind::reference_added,
-             EventKind::function_added, EventKind::pdb_symbol_added, EventKind::flow_changed},
-            {}};
+    AnalyzerDescriptor descriptor{
+        "Non-Returning Functions - Discovered",
+        302,
+        {EventKind::code_added, EventKind::external_added, EventKind::external_changed, EventKind::reference_added,
+         EventKind::function_added, EventKind::pdb_symbol_added, EventKind::flow_changed},
+        {}};
+    // Ghidra maps later flow-override/fallthrough changes back to codeDefined(), re-running instruction analyzers.
+    // Revisit both newly added code and changed flow after priority 302 so later analyses can update call evidence.
+    descriptor.priority_reentry_triggers = {EventKind::code_added, EventKind::flow_changed};
+    return descriptor;
 }
 
 /// Applies Ghidra's reachable SimpleBlockModel traversal to one candidate function.
@@ -214,7 +234,9 @@ bool DiscoveredNoReturnFunctionsAnalyzer::target_only_calls_no_return(const Anal
                 target_function && target_function->call_fixup_name && target_function->call_fixup_fallthrough;
             const bool target_function_does_not_return =
                 target_function && target_function->no_return && !has_fallthrough_fixup;
-            const bool target_external_does_not_return = no_return_external_targets.contains(reference.target);
+            const bool target_external_does_not_return =
+                !context.is_external_iat_address(reference.target) &&
+                no_return_external_targets.contains(reference.target);
             if (target_function_does_not_return || target_external_does_not_return) {
                 hit_no_return = true;
                 has_no_return_destination = true;
@@ -309,10 +331,27 @@ std::size_t DiscoveredNoReturnFunctionsAnalyzer::reconcile_inferred_no_return(
                         if ((index % 256U) == 0U && cancellation.is_cancelled()) {
                             break;
                         }
-                        const auto instruction = context.instructions().find(path[index]);
-                        if (instruction != context.instructions().end() &&
-                            has_suppressed_call_fallthrough(context, instruction->second,
-                                                            no_return_external_targets, *entry)) {
+                        bool path_instruction_is_terminal = false;
+                        if (const auto instruction = context.instructions().find(path[index]);
+                            instruction != context.instructions().end()) {
+                            path_instruction_is_terminal = has_suppressed_call_fallthrough(
+                                context, instruction->second, no_return_external_targets, *entry);
+                        } else if (const auto* outgoing = context.reference_indices_from(path[index])) {
+                            // A prior flow repair may have cleared this code unit while a later event adds its call
+                            // reference. The saved evidence path still identifies the address, so inspect its pending
+                            // source relations even though the decoded instruction is temporarily absent.
+                            path_instruction_is_terminal = std::any_of(
+                                outgoing->begin(), outgoing->end(), [&](std::size_t reference_index) {
+                                    if (reference_index >= context.references().size()) {
+                                        return false;
+                                    }
+                                    const Reference& reference = context.references()[reference_index];
+                                    return reference.target != *entry &&
+                                           suppresses_call_fallthrough(context, reference,
+                                                                       no_return_external_targets);
+                                });
+                        }
+                        if (path_instruction_is_terminal) {
                             // The old witness passed through a call that is now terminal, so its later trap or
                             // boundary no longer describes what happens when the evidence source returns.
                             interrupted_by_no_return_call = true;
@@ -417,6 +456,7 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
         call_reference_indices_.clear();
         inferred_no_return_entries_.clear();
         inferred_postcall_evidence_paths_.clear();
+        cleared_call_fallthroughs_.clear();
         completed_analysis_checkpoint_.reset();
         last_analysis_output_checkpoint_.reset();
         consecutive_self_feedback_passes_ = 0U;
@@ -582,6 +622,43 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
     no_return_retractions += reconcile_inferred_no_return(context, known_names, reference_indices_by_target,
                                                           no_return_external_targets, cancellation);
     cancelled = cancellation.is_cancelled();
+    std::size_t restored_fallthrough_instructions{};
+    if (!cancelled && !cleared_call_fallthroughs_.empty()) {
+        for (auto snapshot = cleared_call_fallthroughs_.begin(); snapshot != cleared_call_fallthroughs_.end();) {
+            const bool still_terminal = std::ranges::any_of(snapshot->second.no_return_targets, [&](Address target) {
+                const Function* function = context.function_at(target);
+                return (function != nullptr && function->no_return) || no_return_external_targets.contains(target);
+            });
+            if (still_terminal) {
+                ++snapshot;
+                continue;
+            }
+            if (context.instructions().contains(snapshot->first)) {
+                snapshot = cleared_call_fallthroughs_.erase(snapshot);
+                continue;
+            }
+            if (!context.define_instruction(snapshot->second.instruction)) {
+                ++snapshot;
+                continue;
+            }
+            for (const Reference& reference : snapshot->second.removed_references) {
+                static_cast<void>(context.add_reference(reference));
+            }
+            if (snapshot->second.owner_function_entry &&
+                context.functions().contains(*snapshot->second.owner_function_entry)) {
+                static_cast<void>(context.rebuild_function_body(*snapshot->second.owner_function_entry));
+            }
+            ++restored_fallthrough_instructions;
+            snapshot = cleared_call_fallthroughs_.erase(snapshot);
+        }
+        if (restored_fallthrough_instructions != 0U) {
+            // Restored decoded flow can add relations; extend the existing append-only indexes before this pass uses
+            // them for evidence and caller repairs.
+            append_reference_indexes(context, cancellation, "Non-Returning Functions - Discovered",
+                                     reference_indices_by_target_, indexed_reference_count_,
+                                     &call_reference_indices_);
+        }
+    }
     std::map<Address, std::set<Address>> evidence;
     std::map<Address, std::map<Address, std::vector<Address>>> evidence_paths;
     // Most calls have no post-call indicator or boundary, so retain one scratch path buffer instead of allocating a
@@ -1068,6 +1145,101 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
     }
     no_return_retractions += reconcile_inferred_no_return(context, known_names, reference_indices_by_target,
                                                           no_return_external_targets, cancellation);
+    std::vector<std::pair<Address, Address>> repaired_call_fallthroughs;
+    std::map<Address, ClearedCallFallthrough> fallthrough_snapshots;
+    if (context.options().non_returning_repair_flow_damage && !cancellation.is_cancelled()) {
+        repaired_call_fallthroughs.reserve(context.references().size() / 32U + 1U);
+        for (const Reference& reference : context.references()) {
+            if (!is_call_reference(reference.kind) || reference.flow_override != FlowOverride::call_return ||
+                !reference.fallthrough) {
+                continue;
+            }
+            const Function* target_function = context.function_at(reference.target);
+            const bool target_does_not_return =
+                (target_function != nullptr && target_function->no_return) ||
+                no_return_external_targets.contains(reference.target);
+            if (target_does_not_return) {
+                repaired_call_fallthroughs.emplace_back(reference.source, *reference.fallthrough);
+                const auto instruction = context.instructions().find(*reference.fallthrough);
+                if (instruction != context.instructions().end()) {
+                    auto& snapshot = fallthrough_snapshots[*reference.fallthrough];
+                    if (snapshot.instruction.length == 0U) {
+                        snapshot.instruction = instruction->second.instruction;
+                        if (const Function* owner = context.function_containing(*reference.fallthrough)) {
+                            snapshot.owner_function_entry = owner->entry;
+                        }
+                    }
+                    snapshot.no_return_targets.insert(reference.target);
+                }
+            }
+        }
+    }
+    std::vector<Address> removed_fallthrough_addresses;
+    std::vector<Reference> removed_fallthrough_references;
+    std::map<Address, sleigh_runtime::Instruction> removed_instruction_snapshots;
+    std::map<Address, std::set<Address>> removed_instruction_no_return_targets;
+    std::map<Address, std::optional<Address>> removed_instruction_owners;
+    const std::size_t repaired_fallthrough_instructions =
+        context.clear_unreferenced_call_fallthrough_instructions(
+            repaired_call_fallthroughs, &removed_fallthrough_addresses, &removed_fallthrough_references,
+            &removed_instruction_snapshots, &removed_instruction_no_return_targets,
+            &removed_instruction_owners);
+    for (const Address address : removed_fallthrough_addresses) {
+        auto [candidate, snapshot_inserted] = fallthrough_snapshots.try_emplace(address);
+        static_cast<void>(snapshot_inserted);
+        auto& snapshot = candidate->second;
+        if (snapshot.instruction.length == 0U) {
+            if (const auto removed = removed_instruction_snapshots.find(address);
+                removed != removed_instruction_snapshots.end()) {
+                snapshot.instruction = removed->second;
+            }
+        }
+        if (!snapshot.owner_function_entry) {
+            if (const auto owner = removed_instruction_owners.find(address);
+                owner != removed_instruction_owners.end()) {
+                snapshot.owner_function_entry = owner->second;
+            }
+        }
+        if (const auto causes = removed_instruction_no_return_targets.find(address);
+            causes != removed_instruction_no_return_targets.end()) {
+            snapshot.no_return_targets.insert(causes->second.begin(), causes->second.end());
+        }
+        for (const Reference& reference : removed_fallthrough_references) {
+            const bool belongs_to_snapshot = reference.source == address ||
+                                             (reference.kind == ReferenceKind::fallthrough &&
+                                              reference.target == address);
+            if (!belongs_to_snapshot) {
+                continue;
+            }
+            const bool already_saved = std::ranges::any_of(
+                snapshot.removed_references, [&](const Reference& saved) {
+                    return saved.source == reference.source && saved.target == reference.target &&
+                           saved.kind == reference.kind && saved.operand_index == reference.operand_index &&
+                           saved.stack_offset == reference.stack_offset;
+                });
+            if (!already_saved) {
+                snapshot.removed_references.push_back(reference);
+            }
+        }
+        auto [stored, inserted] = cleared_call_fallthroughs_.try_emplace(address, std::move(snapshot));
+        if (!inserted) {
+            stored->second.no_return_targets.insert(snapshot.no_return_targets.begin(),
+                                                    snapshot.no_return_targets.end());
+            if (stored->second.owner_function_entry == std::nullopt) {
+                stored->second.owner_function_entry = snapshot.owner_function_entry;
+            }
+            if (!snapshot.removed_references.empty()) {
+                stored->second.removed_references = std::move(snapshot.removed_references);
+            }
+        }
+    }
+    if (repaired_fallthrough_instructions != 0U) {
+        // The context compacts its reference vector when Listing edges are erased; discard this analyzer's positional
+        // indexes so the next callback rebuilds them against the new order.
+        indexed_reference_count_ = 0U;
+        reference_indices_by_target_.clear();
+        call_reference_indices_.clear();
+    }
     const auto no_return_after = static_cast<std::size_t>(std::count_if(
         context.functions().begin(), context.functions().end(), [](const auto& item) { return item.second.no_return; }));
     // A retraction restores caller flow and may expose new post-call evidence on a queued follow-up event. Leave that
@@ -1133,6 +1305,10 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
     span.attribute("recode.analyzer.target_only_fallback_markings",
                    static_cast<std::int64_t>(target_only_fallback_markings));
     span.attribute("recode.analyzer.caller_repair_targets", static_cast<std::int64_t>(caller_repair_targets));
+    span.attribute("recode.analyzer.repaired_fallthrough_instructions",
+                   static_cast<std::int64_t>(repaired_fallthrough_instructions));
+    span.attribute("recode.analyzer.restored_fallthrough_instructions",
+                   static_cast<std::int64_t>(restored_fallthrough_instructions));
     span.attribute("recode.analyzer.repair_flow_provider_functions_removed",
                    static_cast<std::int64_t>(repair_flow_provider_functions_removed));
     span.attribute("recode.analyzer.no_return_functions_before", static_cast<std::int64_t>(no_return_before));
@@ -1166,6 +1342,10 @@ void DiscoveredNoReturnFunctionsAnalyzer::analyze(AnalysisContext& context, std:
                                                static_cast<std::int64_t>(threshold_met_targets)},
                               telemetry::Field{"recode.analyzer.repair_flow_provider_functions_removed",
                                                static_cast<std::int64_t>(repair_flow_provider_functions_removed)},
+                              telemetry::Field{"recode.analyzer.repaired_fallthrough_instructions",
+                                               static_cast<std::int64_t>(repaired_fallthrough_instructions)},
+                              telemetry::Field{"recode.analyzer.restored_fallthrough_instructions",
+                                               static_cast<std::int64_t>(restored_fallthrough_instructions)},
                               telemetry::Field{"recode.analyzer.no_return_retractions",
                                                static_cast<std::int64_t>(no_return_retractions)},
                               telemetry::Field{"recode.analyzer.self_feedback_retry", self_feedback_retry},

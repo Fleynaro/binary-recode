@@ -37,8 +37,13 @@ namespace telemetry = recode::observability::telemetry;
 /// Returns the Subroutine References priority and its source-change event subscriptions.
 /// @return Descriptor with the stable analyzer name, priority 399, and triggers for code, reference, and flow changes.
 AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {
-    return {"Subroutine References", 399,
-            {EventKind::code_added, EventKind::reference_added, EventKind::flow_changed}, {}};
+    AnalyzerDescriptor descriptor{"Subroutine References", 399,
+                                  {EventKind::code_added, EventKind::reference_added, EventKind::flow_changed}, {}};
+    // Ghidra revisits instruction analyzers when a later-priority analysis discovers more code. Function Start Search
+    // can decode call sources after this analyzer's priority has passed; replaying those code-added events is needed
+    // to create the corresponding callees without rescanning unrelated references.
+    descriptor.priority_reentry_triggers = {EventKind::code_added, EventKind::reference_added};
+    return descriptor;
 }
 
 /// Creates functions only from already materialized call references.
@@ -185,10 +190,12 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             }
             continue;
         }
-        if (context.options().create_only_thunks && !context.thunk_target(target)) {
+        if (context.options().create_only_thunks && !context.is_thunk_candidate(target)) {
             // FunctionAnalyzer.createOnlyThunks performs this filter after
             // removing existing function symbols, so placeholder repair above
-            // remains active while ordinary missing targets are ignored.
+            // remains active while ordinary missing targets are ignored. A clean register-indirect jump can still
+            // return Ghidra's Address.NO_ADDRESS sentinel and qualify for function creation without gaining a
+            // concrete thunk destination.
             ++thunk_only_exclusions;
             context.report_function_candidate_decision(target, "Subroutine References", "rejected",
                                                         "create_only_thunks_target_is_not_a_thunk");

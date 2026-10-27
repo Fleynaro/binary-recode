@@ -14,6 +14,7 @@ fixture_entry PROC FRAME
     call evidence_caller_two
     call evidence_caller_three
     call victim_caller
+    call chain_victim
     xor eax, eax
     ret
 fixture_entry ENDP
@@ -54,6 +55,14 @@ victim_provider_entry LABEL BYTE
     nop
     ret
 victim_caller ENDP
+PUBLIC chain_victim
+chain_victim PROC FRAME
+    .endprolog
+    call noreturn_target
+    mov eax, 7
+    add eax, 9
+    ret
+chain_victim ENDP
 .pdata SEGMENT READONLY 'DATA'
     DD imagerel victim_provider_entry
     DD imagerel victim_provider_end

@@ -2,16 +2,16 @@
 Shared Return Calls
 
 ## Purpose
-Exercise tail jumps to existing functions, contiguous-target guards, disjoint body ownership, and stateful function-boundary caching when a seed target also has conditional incoming flow.
+Exercise tail jumps to existing functions, contiguous-target guards, disjoint body ownership, and Java's conditional-destination filter before function-boundary caching.
 
 ## Original Ghidra Implementation
 `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/function/SharedReturnAnalyzer.java`, `SharedReturnJumpAnalyzer.java`, and `SharedReturnAnalysisCmd.java`.
 
 ## Test Scenario
-The script seeds the known destination, source functions, and scan boundaries, narrows each source body to its local range, and invokes Ghidra's `SharedReturnAnalysisCmd` for the selected set. One candidate target follows sixteen executable NOP bytes, one is a return at a separate executable block's start, and one is a one-instruction unconditional JMP thunk in a separate object. The cache-history executable adds an unconditional seed jump whose target also has a conditional incoming jump, an intervening forward jump, and a final backward candidate. It verifies that the unconditional seed still advances Ghidra's cached previous boundary and the later target remains absent after queued work drains. A separate instruction-callback probe invokes Ghidra's `SharedReturnJumpAnalyzer.added()` on an exported jump to an existing boundary; its command must discover a different unseeded jump target in that boundary's neighboring range.
+The script seeds the known destination, source functions, and scan boundaries, narrows each source body to its local range, and invokes Ghidra's `SharedReturnAnalysisCmd` for the selected set. One candidate target follows sixteen executable NOP bytes, one is a return at a separate executable block's start, and one is a one-instruction unconditional JMP thunk in a separate object. The cache-history executable adds an unconditional seed jump whose target also has a conditional incoming jump, an intervening forward jump, and a final backward candidate. It verifies that Java rejects the seed destination before updating its boundary cache and that the later candidate is then evaluated against the owner boundary. The helper disassembles only exported fixture ranges so padding bytes cannot create an unrelated fallthrough into the final target. A separate instruction-callback probe invokes Ghidra's `SharedReturnJumpAnalyzer.added()` on an exported jump to an existing boundary; its command must discover a different unseeded jump target in that boundary's neighboring range.
 
 ## Why This C++ Code Was Chosen
-Optimized no-inline forwarding functions give MSVC a legitimate opportunity to emit unconditional tail jumps. MASM supplies stable code bytes for the predecessor-NOP case, terminal target, independent conditional branch, and cache-history sequence. The Java command rejects fallthrough and terminal destinations under its default settings. A conditional incoming reference does not by itself disqualify an unconditional contiguous candidate; the option filters conditional source jumps during known-target processing.
+Optimized no-inline forwarding functions give MSVC a legitimate opportunity to emit unconditional tail jumps. MASM supplies stable code bytes for the predecessor-NOP case, terminal target, independent conditional branch, and cache-history sequence. The Java command rejects fallthrough and terminal destinations under its default settings. With conditional jumps disabled, an incoming conditional flow disqualifies every contiguous candidate to that destination before Java updates its function-boundary cache.
 
 ## Required Compiler Options
 MSVC x64 optimization and linker retention options from `build.bat`.

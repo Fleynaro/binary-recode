@@ -19,13 +19,11 @@ predecessor that falls through remain guarded. Unconditional JMP destinations
 are not Ghidra `TERMINATOR` targets even though the decoder marks them as
 stopping sequential flow. With `Allow Conditional Jumps` disabled, conditional
 jump sources are excluded from candidate scans and conditional jump sources to
-known functions are not converted to `CALL_RETURN`. An unconditional
-contiguous candidate can still discover a target that also has conditional
-incoming flow; `SharedReturnAnalysisCmd` checks the candidate source and
-function-boundary state without applying the known-target conditional-source
-filter to the destination's other references. The cache-history fixture covers
-how such an earlier candidate can seed the previous-function boundary even
-when its target is not created.
+known functions are not converted to `CALL_RETURN`. A conditional incoming flow
+also disqualifies an unconditional contiguous candidate. Java checks and caches
+this destination eligibility before updating its previous/next function-boundary
+state; the cache-history fixture verifies that a rejected candidate cannot
+change a later candidate's boundary decision.
 Missing targets are queued until the scan
 ends so one new function cannot
 change later candidates' neighbor lookups.
@@ -84,6 +82,9 @@ jump edges: a reference published later cannot select a neighboring scan range
 or gain `CALL_RETURN` from the earlier callback. A statically decoded flow edge
 remains visible with its code-added instruction even though the native event
 sequence records the edge insertion immediately afterward.
+The native priority-398 callback re-enters for both `function_added` and late
+`code_added` events, matching the two Java analyzer categories when later
+priorities create a function or decode a jump source.
 Explicit full-context calls without scheduler events inspect all current
 references. The Ghidra fixture separately calls
 `SharedReturnJumpAnalyzer.added()` with a code-added jump to an existing

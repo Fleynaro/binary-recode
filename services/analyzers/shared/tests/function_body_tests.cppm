@@ -88,8 +88,10 @@ public:
     /// Declares memory and reference events so the ordinary-phase relation can reschedule this analyzer after boundary.
     /// @return Stable scheduler name selected by the phase-cache environment.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"Cache Preferred Fixture", priority_,
-                {EventKind::memory_added, EventKind::reference_added}, {}};
+        AnalyzerDescriptor descriptor{"Cache Preferred Fixture", priority_,
+                                      {EventKind::memory_added, EventKind::reference_added}, {}};
+        descriptor.priority_reentry_triggers = {EventKind::reference_added};
+        return descriptor;
     }
 
     /// Emits exactly one relation and records every callback in the delivered event order.
@@ -215,39 +217,106 @@ public:
     std::map<EventKind, std::uint64_t> last_sequences_by_kind;
 };
 
+/// Captures the initial imported memory set and records any startup function-added callback.
+class InitialMemorySetCaptureAnalyzer final : public Analyzer {
+public:
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Initial Memory Set Capture", 10, {EventKind::memory_added, EventKind::function_added}, {}};
+    }
+
+    void analyze(AnalysisContext&, std::span<const AnalysisEvent> events, CancellationToken&) override {
+        for (const AnalysisEvent& event : events) {
+            if (event.kind == EventKind::memory_added) {
+                memory_events.push_back(event);
+            } else if (event.kind == EventKind::function_added) {
+                ++function_added_callbacks;
+            }
+        }
+    }
+
+    std::vector<AnalysisEvent> memory_events;
+    std::size_t function_added_callbacks{};
+};
+
 /// Expands seeded provider functions without running unrelated analyzers so the runtime-boundary regression stays local.
 class ProviderRangeFlowAnalyzer final : public Analyzer {
 public:
     /// Returns the single event contract needed to process provisional PE provider entries.
     /// @return Descriptor that schedules this fixture analyzer after provider functions are seeded.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"Provider Range Flow Fixture", 10, {EventKind::function_added}, {}};
+        return {"Provider Range Flow Fixture", 10, {EventKind::memory_added}, {}};
     }
 
-    /// Decodes each seeded entry and rebuilds its body from committed flow references.
+    /// Decodes each loader-created provider entry and rebuilds its body from committed flow references.
     /// @param context Mutable fixture analysis state containing provider entries and executable bytes.
-    /// @param events Coalesced provider-function additions emitted before analyzer scheduling begins.
+    /// @param events The imported memory set that starts byte analysis after provider entries already exist.
     /// @param cancellation Cooperative stop token passed through to bounded flow disassembly.
     /// @sideeffects Decodes reachable instructions and refreshes each seeded function's body ranges.
     void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                  CancellationToken& cancellation) override {
-        for (const auto& event : events) {
-            if (event.kind != EventKind::function_added) {
-                continue;
+        if (events.empty()) {
+            return;
+        }
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(function);
+            if (cancellation.is_cancelled()) {
+                // Do not publish a partially traversed fixture body after cooperative cancellation.
+                return;
             }
-            for (const Address entry : event.addresses) {
-                if (cancellation.is_cancelled()) {
-                    // Do not publish a partially traversed fixture body after cooperative cancellation.
-                    return;
-                }
-                // The manager seeds all provider rows first; this callback mirrors the disassembly then body-rebuild
-                // sequence without other analyzers changing the fixture's ownership decisions.
-                static_cast<void>(context.disassemble_flow(entry, &cancellation));
-                static_cast<void>(context.rebuild_function_body(entry));
-            }
+            // The manager seeds all provider rows before initial memory dispatch, matching imported Ghidra state;
+            // this fixture analyzer expands them without depending on artificial functionAdded callbacks.
+            static_cast<void>(context.disassemble_flow(entry, &cancellation));
+            static_cast<void>(context.rebuild_function_body(entry));
         }
     }
 };
+
+/// Verifies option-disabled analyzers are absent from ordinary callback dispatch, as in Ghidra's scheduler.
+TEST(AnalyzerManagerEnablementTest, SkipsDisabledAnalyzerOutsidePhaseCache) {
+    auto context = load_shared_fixture("function_body");
+    context.options().known_non_returning_functions = false;
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    std::size_t callback_count{};
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<CacheDisabledFixtureAnalyzer>(callback_count));
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    EXPECT_EQ(callback_count, 0U);
+}
+
+/// Verifies imported PE memory is delivered once as a coalesced set without synthetic loader function events.
+TEST(AnalyzerManagerInitialInputTest, CoalescesImportedMemoryAndKeepsProviderFunctionsAsInitialState) {
+    auto context = load_shared_fixture("body_ranges");
+    AutoAnalysisManager manager{context};
+    auto capture = std::make_unique<InitialMemorySetCaptureAnalyzer>();
+    auto* captured = capture.get();
+    manager.register_analyzer(std::move(capture));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_EQ(captured->memory_events.size(), 1U);
+    EXPECT_EQ(captured->function_added_callbacks, 0U);
+    const AnalysisEvent& initial_memory = captured->memory_events.front();
+    EXPECT_EQ(initial_memory.source_event_count, 1U);
+    EXPECT_EQ(initial_memory.external_memory_ranges.size(), 1U);
+    EXPECT_EQ(initial_memory.external_memory_ranges.front().start, 0U);
+    EXPECT_EQ(initial_memory.external_memory_ranges.front().end,
+              static_cast<Address>(std::numeric_limits<std::uint32_t>::max()));
+    ASSERT_EQ(initial_memory.addresses.size(), initial_memory.memory_ranges.size() + 1U);
+    EXPECT_EQ(initial_memory.addresses.front(), 0U);
+    ASSERT_FALSE(initial_memory.memory_ranges.empty());
+    for (std::size_t index = 0U; index < initial_memory.memory_ranges.size(); ++index) {
+        EXPECT_EQ(initial_memory.addresses[index + 1U], initial_memory.memory_ranges[index].start);
+        if (index > 0U) {
+            EXPECT_LT(initial_memory.memory_ranges[index - 1U].end, initial_memory.memory_ranges[index].start);
+        }
+    }
+}
 
 /// Verifies instruction-byte telemetry stays exact as listing records are accepted and duplicate inserts are rejected.
 TEST(AnalysisContextInstructionStorageTest, TracksRetainedInstructionByteCountIncrementally) {
@@ -524,6 +593,44 @@ TEST(AnalysisContextProviderFunctionTest, FollowsTailJumpBeginningAfterRuntimeFu
     EXPECT_EQ(function->body_ranges,
               (std::vector<AddressRange>{{entry, jump_address + jump->length - 1U},
                                          {cold_entry, cold_entry + 3U}}));
+}
+
+/// Verifies a known no-return import's IAT READ reference does not erase provider-backed computed-call fall-through.
+TEST(AnalysisContextProviderFunctionTest, KeepsIatCallFallthroughWithinProviderFunctionBody) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_known_noreturn_provider_tail"; });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    const Address entry = exported->address_va;
+    const auto runtime_row = std::find_if(
+        context.image().exception_functions().begin(), context.image().exception_functions().end(),
+        [entry](const pe::RuntimeFunction& row) { return row.begin_va == entry; });
+    ASSERT_NE(runtime_row, context.image().exception_functions().end());
+
+    AutoAnalysisManager manager{context};
+    manager.register_builtin_analyzers();
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    const auto external = std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
+                                       [](const ExternalSymbol& symbol) { return symbol.name == "ExitProcess"; });
+    ASSERT_NE(external, context.external_symbols().end());
+    EXPECT_TRUE(external->no_return);
+
+    const Address call_address = entry + 2U;
+    const Address fallthrough = call_address + 6U;
+    const auto call = context.decode(call_address);
+    ASSERT_TRUE(call.has_value()) << call.error().message;
+    EXPECT_EQ(call->flow.kind, sleigh_runtime::FlowKind::indirect_call);
+    EXPECT_TRUE(call->flow.has_fallthrough);
+    ASSERT_TRUE(function->instruction_starts.contains(fallthrough));
+    ASSERT_TRUE(function->body.contains(runtime_row->end_va - 1U));
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<AddressRange>{{entry, runtime_row->end_va - 1U}}));
 }
 
 /// Verifies a later function creation carves a previously followed branch target out of its owner's body.
@@ -1076,6 +1183,41 @@ TEST(AnalysisContextFunctionCreationTest, RepairsPlaceholderThunkAndCreatesMissi
     EXPECT_EQ(destination->body_ranges, (std::vector<AddressRange>{{target, target}}));
 }
 
+/// Verifies decoding a one-byte placeholder does not report a body change when its address set stays identical.
+/// Ghidra's CreateFunctionCmd.fixupFunctionBody() returns without a FUNCTION_BODY_CHANGED event when the old and new
+/// address sets are equal, even if the Listing gains its first instruction at that address.
+TEST(AnalysisContextFunctionCreationTest, DoesNotReportPlaceholderBodyChangeWhenOnlyInstructionEvidenceAppears) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    context.set_materialize_function_body_bytes(false);
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address entry = executable->start + 0xC0U;
+    ASSERT_TRUE(context.create_function_placeholder(entry, "single_byte_placeholder"));
+    ASSERT_EQ(context.function_at(entry)->body_ranges, (std::vector<AddressRange>{{entry, entry}}));
+    std::vector<EventKind> observed_events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        observed_events.push_back(mutation.kind);
+    });
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = entry;
+    instruction.length = 1U;
+    instruction.bytes = {0xC3U};
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.rebuild_function_body(entry));
+
+    const Function* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{entry, entry}}));
+    EXPECT_EQ(function->instruction_starts, (std::set<Address>{entry}));
+    EXPECT_EQ(std::count(observed_events.begin(), observed_events.end(), EventKind::function_body_changed), 0);
+}
+
 /// Verifies recursive thunk creation does not reject the thunk's own entry as a referring wrapper.
 /// The outer provider placeholder supplies the referral chain; Ghidra resolves the nested thunk before checking a
 /// normal function body for reclaimed referring entries, so both wrappers must remain separate from the final target.
@@ -1487,10 +1629,34 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
     }
 }
 
-/// Verifies that executable-section IAT slots remain external targets during indirect branch and call expansion.
+/// Verifies that executable-section IAT slots remain undecoded while an indirect call retains its default memory ref.
 /// The synthetic PE deliberately marks its import slot executable because packed binaries can store import metadata
-/// in code sections; both flow records use direct RAM targets so the test exercises the IAT guard itself.
-TEST(AnalysisContextDisassemblyTest, DoesNotDecodeImportSlotsMappedInsideExecutableMemory) {
+/// in code sections; the indirect call target stays unresolved while its memory operand names the IAT slot.
+TEST(AnalysisContextDisassemblyTest, DoesNotExposeRepStringLoopsAsConditionalFlow) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    context.options().seed_provider_functions = false;
+
+    constexpr std::array<Address, 4U> repeat_string_addresses{
+        0x140005C69ULL, // F3 AA: REP STOSB
+        0x1400047D8ULL, // 66 F3 AB: REP STOSW
+        0x140004133ULL, // 66 F3 AB: REP STOSW
+        0x140006A5BULL, // F3 A4: REP MOVSB
+    };
+    for (const Address address : repeat_string_addresses) {
+        static_cast<void>(context.disassemble_flow(address));
+        const auto instruction = context.instructions().find(address);
+        ASSERT_NE(instruction, context.instructions().end()) << std::format("{:#x}", address);
+        const auto& flow = instruction->second.instruction.flow;
+        EXPECT_EQ(flow.kind, sleigh_runtime::FlowKind::none) << std::format("{:#x}", address);
+        EXPECT_FALSE(flow.target.has_value()) << std::format("{:#x}", address);
+    }
+}
+
+TEST(AnalysisContextDisassemblyTest, KeepsImportOperandReferencesWithoutDecodingImportSlots) {
     constexpr Address image_base = 0x140000000ULL;
     constexpr std::uint32_t image_size = 0x4000U;
     constexpr std::uint32_t jump_source_rva = 0x1000U;
@@ -1529,14 +1695,16 @@ TEST(AnalysisContextDisassemblyTest, DoesNotDecodeImportSlotsMappedInsideExecuta
     storage->imports.push_back(std::move(descriptor));
 
     AnalysisContext context{pe::LoadedPeImage{std::move(storage)}, "x86-64.sla"};
-    // Model the resolved import call edge directly because the x86 decoder normally leaves register/memory indirect
-    // calls unresolved; this path verifies the shared context's external-address guard independently of that detail.
+    // Model a normal unresolved CALLIND target separately from its explicit memory operand. Ghidra's CodeManager adds
+    // a default READ reference to the IAT cell but must not turn that cell into a local call destination.
     sleigh_runtime::Instruction import_call;
     import_call.address = call_source;
     import_call.length = static_cast<std::uint32_t>(indirect_call.size());
     import_call.bytes.assign(indirect_call.begin(), indirect_call.end());
     import_call.flow = {sleigh_runtime::FlowKind::indirect_call,
-                        std::optional{sleigh_runtime::Varnode{"ram", iat_address, 8U}}, true, false};
+                        std::optional{sleigh_runtime::Varnode{"unique", 0x100U, 8U}}, true, false};
+    import_call.operands.push_back(
+        sleigh_runtime::Operand{"qword ptr [IAT]", sleigh_runtime::OperandKind::memory, iat_address});
     ASSERT_TRUE(context.define_instruction(std::move(import_call)));
     ASSERT_TRUE(context.is_external_iat_address(iat_address));
     ASSERT_EQ(context.disassemble_flow(jump_source), 1U);
@@ -1547,13 +1715,27 @@ TEST(AnalysisContextDisassemblyTest, DoesNotDecodeImportSlotsMappedInsideExecuta
     ASSERT_TRUE(jump_target.has_value());
     ASSERT_TRUE(call_target.has_value());
     EXPECT_EQ(jump_target->offset, iat_address);
-    EXPECT_EQ(call_target->offset, iat_address);
+    EXPECT_EQ(call_target->offset, 0x100U);
     EXPECT_FALSE(context.instructions().contains(iat_address));
     EXPECT_FALSE(context.functions().contains(iat_address));
-    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
-        return (reference.source == jump_source || reference.source == call_source) &&
-               reference.target == iat_address;
-    }));
+    const auto reference = std::ranges::find_if(context.references(), [&](const Reference& candidate) {
+        return candidate.source == call_source && candidate.target == iat_address;
+    });
+    ASSERT_NE(reference, context.references().end());
+    EXPECT_EQ(reference->kind, ReferenceKind::data);
+    EXPECT_EQ(reference->operand_index, std::optional<std::size_t>{0U});
+    EXPECT_EQ(reference->access, ReferenceAccess::read);
+
+    // Ghidra distinguishes a pointer cell used as an indirect branch destination from a call's ordinary memory
+    // read. CodeManager preserves the INDIRECTION RefType for BRANCHIND operands even when the IAT cell is not a
+    // decoded local flow destination.
+    const auto jump_reference = std::ranges::find_if(context.references(), [&](const Reference& candidate) {
+        return candidate.source == jump_source && candidate.target == iat_address;
+    });
+    ASSERT_NE(jump_reference, context.references().end());
+    EXPECT_EQ(jump_reference->kind, ReferenceKind::indirection);
+    EXPECT_EQ(jump_reference->operand_index, std::optional<std::size_t>{0U});
+    EXPECT_EQ(jump_reference->access, ReferenceAccess::unspecified);
 
     // Import wrappers remain valid local procedures; recognizing the slot prevents recursive target-function creation.
     ASSERT_TRUE(context.create_function(jump_source, "import_jump_wrapper"));
@@ -1832,6 +2014,28 @@ TEST(AnalysisContextSourcePriorityTest, PreservesHigherPrioritySymbolsNamesAndSi
 }
 
 namespace {
+
+/// Verifies generated function names use Ghidra's lowercase address spelling, including hexadecimal letters.
+TEST(AnalyzerPipelineTest, GeneratedFunctionNamesUseGhidraHexCase) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address entry = executable->start + 0xa0U;
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = entry;
+    instruction.length = 1U;
+    instruction.bytes = {0xc3U};
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.create_function(entry));
+
+    EXPECT_EQ(context.functions().at(entry).name, "FUN_1400010a0");
+}
 
 /// Verifies data references do not become control-flow edges during function creation.
 TEST(AnalyzerPipelineTest, FunctionBodiesIgnoreDataReferences) {
@@ -3364,8 +3568,8 @@ TEST(AnalyzerPhaseCacheTest, StoresSelectedPhaseAndRestoresEquivalentContext) {
     EXPECT_EQ(inverted_warm.instructions, inverted_uncached.instructions);
     EXPECT_EQ(inverted_warm.functions, inverted_uncached.functions);
 
-    // Wildcard phase selection also contains the registered option-disabled known-function callback. Its analyzer
-    // gate makes the callback a no-op, so skipping it on a warm restore preserves both the call's contract and output.
+    // Normal dispatch skips the option-disabled callback. Explicit phase-cache selection still runs it once while
+    // creating the checkpoint, while a warm restore replays the checkpoint without invoking it again.
     const RunSnapshot disabled_uncached = run_once(
         false, 200, 400, "cache-explicit-disabled-priority-fixture-v1", true);
     const RunSnapshot disabled_cold = run_once(
@@ -3375,7 +3579,7 @@ TEST(AnalyzerPhaseCacheTest, StoresSelectedPhaseAndRestoresEquivalentContext) {
     ASSERT_TRUE(disabled_uncached.completed) << disabled_uncached.errors;
     ASSERT_TRUE(disabled_cold.completed) << disabled_cold.errors;
     ASSERT_TRUE(disabled_warm.completed) << disabled_warm.errors;
-    EXPECT_EQ(disabled_uncached.disabled_callback_invocations, 1U);
+    EXPECT_EQ(disabled_uncached.disabled_callback_invocations, 0U);
     EXPECT_EQ(disabled_cold.disabled_callback_invocations, 1U);
     EXPECT_EQ(disabled_warm.disabled_callback_invocations, 0U);
     EXPECT_TRUE(disabled_cold.cache_stored);

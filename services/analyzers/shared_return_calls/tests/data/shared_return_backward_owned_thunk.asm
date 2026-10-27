@@ -1,5 +1,5 @@
 ; Reproduces a backward Shared Return candidate that is already part of another function body.
-; The candidate is a one-instruction thunk to an exported destination function.
+; The candidate is a one-instruction thunk to an exported destination function, with no conditional flow to it.
 
 OPTION CASEMAP:NONE
 
@@ -22,7 +22,7 @@ PUBLIC shared_return_owned_thunk_boundary
 
 shared_return_owned_thunk_owner PROC FRAME
     .endprolog
-    jz NEAR PTR shared_return_owned_thunk_entry
+    jz NEAR PTR shared_return_owned_thunk_destination
     nop
     nop
     nop

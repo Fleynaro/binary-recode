@@ -81,8 +81,7 @@ public:
     /// @param priority Scheduler priority; lower values run first.
     /// @param triggers Event families subscribed by this analyzer.
     /// @param callback_methods Virtual callback methods invoked for this coalesced scheduler task.
-    /// @param input_events Exact event batches delivered by the scheduler.
-    /// @param input_address_count Number of distinct addresses across the event batches.
+    /// @param input_events Exact point addresses and inclusive address ranges delivered by the scheduler.
     /// @param artifacts_before Context artifact counts sampled immediately before the callback.
     /// @param cache_preferred True when the scheduler selected its preferred cache phase queue.
     /// @return Monotonic invocation ID, or zero after a trace-write failure.
@@ -90,7 +89,6 @@ public:
                                    std::span<const EventKind> triggers,
                                    std::span<const std::string_view> callback_methods,
                                    std::span<const AnalysisEvent> input_events,
-                                   std::size_t input_address_count,
                                    std::span<const AnalyzerTraceArtifactCount> artifacts_before,
                                    bool cache_preferred) {
         if (failure_ || active_invocation_id_ != 0U) {
@@ -112,6 +110,7 @@ public:
             return 0U;
         }
 
+        const std::uint64_t input_address_count = address_set_cardinality(input_events);
         write_detail_record("invocation_started", [&](std::ostream& output) {
             output << ",\"analyzer\":";
             write_string(output, analyzer);
@@ -137,7 +136,7 @@ public:
     }
 
     /// Records one committed context mutation while an analyzer callback is active.
-    void record_mutation(const AnalysisMutation& mutation) noexcept {
+    void record_mutation(const AnalysisContext& context, const AnalysisMutation& mutation) noexcept {
         if (!is_active()) {
             return;
         }
@@ -149,6 +148,38 @@ public:
             write_address(output, mutation.address);
             output << ",\"sequence\":" << mutation.sequence << ",\"removed\":"
                    << (mutation.removed ? "true" : "false");
+            if (mutation.external_space_address) {
+                output << ",\"address_space\":\"EXTERNAL\"";
+            }
+            if (mutation.kind == EventKind::function_added || mutation.kind == EventKind::function_changed) {
+                if (const Function* function = context.function_at(mutation.address); function != nullptr) {
+                    output << ",\"function_name\":";
+                    write_string(output, function->name);
+                    output << ",\"is_external\":" << (function->external ? "true" : "false");
+                } else if (mutation.external_space_address && mutation.external_function_name) {
+                    output << ",\"function_name\":";
+                    write_string(output, *mutation.external_function_name);
+                    output << ",\"is_external\":true";
+                }
+            }
+            if (mutation.address_end) {
+                output << ",\"address_end\":";
+                write_address(output, *mutation.address_end);
+            }
+            if (mutation.reference_target) {
+                output << ",\"target\":";
+                write_address(output, *mutation.reference_target);
+                output << ",\"reference_kind\":";
+                write_string(output, reference_kind_name(*mutation.reference_kind));
+                output << ",\"operand_index\":";
+                if (mutation.reference_operand_index) {
+                    output << *mutation.reference_operand_index;
+                } else {
+                    output << "null";
+                }
+                output << ",\"access\":";
+                write_string(output, reference_access_name(*mutation.reference_access));
+            }
         });
     }
 
@@ -226,6 +257,10 @@ public:
         if (!failure_) {
             write_invocation_finish(detail_name, output_events, artifacts_after,
                                     elapsed_microseconds, outcome, error);
+            invocation_stream_.flush();
+            if (!invocation_stream_ && !failure_) {
+                fail("Failed while flushing the analyzer invocation stream.");
+            }
         }
         active_invocation_id_ = 0U;
         active_analyzer_.clear();
@@ -249,6 +284,93 @@ public:
     }
 
 private:
+    /// Computes the unique address-set cardinality without expanding ranges into individual addresses.
+    /// External ranges remain separate from PE memory ranges because their numeric offsets may overlap RAM VAs.
+    [[nodiscard]] static std::uint64_t address_set_cardinality(std::span<const AnalysisEvent> events) {
+        const auto merge_ranges = [](std::vector<AddressRange> ranges) {
+            std::ranges::sort(ranges, [](const AddressRange& left, const AddressRange& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            std::vector<AddressRange> merged;
+            merged.reserve(ranges.size());
+            for (const AddressRange& range : ranges) {
+                if (range.start > range.end) {
+                    continue;
+                }
+                if (merged.empty()) {
+                    merged.push_back(range);
+                    continue;
+                }
+                AddressRange& last = merged.back();
+                const bool touches = range.start <= last.end ||
+                                     (last.end != std::numeric_limits<Address>::max() &&
+                                      range.start == last.end + 1U);
+                if (touches) {
+                    last.end = std::max(last.end, range.end);
+                } else {
+                    merged.push_back(range);
+                }
+            }
+            return merged;
+        };
+        const auto ranges_cardinality = [](std::span<const AddressRange> ranges) {
+            std::uint64_t cardinality{};
+            for (const AddressRange& range : ranges) {
+                const Address width = range.end - range.start;
+                const std::uint64_t length = width == std::numeric_limits<Address>::max()
+                                                 ? std::numeric_limits<std::uint64_t>::max()
+                                                 : static_cast<std::uint64_t>(width) + 1U;
+                if (length > std::numeric_limits<std::uint64_t>::max() - cardinality) {
+                    return std::numeric_limits<std::uint64_t>::max();
+                }
+                cardinality += length;
+            }
+            return cardinality;
+        };
+        const auto contains = [](std::span<const AddressRange> ranges, Address address) {
+            const auto after = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                                [](Address value, const AddressRange& range) {
+                                                    return value < range.start;
+                                                });
+            if (after == ranges.begin()) {
+                return false;
+            }
+            const AddressRange& candidate = *std::prev(after);
+            return address <= candidate.end;
+        };
+
+        std::vector<AddressRange> memory_ranges;
+        std::vector<AddressRange> external_ranges;
+        std::vector<Address> point_addresses;
+        for (const AnalysisEvent& event : events) {
+            memory_ranges.insert(memory_ranges.end(), event.memory_ranges.begin(), event.memory_ranges.end());
+            external_ranges.insert(external_ranges.end(), event.external_memory_ranges.begin(),
+                                   event.external_memory_ranges.end());
+            point_addresses.insert(point_addresses.end(), event.addresses.begin(), event.addresses.end());
+        }
+        const auto merged_memory_ranges = merge_ranges(std::move(memory_ranges));
+        const auto merged_external_ranges = merge_ranges(std::move(external_ranges));
+        std::ranges::sort(point_addresses);
+        point_addresses.erase(std::unique(point_addresses.begin(), point_addresses.end()), point_addresses.end());
+
+        std::uint64_t cardinality = ranges_cardinality(merged_memory_ranges);
+        const std::uint64_t external_cardinality = ranges_cardinality(merged_external_ranges);
+        if (external_cardinality > std::numeric_limits<std::uint64_t>::max() - cardinality) {
+            return std::numeric_limits<std::uint64_t>::max();
+        }
+        cardinality += external_cardinality;
+        for (const Address address : point_addresses) {
+            if (contains(merged_memory_ranges, address) || contains(merged_external_ranges, address)) {
+                continue;
+            }
+            if (cardinality == std::numeric_limits<std::uint64_t>::max()) {
+                return cardinality;
+            }
+            ++cardinality;
+        }
+        return cardinality;
+    }
+
     [[nodiscard]] bool is_active() const noexcept {
         return active_invocation_id_ != 0U && active_detail_stream_.is_open() && !failure_;
     }
@@ -335,15 +457,25 @@ private:
                    << batch.first_sequence << ",\"last_sequence\":" << batch.last_sequence << '}';
         }
         output << "],\"memory_ranges\":[";
-        for (std::size_t index = 0U; index < event.memory_ranges.size(); ++index) {
-            if (index != 0U) {
+        bool first_memory_range = true;
+        const auto write_memory_range = [&output, &first_memory_range](const AddressRange& range) {
+            if (!first_memory_range) {
                 output.put(',');
             }
+            first_memory_range = false;
             output << "{\"start\":";
-            write_address(output, event.memory_ranges[index].start);
+            write_address(output, range.start);
             output << ",\"end\":";
-            write_address(output, event.memory_ranges[index].end);
+            write_address(output, range.end);
             output.put('}');
+        };
+        // Ghidra's AddressSet orders EXTERNAL_SPACE before the PE's RAM ranges. Preserve that flattened order
+        // in the shared oracle trace format while keeping external ranges separate for native analyzers.
+        for (const AddressRange& range : event.external_memory_ranges) {
+            write_memory_range(range);
+        }
+        for (const AddressRange& range : event.memory_ranges) {
+            write_memory_range(range);
         }
         output << "]}";
     }
@@ -400,6 +532,35 @@ private:
         return "unknown";
     }
 
+    static std::string_view reference_kind_name(ReferenceKind kind) noexcept {
+        switch (kind) {
+            case ReferenceKind::fallthrough: return "FALL_THROUGH";
+            case ReferenceKind::conditional_jump: return "CONDITIONAL_JUMP";
+            case ReferenceKind::unconditional_jump: return "UNCONDITIONAL_JUMP";
+            case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+            case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+            case ReferenceKind::computed_jump: return "COMPUTED_JUMP";
+            case ReferenceKind::computed_call: return "COMPUTED_CALL";
+            case ReferenceKind::data: return "DATA";
+            case ReferenceKind::scalar: return "SCALAR";
+            case ReferenceKind::stack: return "STACK";
+            case ReferenceKind::external: return "EXTERNAL";
+            case ReferenceKind::parameter: return "PARAM";
+            case ReferenceKind::indirection: return "INDIRECTION";
+        }
+        return "UNKNOWN";
+    }
+
+    static std::string_view reference_access_name(ReferenceAccess access) noexcept {
+        switch (access) {
+            case ReferenceAccess::unspecified: return "unspecified";
+            case ReferenceAccess::read: return "read";
+            case ReferenceAccess::write: return "write";
+            case ReferenceAccess::read_write: return "read_write";
+        }
+        return "unspecified";
+    }
+
     static std::string filename_slug(std::string_view value) {
         std::string slug;
         slug.reserve(std::min<std::size_t>(value.size(), 64U));
@@ -443,7 +604,7 @@ private:
     void write_invocation_start(std::string_view analyzer, std::int32_t priority,
                                 std::span<const EventKind> triggers,
                                 std::span<const std::string_view> callback_methods,
-                                std::span<const AnalysisEvent> input_events, std::size_t input_address_count,
+                                std::span<const AnalysisEvent> input_events, std::uint64_t input_address_count,
                                 std::span<const AnalyzerTraceArtifactCount> artifacts_before,
                                 bool cache_preferred) noexcept {
         write_invocation_row([&](std::ostream& output) {
@@ -553,7 +714,7 @@ public:
         : context_(context), trace_(trace) {
         previous_mutation_observer_ = context_.exchange_event_observer(
             [this](const AnalysisContext&, const AnalysisMutation& mutation) {
-                trace_.record_mutation(mutation);
+                trace_.record_mutation(context_, mutation);
                 if (previous_mutation_observer_) {
                     previous_mutation_observer_(context_, mutation);
                 }

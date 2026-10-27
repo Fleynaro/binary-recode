@@ -50,6 +50,9 @@ than to an individual analyzer.
   The exported `body_nonexec_caller` directly calls a valid `RET` byte in
   initialized, non-executable `.data` memory to pin Ghidra's direct-flow
   disassembly behavior separately from executable-only entry seeding.
+  The exported `body_known_noreturn_provider_tail` places an `INT3` at the
+  end of a `.pdata` row after an imported `ExitProcess` call, checking whether
+  a later flow refresh changes the already-created provider body.
   [`build_body_ranges.bat`](build_body_ranges.bat) creates the deterministic
   `test_body_ranges.exe` used to reproduce these provider, thunk, and call-flow cases.
 - [`test_body_repair_order.asm`](test_body_repair_order.asm) contains two called

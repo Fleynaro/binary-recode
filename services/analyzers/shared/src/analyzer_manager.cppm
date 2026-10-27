@@ -116,8 +116,9 @@ private:
         if (analyzer_name == "Embedded Media") return options.embedded_media;
         if (analyzer_name == "External Entry References") return options.external_entry_references;
         if (analyzer_name == "Function ID") return options.function_id;
-        if (analyzer_name == "Function Start Pre Search" || analyzer_name == "Function Start Search" ||
-            analyzer_name == "Function Start Search In Functions") return options.function_start_search;
+        if (analyzer_name == "Function Start Pre Search") return options.function_start_pre_search;
+        if (analyzer_name == "Function Start Search" || analyzer_name == "Function Start Search In Functions")
+            return options.function_start_search;
         if (analyzer_name == "Function Start Search After Code") return options.function_start_after_code;
         if (analyzer_name == "Function Start Search After Data") return options.function_start_after_data;
         if (analyzer_name == "Non-Returning Functions - Known") return options.known_non_returning_functions;
@@ -207,6 +208,8 @@ private:
                               context.embedded_media_.size(), context.pdb_symbols_.size(), context.pdb_types_.size(),
                               context.data_archives_.size(), context.external_entries_.size(), context.strings_.size(),
                               context.potential_function_starts_.size(), context.function_candidate_proposal_count_};
+        counts.functions += static_cast<std::size_t>(std::ranges::count_if(
+            context.external_symbols_, [](const ExternalSymbol& symbol) { return symbol.function; }));
         counts.named_functions = statistics.named_functions;
         counts.committed_signatures = statistics.committed_signatures;
         counts.no_return_functions = statistics.no_return_functions;
@@ -397,49 +400,60 @@ public:
         cancellation_.cancel();
     }
 
-    /// Runs the event-driven pipeline from PE memory and metadata seeds.
-    /// The initial memory event covers every initialized mapped region because data analyzers such as address-table
-    /// and media discovery must receive read-only/non-executable storage as well as executable code.
+    /// Runs the event-driven pipeline from the imported PE memory set.
+    /// The initial callback is one coalesced memory-added event, matching Ghidra's `blockAdded(AddressSetView)`
+    /// scheduling model; entry-point metadata is discovered by the entry-point analyzer from the loaded set.
     /// @return The aggregate analysis status, executed analyzer names, and any bounded scheduler errors.
     [[nodiscard]] AnalysisResult analyze() {
         std::vector<Address> seeds;
         std::vector<AddressRange> memory_ranges;
         for (const auto& region : context_.image().memory_regions()) {
-            if (region.initialized && (region.readable || region.writable || region.executable)) {
-                seeds.push_back(region.start);
-                if (region.size != 0U) {
-                    const Address end_offset = static_cast<Address>(region.size - 1U);
-                    if (region.start <= std::numeric_limits<Address>::max() - end_offset) {
-                        // Ghidra's block-added callback receives the full imported memory set, allowing entry-point
-                        // analysis to find one-byte PDB/provider functions anywhere inside a newly mapped block.
-                        memory_ranges.push_back(AddressRange{region.start, region.start + end_offset});
-                    }
+            if (!region.initialized || region.size == 0U) {
+                continue;
+            }
+            std::uint64_t range_size = region.size;
+            if (!region.headers && region.section_index && *region.section_index < context_.image().sections().size()) {
+                // Ghidra maps section padding up to the section-alignment boundary. The native image keeps exact
+                // region sizes for byte reads, while the initial analyzer AddressSet must include that loader range.
+                const auto virtual_extent = context_.image().sections()[*region.section_index].virtual_extent;
+                if (virtual_extent != 0U) {
+                    range_size = virtual_extent;
                 }
             }
-        }
-        if (const auto entry = context_.image().entry_point_va(); entry && context_.image().is_executable(*entry)) {
-            seeds.push_back(*entry);
-        }
-        for (const auto& symbol : context_.image().exported_symbols()) {
-            if (!symbol.forwarded && context_.image().is_executable(symbol.address_va)) {
-                seeds.push_back(symbol.address_va);
+            const Address end_offset = static_cast<Address>(range_size - 1U);
+            if (region.start <= std::numeric_limits<Address>::max() - end_offset) {
+                memory_ranges.push_back(AddressRange{region.start, region.start + end_offset});
             }
         }
-        if (const auto& tls = context_.image().tls(); tls) {
-            for (const Address callback : tls->callback_addresses) {
-                if (context_.image().is_executable(callback)) {
-                    seeds.push_back(callback);
-                }
+        std::ranges::sort(memory_ranges, {}, &AddressRange::start);
+        std::vector<AddressRange> merged_memory_ranges;
+        merged_memory_ranges.reserve(memory_ranges.size());
+        for (const AddressRange& range : memory_ranges) {
+            if (merged_memory_ranges.empty()) {
+                merged_memory_ranges.push_back(range);
+                continue;
+            }
+            auto& previous = merged_memory_ranges.back();
+            const bool touches = range.start <= previous.end ||
+                                 (previous.end != std::numeric_limits<Address>::max() &&
+                                  range.start == previous.end + 1U);
+            if (touches) {
+                previous.end = std::max(previous.end, range.end);
+            } else {
+                merged_memory_ranges.push_back(range);
             }
         }
-        for (const auto& runtime : context_.image().exception_functions()) {
-            // Chained AMD64 rows describe cold blocks of another function; seeding them separately can make later
-            // entry-point analyzers promote a fragment as an independent procedure.
-            if (!runtime.chained_function && context_.image().is_executable(runtime.begin_va)) {
-                seeds.push_back(runtime.begin_va);
-            }
+        seeds.reserve(merged_memory_ranges.size());
+        for (const AddressRange& range : merged_memory_ranges) {
+            seeds.push_back(range.start);
         }
-        return analyze(std::span<const Address>{seeds}, std::span<const AddressRange>{memory_ranges});
+        // Ghidra's `reAnalyzeAll(null)` adds the whole external address space before the loaded image AddressSet.
+        // Keep this in a separate range channel so byte analyzers do not try to read it as PE image storage.
+        const std::vector<AddressRange> external_memory_ranges{
+            AddressRange{0U, static_cast<Address>(std::numeric_limits<std::uint32_t>::max())}};
+        seeds.insert(seeds.begin(), 0U);
+        return analyze(std::span<const Address>{seeds}, std::span<const AddressRange>{merged_memory_ranges}, true,
+                       std::span<const AddressRange>{external_memory_ranges});
     }
 
     /// Runs the scheduler from explicit seed addresses with deterministic priorities.
@@ -458,6 +472,28 @@ public:
     // AnalysisTaskList/AnalysisScheduler dispatch loop.
     [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds,
                                          std::span<const AddressRange> memory_ranges) {
+        return analyze(seeds, memory_ranges, false);
+    }
+
+    /// Runs the scheduler with a bulk imported-memory event when requested by the full-image entry point.
+    /// @param seeds Initial event point addresses; for bulk image analysis these are memory-set range starts.
+    /// @param memory_ranges Inclusive memory-set ranges attached to the initial memory-added event.
+    /// @param imported_memory_set True when the input represents one loader-created AddressSet callback.
+    [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds,
+                                         std::span<const AddressRange> memory_ranges,
+                                         bool imported_memory_set) {
+        return analyze(seeds, memory_ranges, imported_memory_set, std::span<const AddressRange>{});
+    }
+
+    /// Runs the scheduler with the PE memory set and external-space inputs kept as distinct address-space ranges.
+    /// @param seeds Initial event point addresses, including the external-space start when present.
+    /// @param memory_ranges Inclusive PE memory-set ranges.
+    /// @param imported_memory_set True when the input represents one loader-created AddressSet callback.
+    /// @param external_memory_ranges Inclusive external-space ranges carried in that callback.
+    [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds,
+                                         std::span<const AddressRange> memory_ranges,
+                                         bool imported_memory_set,
+                                         std::span<const AddressRange> external_memory_ranges) {
         const std::uint8_t analysis_run_generation = context_.begin_analysis_run();
         telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "analyzer"};
@@ -913,6 +949,12 @@ public:
                     destination.memory_ranges.push_back(range);
                 }
             }
+            for (const AddressRange& range : source.external_memory_ranges) {
+                if (std::ranges::find(destination.external_memory_ranges, range) ==
+                    destination.external_memory_ranges.end()) {
+                    destination.external_memory_ranges.push_back(range);
+                }
+            }
         };
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
@@ -946,6 +988,7 @@ public:
                     accepted_event.source_event_count = accepted_source_events;
                     // A partial coalesced prefix cannot associate bulk ranges with only the accepted point events.
                     accepted_event.memory_ranges.clear();
+                    accepted_event.external_memory_ranges.clear();
                     // The coalesced batch does not retain each source sequence, so a partial prefix cannot prove
                     // which mutation was last accepted for analyzer checkpoint suppression.
                     accepted_event.last_sequence = 0U;
@@ -960,7 +1003,16 @@ public:
                 }
                 for (const std::size_t index : analyzers_by_event_kind[event_kind_index]) {
                     const auto& descriptor = descriptors[index];
-                    if (descriptor.priority < accepted_event.minimum_analyzer_priority) {
+                    // Ghidra does not queue a disabled analyzer callback. The phase-cache mode is the sole
+                    // exception: it may explicitly select disabled no-op callbacks so the saved phase boundary
+                    // remains stable for profiles that intentionally include the complete callback set.
+                    const auto enabled = analyzer_enabled(context_.options(), descriptor.name);
+                    if (enabled.has_value() && !*enabled &&
+                        !(phase_cache_enabled && analyzer_cache_preferred[index])) {
+                        continue;
+                    }
+                    if (descriptor.priority < accepted_event.minimum_analyzer_priority &&
+                        !descriptor.priority_reentry_triggers.contains(accepted_event.kind)) {
                         priority_suppressed_dispatches += accepted_source_events;
                         continue;
                     }
@@ -1324,13 +1376,19 @@ public:
 
         if (!cache_hit) {
             if (context_.options().seed_provider_functions) {
-                context_.seed_provider_functions();
+                // PE unwind functions already belong to the imported program before Ghidra starts byte analysis.
+                // They remain in the initial context but must not generate fake functionAdded work items.
+                context_.seed_provider_functions(!imported_memory_set);
             }
-            for (const Address seed : seeds) {
-                const auto memory_range = std::ranges::find(memory_ranges, seed, &AddressRange::start);
-                context_.emit(EventKind::memory_added, seed, false,
-                              memory_range == memory_ranges.end() ? std::nullopt
-                                                                  : std::optional<AddressRange>{*memory_range});
+            if (imported_memory_set) {
+                context_.emit_memory_added_set(seeds, memory_ranges, external_memory_ranges);
+            } else {
+                for (const Address seed : seeds) {
+                    const auto memory_range = std::ranges::find(memory_ranges, seed, &AddressRange::start);
+                    context_.emit(EventKind::memory_added, seed, false,
+                                  memory_range == memory_ranges.end() ? std::nullopt
+                                                                      : std::optional<AddressRange>{*memory_range});
+                }
             }
             dispatch(context_.take_pending_events());
         }
@@ -1450,6 +1508,9 @@ public:
             telemetry::Span analyzer_span{"analysis.legacy_analyzer", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "analyzer"};
             const auto& descriptor = descriptors[task.index];
+            for (AnalysisEvent& event : events) {
+                event.minimum_analyzer_priority = std::max(event.minimum_analyzer_priority, descriptor.priority);
+            }
             analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
             if (const auto enabled = analyzer_enabled(context_.options(), task.name))
                 analyzer_span.attribute("recode.analysis.enabled", *enabled);
@@ -1574,16 +1635,24 @@ public:
                     }
                     const auto trace_counts = trace_artifact_counts(artifacts_before);
                     jsonl_invocation_id = jsonl_trace->begin_invocation(
-                        task.name, descriptor.priority, triggers, callback_methods, events, input_addresses.size(),
-                        trace_counts, cache_preferred_task);
+                        task.name, descriptor.priority, triggers, callback_methods, events, trace_counts,
+                        cache_preferred_task);
                 }
-                if (!added.empty()) {
-                    registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
+                const std::int32_t previous_priority_floor = context_.pending_event_priority_floor_;
+                context_.pending_event_priority_floor_ = std::max(previous_priority_floor, descriptor.priority);
+                try {
+                    if (!added.empty()) {
+                        registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
+                    }
+                    if (!removed.empty()) {
+                        registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
+                    }
+                    collect_disassembly_commands();
+                } catch (...) {
+                    context_.pending_event_priority_floor_ = previous_priority_floor;
+                    throw;
                 }
-                if (!removed.empty()) {
-                    registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
-                }
-                collect_disassembly_commands();
+                context_.pending_event_priority_floor_ = previous_priority_floor;
                 const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
                 result.executed_analyzers.push_back(task.name);
                 if (progress_entry != analyzer_progress.end() &&
@@ -1768,7 +1837,7 @@ public:
                     const auto before_counts = artifact_counts(context_);
                     const auto trace_counts = trace_artifact_counts(before_counts);
                     jsonl_invocation_id = jsonl_trace->begin_invocation(
-                        analyzer_name, descriptor.priority, triggers, callback_methods, {}, 0U, trace_counts, false);
+                        analyzer_name, descriptor.priority, triggers, callback_methods, {}, trace_counts, false);
                 }
                 analyzer->analysis_ended(context_, result.cancelled);
                 const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;

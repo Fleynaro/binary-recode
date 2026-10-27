@@ -40,6 +40,16 @@ names for explicit arguments, and leaves storage to ABI recovery. Unsupported,
 incomplete, or receiver-adjusted member signatures are skipped instead of
 replacing existing facts.
 
+For data symbols, the analyzer also resolves supported fixed storage widths
+from CodeView primitive, modifier, typedef, pointer, array, enum, and aggregate
+records, then adds a typed Listing data object when the address is mapped and
+does not conflict with existing code or data. Unknown-size types are skipped;
+the native context currently preserves overlaps instead of reproducing all of
+Ghidra's data-unit clearing and replacement rules.
+The temporary type-size cache holds at most 16,384 referenced CodeView indexes
+per PDB apply pass and is released when that pass ends; type chains deeper than
+64 are treated as unresolved.
+
 PE exception metadata is seeded before analyzer scheduling as a one-byte
 function boundary with a provider end address. Normal PDB procedure application
 creates a one-byte function placeholder only when no function exists and does

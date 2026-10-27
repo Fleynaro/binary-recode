@@ -153,7 +153,7 @@ For completeness, this is the exact descriptor trigger/prerequisite inventory fr
 | Shared Return Calls | 398 | memory_added, code_added, reference_added, function_added | — |
 | Call-Fixup Installer | 301 | function_added, function_changed | — |
 | Subroutine References | 399 | code_added, reference_added, flow_changed | — |
-| Non-Returning Functions - Known | 97 | memory_added, external_added, function_name_changed | — |
+| Non-Returning Functions - Known | 97 | memory_added | — |
 | Function Start Search | 402 | memory_added | Function Start Pre Search |
 | Function Start Search In Functions | 498 | function_added | Function Start Search |
 | Constant Propagation | 596 | code_added, function_added | — |

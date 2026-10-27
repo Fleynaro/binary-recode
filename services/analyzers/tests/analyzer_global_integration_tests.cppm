@@ -419,6 +419,16 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     }));
     for (const auto& analyzer : manager.registry().analyzers()) {
         const auto& name = analyzer->descriptor().name;
+        // The aggregate fixture deliberately leaves post-code/data pattern scans and both PDB readers disabled;
+        // those optional callbacks must not be required in a run that explicitly has no such inputs.
+        const bool deliberately_disabled_without_input =
+            (name == "Function Start Search After Code" && !context.options().function_start_after_code) ||
+            (name == "Function Start Search After Data" && !context.options().function_start_after_data) ||
+            (name == "PDB Universal" && !context.options().pdb_universal) ||
+            (name == "PDB MSDIA" && !context.options().pdb_msdia);
+        if (deliberately_disabled_without_input) {
+            continue;
+        }
         EXPECT_TRUE(std::find(first.executed_analyzers.begin(), first.executed_analyzers.end(), name) !=
                     first.executed_analyzers.end())
             << "registered analyzer was never scheduled: " << name;
@@ -475,7 +485,16 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
               first.executed_analyzers.end());
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::stack));
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::unconditional_call));
-    EXPECT_TRUE(has_reference_kind(context, ReferenceKind::external));
+    const auto load_string_import = std::ranges::find_if(context.external_symbols(), [](const ExternalSymbol& symbol) {
+        return symbol.name == "LoadStringW";
+    });
+    ASSERT_NE(load_string_import, context.external_symbols().end());
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.target == load_string_import->iat_address && reference.kind == ReferenceKind::data &&
+               context.instructions().contains(reference.source) &&
+               context.instructions().at(reference.source).instruction.flow.kind ==
+                   sleigh_runtime::FlowKind::indirect_call;
+    })) << "Indirect imported calls retain the loader's pointer-cell READ relation";
     EXPECT_TRUE(has_unique_references(context));
     EXPECT_TRUE(has_string(context, "GTA-like native analysis integration fixture"));
     EXPECT_TRUE(has_string(context, "tick=%d entity=%s score=%u"));
@@ -504,8 +523,8 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
                symbol.demangled_name == "add";
     }));
 
-    // Imported APIs and no-return paths prove that external references are not
-    // mistaken for local functions and that call-flow repair survives the pass.
+    // Imported APIs and no-return paths prove that IAT slots remain external symbols without turning their pointer
+    // reads into direct local call edges, and that call-flow repair survives the pass.
     EXPECT_TRUE(std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
                             [](const ExternalSymbol& symbol) { return symbol.name == "LoadStringW"; }));
     const auto* abort_function = function_at_export(context, "engine_abort");

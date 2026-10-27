@@ -121,6 +121,23 @@ using Json = nlohmann::json;
     return "0x" + address_key(address);
 }
 
+/// Compares function display names while separating case-only formatting differences from other spelling changes.
+/// @param left Native function name.
+/// @param right Ghidra function name.
+/// @return True when both names have equal length and differ only by ASCII letter case.
+[[nodiscard]] bool names_equal_ignoring_ascii_case(std::string_view left, std::string_view right) noexcept {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    const auto lowercase = [](unsigned char value) {
+        return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A')) : value;
+    };
+    return std::ranges::equal(left, right, [&](char left_character, char right_character) {
+        return lowercase(static_cast<unsigned char>(left_character)) ==
+               lowercase(static_cast<unsigned char>(right_character));
+    });
+}
+
 /// Formats option booleans as readable profile values rather than integer stream output.
 /// @param value Effective analyzer setting.
 /// @return Lowercase JSON-style `true` or `false` text.
@@ -322,6 +339,7 @@ using Json = nlohmann::json;
         case ReferenceKind::stack: return "stack";
         case ReferenceKind::external: return "external";
         case ReferenceKind::parameter: return "parameter";
+        case ReferenceKind::indirection: return "indirection";
     }
     return "unknown";
 }
@@ -530,7 +548,7 @@ void write_function_report(const std::filesystem::path& path, Address entry, con
 
     output << "## Incoming references to the entry\n\n";
     const auto* incoming = context.reference_indices_to(entry);
-    std::array<std::size_t, 4> incoming_kinds{};
+    std::array<std::size_t, 5> incoming_kinds{};
     std::size_t valid_incoming{};
     std::size_t call_count{};
     std::size_t jump_count{};
@@ -551,6 +569,7 @@ void write_function_report(const std::filesystem::path& path, Address entry, con
                 case ReferenceKind::stack:
                 case ReferenceKind::parameter: ++incoming_kinds[2]; break;
                 case ReferenceKind::external: ++incoming_kinds[3]; break;
+                case ReferenceKind::indirection: ++incoming_kinds[4]; break;
                 case ReferenceKind::fallthrough: break;
             }
         }
@@ -559,7 +578,8 @@ void write_function_report(const std::filesystem::path& path, Address entry, con
     output << "- CALL references: `" << call_count << "`\n";
     output << "- JUMP references: `" << jump_count << "`\n";
     output << "- Data/scalar/stack references: `" << incoming_kinds[2] << "`\n";
-    output << "- External references: `" << incoming_kinds[3] << "`\n\n";
+    output << "- External references: `" << incoming_kinds[3] << "`\n";
+    output << "- Indirection references: `" << incoming_kinds[4] << "`\n\n";
     if (call_count == 0U) {
         output << "No native CALL references target this address in the final reference index.\n\n";
     }
@@ -1709,12 +1729,20 @@ export [[nodiscard]] std::size_t write_differential_report(
             discrepancies[entry].push_back("missing_native_entry");
             continue;
         }
+        const Json& metadata = oracle.expected_metadata(entry);
+        if (metadata.contains("name") && metadata["name"].is_string()) {
+            const std::string expected_name = metadata["name"].get<std::string>();
+            if (actual->name != expected_name) {
+                discrepancies[entry].push_back(names_equal_ignoring_ascii_case(actual->name, expected_name)
+                                                   ? "function_name_case_differs"
+                                                   : "function_name_differs");
+            }
+        }
         if (actual->body_ranges != expected->second) discrepancies[entry].push_back("body_ranges_differ");
         if (const auto expected_no_return = oracle.expected_no_return(entry);
             expected_no_return && actual->no_return != *expected_no_return) {
             discrepancies[entry].push_back("no_return_differs");
         }
-        const Json& metadata = oracle.expected_metadata(entry);
         if (metadata.contains("call_fixup")) {
             const std::string expected_call_fixup =
                 metadata["call_fixup"].is_string() ? metadata["call_fixup"].get<std::string>() : std::string{};
@@ -1769,7 +1797,23 @@ export [[nodiscard]] std::size_t write_differential_report(
     index << "\n## Counts\n\n";
     index << "- Ghidra oracle entries: `" << oracle.expected_functions().size() << "`\n";
     index << "- Native entries: `" << context.functions().size() << "`\n";
-    index << "- Function discrepancies: `" << discrepancies.size() << "`\n";
+    index << "- Function entries with reported differences: `" << discrepancies.size() << "`\n";
+    std::map<std::string, std::size_t, std::less<>> discrepancy_counts;
+    for (const auto& [entry, categories] : discrepancies) {
+        static_cast<void>(entry);
+        for (const auto& category : categories) {
+            ++discrepancy_counts[category];
+        }
+    }
+    index << "- Function name differences (case only): `"
+          << discrepancy_counts["function_name_case_differs"] << "`\n";
+    index << "- Function name differences (other spelling): `"
+          << discrepancy_counts["function_name_differs"] << "`\n";
+    index << "- Function body-range differences: `" << discrepancy_counts["body_ranges_differ"] << "`\n";
+    index << "- Function instruction-count differences: `" << discrepancy_counts["instruction_count_differs"] << "`\n";
+    index << "- Call-fixup differences: `" << discrepancy_counts["call_fixup_differs"] << "`\n";
+    index << "- Thunk-status differences: `" << discrepancy_counts["thunk_status_differs"] << "`\n";
+    index << "- No-return differences: `" << discrepancy_counts["no_return_differs"] << "`\n";
     index << "- Ghidra trace: `" << (ghidra_trace.empty() ? "not supplied" : ghidra_trace.string()) << "`\n";
     const auto ghidra_summary = ghidra_trace.empty() ? std::filesystem::path{}
                                                      : ghidra_trace.parent_path() / "SUMMARY.md";

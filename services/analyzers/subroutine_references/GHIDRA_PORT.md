@@ -39,11 +39,17 @@ instructions itself.
   only newly added code sources, checks already-decoded thunk flow, and creates the thunk target early; its
   setting defaults to `true` like Ghidra. The native callback is named `Create Thunks Early` in progress output so its
   timing and work can be measured separately even though Ghidra exposes it as a nested option under Subroutine References.
+- The priority-202 callback opts into `code_added` and `flow_changed` reentry after its first turn. Ghidra requeues the
+  same thunk analyzer for code discovered by later priorities; `AutoAnalysisManager.handleOverrides()` also calls
+  `codeDefined()` for flow-override changes, allowing `FunctionAnalyzer` to see the effective call flow. The native
+  pass reads the transformed call reference even though Sleigh's decoded instruction remains a jump. The
+  `EarlyThunkPassReentersAfterLaterCodeAddition` and
+  `EarlyThunkPassReentersAfterLaterFlowOverride` tests cover these two scheduling paths.
 - The early callback queries `AnalysisContext::reference_indices_from()` for changed call sources rather than rescanning
   the full reference vector. This keeps repeated event batches proportional to their source set; an empty-event
   re-analysis enumerates call instructions once.
-- Unconditional, conditional, computed, and external call-reference categories
-  are considered when the decoded instruction is a call flow.
+- Unconditional, conditional, computed, and external call-reference categories are considered, including jump
+  instructions whose reference has become call-like under `CALL_RETURN`.
 - A call whose target equals the actual fall-through is ignored.
 - Existing functions are preserved; only exact one-address nonterminal or
   oversized-instruction placeholders are repaired.
@@ -74,6 +80,12 @@ instructions itself.
   Function Analyzer, while this native run can materialize the same late edge
   from an already-decoded `CALLIND`. The reference event is scoped to its source
   address, so the analyzer rechecks only that call source.
+- The native scheduler opts `code_added` into priority reentry. GTA5's Ghidra trace shows `FunctionAnalyzer.added()`
+  runs again after late Function Start Search decoding and creates additional call-target functions at that point.
+  The native manager otherwise suppresses priority-399 callbacks for code emitted at priority 402; the explicit
+  reentry trigger restores the same event boundary while keeping each pass limited to newly added source addresses.
+  [`tests/subroutine_references_tests.cppm`](tests/subroutine_references_tests.cppm) contains a priority-402 code-producer
+  fixture that verifies this scheduling path and callee creation.
 - The native scheduler also subscribes to `flow_changed`. Ghidra's
   `InstructionDB.getFlowType()` applies `FlowOverride` dynamically, so after a
   `CALL_RETURN` override `FunctionAnalyzer` sees the original JMP as a call.
@@ -84,6 +96,7 @@ instructions itself.
   complete reference list for each mutation. Cancellation is checked while
   scanning and creating targets.
 - `create_only_thunks` implements the original optional thunk-only target filter.
+- Both early and optional thunk-only filters admit a clean register-indirect terminal flow when Ghidra's `getThunkedAddr()` returns the `Address.NO_ADDRESS` sentinel. This schedules function creation without inventing a destination; native `create_function()` therefore leaves the resulting wrapper ordinary. Focused regressions cover the priority-202 callback and `create_only_thunks` path in [`tests/subroutine_references_tests.cppm`](tests/subroutine_references_tests.cppm).
 - `create_thunks_early` enables the default-on priority-202 pass separately from the priority-399 ordinary target pass.
   Focused staged profiles may set it to `false` when their Ghidra invocation uses `--no-create-thunks-early`; the full
   default profile sets it to `true`.

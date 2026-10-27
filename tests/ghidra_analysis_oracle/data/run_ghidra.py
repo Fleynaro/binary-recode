@@ -37,8 +37,8 @@ WANTED_ANALYZERS = (
     "ASCII Strings",
     "Call Convention ID",
     "Call-Fixup Installer",
-    "Constant Propagation",
     "Condense Filler Bytes",
+    "Basic Constant Reference Analyzer",
     "Create Address Tables",
     "Data Reference",
     "Decompiler Parameter ID",
@@ -194,9 +194,9 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
 
 
 def listing_probe_addresses(value: str) -> list[str]:
-    """Normalize a comma-separated list of addresses used for listing diagnostics.
+    """Normalize one address or a comma-separated list used for listing diagnostics.
 
-    @param value Comma-separated addresses written as hexadecimal, with or without a `0x` prefix.
+    @param value Address text written as hexadecimal, with or without a `0x` prefix; commas may group values.
     @return Unique uppercase hexadecimal addresses in their original order.
     @raises argparse.ArgumentTypeError when an item is empty, malformed, or negative.
     """
@@ -345,6 +345,223 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
         }
         for reference in reference_manager.getReferencesTo(address)
     ]
+    pseudo_subroutine_validation = None
+    pseudo_flow_diagnostics = None
+    try:
+        from ghidra.app.util import PseudoDisassembler, PseudoDisassemblerContext
+        from jpype import JProxy
+
+        pseudo_disassembler = PseudoDisassembler(program)
+        pseudo_context = PseudoDisassemblerContext(program.getProgramContext())
+        function_iterator = program.getFunctionManager().getFunctions(True)
+        candidate_context = None
+        if function_iterator.hasNext():
+            context_function = function_iterator.next()
+            candidate_context = program.getProgramContext().getDisassemblyContext(context_function.getEntryPoint())
+        if candidate_context is not None:
+            # AIF reuses the RegisterValue associated with this repeated two-instruction key and seeds it at the
+            # candidate before checkValidSubroutine/followSubFlows. The integration PE currently has one such value.
+            pseudo_context.setValue(
+                candidate_context.getRegister(), address, candidate_context.getUnsignedValueIgnoreMask()
+            )
+        pseudo_valid = bool(pseudo_disassembler.checkValidSubroutine(address, pseudo_context, True, False))
+        pseudo_subroutine_validation = {
+            "valid": pseudo_valid,
+            "instructions_checked": int(pseudo_disassembler.getLastCheckValidInstructionCount()),
+        }
+        pseudo_flow = {
+            "instruction_count": 0,
+            "adds_information": False,
+            "instructions": [],
+        }
+
+        def process_pseudo_instruction(pseudo_instruction: object) -> bool:
+            """Mirror the AIF follow-flow evidence callback for a bounded address probe."""
+            if pseudo_instruction is None:
+                pseudo_flow["adds_information"] = False
+                pseudo_flow["instructions"].append({"decode_failed": True})
+                return False
+            pseudo_flow["instruction_count"] += 1
+            flow_type = pseudo_instruction.getFlowType()
+            is_terminal = bool(flow_type.isTerminal())
+            flows = list(pseudo_instruction.getFlows())
+            first_flow = address_text(flows[0]) if flows else None
+            mapped_flow = bool(flows) and bool(program.getMemory().contains(flows[0]))
+            known_code_flow = bool(flows) and listing.getInstructionAt(flows[0]) is not None
+            if is_terminal:
+                keep_going = True
+            elif flows and not mapped_flow:
+                pseudo_flow["adds_information"] = False
+                keep_going = False
+            else:
+                if bool(flow_type.isCall()):
+                    pseudo_flow["adds_information"] = True
+                if bool(flow_type.isJump()) and known_code_flow:
+                    pseudo_flow["adds_information"] = True
+                keep_going = True
+            pseudo_flow["instructions"].append(
+                {
+                    "address": address_text(pseudo_instruction.getAddress()),
+                    "text": str(pseudo_instruction),
+                    "flow_type": str(flow_type),
+                    "terminal": is_terminal,
+                    "has_fallthrough": bool(pseudo_instruction.hasFallthrough()),
+                    "fall_through": address_text(pseudo_instruction.getFallThrough())
+                    if pseudo_instruction.getFallThrough() is not None
+                    else None,
+                    "first_flow": first_flow,
+                    "first_flow_mapped": mapped_flow,
+                    "first_flow_is_existing_instruction": known_code_flow,
+                    "continues": keep_going,
+                }
+            )
+            return keep_going
+
+        pseudo_processor = JProxy(
+            "ghidra.app.util.PseudoFlowProcessor",
+            dict(process=process_pseudo_instruction, followFlows=lambda _instruction: True),
+        )
+        pseudo_flow_body = pseudo_disassembler.followSubFlows(address, pseudo_context, 4000, pseudo_processor)
+        defined_data_iterator = program.getListing().getDefinedData(pseudo_flow_body, True)
+        defined_data_samples = []
+        defined_data_found = bool(defined_data_iterator.hasNext())
+        while defined_data_iterator.hasNext() and len(defined_data_samples) < 16:
+            data_item = defined_data_iterator.next()
+            defined_data_samples.append(
+                {
+                    "address": address_text(data_item.getAddress()),
+                    "end": address_text(data_item.getMaxAddress()),
+                    "data_type": str(data_item.getDataType().getName()),
+                    "length": int(data_item.getLength()),
+                }
+            )
+        pseudo_flow["body_ranges"] = [
+            {"start": address_text(item.getMinAddress()), "end": address_text(item.getMaxAddress())}
+            for item in pseudo_flow_body.getAddressRanges()
+        ]
+        pseudo_flow["defined_data_found"] = defined_data_found
+        pseudo_flow["defined_data_sample_count"] = len(defined_data_samples)
+        pseudo_flow["defined_data_samples_truncated"] = bool(defined_data_iterator.hasNext())
+        pseudo_flow["defined_data_samples"] = defined_data_samples
+        if pseudo_flow["instruction_count"] <= 2 or (
+            not pseudo_flow["adds_information"] and pseudo_flow["instruction_count"] < 50
+        ):
+            pseudo_flow["aif_rejection_reason"] = (
+                "pseudo_body_too_short"
+                if pseudo_flow["instruction_count"] <= 2
+                else "insufficient_information_and_start_frequency_below_50"
+            )
+        pseudo_flow_diagnostics = pseudo_flow
+    except Exception as error:
+        # Preserve listing evidence even when a language-specific pseudo decoder cannot validate this address.
+        pseudo_subroutine_validation = {"error": type(error).__name__, "message": str(error)[:240]}
+        pseudo_flow_diagnostics = {"error": type(error).__name__, "message": str(error)[:240]}
+
+    aif_signature_diagnostics = None
+    try:
+        from ghidra.app.plugin.processors.sleigh import SleighDebugLogger
+        from ghidra.app.plugin.processors.sleigh.SleighDebugLogger import SleighDebugMode
+        from ghidra.program.model.mem import MemoryBufferImpl
+        from ghidra.app.util import PseudoDisassemblerContext
+
+        listing = program.getListing()
+        program_context = program.getProgramContext()
+        debug_mode = SleighDebugMode.MASKS_ONLY
+
+        def masked_instruction_bytes(
+            entry: object, context: object = None, candidate: bool = False, candidate_second: bool = False
+        ) -> bytes:
+            """Recreate AIF's two instruction signature bytes using SleighDebugLogger masks."""
+            if candidate:
+                pseudo_context = PseudoDisassemblerContext(program_context)
+                if context is not None:
+                    pseudo_context.flowStart(entry)
+                    pseudo_context.setRegisterValue(context)
+                logger = SleighDebugLogger(
+                    MemoryBufferImpl(program.getMemory(), entry), pseudo_context, program.getLanguage(), debug_mode
+                )
+            else:
+                logger = SleighDebugLogger(program, entry, debug_mode)
+            if logger.parseFailed():
+                return b""
+            mask = bytearray((int(byte) & 0xFF) for byte in logger.getInstructionMask())
+            if len(mask) == 1:
+                mask[0] = 0xFF
+            first = bytes((int(byte) & 0xFF) for byte in logger.getMaskedBytes(bytes(mask)))
+            next_entry = entry.add(len(first))
+            if not candidate and listing.getInstructionAt(next_entry) is None:
+                # Ghidra's frequency map hashes the following instruction only when it already exists in Listing.
+                # Candidate scanning differs: it always decodes a second instruction from the program bytes.
+                return first
+            if candidate and not candidate_second:
+                return first
+            next_logger = (
+                SleighDebugLogger(
+                    MemoryBufferImpl(program.getMemory(), next_entry), pseudo_context, program.getLanguage(), debug_mode
+                )
+                if candidate
+                else SleighDebugLogger(program, next_entry, debug_mode)
+            )
+            if next_logger.parseFailed():
+                return b""
+            next_mask = bytearray((int(byte) & 0xFF) for byte in next_logger.getInstructionMask())
+            if len(next_mask) == 1:
+                next_mask[0] = 0xFF
+            second = bytes((int(byte) & 0xFF) for byte in next_logger.getMaskedBytes(bytes(next_mask)))
+            return first + second
+
+        def java_big_integer_key(raw: bytes) -> int:
+            """Use signed BigInteger(byte[]) semantics from Ghidra's HashMap signature keys."""
+            return int.from_bytes(raw, byteorder="big", signed=True) if raw else 0
+
+        function_manager = program.getFunctionManager()
+        frequencies: dict[int, int] = {}
+        key_contexts: dict[int, object] = {}
+        contexts: dict[str, object] = {}
+        for function in function_manager.getFunctions(True):
+            function_entry = function.getEntryPoint()
+            if listing.getInstructionAt(function_entry) is None:
+                continue
+            raw_key = masked_instruction_bytes(function_entry)
+            if not raw_key:
+                continue
+            key = java_big_integer_key(raw_key)
+            frequencies[key] = frequencies.get(key, 0) + 1
+            key_contexts.setdefault(key, program_context.getDisassemblyContext(function_entry))
+            context_value = program_context.getDisassemblyContext(function_entry)
+            context_key = "<null>" if context_value is None else str(context_value)
+            contexts.setdefault(context_key, context_value)
+
+        candidate_matches = []
+        for context_key, context_value in contexts.items():
+            candidate_raw_key = masked_instruction_bytes(
+                address, context_value, candidate=True, candidate_second=True
+            )
+            if not candidate_raw_key:
+                candidate_matches.append({"context": context_key, "signature_available": False})
+                continue
+            candidate_key = java_big_integer_key(candidate_raw_key)
+            mapped_context = key_contexts.get(candidate_key)
+            candidate_matches.append(
+                {
+                    "context": context_key,
+                    "signature_available": True,
+                    "signature_hex": candidate_raw_key.hex(),
+                    "start_count": frequencies.get(candidate_key),
+                    "mapped_signature_context": "<null>" if mapped_context is None else str(mapped_context),
+                    "context_matches_map_value": mapped_context == context_value,
+                    "passes_aif_frequency_gate": frequencies.get(candidate_key, 0) >= 4
+                    and mapped_context == context_value,
+                }
+            )
+        aif_signature_diagnostics = {
+            "known_function_count": int(function_manager.getFunctionCount()),
+            "distinct_context_count": len(contexts),
+            "candidate_context_matches": candidate_matches,
+        }
+    except Exception as error:
+        # This diagnostic is supplementary; it must not prevent other listing facts from being emitted.
+        aif_signature_diagnostics = {"error": type(error).__name__, "message": str(error)[:240]}
 
     return {
         "address": address_text(address),
@@ -377,6 +594,9 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
         else None,
         "outgoing_references": outgoing_references,
         "incoming_references": incoming_references,
+        "pseudo_subroutine_validation": pseudo_subroutine_validation,
+        "pseudo_flow_diagnostics": pseudo_flow_diagnostics,
+        "aif_signature_diagnostics": aif_signature_diagnostics,
     }
 
 
@@ -574,6 +794,132 @@ def collect_entity_counts(program: object) -> dict[str, object]:
         "bookmarks": {"total": bookmark_count, "by_category": dict(sorted(bookmark_categories.items()))},
         "external_entry_points": external_entry_points,
     }
+
+
+def render_instruction_inventory_json(input_path: Path, enabled_analyzers: list[str], program: object) -> str:
+    """Render the exact post-analysis Listing instruction starts for differential set comparison.
+
+    @param input_path Executable imported for this oracle pass.
+    @param enabled_analyzers Analyzer names selected for the pass.
+    @param program Analyzed Ghidra program whose Listing owns the instruction units.
+    @return Stable JSON with every instruction start and its decoded length.
+    """
+    instructions = []
+    iterator = program.getListing().getInstructions(True)
+    while iterator.hasNext():
+        instruction = iterator.next()
+        instructions.append(
+            {
+                "address": f"0x{address_value(instruction.getAddress()):X}",
+                "length": int(instruction.getLength()),
+            }
+        )
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "input_executable": str(input_path),
+            "enabled_analyzers": enabled_analyzers,
+            "instruction_count": len(instructions),
+            "instructions": instructions,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+
+def render_stack_variable_inventory_json(input_path: Path, enabled_analyzers: list[str], program: object) -> str:
+    """Render local functions' final stack variables for per-function analyzer comparison.
+
+    @param input_path Executable imported for this oracle pass.
+    @param enabled_analyzers Analyzer names selected for the pass.
+    @param program Analyzed Ghidra program whose FunctionDB owns stack variables.
+    @return Stable JSON rows keyed by function entry, stack offset, and storage size.
+    """
+    from ghidra.program.model.listing import Parameter
+
+    functions = []
+    variable_count = 0
+    for function in function_rows(program):
+        variables = []
+        for variable in function.getAllVariables():
+            if not variable.isStackVariable():
+                continue
+            variables.append(
+                {
+                    "offset": int(variable.getStackOffset()),
+                    "size": int(variable.getLength()),
+                    "name": str(variable.getName()),
+                    "parameter": isinstance(variable, Parameter),
+                    "data_type": str(variable.getDataType().getName()),
+                    "storage": str(variable.getVariableStorage()),
+                }
+            )
+        if not variables:
+            continue
+        variables.sort(key=lambda row: (row["offset"], row["size"], row["name"], row["parameter"]))
+        variable_count += len(variables)
+        functions.append(
+            {
+                "entry_address": f"0x{address_value(function.getEntryPoint()):X}",
+                "name": str(function.getName()),
+                "variables": variables,
+            }
+        )
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "input_executable": str(input_path),
+            "enabled_analyzers": enabled_analyzers,
+            "variable_count": variable_count,
+            "functions": functions,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+
+def render_stack_reference_inventory_json(input_path: Path, enabled_analyzers: list[str], program: object) -> str:
+    """Render final Listing references that Ghidra classifies as stack references.
+
+    @param input_path Executable imported for this oracle pass.
+    @param enabled_analyzers Analyzer names selected for the pass.
+    @param program Analyzed Ghidra program whose Listing owns instruction references.
+    @return Stable rows keyed by function entry, source instruction, and stack address.
+    """
+    references = []
+    for function in function_rows(program):
+        if function.isExternal():
+            continue
+        function_entry = address_value(function.getEntryPoint())
+        function_name = str(function.getName())
+        instructions = program.getListing().getInstructions(function.getBody(), True)
+        while instructions.hasNext():
+            instruction = instructions.next()
+            for reference in instruction.getReferencesFrom():
+                if not reference.isStackReference():
+                    continue
+                references.append(
+                    {
+                        "function_entry": f"0x{function_entry:X}",
+                        "function_name": function_name,
+                        "source_address": f"0x{address_value(instruction.getMinAddress()):X}",
+                        "target": str(reference.getToAddress()),
+                    }
+                )
+    references.sort(
+        key=lambda row: (row["function_entry"], row["source_address"], row["target"], row["function_name"])
+    )
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "input_executable": str(input_path),
+            "enabled_analyzers": enabled_analyzers,
+            "reference_count": len(references),
+            "references": references,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
 
 
 def render_entity_counts_json(
@@ -930,10 +1276,73 @@ def configure_analysis(
         and options.getBoolean(name, False)
     )
     if not enabled:
-        raise RuntimeError("Ghidra exposed no enabled analyzers after configuration")
+        available_names = ", ".join(repr(name) for name in sorted(available))
+        raise RuntimeError(
+            "Ghidra exposed no enabled analyzers after configuration. "
+            f"Available analyzer names: {available_names}"
+        )
     missing = sorted(requested - available)
     parameters = analyzer_parameters(options, enabled)
     return enabled, missing, parameters, selection_mode, sorted(excluded_analyzers)
+
+
+def attach_fid_databases(paths: list[Path]) -> dict[str, object]:
+    """Temporarily attach packed Function ID databases to the current Ghidra process.
+
+    @param paths Packed `.fidb` files whose library inventory should be visible to Function ID analysis.
+    @return State required to restore this process's FID registry and preferences after analysis.
+    @raises RuntimeError when Ghidra rejects any requested FID database.
+    """
+    if not paths:
+        return {}
+
+    from ghidra.feature.fid.db import FidFileManager
+    from ghidra.framework.preferences import Preferences
+    from java.io import File
+
+    manager = FidFileManager.getInstance()
+    old_user_files = Preferences.getProperty("FID.USER.ADDED")
+    known_paths = {
+        Path(str(fid_file.getPath())).resolve()
+        for fid_file in manager.getUserAddedFiles()
+    }
+    added_files = []
+    state = {
+        "manager": manager,
+        "added_files": added_files,
+        "old_user_files": old_user_files,
+    }
+    try:
+        for path in paths:
+            resolved = path.resolve()
+            if resolved in known_paths:
+                continue
+            fid_file = manager.addUserFidFile(File(str(resolved)))
+            if fid_file is None:
+                raise RuntimeError(f"Ghidra rejected Function ID database: {resolved}")
+            added_files.append(fid_file)
+            known_paths.add(resolved)
+    except Exception:
+        restore_fid_databases(state)
+        raise
+
+    return state
+
+
+def restore_fid_databases(state: dict[str, object]) -> None:
+    """Remove only FID files attached by this run and restore the prior preference value.
+
+    @param state Temporary registration state returned by `attach_fid_databases`.
+    """
+    if not state:
+        return
+
+    from ghidra.framework.preferences import Preferences
+
+    manager = state["manager"]
+    for fid_file in reversed(state["added_files"]):
+        manager.removeUserFile(fid_file)
+    Preferences.setProperty("FID.USER.ADDED", state["old_user_files"])
 
 
 def function_signature(function: object) -> str:
@@ -1417,6 +1826,7 @@ def render_summary(
     shuffle: bool,
     functions_json: bool,
     function_reports_enabled: bool,
+    additional_fid_databases: list[Path],
     timings: dict[str, float],
 ) -> str:
     """Render the run manifest and index of generated function reports.
@@ -1435,6 +1845,7 @@ def render_summary(
     @param shuffle Whether the selected subset was sampled randomly.
     @param functions_json Whether the complete JSON inventory was generated.
     @param function_reports_enabled Whether individual per-function Markdown files were generated.
+    @param additional_fid_databases Packed Function ID databases attached only for this process.
     @param timings Measured stage durations in seconds for analysis and export.
     @return Summary Markdown including environment, binary, architecture, and index.
     """
@@ -1514,7 +1925,16 @@ def render_summary(
         f"- **Sample selection:** `{'random subset, displayed by entry address' if shuffle and len(selected) < len(functions) else 'ascending entry address'}`",
         f"- **Complete function JSON:** `{'functions.json' if functions_json else 'disabled'}`",
         "",
+        "## Additional analyzer inputs",
+        "",
+        "These are packed Function ID databases attached for this process; the runner removes the temporary registrations before exit.",
+        "",
     ]
+    if additional_fid_databases:
+        lines.extend(f"- **Function ID database:** `{markdown_cell(path.name)}`" for path in additional_fid_databases)
+    else:
+        lines.append("- No additional Function ID databases were attached.")
+    lines.append("")
     lines.extend(
         [
             "## Listing artifacts",
@@ -1602,6 +2022,14 @@ def parse_arguments() -> argparse.Namespace:
         help="Comma-separated analyzer names to exclude from the selected preset or explicit list.",
     )
     parser.add_argument(
+        "--fid-database",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Temporarily attach a packed .fidb database to Ghidra's Function ID service; may be repeated.",
+    )
+    parser.add_argument(
         "--create-thunks-early",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1643,6 +2071,21 @@ def parse_arguments() -> argparse.Namespace:
         help="Export before/after counts and breakdowns for references, defined data, symbols, stack variables, and other Listing entities.",
     )
     parser.add_argument(
+        "--instruction-addresses-json",
+        type=Path,
+        help="Export every final Listing instruction start and length for exact native/Ghidra inventory comparison.",
+    )
+    parser.add_argument(
+        "--stack-variables-json",
+        type=Path,
+        help="Export final per-function stack-variable rows for exact native/Ghidra inventory comparison.",
+    )
+    parser.add_argument(
+        "--stack-references-json",
+        type=Path,
+        help="Export final per-instruction Ghidra Stack references for focused analyzer differential analysis.",
+    )
+    parser.add_argument(
         "--analysis-only",
         action="store_true",
         help="Import and analyze the executable, then exit without creating reports or JSON.",
@@ -1656,9 +2099,16 @@ def parse_arguments() -> argparse.Namespace:
         help="Inspect one exact function entry immediately after import and exit before configuring or running analyzers.",
     )
     parser.add_argument(
+        "--pseudo-subroutine-addresses",
+        type=listing_probe_addresses,
+        metavar="ADDRESSES",
+        help="Probe comma-separated addresses with Ghidra PseudoDisassembler.isValidSubroutine immediately after import.",
+    )
+    parser.add_argument(
         "--listing-probe-addresses",
         type=listing_probe_addresses,
-        help="Comma-separated addresses whose decoded instruction, reference, memory, and function evidence should be exported after analysis.",
+        nargs="+",
+        help="One or more addresses (comma grouping also accepted) whose Listing, reference, memory, function, and pseudo-flow evidence should be exported after analysis.",
     )
     parser.add_argument(
         "--listing-probes-json",
@@ -1693,10 +2143,22 @@ def parse_arguments() -> argparse.Namespace:
         help="functions.json whose entries filter noisy function-start and call-target decision events.",
     )
     arguments = parser.parse_args()
+    if arguments.listing_probe_addresses is not None:
+        arguments.listing_probe_addresses = [
+            address
+            for address_group in arguments.listing_probe_addresses
+            for address in address_group
+        ]
     if arguments.listing_probes_json is not None and arguments.listing_probe_addresses is None:
         parser.error("--listing-probes-json requires --listing-probe-addresses")
     if arguments.analysis_only and arguments.entity_counts_json is not None:
         parser.error("--entity-counts-json cannot be used with --analysis-only")
+    if arguments.analysis_only and arguments.instruction_addresses_json is not None:
+        parser.error("--instruction-addresses-json cannot be used with --analysis-only")
+    if arguments.analysis_only and arguments.stack_variables_json is not None:
+        parser.error("--stack-variables-json cannot be used with --analysis-only")
+    if arguments.analysis_only and arguments.stack_references_json is not None:
+        parser.error("--stack-references-json cannot be used with --analysis-only")
     return arguments
 
 
@@ -1748,6 +2210,13 @@ def main() -> int:
     if input_path.suffix.lower() != ".exe":
         print(f"Input must be a .exe file: {input_path}", file=sys.stderr)
         return 2
+    for fid_database in arguments.fid_database:
+        if not fid_database.is_file():
+            print(f"Function ID database does not exist: {fid_database}", file=sys.stderr)
+            return 2
+        if fid_database.suffix.lower() != ".fidb":
+            print(f"Function ID database must be a packed .fidb file: {fid_database}", file=sys.stderr)
+            return 2
     output_dir = (
         arguments.output_dir.resolve()
         if arguments.output_dir is not None
@@ -1756,7 +2225,21 @@ def main() -> int:
 
     import pyghidra
 
-    pyghidra.start()
+    # Pass the validated installation explicitly. The PyGhidra launcher falls back to its saved
+    # "lastrun" location when this is omitted; that can silently select a different Ghidra tree
+    # when multiple versions or source worktrees have been used on the same machine.
+    ghidra_install_dir = os.environ.get("GHIDRA_INSTALL_DIR")
+    if not ghidra_install_dir:
+        print("GHIDRA_INSTALL_DIR must point to the selected Ghidra installation.", file=sys.stderr)
+        return 2
+    selected_install_dir = Path(ghidra_install_dir).resolve()
+    os.environ["GHIDRA_INSTALL_DIR"] = str(selected_install_dir)
+    launcher = pyghidra.start(install_dir=selected_install_dir)
+    print(f"[+] PyGhidra selected installation: {selected_install_dir}")
+    if launcher is not None and Path(str(launcher.install_dir)).resolve() != selected_install_dir:
+        raise RuntimeError(
+            f"PyGhidra selected {launcher.install_dir}, expected {selected_install_dir}"
+        )
     shared_return_trace_values = {
         "owner": arguments.shared_return_trace_owner,
         "source": arguments.shared_return_trace_source,
@@ -1802,8 +2285,10 @@ def main() -> int:
     project = None
     program = None
     decompiler = None
+    fid_database_registration = {}
     script_host_acquired = False
-    if not arguments.analysis_only and arguments.inspect_imported_function_address is None:
+    analyzer_jsonl_trace = None
+    if not arguments.analysis_only and arguments.inspect_imported_function_address is None and arguments.pseudo_subroutine_addresses is None:
         output_dir.mkdir(parents=True, exist_ok=True)
     try:
         # The resource analyzer can invoke GhidraScript modules. The bundle host
@@ -1833,6 +2318,43 @@ def main() -> int:
             print("[+] Imported-program inspection only; analyzers were not configured or run")
             return 0
 
+        if arguments.pseudo_subroutine_addresses is not None:
+            from ghidra.app.util import PseudoDisassembler
+
+            pseudo_disassembler = PseudoDisassembler(program)
+            symbol_table = program.getSymbolTable()
+            execute_set = program.getMemory().getExecuteSet()
+            probes = []
+            for probe_text in arguments.pseudo_subroutine_addresses:
+                probe = inspect_function(program, probe_text)
+                address = program.getAddressFactory().getDefaultAddressSpace().getAddress(
+                    int(probe_text, 16)
+                )
+                valid = bool(pseudo_disassembler.isValidSubroutine(address))
+                primary_symbol = symbol_table.getPrimarySymbol(address)
+                probes.append(
+                    {
+                        "entry_address": probe["entry_address"],
+                        "imported_function_present": probe["present"],
+                        "containing_function_entry": probe.get("containing_function_entry"),
+                        "executable": bool(execute_set.contains(address)),
+                        "is_external_entry_point": bool(symbol_table.isExternalEntryPoint(address)),
+                        "primary_symbol_is_external_entry_point": (
+                            bool(primary_symbol.isExternalEntryPoint()) if primary_symbol else None
+                        ),
+                        "primary_symbol_source": str(primary_symbol.getSource()) if primary_symbol else None,
+                        "primary_symbol_type": str(primary_symbol.getSymbolType()) if primary_symbol else None,
+                        "pseudo_valid_subroutine": valid,
+                        "pseudo_valid_instruction_count": int(
+                            pseudo_disassembler.getLastCheckValidInstructionCount()
+                        ),
+                    }
+                )
+            print("[+] Imported pseudo-subroutine probes: " + json.dumps(probes, sort_keys=True))
+            print(f"[+] Import and program setup: {program_setup_seconds:.2f} seconds")
+            print("[+] Imported-program inspection only; analyzers were not configured or run")
+            return 0
+
         analyzer_configuration_started = time.perf_counter()
         before_count = len(function_rows(program))
         try:
@@ -1847,6 +2369,13 @@ def main() -> int:
             print(f"Analyzer configuration failed: {error}", file=sys.stderr)
             return 2
         analyzer_configuration_seconds = time.perf_counter() - analyzer_configuration_started
+        try:
+            fid_database_registration = attach_fid_databases(arguments.fid_database)
+        except Exception as error:
+            print(f"Function ID database configuration failed: {error}", file=sys.stderr)
+            return 2
+        if arguments.fid_database:
+            print(f"[+] Temporarily attached {len(arguments.fid_database)} Function ID database(s)")
 
         # Keep the pre-analysis string snapshot so callers can distinguish
         # strings created or changed by the selected analyzers from imported data.
@@ -1859,6 +2388,31 @@ def main() -> int:
 
         # Keep the exact Ghidra auto-analysis call separate from import and
         # export work so the resulting value is comparable with ReCode analysis.
+        if os.environ.get("RECODE_ANALYZER_JSONL_TRACE_DIR"):
+            # Use the same invocation/detail trace writer as the headless Java integration runner. This is opt-in so
+            # ordinary oracle generation does not add per-mutation disk traffic or alter its runtime behavior.
+            from ghidra.app.plugin.core.analysis import AnalyzerJsonlTrace
+
+            trace_directory = AnalyzerJsonlTrace.configureFromEnvironment()
+            if trace_directory is None:
+                raise RuntimeError("Analyzer JSONL tracing was requested but could not be initialized")
+            analyzer_jsonl_trace = AnalyzerJsonlTrace
+            from java.lang import Class
+
+            trace_class_location = Class.forName(
+                "ghidra.app.plugin.core.analysis.AnalyzerJsonlTrace"
+            ).getProtectionDomain().getCodeSource().getLocation()
+            from java.io import File
+
+            trace_class_path = Path(str(File(trace_class_location.toURI()).getCanonicalPath())).resolve()
+            try:
+                trace_class_path.relative_to(selected_install_dir)
+            except ValueError as error:
+                raise RuntimeError(
+                    f"Analyzer JSONL tracer loaded outside selected Ghidra installation: {trace_class_path}"
+                ) from error
+            print(f"[+] Analyzer JSONL tracer loaded from selected installation: {trace_class_path}")
+            print(f"[+] Analyzer JSONL trace: {trace_directory}")
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
@@ -1879,6 +2433,39 @@ def main() -> int:
                 newline="\n",
             )
             print(f"[+] Wrote entity counts {entity_counts_path}")
+
+        if arguments.instruction_addresses_json is not None:
+            # Preserve exact Listing membership so global code-count drift can be localized by address.
+            instruction_addresses_path = arguments.instruction_addresses_json.resolve()
+            instruction_addresses_path.parent.mkdir(parents=True, exist_ok=True)
+            instruction_addresses_path.write_text(
+                render_instruction_inventory_json(input_path, enabled, program),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote Listing instruction addresses {instruction_addresses_path}")
+
+        if arguments.stack_variables_json is not None:
+            # The row-level inventory is opt-in because large programs can have many stack-variable records.
+            stack_variables_path = arguments.stack_variables_json.resolve()
+            stack_variables_path.parent.mkdir(parents=True, exist_ok=True)
+            stack_variables_path.write_text(
+                render_stack_variable_inventory_json(input_path, enabled, program),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote stack-variable inventory {stack_variables_path}")
+
+        if arguments.stack_references_json is not None:
+            # Stack references localize missing variables to the exact instruction that supplied each stack access.
+            stack_references_path = arguments.stack_references_json.resolve()
+            stack_references_path.parent.mkdir(parents=True, exist_ok=True)
+            stack_references_path.write_text(
+                render_stack_reference_inventory_json(input_path, enabled, program),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote stack-reference inventory {stack_references_path}")
 
         if arguments.bookmarks_json is not None:
             # Bookmark addresses expose analyzer products that the function inventory cannot account for.
@@ -2066,6 +2653,7 @@ def main() -> int:
                 arguments.shuffle,
                 arguments.functions_json,
                 not arguments.skip_function_reports,
+                arguments.fid_database,
                 timings,
             ),
             encoding="utf-8",
@@ -2080,6 +2668,9 @@ def main() -> int:
     finally:
         # Close the decompiler before the program and project release their
         # shared database handles; then remove only the temporary project.
+        if analyzer_jsonl_trace is not None:
+            analyzer_jsonl_trace.close()
+        restore_fid_databases(fid_database_registration)
         if differential_telemetry is not None:
             differential_telemetry.closeDifferentialTrace()
         if decompiler is not None:

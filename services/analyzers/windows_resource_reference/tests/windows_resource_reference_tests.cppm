@@ -33,13 +33,25 @@ TEST(WindowsResourceReferenceAnalyzerTest, ResolvesStringTableReferences) {
     WindowsResourceReferenceAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
 
+    std::string call_diagnostics;
+    for (const auto& [address, record] : context.instructions()) {
+        if (record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_call) {
+            call_diagnostics += std::format(" call=0x{:X}/asm={} ", address, record.instruction.assembly);
+        }
+    }
+    for (const auto& reference : context.references()) {
+        call_diagnostics += std::format(" ref=0x{:X}->0x{:X}/kind={}/access={} ", reference.source,
+                                        reference.target, static_cast<unsigned>(reference.kind),
+                                        static_cast<unsigned>(reference.access));
+    }
+
     const auto resource_references =
         std::count_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
             return reference.kind == ReferenceKind::data && reference.analysis_source &&
                    ((reference.source == 0x14000102cULL && reference.target == 0x1400051daULL) ||
                     (reference.source == 0x14000104aULL && reference.target == 0x140005212ULL));
         });
-    EXPECT_EQ(resource_references, 2U);
+    EXPECT_EQ(resource_references, 2U) << call_diagnostics;
     EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [](const Reference& reference) {
         return reference.source == 0x14000102cULL && reference.target == 0x1400051daULL;
     }));

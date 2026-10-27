@@ -71,6 +71,7 @@ lcov.info
 core.*
 !core/core.cppm
 Testing/Temporary/
+__pycache__/
 
 # Ghidra analysis-oracle reports are regenerated locally for each executable.
 /tests/ghidra_analysis_oracle/data/report/

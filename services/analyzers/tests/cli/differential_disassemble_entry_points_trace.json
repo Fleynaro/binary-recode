@@ -1,0 +1,24 @@
+{
+  "$schema": "./analyzer_config.schema.json",
+  "profile": "minimal",
+  "description": "Isolates Disassemble Entry Points for focused Ghidra JSONL comparison.",
+  "repeat_count": 1,
+  "allowed_oracle_errors": 1000000,
+  "require_all_functions": true,
+  "progress_json": "analyzer_progress.json",
+  "summary_json": "summary.json",
+  "analyzers": [
+    "disassemble_entry_points"
+  ],
+  "options": {
+    "respect_execute_flag": true,
+    "restrict_disassembly_to_execute_memory": false,
+    "seed_provider_functions": true,
+    "create_analysis_bookmarks": true,
+    "allow_shared_function_body": false,
+    "create_only_thunks": false,
+    "create_thunks_early": true,
+    "maximum_disassembly_instructions": 100000,
+    "maximum_events": 1000000
+  }
+}

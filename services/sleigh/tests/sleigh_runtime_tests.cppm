@@ -426,6 +426,39 @@ TEST(SleighRuntime, DecodesVzeroupper) {
     expect_materialized_pcode(*result);
 }
 
+/// Verifies x86 REP-string p-code's internal loop does not leak out as a machine-instruction branch.
+TEST(SleighRuntime, KeepsRepStringInternalLoopsOutOfInstructionFlow) {
+    auto decoder = make_decoder();
+    const std::array<std::uint8_t, 2> stosb{0xf3, 0xaa};
+    const std::array<std::uint8_t, 3> stosw{0x66, 0xf3, 0xab};
+    const std::array<std::uint8_t, 2> movsb{0xf3, 0xa4};
+
+    for (const auto& [address, bytes, mnemonic] :
+         std::array<std::tuple<std::uint64_t, std::span<const std::uint8_t>, std::string_view>, 3>{
+             std::tuple{0x140000100ULL, std::span<const std::uint8_t>{stosb}, std::string_view{"STOSB"}},
+             std::tuple{0x140000200ULL, std::span<const std::uint8_t>{stosw}, std::string_view{"STOSW"}},
+             std::tuple{0x140000300ULL, std::span<const std::uint8_t>{movsb}, std::string_view{"MOVSB"}}}) {
+        const auto result = decoder.decode(address, bytes, x86_64_context());
+
+        ASSERT_TRUE(result.has_value()) << result.error().message;
+        std::string branch_details;
+        for (const auto& operation : result->pcode) {
+            if (operation.opcode != sleigh_runtime::PcodeOpcode::cbranch) {
+                continue;
+            }
+            branch_details += " CBRANCH";
+            for (const auto& input : operation.inputs) {
+                branch_details += " space=" + input.space.name() +
+                                  " offset=" + std::to_string(input.offset) + " size=" + std::to_string(input.size);
+            }
+        }
+        EXPECT_TRUE(result->mnemonic.starts_with(mnemonic));
+        EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::none) << branch_details;
+        EXPECT_FALSE(result->flow.target.has_value()) << branch_details;
+        EXPECT_TRUE(result->flow.has_fallthrough);
+    }
+}
+
 /// Verifies the syscall system instruction and its architecture-specific CALLOTHER emission.
 TEST(SleighRuntime, DecodesSyscall) {
     auto decoder = make_decoder();

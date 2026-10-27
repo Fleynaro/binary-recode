@@ -90,6 +90,32 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     }));
 }
 
+/// Verifies the separately selectable Ghidra pre-disassembly pattern analyzer can be omitted while ordinary
+/// Function Start Search remains enabled in an explicit oracle profile.
+TEST(FunctionStartSearchAnalyzerTest, PreSearchCanBeDisabledIndependently) {
+    auto context = load_fixture("function_start_search");
+    context.options().function_start_search = true;
+    context.options().function_start_pre_search = false;
+
+    std::vector<std::string> progress_analyzers;
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& snapshot) {
+        progress_analyzers.push_back(snapshot.analyzer);
+    });
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_FALSE(std::ranges::any_of(progress_analyzers, [](const std::string& analyzer) {
+        return analyzer == "Function Start Pre Search";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress_analyzers, [](const std::string& analyzer) {
+        return analyzer == "Function Start Search";
+    }));
+}
+
 /// Verifies Function Start Search preserves Ghidra's one-byte function when a decoded candidate would cross an
 /// already-defined instruction owned by the function immediately after it. The fixture encodes a REX prefix at the
 /// candidate address and the remaining MOV bytes at the existing function entry, so accepting the alternate decode

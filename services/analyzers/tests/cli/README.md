@@ -56,6 +56,8 @@ Positional invocation is also supported:
 | --progress-json path | Detailed live progress report. Defaults to analyzer_progress.json in the current directory. |
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
 | --native-bookmarks-json path | Export final native bookmark addresses, categories, and comments for row-level comparison with Ghidra's `--bookmarks-json` output. |
+| --stack-variables-json path | Opt in to a final per-function stack-variable inventory for focused comparison with Ghidra's `--stack-variables-json`; repeated runs write one file per pass. |
+| --stack-references-json path | Opt in to a final per-instruction Stack-reference inventory with source addresses and stack offsets for focused comparison with Ghidra's `--stack-references-json`; repeated runs write one file per pass. |
 | --differential-report dir | Write function and string indexes with one detailed Markdown dossier per sampled mismatch, plus native-trace.jsonl. Requires the function oracle. |
 | --strings-differential-report dir | Write per-string mismatch Markdown reports without requiring a function oracle; requires --strings-oracle. |
 | --ghidra-trace path | Optional Ghidra JSONL trace to merge into the per-function dossiers. |

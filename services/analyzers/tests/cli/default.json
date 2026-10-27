@@ -88,8 +88,9 @@
                     "address_table_auto_label":  false,
                     "address_table_relocation_guide":  true,
                     "address_table_allow_offcuts":  false,
-                    "function_id_minimum_instructions":  10,
+                    "function_id_minimum_instructions":  4,
                     "function_id_maximum_matches":  3,
+                    "function_id_ignore_database_filters":  false,
                     "decompiler_timeout_ms":  30000,
                     "data_archive_paths":  [
 

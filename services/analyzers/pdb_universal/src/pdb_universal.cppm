@@ -1882,6 +1882,8 @@ struct PdbApplySummary {
     std::size_t no_return_flags_applied{};
     /// Number of global data names promoted from PDB data records.
     std::size_t global_names_promoted{};
+    /// Number of PDB global or module data records that created a non-overlapping Listing data unit.
+    std::size_t data_objects_created{};
     /// True when cooperative cancellation stopped the symbol walk early.
     bool cancelled{};
 };
@@ -1947,6 +1949,77 @@ struct PdbApplySummary {
 PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal::PdbFile& pdb,
                           CancellationToken& cancellation) {
     PdbApplySummary summary;
+    const std::uint32_t pointer_width = context.image().optional_header().pe32_plus ? 8U : 4U;
+    // Cache only referenced types and cap retained entries; it is released with this PDB application pass.
+    constexpr std::size_t type_size_cache_limit = 16'384U;
+    std::unordered_map<std::uint32_t, std::optional<std::uint32_t>> type_size_cache;
+    std::unordered_set<std::uint32_t> resolving_type_sizes;
+    std::function<std::optional<std::uint32_t>(std::uint32_t, std::uint32_t)> type_size;
+    type_size = [&](std::uint32_t type_index, std::uint32_t depth) -> std::optional<std::uint32_t> {
+        if (depth >= 64U)
+            return std::nullopt;
+        if (type_index < 0x1000U) {
+            const std::uint32_t mode = type_index & 0x0700U;
+            if (mode != 0U)
+                return pointer_width;
+            switch (type_index & 0x00FFU) {
+                case 0x0008U: // HRESULT
+                case 0x0012U: // long
+                case 0x0022U: // unsigned long
+                case 0x0074U: // int
+                case 0x0075U: // unsigned int
+                case 0x0040U: // float
+                    return 4U;
+                case 0x0010U: // signed char
+                case 0x0020U: // unsigned char
+                case 0x0068U: // __int8
+                case 0x0069U: // unsigned __int8
+                case 0x0070U: // char
+                case 0x007CU: // char8_t
+                case 0x0030U: // bool
+                    return 1U;
+                case 0x0011U: // short
+                case 0x0021U: // unsigned short
+                case 0x0071U: // wchar_t
+                case 0x0072U: // short
+                case 0x0073U: // unsigned short
+                case 0x007AU: // char16_t
+                    return 2U;
+                case 0x0013U: // __int64
+                case 0x0023U: // unsigned __int64
+                case 0x0076U: // __int64
+                case 0x0077U: // unsigned __int64
+                case 0x0041U: // double
+                    return 8U;
+                case 0x007BU: // char32_t
+                    return 4U;
+                default:
+                    return std::nullopt;
+            }
+        }
+        if (const auto cached = type_size_cache.find(type_index); cached != type_size_cache.end())
+            return cached->second;
+        if (!resolving_type_sizes.insert(type_index).second)
+            return std::nullopt;
+        const auto record = std::ranges::lower_bound(pdb.type_records, type_index,
+                                                     {}, &recode::analyzer::PdbTypeRecord::type_index);
+        std::optional<std::uint32_t> resolved;
+        if (record != pdb.type_records.end() && record->type_index == type_index) {
+            if (record->size != 0U) {
+                resolved = record->size;
+            } else if (record->kind == "pointer") {
+                resolved = pointer_width;
+            } else if (record->element_type_index != 0U &&
+                       (record->kind == "modifier" || record->kind == "typedef" || record->kind == "enum" ||
+                        record->kind == "bitfield")) {
+                resolved = type_size(record->element_type_index, depth + 1U);
+            }
+        }
+        resolving_type_sizes.erase(type_index);
+        if (type_size_cache.size() < type_size_cache_limit)
+            type_size_cache.emplace(type_index, resolved);
+        return resolved;
+    };
     // Apply TPI graph nodes before function symbols so signature promotion can resolve exact aggregate and alias types.
     for (const auto& type : pdb.type_records) {
         if (cancellation.is_cancelled()) {
@@ -1959,17 +2032,28 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         return summary;
 
     // Procedure records carry explicit source types but no parameter storage; leave locations to ABI recovery and
-    // reject incomplete signatures so they cannot replace stronger existing facts with placeholders. Apply functions
-    // first so an overlapping PDB data record cannot replace a function's symbol.
+    // reject incomplete signatures so they cannot replace stronger existing facts with placeholders. Match Ghidra's
+    // symbol application phases: globals, publics, and linker groups are applied before module procedure symbols.
     auto symbols = pdb.symbols;
-    std::stable_sort(symbols.begin(), symbols.end(),
-                     [](const auto& left, const auto& right) { return left.function && !right.function; });
+    std::stable_sort(symbols.begin(), symbols.end(), [](const auto& left, const auto& right) {
+        const auto application_order = [](const auto& symbol) {
+            if (symbol.kind == "data" && symbol.global)
+                return 0;
+            if (symbol.kind == "public")
+                return 1;
+            if (symbol.kind == "section")
+                return 2;
+            return symbol.function ? 3 : 4;
+        };
+        return application_order(left) < application_order(right);
+    });
     for (const auto& symbol : symbols) {
         if (cancellation.is_cancelled()) {
             summary.cancelled = true;
             break;
         }
-        if (!symbol.function && symbol.kind != "data")
+        const bool address_label = symbol.kind == "public" || symbol.kind == "section";
+        if (!symbol.function && symbol.kind != "data" && !address_label)
             continue;
         if (symbol.function)
             ++summary.function_candidates;
@@ -1990,6 +2074,20 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
                     context.options().pdb_function_rvas.end())
                 continue;
         }
+        if (address_label) {
+            // Ghidra's PublicSymbolApplier and PeCoffGroupSymbolApplier create labels directly; they do not promote
+            // these records to functions or attach them to the PDB-symbol model.
+            const bool already_at_address = std::ranges::any_of(context.symbols(), [&](const SymbolRecord& existing) {
+                return existing.address == *address &&
+                       (existing.mangled_name == symbol.name || existing.demangled_name == symbol.name);
+            });
+            if (!already_at_address) {
+                summary.imported_symbols_added += context.add_symbol(
+                    SymbolRecord{*address, symbol.name, symbol.name, {}, "label", false, true,
+                                 SymbolSource::imported});
+            }
+            continue;
+        }
         const std::string type = symbol.kind == "procedure" ? "function" : symbol.kind;
         summary.pdb_records_added += context.add_pdb_symbol(
             PdbSymbolRecord{*address, symbol.name, function_symbol_path.namespace_name, type, symbol.size,
@@ -2000,6 +2098,15 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
         summary.imported_symbols_added += imported_symbol_added;
         if (!symbol.function) {
             summary.global_names_promoted += imported_symbol_added;
+            if (symbol.kind == "data" && symbol.name.find("`vftable'") == std::string::npos &&
+                (*address != context.image().optional_header().image_base ||
+                 pdb.type_name(symbol.type_index) == "_IMAGE_DOS_HEADER")) {
+                const std::string data_type = pdb.type_name(symbol.type_index);
+                if (const auto size = type_size(symbol.type_index, 0U); size && *size != 0U && data_type != "undefined" &&
+                    data_type != "unknown") {
+                    summary.data_objects_created += context.add_data(DataObject{*address, *size, data_type}) ? 1U : 0U;
+                }
+            }
             continue;
         }
         const auto* existing_function = context.function_at(*address);
@@ -2083,7 +2190,7 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
 /// @remarks Format analysis precedes block disassembly so the entry-point pass can inspect PDB-created placeholders.
 /// @return Scheduler descriptor for the identity-checked PDB import pass.
 AnalyzerDescriptor PdbUniversalAnalyzer::descriptor() const {
-    return {"PDB Universal", 100, {EventKind::memory_added}, {}};
+    return {"PDB Universal", 101, {EventKind::memory_added}, {}};
 }
 
 /// Parses the configured raw PDB once per event-driven pass and applies records.
@@ -2204,6 +2311,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.no_return_flags_applied));
     apply_span.attribute("recode.analysis.pdb.global_name_promoted_count",
                          static_cast<std::int64_t>(summary.global_names_promoted));
+    apply_span.attribute("recode.analysis.pdb.data_object_created_count",
+                         static_cast<std::int64_t>(summary.data_objects_created));
     apply_span.result(summary.cancelled ? "cancelled" : "applied");
     span.attribute("recode.analysis.pdb.symbol_count", static_cast<std::int64_t>(parsed->symbols.size()));
     span.attribute("recode.analysis.pdb.type_record_added_count",
@@ -2218,6 +2327,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    static_cast<std::int64_t>(summary.no_return_flags_applied));
     span.attribute("recode.analysis.pdb.global_name_promoted_count",
                    static_cast<std::int64_t>(summary.global_names_promoted));
+    span.attribute("recode.analysis.pdb.data_object_created_count",
+                   static_cast<std::int64_t>(summary.data_objects_created));
     span.attribute("recode.analysis.pdb_universal.identity_match", "matched");
     span.result(summary.cancelled ? "cancelled_during_apply" : "applied");
     telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB types and procedure metadata",
@@ -2230,7 +2341,9 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                               telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",
                                                static_cast<std::int64_t>(summary.function_signatures_applied)},
                               telemetry::Field{"recode.analysis.pdb.no_return_flag_count",
-                                               static_cast<std::int64_t>(summary.no_return_flags_applied)}});
+                                               static_cast<std::int64_t>(summary.no_return_flags_applied)},
+                              telemetry::Field{"recode.analysis.pdb.data_object_created_count",
+                                               static_cast<std::int64_t>(summary.data_objects_created)}});
 }
 
 } // namespace recode::analyzer

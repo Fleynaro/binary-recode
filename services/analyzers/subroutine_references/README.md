@@ -10,8 +10,12 @@ early-thunk and ordinary call-target passes.
   `CALLIND`; flow-change events revisit a JMP whose reference is upgraded to CALL by `CALL_RETURN`.
 - Produces: missing functions, thunk relationships, body changes, and
   `function_added` events.
-- Early thunk-only callback: priority `202`, controlled by the default-on `create_thunks_early` setting.
+- Early thunk-only callback: priority `202`, controlled by the default-on `create_thunks_early` setting; it reenters for
+  code added or effective flow changed after priority 202. This includes jump references converted to call references
+  by `CALL_RETURN`, matching Ghidra's effective `InstructionDB.getFlowType()` behavior.
 - Ordinary call-target callback: priority `399`.
+- The scheduler allows priority-`399` work to reenter for `code_added` facts emitted by later-priority analyzers;
+  this matches Ghidra's repeated `FunctionAnalyzer.added()` calls when late Function Start Search work decodes code.
 - Function construction is synchronous in [`AnalysisContext::create_function`](../shared/src/analyzer_context.cppm),
   which is the native equivalent of `CreateFunctionCmd.applyTo()` and its
   `FollowFlow`/overlap-repair calls.
@@ -26,10 +30,15 @@ instruction: under the default Disassembler setting, this includes direct-call t
 non-executable memory.
 
 The early callback filters the same indexed call edges to targets already recognizable as thunks in the current
-Listing. It responds to newly decoded code only, materializes those wrappers before Shared Return Calls, and leaves
-ordinary direct-call targets to the later callback. Event batches query outgoing references only for changed source
-instructions through the per-source reference index; the one-time empty-event re-analysis fallback visits the full
-reference list once.
+Listing. It materializes those wrappers before Shared Return Calls, reenters for newly decoded code and effective flow
+changes from later priorities, and leaves ordinary direct-call targets to the later callback. Event batches query
+outgoing references only for changed source instructions through the per-source reference index; the one-time
+empty-event re-analysis fallback visits the full reference list once.
+
+A clean register-indirect terminal jump with no resolvable outgoing reference still qualifies for early function
+creation, matching Ghidra's `Address.NO_ADDRESS` thunk sentinel. The resulting function remains ordinary because its
+thunk destination is unknown. Focused coverage for this rule is in
+[`tests/subroutine_references_tests.cppm`](tests/subroutine_references_tests.cppm).
 
 Thunk resolution follows Ghidra's Listing boundary too. A direct jump can be
 recognized as a thunk candidate, but an undecoded local destination is not

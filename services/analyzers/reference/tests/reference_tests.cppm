@@ -99,20 +99,21 @@ namespace {
     return AnalysisContext(std::move(*image), "x86-64.sla");
 }
 
-/// Verifies imported calls still become external references when Reference uses the loader's IAT hash index.
-/// The small integration PE provides real import metadata and a named call-site function, keeping this regression
-/// tied to PE loading rather than a hand-authored external-symbol lookup test double.
-TEST(ReferenceAnalyzerTest, ResolvesImportedCallsThroughThePreindexedIatAddressSet) {
+/// Verifies imported indirect calls preserve the loader-created READ relation to their preindexed IAT slot.
+/// Ghidra models `CALL [IAT]` as a memory read; it does not create a separate EXTERNAL call relation for this operand.
+TEST(ReferenceAnalyzerTest, PreservesImportedCallPointerReadsFromPreindexedIatAddresses) {
     auto context = load_reference_import_fixture();
     const auto import = std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
                                      [](const ExternalSymbol& symbol) { return symbol.name == "GetTickCount"; });
     ASSERT_NE(import, context.external_symbols().end()) << "The fixture must retain GetTickCount's IAT address";
+    ASSERT_TRUE(context.is_external_iat_address(import->iat_address));
     const auto caller = std::find_if(context.image().exported_symbols().begin(),
                                      context.image().exported_symbols().end(), [](const auto& symbol) {
                                          return symbol.name && *symbol.name == "system_calls";
                                      });
     ASSERT_NE(caller, context.image().exported_symbols().end())
         << "The fixture must retain an exported function that calls GetTickCount";
+    const Address import_address = import->iat_address;
 
     context.options() = {};
     context.options().disassemble_entry_points = true;
@@ -127,11 +128,36 @@ TEST(ReferenceAnalyzerTest, ResolvesImportedCallsThroughThePreindexedIatAddressS
     const auto result = manager.analyze();
 
     ASSERT_TRUE(result.completed) << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    std::string reference_diagnostic;
+    std::string instruction_diagnostic;
+    for (const auto& reference : context.references()) {
+        if (reference.target == import->iat_address) {
+            reference_diagnostic += std::format(" source=0x{:X}/kind={}/access={} ", reference.source,
+                                                static_cast<unsigned>(reference.kind),
+                                                static_cast<unsigned>(reference.access));
+        }
+    }
+    for (const auto& [address, record] : context.instructions()) {
+        const auto* owner = context.function_containing(address);
+        if (owner == nullptr || owner->entry != caller->address_va) {
+            continue;
+        }
+        instruction_diagnostic += std::format(" source=0x{:X}/flow={}/asm={} ", address,
+                                              static_cast<unsigned>(record.instruction.flow.kind),
+                                              record.instruction.assembly);
+    }
     EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        const auto* owner = context.function_containing(reference.source);
+        return reference.target == import->iat_address && reference.kind == ReferenceKind::data &&
+               reference.access == ReferenceAccess::read && owner != nullptr && owner->entry == caller->address_va;
+    })) << "A real imported call in the selected function must retain its IAT pointer READ relation; target=0x"
+           << std::format("{:X}; observed references:{}; caller instructions:{}", import_address,
+                          reference_diagnostic, instruction_diagnostic);
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
         const auto* owner = context.function_containing(reference.source);
         return reference.target == import->iat_address && reference.kind == ReferenceKind::external && owner != nullptr &&
                owner->entry == caller->address_va;
-    })) << "A real imported call in the selected function must retain its EXTERNAL reference relation";
+    })) << "The pointer-cell read must not be promoted to a direct EXTERNAL call edge";
 }
 
 /// Verifies Ghidra Reference defines a relocation-backed pointer CodeUnit and automatic DATA edge at the cell.
@@ -854,6 +880,58 @@ TEST(ReferenceAnalyzerTest, CreatesStringsFromAddressTableDataReferences) {
     })) << "The exported read-only pointer run must remain a single five-entry CTA table";
 }
 
+/// Verifies manager callbacks revisit references emitted by code that CTA decodes at its late phase priority.
+TEST(ReferenceAnalyzerTest, ReprocessesReferencesFromLateAddressTableDisassembly) {
+    auto context = load_fixture("reference", "test_reference_cta_late_reference.exe");
+    const auto exported_address = [&](std::string_view name) -> std::optional<Address> {
+        const auto symbol = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                         [&](const auto& candidate) {
+                                             return candidate.name && *candidate.name == name;
+                                         });
+        return symbol == context.image().exported_symbols().end() ? std::nullopt
+                                                                  : std::optional<Address>{symbol->address_va};
+    };
+    const auto table_address = exported_address("cta_late_reference_table");
+    const auto target_address = exported_address("cta_late_reference_target");
+    const auto string_address = exported_address("cta_late_reference_text");
+    ASSERT_TRUE(table_address);
+    ASSERT_TRUE(target_address);
+    ASSERT_TRUE(string_address);
+
+    auto& options = context.options();
+    options.disassemble_entry_points = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.constant_propagation = false;
+    options.reference = true;
+    options.data_reference = false;
+    options.ascii_strings = false;
+    options.create_address_tables = true;
+    options.address_table_minimum_entries = 0U;
+    options.address_table_alignment = 8U;
+    options.address_table_pointer_alignment = 1U;
+    options.address_table_relocation_guide = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    EXPECT_TRUE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) { return table.address == *table_address; }));
+    EXPECT_TRUE(context.instructions().contains(*target_address))
+        << "the all-code CTA path must decode the string-reading target";
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.target == *string_address && context.instructions().contains(reference.source);
+    })) << "Reference must revisit CTA-decoded code and create its operand edge";
+    EXPECT_TRUE(std::any_of(context.strings().begin(), context.strings().end(), [&](const StringRecord& string) {
+        return string.address == *string_address && string.value == "late-cta-reference" && string.size == 19U;
+    })) << "with ASCII Strings disabled, only the late Reference callback can materialize this string";
+}
+
 /// Verifies CTA-sourced string probes run after Reference has indexed instruction references to candidate interiors.
 TEST(ReferenceAnalyzerTest, DefersAddressTableStringsUntilInstructionReferencesAreIndexed) {
     auto context = load_fixture("reference");
@@ -1573,9 +1651,9 @@ TEST(ReferenceAnalyzerTest, DiscoversUnwindBackedCodeFromCreateAddressTablePoint
     ASSERT_TRUE(context.instructions().empty());
 
     std::optional<std::size_t> provider_instruction_starts_at_seed;
-    // Observe the synchronous provider-function mutation before any analyzer can decode its Listing instructions.
+    // Observe the first Listing insertion while the provider placeholder still has its loader-owned body state.
     context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
-        if (mutation.kind != EventKind::function_added || mutation.address != code_symbol->address_va) {
+        if (mutation.kind != EventKind::code_added || mutation.address != code_symbol->address_va) {
             return;
         }
         const Function* provider = observed.function_at(code_symbol->address_va);
@@ -1608,7 +1686,7 @@ TEST(ReferenceAnalyzerTest, DiscoversUnwindBackedCodeFromCreateAddressTablePoint
     ASSERT_TRUE(result.completed)
         << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
     ASSERT_TRUE(provider_instruction_starts_at_seed.has_value())
-        << "The fixture entry should be observed when PE .pdata installs its initial one-byte function body";
+        << "The fixture entry should have a provider placeholder before its first Listing instruction is committed";
     EXPECT_EQ(*provider_instruction_starts_at_seed, 0U)
         << "An imported body byte is not a Listing instruction until Ghidra disassembles it";
     const auto table = std::find_if(context.address_tables().begin(), context.address_tables().end(),
@@ -2009,36 +2087,44 @@ TEST(ReferenceAnalyzerTest, HonorsCodeAddedEventScope) {
     auto context = load_fixture("reference");
     context.options() = {};
     context.options().reference = true;
-    const auto executable =
-        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 2U; });
-    const auto data_region = std::find_if(
-        context.image().memory_regions().begin(), context.image().memory_regions().end(),
-        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
+    context.options().reference_ascii_strings = true;
+    context.options().reference_unicode_strings = false;
+    const auto target = find_reference_fixture_literal(context, "unscoped-reference-target");
+    ASSERT_TRUE(target.has_value());
+    ASSERT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    }));
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) {
+                                             return region.executable && region.size > 2U;
+                                         });
     ASSERT_NE(executable, context.image().memory_regions().end());
-    ASSERT_NE(data_region, context.image().memory_regions().end());
     const Address source = executable->start;
-    const Address target = data_region->start;
 
     sleigh_runtime::Instruction instruction;
     instruction.address = source;
     instruction.length = 1U;
     instruction.operands.push_back(
-        sleigh_runtime::Operand{"qword ptr [absolute]", sleigh_runtime::OperandKind::memory, target});
+        sleigh_runtime::Operand{"byte ptr [absolute]", sleigh_runtime::OperandKind::memory, *target});
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));
 
     ReferenceAnalyzer analyzer;
     CancellationToken cancellation;
-    const AnalysisEvent unrelated{EventKind::code_added, {source + 1U}, 1U, false};
+    const AnalysisEvent unrelated{EventKind::code_added, {source + 1U},
+                                  context.instructions().at(source).code_added_sequence, false};
     analyzer.analyze(context, std::span<const AnalysisEvent>{&unrelated, 1U}, cancellation);
-    EXPECT_FALSE(std::any_of(context.references().begin(), context.references().end(),
-                             [source](const Reference& reference) { return reference.source == source; }));
-
-    const AnalysisEvent changed_instruction{EventKind::code_added, {source}, 2U, false};
-    analyzer.analyze(context, std::span<const AnalysisEvent>{&changed_instruction, 1U}, cancellation);
-    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
-        return reference.source == source && reference.target == target && reference.kind == ReferenceKind::data;
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
     }));
+
+    const AnalysisEvent changed_instruction{EventKind::code_added, {source},
+                                            context.instructions().at(source).code_added_sequence, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&changed_instruction, 1U}, cancellation);
+    const auto added_string = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    });
+    ASSERT_NE(added_string, context.strings().end());
+    EXPECT_EQ(added_string->value, "unscoped-reference-target");
 }
 
 /// Verifies a string created in an earlier Reference callback remains owned after a later source adds an interior read.
@@ -2056,19 +2142,18 @@ TEST(ReferenceAnalyzerTest, KeepsStringCreatedBeforeLaterInteriorReadCallback) {
     const auto string_start = find_reference_fixture_literal(context, "reference-table-interior-read!");
     ASSERT_TRUE(string_start.has_value());
 
-    // Decode both existing fixture instructions up front, but report them to Reference in the Java-style source order.
+    // Add the two instructions in separate callback windows so the later source's interior read does not exist in
+    // the ReferenceManager state observed by the earlier string callback.
     auto first_instruction = context.decode(code_symbol->address_va);
     ASSERT_TRUE(first_instruction.has_value());
     const Address first_source = first_instruction->address;
     const Address second_source = first_source + first_instruction->length;
-    auto second_instruction = context.decode(second_source);
-    ASSERT_TRUE(second_instruction.has_value());
     ASSERT_TRUE(context.define_instruction(std::move(*first_instruction)));
-    ASSERT_TRUE(context.define_instruction(std::move(*second_instruction)));
 
     ReferenceAnalyzer analyzer;
     CancellationToken cancellation;
-    const AnalysisEvent first_callback{EventKind::code_added, {first_source}, 1U, false};
+    const AnalysisEvent first_callback{EventKind::code_added, {first_source},
+                                       context.instructions().at(first_source).code_added_sequence, false};
     analyzer.analyze(context, std::span<const AnalysisEvent>{&first_callback, 1U}, cancellation);
     const auto first_string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
         return candidate.address == *string_start;
@@ -2077,7 +2162,11 @@ TEST(ReferenceAnalyzerTest, KeepsStringCreatedBeforeLaterInteriorReadCallback) {
         << "The first source reads the string base before the later callback contributes an interior reference";
     EXPECT_EQ(first_string->value, "reference-table-interior-read!");
 
-    const AnalysisEvent later_callback{EventKind::code_added, {second_source}, 2U, false};
+    auto second_instruction = context.decode(second_source);
+    ASSERT_TRUE(second_instruction.has_value());
+    ASSERT_TRUE(context.define_instruction(std::move(*second_instruction)));
+    const AnalysisEvent later_callback{EventKind::code_added, {second_source},
+                                      context.instructions().at(second_source).code_added_sequence, false};
     analyzer.analyze(context, std::span<const AnalysisEvent>{&later_callback, 1U}, cancellation);
 
     EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
@@ -2175,17 +2264,24 @@ TEST(ReferenceAnalyzerTest, ExistingInteriorReadAllowsAsciiToCreateAlignedTableS
     ASSERT_TRUE(second_instruction.has_value());
     ASSERT_TRUE(context.define_instruction(std::move(*first_instruction)));
     ASSERT_TRUE(context.define_instruction(std::move(*second_instruction)));
+    ASSERT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == second_source && reference.target == *string_start + 10U &&
+               reference.access == ReferenceAccess::read;
+    })) << "The prelisted interior source must already contribute its default READ relation before the manager starts";
 
-    AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
-    // Reference reads path-stable constant facts through its declared manager dependency even when that pass is off.
-    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
-    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
-    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
-    const auto result = manager.analyze();
+    CancellationToken cancellation;
+    CreateAddressTablesAnalyzer address_tables;
+    address_tables.analyze(context, {}, cancellation);
+    ASSERT_FALSE(context.address_tables().empty());
+    ReferenceAnalyzer references;
+    references.analyze(context, {}, cancellation);
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == *string_start;
+    })) << "Reference must leave the candidate undefined because the prelisted code reads its interior";
 
-    ASSERT_TRUE(result.completed)
-        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    AsciiStringsAnalyzer ascii_strings;
+    ascii_strings.analyze(context, {}, cancellation);
+
     EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
         return reference.source == first_source && reference.target == *string_start &&
                reference.access == ReferenceAccess::read;
@@ -2201,7 +2297,8 @@ TEST(ReferenceAnalyzerTest, ExistingInteriorReadAllowsAsciiToCreateAlignedTableS
         << "ASCII Strings should find the still-undefined target after Reference observes its interior read";
     EXPECT_EQ(string->value, "reference-table-interior-read!");
     EXPECT_EQ(string->size, 32U)
-        << "ASCII Strings includes the terminator and one valid zero byte to reach four-byte end alignment";
+        << "ASCII Strings includes the terminator and one valid zero byte to reach four-byte end alignment; aligned="
+        << string->aligned;
 }
 
 /// Verifies a Ghidra-style address operand can seed delayed code disassembly without creating a function itself.

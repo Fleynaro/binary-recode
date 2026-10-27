@@ -31,9 +31,14 @@ namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 
 /// Returns the scheduling contract for the early thunk callback.
-/// @return Stable display name, priority 202, and subscriptions to decoded code and newly resolved references.
+/// @return Stable display name, priority 202, and subscriptions to decoded code and effective flow changes.
 AnalyzerDescriptor CreateThunksEarlyAnalyzer::descriptor() const {
-    return {"Create Thunks Early", 202, {EventKind::code_added}, {}};
+    AnalyzerDescriptor descriptor{"Create Thunks Early", 202,
+                                  {EventKind::code_added, EventKind::flow_changed}, {}};
+    // Ghidra requeues CreateThunkAnalyzer when later analysis adds code or changes effective flow. FSS and flow repair
+    // can expose a thunk call source after priority 202, so replay those changed sources without rescanning prior ones.
+    descriptor.priority_reentry_triggers = {EventKind::code_added, EventKind::flow_changed};
+    return descriptor;
 }
 
 /// Creates thunk functions from call targets whose Listing flow is already available.
@@ -77,11 +82,6 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
         if (instruction == context.instructions().end()) {
             return;
         }
-        const auto flow = instruction->second.instruction.flow.kind;
-        if (flow != sleigh_runtime::FlowKind::call && flow != sleigh_runtime::FlowKind::conditional_call &&
-            flow != sleigh_runtime::FlowKind::indirect_call) {
-            return;
-        }
         const auto* reference_indices = context.reference_indices_from(source);
         if (reference_indices == nullptr) {
             return;
@@ -109,7 +109,7 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
                 ++rejected_fallthrough_calls;
                 continue;
             }
-            if (!context.thunk_target(reference.target)) {
+            if (!context.is_thunk_candidate(reference.target)) {
                 ++rejected_non_thunks;
                 continue;
             }
@@ -122,9 +122,19 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
         // does not retain a second address set proportional to the full Listing.
         for (const auto& [source, record] : context.instructions()) {
             const auto flow = record.instruction.flow.kind;
+            const auto* reference_indices = context.reference_indices_from(source);
+            const bool has_call_reference = reference_indices != nullptr &&
+                std::ranges::any_of(*reference_indices, [&](std::size_t reference_index) {
+                    if (reference_index >= context.references().size()) {
+                        return false;
+                    }
+                    const auto kind = context.references()[reference_index].kind;
+                    return kind == ReferenceKind::conditional_call || kind == ReferenceKind::unconditional_call ||
+                           kind == ReferenceKind::computed_call || kind == ReferenceKind::external;
+                });
             if (flow == sleigh_runtime::FlowKind::call ||
                 flow == sleigh_runtime::FlowKind::conditional_call ||
-                flow == sleigh_runtime::FlowKind::indirect_call) {
+                flow == sleigh_runtime::FlowKind::indirect_call || has_call_reference) {
                 inspect_call_source(source);
             }
             if (cancelled) {
@@ -134,7 +144,7 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
     } else {
         bool relevant_events_found = false;
         for (const AnalysisEvent& event : events) {
-        if (event.kind != EventKind::code_added) {
+            if (event.kind != EventKind::code_added && event.kind != EventKind::flow_changed) {
                 continue;
             }
             relevant_events_found = true;

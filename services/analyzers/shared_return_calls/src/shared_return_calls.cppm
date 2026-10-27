@@ -329,6 +329,31 @@ public:
     return decoded_target.space == "ram" && decoded_target.offset == reference.target;
 }
 
+/// Matches SharedReturnAnalysisCmd's destination cache: an unconditional contiguous candidate is rejected when
+/// any visible incoming flow to its destination is conditional and conditional jumps are disabled.
+/// @param context Analysis state containing destination-indexed reference edges.
+/// @param target Candidate jump destination checked by Java's ReferenceManager.getReferencesTo().
+/// @param maximum_callback_sequence Latest edge visible to the callback represented by this pass.
+/// @return True when a visible conditional flow reference reaches the candidate destination.
+[[nodiscard]] bool has_conditional_flow_to(const AnalysisContext& context, Address target,
+                                           std::optional<std::uint64_t> maximum_callback_sequence) {
+    const auto* incoming = context.reference_indices_to(target);
+    if (incoming == nullptr) {
+        return false;
+    }
+    for (const std::size_t index : *incoming) {
+        if (index >= context.references().size()) {
+            continue;
+        }
+        const auto& reference = context.references()[index];
+        if ((reference.kind == ReferenceKind::conditional_jump || reference.kind == ReferenceKind::conditional_call) &&
+            reference_visible_at_callback(context, reference, maximum_callback_sequence)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Matches SharedReturnAnalysisCmd.checkIfCouldHaveFallThruTo for a decoded target address.
 /// @param context Analysis state supplying the target and address-ordered predecessor instructions.
 /// @param target Candidate entry whose missing-instruction and predecessor-fallthrough cases are checked.
@@ -466,6 +491,8 @@ struct ContiguousTargetFilterCounts final {
     std::size_t source_references_after_event_scope{};
     /// Sources with multiple control-flow relations cannot provide one unambiguous destination.
     std::size_t source_has_multiple_flows{};
+    /// Candidate targets rejected because a conditional flow already reaches the destination.
+    std::size_t target_has_conditional_incoming{};
     /// Import-address-table slots are external symbols, even when the PE marks their containing section executable.
     std::size_t target_is_external_import{};
     /// Targets rejected because an instruction may fall through into them or has terminal flow.
@@ -826,6 +853,13 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             continue;
         }
 
+        if (!context.options().shared_return_allow_conditional_jumps &&
+            has_conditional_flow_to(context, jump.target, maximum_callback_sequence)) {
+            ++filter_counts.target_has_conditional_incoming;
+            report_candidate_trace(jump, "rejected_target_has_conditional_incoming");
+            continue;
+        }
+
         bool crosses_function_boundary{};
         if (jump.source < jump.target) {
             // Preserve SharedReturnAnalysisCmd's next-entry cache. Its NO_ADDRESS sentinel skips the remaining
@@ -960,12 +994,13 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
     context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
         .analyzer = "Shared Return Calls",
         .phase = std::format("contiguous scan complete: scanned {}, late-references {}, accepted {}, deferred {}, "
-                             "multi-flow {}, external-import {}, possible-fallthrough {}",
+                             "multi-flow {}, conditional-incoming {}, external-import {}, possible-fallthrough {}",
                              filter_counts.source_instructions_scanned,
                              filter_counts.source_references_after_event_scope,
                              filter_counts.accepted_candidates,
                              deferred_function_targets.size(),
-                             filter_counts.source_has_multiple_flows, filter_counts.target_is_external_import,
+                             filter_counts.source_has_multiple_flows, filter_counts.target_has_conditional_incoming,
+                             filter_counts.target_is_external_import,
                              filter_counts.target_could_be_fallthrough),
         .completed = candidate_index,
         .total = candidates.size(),
@@ -978,10 +1013,18 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
 
 /// Returns the Shared Return Calls priority and its Java-compatible code, function-added, and body-changed event contract.
 AnalyzerDescriptor SharedReturnCallsAnalyzer::descriptor() const {
-    return {"Shared Return Calls",
-            398,
-            {EventKind::code_added, EventKind::function_added, EventKind::function_body_changed},
-            {}};
+    AnalyzerDescriptor descriptor{"Shared Return Calls",
+                                  398,
+                                  {EventKind::code_added, EventKind::function_added,
+                                   EventKind::function_body_changed},
+                                  {}};
+    // Ghidra's category-specific scheduler may revisit this lower-priority analyzer after later
+    // analyzers create entries. In particular, Shared Return must see functions discovered at
+    // priority 399 so it can process their boundary flow and contiguous return-call candidates.
+    // Ghidra has separate FUNCTION_ANALYZER and INSTRUCTION_ANALYZER instances at this priority. Re-enter for both
+    // later function discovery and late code added by Function Start Search or call-target analysis.
+    descriptor.priority_reentry_triggers = {EventKind::function_added, EventKind::code_added};
+    return descriptor;
 }
 
 /// Finds jump references to functions and applies the CALL_RETURN flow override.
@@ -1629,6 +1672,8 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                    static_cast<std::int64_t>(selected_target_references_after_scope));
     span.attribute("recode.analyzer.contiguous_targets_filtered_multiple_flows",
                    static_cast<std::int64_t>(contiguous_filter_counts.source_has_multiple_flows));
+    span.attribute("recode.analyzer.contiguous_targets_filtered_conditional_incoming",
+                   static_cast<std::int64_t>(contiguous_filter_counts.target_has_conditional_incoming));
     span.attribute("recode.analyzer.contiguous_targets_filtered_external_import",
                    static_cast<std::int64_t>(contiguous_filter_counts.target_is_external_import));
     span.attribute("recode.analyzer.contiguous_targets_filtered_fallthrough",
@@ -1661,6 +1706,9 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                                                static_cast<std::int64_t>(reused_existing_targets)},
                               telemetry::Field{"recode.analyzer.external_iat_targets_filtered",
                                                static_cast<std::int64_t>(contiguous_filter_counts.target_is_external_import)},
+                              telemetry::Field{"recode.analyzer.contiguous_targets_filtered_conditional_incoming",
+                                               static_cast<std::int64_t>(
+                                                   contiguous_filter_counts.target_has_conditional_incoming)},
                               telemetry::Field{"recode.analyzer.contiguous_targets_filtered_fallthrough",
                                                static_cast<std::int64_t>(
                                                    contiguous_filter_counts.target_could_be_fallthrough)}});

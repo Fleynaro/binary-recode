@@ -6,7 +6,7 @@ This MSVC x64 PE exercises local catalog names and an imported IAT call under Gh
 
 - abort and _abort cover exact and leading-underscore name normalization.
 - returning_control is a negative control that must remain returning.
-- exit_process_import_caller calls imported KERNEL32!ExitProcess through its IAT slot and contains observable code after the call. Ghidra marks the external function no-return but keeps only a READ reference to the slot; the instruction remains COMPUTED_CALL, so the caller body retains its fall-through. The native Known/Discovered regression checks that the external pseudo-call does not become CALL_RETURN.
+- exit_process_import_caller calls imported KERNEL32!ExitProcess through its IAT slot and contains observable code after the call. Ghidra keeps only a READ reference to the slot; the instruction remains COMPUTED_CALL, so the caller body retains its fall-through. The native Known/Discovered/Call-Fixup regression checks that this pointer-cell read does not become an EXTERNAL call edge or CALL_RETURN, even when the imported function is marked no-return.
 
 ## Files and navigation
 

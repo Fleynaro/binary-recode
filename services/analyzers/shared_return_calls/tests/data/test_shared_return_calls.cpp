@@ -15,8 +15,8 @@
 //   the selected boundary's scan interval, allowing its unseeded remote target to
 //   be discovered by the contiguous pass.
 // * The assembly companion adds a second unseeded gap target with both conditional
-//   and unconditional incoming branches. Java filters the conditional source by
-//   default while keeping the separate unconditional contiguous candidate eligible.
+//   and unconditional incoming branches. With conditional jumps disabled, Java
+//   rejects that shared destination before considering the unconditional candidate.
 // * SharedReturnJumpAnalyzer applies CALL_RETURN to the known target, while the
 //   base command can create the unseeded gap target and apply the same override.
 //   The generated report captures real function and flow changes instead of

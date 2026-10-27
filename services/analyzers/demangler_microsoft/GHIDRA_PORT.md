@@ -95,3 +95,21 @@ function signatures use the current fixed-width register-storage adapter, which 
 Ghidra's architecture-specific parameter storage. Parsed
 global/static data types with known PE scalar or pointer widths now create a `DataObject`; aggregate and
 user-defined layouts remain unapplied because the shared context has no datatype manager/layout service.
+
+For an existing primary function whose name is exactly its imported decorated export label, the analyzer now
+replaces that label with the parsed leaf name while retaining imported name priority. This follows the Ghidra
+sequence in `AbstractDemanglerAnalyzer.demangleSymbols()` and `DemangledFunction.applyTo()`: an imported
+signature suppresses demangling in `skipSymbol()`, but when that guard permits the symbol, `applyDemangledName()`
+creates a preferred analysis label and can make it primary. The shared native model combines primary-label and
+symbol-source precedence more tightly than Ghidra, so the override is narrowly limited to the same decorated
+primary name; imported/user signatures and unrelated imported/user names remain protected. The regression
+`DemanglesExistingImportedPrimaryExportName` exercises an already-created export function with an imported name
+and default signature source. This brings the integration fixture's exported `Calculator` and overload names in
+line with Ghidra when their signatures were not imported.
+
+The native Function ID record retains the old function name as `SymbolRecord::mangled_name` provenance and stores
+the FID label exposed to the symbol table in `SymbolRecord::demangled_name`. Since Ghidra's `FidAnalyzer` runs before
+`AbstractDemanglerAnalyzer`, the latter sees and attempts to demangle the FID label itself. The native analyzer now
+uses that visible candidate only when it is an MSVC `?` decoration, leaving ordinary FID labels and their provenance
+unchanged. `DemanglesFunctionIdDecoratedPrimaryLabel` verifies the same sequencing on a local non-export entry point;
+the regression failed before the visible-label mapping because the parser received only the prior `FUN_...` name.

@@ -26,12 +26,18 @@ and PyGhidra fixture under [`tests/data/`](tests/data/README.md). Shared analyze
 ## Transferred Behavior
 
 - The Java minimum of twenty known functions is enforced before candidate scanning.
-- Known start keys concatenate the first two instructions' bytes after applying the Sleigh instruction mask. A
-  candidate key must occur at least four times before pseudo-disassembly is attempted.
+- Known start keys use the first Listing instruction and add the next sequential instruction only when it already
+  exists in Listing, after applying the Sleigh instruction mask. If the next Listing instruction is absent, Ghidra
+  stores a one-instruction key. Candidate scanning still decodes two instructions from raw memory, so that partial
+  function key cannot grant a candidate the four-occurrence threshold. A candidate key must occur at least four times
+  before pseudo-disassembly is attempted. `DoesNotCountUndisassembledFollowingBytesInFunctionStartFrequency` covers
+  four CALL entries whose following NOP exists in memory but not Listing.
 - Candidate scanning is limited to executable mapped regions and addresses that are undefined in the native listing.
 - Pseudo-flow rejects unreadable eight-byte entry prefixes and entries whose first eight bytes are all zero, matching
   `PseudoDisassembler.checkValidSubroutine` before it attempts pseudo-flow. It also rejects decode failures, unmapped
-  non-call flow targets, ARM filler instructions, bodies of at most two instructions, and bodies that intersect defined data.
+  non-call flow targets, ARM filler instructions, bodies of at most two instructions, bodies that intersect defined
+  data, and references into a body byte that is not a pseudo-instruction start. The latter matches
+  `PseudoDisassembler.checkPseudoBody()`'s offcut-reference guard and reuses the native reference-destination index.
   More than four consecutive instructions whose individual bytes are each all equal are rejected. A variable-byte
   instruction resets Ghidra's repeat counter; reusing a mnemonic or effective operand later in the body does not reject
   the candidate. The proof follows mapped terminal jump targets when validating the body, while a terminal return's
@@ -110,11 +116,15 @@ and PyGhidra fixture under [`tests/data/`](tests/data/README.md). Shared analyze
 The focused native tests cover minimum function count, positive discovery through a mapped call whose callee has eight
 consecutive NOPs, exact Ghidra Listing bytes, acceptance of five non-consecutive repeated load identities, rejection
 of an all-zero eight-byte candidate prefix, rejection of a mapped terminal jump as weak-flow evidence, rejection of a
-weak return-only candidate, rejection of a candidate whose pseudo-flow intersects defined data, a two-candidate batch,
-and skipping a defined interval before a valid candidate. The PyGhidra
+weak return-only candidate, rejection of a candidate whose pseudo-flow intersects defined data, rejection of a
+candidate with a reference into an instruction interior, a two-candidate batch, and skipping a defined interval before
+a valid candidate. The PyGhidra
 fixture reports independently record selected candidate addresses, exact Listing changes, and AIF bookmarks. They also
 include the exact masked two-instruction keys and signed integer values used by Ghidra, which makes start-frequency
 alias hypotheses inspectable. PyGhidra generation through
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat) reports `Found code` bookmarks at
 `0x1400013d0` and `0x140001490` when both targets are selected; both fixture analyses leave the function count
-unchanged, matching Java's disassembly-only behavior. The tests do not read generated Markdown at runtime.
+unchanged, matching Java's disassembly-only behavior. The optional
+`--inject-offcut-reference` fixture mode adds a real Ghidra data reference from `seed_00` to byte 1 of the candidate's
+first instruction; the candidate remains undefined and unbookmarked, validating the native offcut-reference guard
+against Ghidra 12.3. The tests do not read generated Markdown at runtime.
