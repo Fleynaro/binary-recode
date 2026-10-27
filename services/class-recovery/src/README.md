@@ -507,8 +507,10 @@ not themselves the semantic evidence or the authority for a recovered type.
     `page_back_observed_layout_shape_rows`, `page_back_observed_layout_shape_payloads`, `page_back_object_group_rows`, and
   `page_back_virtual_table_metadata`, and `page_back_program_data_manifest` policies place their
   selected rows and numeric packed/proof payloads in one temporary
-  fact-page file once spill starts. The program-data-manifest policy pages its text arenas along with its rows;
-  setting one family flag to false keeps that family in the primary mapping. The
+  fact-page file once spill starts. CFG-edge identities page their stable-anchor and canonical-identity text with
+  their rows; page-backed identity views copy only the selected strings so cache eviction cannot invalidate them.
+  The program-data-manifest policy also pages its text arenas along with its rows; setting one family flag to false
+  keeps that family in the primary mapping. The
   writer mapping is flushed and released before reads.
   `SemanticRowTable` then returns row copies from a pin-safe LRU: the default
   payload cap is 4 MiB per model and 64 MiB process-wide, with 64 KiB pages. Type-evidence, use-observation, and

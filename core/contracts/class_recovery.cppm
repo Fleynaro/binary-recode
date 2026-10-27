@@ -2067,7 +2067,15 @@ struct SemanticCfgEdgeIdentityRow final {
 };
 static_assert(std::is_trivially_copyable_v<SemanticCfgEdgeIdentityRow>);
 
-/// Non-owning view over a durable CFG edge identity backed by a SemanticCfgEdgeIdentityTable generation.
+/// Owns the selected identity strings when a CFG-edge view reads from the evictable text arena.
+struct SemanticCfgEdgeIdentityTextPayload final {
+    /// Stable digest copied for one returned view.
+    std::string stable_anchor;
+    /// Canonical collision-verification material copied for one returned view.
+    std::string canonical_identity;
+};
+
+/// View over a durable CFG edge identity, with selected text owned when read from evictable pages.
 struct SemanticCfgEdgeIdentityView final {
     /// Owning function manifest row and function-local graph edge ID.
     std::uint32_t function_index{};
@@ -2076,6 +2084,8 @@ struct SemanticCfgEdgeIdentityView final {
     std::string_view stable_anchor, canonical_identity;
     /// Whether the identity is canonical or a local-only fallback.
     SemanticIdentityStability stability{SemanticIdentityStability::local_fallback};
+    /// Owns selected strings copied from evictable text pages; empty for resident or contiguous-backed text.
+    std::shared_ptr<const SemanticCfgEdgeIdentityTextPayload> text_page_copy;
 
     /// Materializes the owning compatibility fact for APIs that outlive the model view.
     /// @return Independent identity strings and fixed coordinates.
@@ -2126,9 +2136,9 @@ public:
     /// @return No value; backing rows remain immutable and are materialized on mutation if needed.
     void reserve(std::size_t capacity) { rows_.reserve_for_append(capacity > size() ? capacity - size() : 0U); }
 
-    /// Returns a checked non-owning identity view.
+    /// Returns a checked identity view.
     /// @param index Dense edge identity ordinal.
-    /// @return Fixed edge coordinates and string views pinned by this table.
+    /// @return Fixed edge coordinates and strings backed by this table or copied into the view for paged text.
     /// @errors Throws std::out_of_range or std::logic_error for invalid indexes/ranges and std::runtime_error when
     /// a page-backed row cannot be read.
     [[nodiscard]] SemanticCfgEdgeIdentityView view(std::size_t index) const {
@@ -2137,10 +2147,23 @@ public:
             throw std::runtime_error{"A page-backed CFG edge identity row could not be read: " +
                                      row_result.error().message};
         const auto& row = *row_result;
-        return SemanticCfgEdgeIdentityView{row.function_index, row.local_id,
-                                           text_range(row.stable_anchor_offset, row.stable_anchor_size),
-                                           text_range(row.canonical_identity_offset, row.canonical_identity_size),
-                                           row.stability};
+        std::string_view stable_anchor;
+        std::string_view canonical_identity;
+        std::shared_ptr<const SemanticCfgEdgeIdentityTextPayload> text_page_copy;
+        if (text_.is_paged_backed()) {
+            auto copied_text = std::make_shared<SemanticCfgEdgeIdentityTextPayload>();
+            copied_text->stable_anchor = copy_text_range(row.stable_anchor_offset, row.stable_anchor_size);
+            copied_text->canonical_identity = copy_text_range(row.canonical_identity_offset,
+                                                               row.canonical_identity_size);
+            stable_anchor = copied_text->stable_anchor;
+            canonical_identity = copied_text->canonical_identity;
+            text_page_copy = std::move(copied_text);
+        } else {
+            stable_anchor = text_range(row.stable_anchor_offset, row.stable_anchor_size);
+            canonical_identity = text_range(row.canonical_identity_offset, row.canonical_identity_size);
+        }
+        return SemanticCfgEdgeIdentityView{row.function_index, row.local_id, stable_anchor, canonical_identity,
+                                           row.stability, std::move(text_page_copy)};
     }
 
     /// Materializes an owning compatibility fact.
@@ -2231,7 +2254,24 @@ private:
     [[nodiscard]] std::string_view text_range(std::uint32_t offset, std::uint32_t length) const {
         if (offset > text_.size() || length > text_.size() - offset)
             throw std::logic_error{"CFG edge identity text range exceeds its shared arena"};
+        if (text_.is_paged_backed())
+            throw std::logic_error{"CFG edge page-backed identity text requires an owning range copy"};
         return length == 0U ? std::string_view{} : std::string_view{text_.data() + offset, length};
+    }
+
+    /// Copies one identity range without retaining an evictable text page.
+    /// @param offset First byte in the shared identity arena.
+    /// @param length Number of bytes in the identity component.
+    /// @return Independently owned identity bytes.
+    /// @errors Throws std::logic_error or std::runtime_error when a range is malformed or unavailable.
+    [[nodiscard]] std::string copy_text_range(std::uint32_t offset, std::uint32_t length) const {
+        if (offset > text_.size() || length > text_.size() - offset)
+            throw std::logic_error{"CFG edge identity text range exceeds its shared arena"};
+        const auto selected = text_.read_range(offset, length);
+        if (!selected)
+            throw std::runtime_error{"A page-backed CFG edge identity range could not be read: " +
+                                     selected.error().message};
+        return {selected->begin(), selected->end()};
     }
 
     /// Appends a non-owning fact after validating and rebasing its two text ranges.

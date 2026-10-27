@@ -10705,7 +10705,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_TRUE(cfg_edge_identities.row_segment().is_backed());
         EXPECT_TRUE(cfg_edge_identities.row_segment().is_paged_backed());
         EXPECT_TRUE(cfg_edge_identities.text_segment().is_backed());
-        EXPECT_FALSE(cfg_edge_identities.text_segment().is_paged_backed());
+        EXPECT_TRUE(cfg_edge_identities.text_segment().is_paged_backed());
+        const auto retained_cfg_edge_view = cfg_edge_identities.view(0U);
+        ASSERT_TRUE(retained_cfg_edge_view.text_page_copy);
+        EXPECT_EQ(retained_cfg_edge_view.stable_anchor, first_edge.stable_anchor);
+        EXPECT_EQ(retained_cfg_edge_view.canonical_identity, first_edge.canonical_identity);
         EXPECT_EQ(cfg_edge_identities.row_segment().backed_bytes(),
                   2U * sizeof(SemanticCfgEdgeIdentityRow));
         EXPECT_EQ(cfg_edge_identities.text_segment().backed_bytes(), expected_text_bytes);
@@ -11069,6 +11073,98 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
     EXPECT_GT(integer_attribute(*fact_page_copy_span,
                                 "class_recovery.query_index_spill.fact_page_file.copied_bytes").value_or(0), 0);
     EXPECT_EQ(fact_page_copy_span->outcome, "ok");
+}
+
+/// Verifies CFG-edge identity text uses bounded pages and preserves views across eviction and copy-on-write.
+/// @return No value; selected stable/canonical strings remain exact and the paging policy can be disabled.
+TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgeIdentityTextPagesSurviveEvictionAndCanBeDisabled) {
+    telemetry::SpanCaptureScope spans;
+    const auto verify_policy = [&](bool page_identity_text) {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticCfgEdgeIdentityTable identities;
+        const SemanticCfgEdgeIdentity first{
+            2U, 17U, "cfg-edge-anchor-first-" + std::string(48U, 'a'),
+            "cfg-edge-canonical-first-" + std::string(64U, 'x'), SemanticIdentityStability::canonical};
+        const SemanticCfgEdgeIdentity second{
+            2U, 23U, "cfg-edge-anchor-second-" + std::string(56U, 'b'),
+            "cfg-edge-canonical-second-" + std::string(72U, 'y'), SemanticIdentityStability::local_fallback};
+        identities.push_back(first);
+        identities.push_back(second);
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.page_size_bytes = 16U;
+        options.maximum_page_cache_bytes = 16U;
+        options.page_back_cfg_edge_identities = page_identity_text;
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &identities);
+
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_GT(*spilled, 0U);
+        ASSERT_TRUE(identities.is_backed());
+        EXPECT_EQ(identities.row_segment().is_paged_backed(), page_identity_text);
+        EXPECT_EQ(identities.text_segment().is_paged_backed(), page_identity_text);
+        EXPECT_EQ(identities.resident_capacity_bytes(), 0U);
+        const auto first_view = identities.view(0U);
+        EXPECT_EQ(static_cast<bool>(first_view.text_page_copy), page_identity_text);
+        EXPECT_EQ(first_view.stable_anchor, first.stable_anchor);
+        EXPECT_EQ(first_view.canonical_identity, first.canonical_identity);
+        EXPECT_EQ(identities.get(1U), second);
+        EXPECT_EQ(first_view.stable_anchor, first.stable_anchor)
+            << "Reading the second row may evict the first row's text pages, but the view owns its strings.";
+        EXPECT_EQ(first_view.canonical_identity, first.canonical_identity);
+        EXPECT_EQ(identities.get(0U), first);
+
+        if (page_identity_text) {
+            const auto statistics = identities.text_segment().page_store_statistics();
+            ASSERT_TRUE(statistics.has_value());
+            EXPECT_EQ(statistics->page_size_bytes, 16U);
+            EXPECT_EQ(statistics->maximum_resident_pages, 1U);
+            EXPECT_LE(statistics->resident_pages, 1U);
+            EXPECT_GT(statistics->page_evictions, 0U);
+        }
+
+        auto detached = identities;
+        auto appended = second;
+        appended.local_id = 31U;
+        appended.stable_anchor += "-copy";
+        appended.canonical_identity += "-copy";
+        detached.push_back(appended);
+        EXPECT_FALSE(detached.is_backed());
+        EXPECT_TRUE(identities.is_backed());
+        EXPECT_EQ(detached.get(0U), first);
+        EXPECT_EQ(detached.get(2U), appended);
+        EXPECT_EQ(identities.size(), 2U);
+        EXPECT_EQ(identities.get(1U), second);
+    };
+
+    verify_policy(true);
+    verify_policy(false);
+    const auto captured_spans = spans.spans();
+    EXPECT_EQ(std::ranges::count_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_additional_fact_families" &&
+                       std::holds_alternative<std::string>(field.value) &&
+                       std::get<std::string>(field.value).find("cfg_edge_identities") != std::string::npos;
+            });
+    }), 1) << "The page-backed spill run reports CFG-edge identity storage in the aggregate family summary.";
 }
 
 /// Verifies abstract-region identity text can remain mapped through its family opt-out.

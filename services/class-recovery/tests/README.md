@@ -114,7 +114,9 @@ documentation-only oracles and are never passed to the analyzer.
   assignments, canonical observed-layout shapes, candidate object groups, source-body ranges, and optional ABI
   virtual-table metadata: it checks exact packed-bit mappings, array strides, value kinds,
   object/support memberships, decoded-batch rebasing, budget and cancellation atomicity, all seven mapped layout
-  segments, exact payload bytes, bounded telemetry, and copy-on-write detachment. The mega interprocedural snapshot
+  segments, exact payload bytes, bounded telemetry, and copy-on-write detachment. `CfgEdgeIdentityTextPagesSurviveEvictionAndCanBeDisabled`
+  forces 16-byte identity-text pages through a one-page cache, retains a view across eviction, verifies exact stable and
+  canonical strings, exercises copy-on-write, and checks the independent mapped-storage opt-out. The mega interprocedural snapshot
   fixture compares the complete owning observed-shape row before and after reload. The arithmetic-domain snapshot test
   also verifies that repeated tag labels survive encode/decode as two differently scoped assignments while remaining
   represented by one interned dictionary entry. The module-relocation identity test compares every edge field across
