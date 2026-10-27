@@ -3992,6 +3992,14 @@ struct SemanticAbstractRegionAddressSpaceRow final {
 };
 static_assert(std::is_trivially_copyable_v<SemanticAbstractRegionAddressSpaceRow>);
 
+/// Owns selected strings when an abstract-region view reads from an evictable text page.
+struct SemanticAbstractRegionTextPayload final {
+    /// Stable identity copied for one returned view.
+    std::string stable_identity;
+    /// Address-space label copied for one returned view when an address exists.
+    std::string address_space;
+};
+
 /// Non-owning view over one compact abstract-region row and its optional address.
 struct SemanticAbstractRegionView final {
     /// Dense generation-local region identity.
@@ -4012,6 +4020,8 @@ struct SemanticAbstractRegionView final {
     std::uint32_t lifetime_epoch{};
     /// Whether the represented target set or extent remains open-world.
     bool open_world{true};
+    /// Owns selected strings copied from evictable pages; empty for resident or contiguous-backed text.
+    std::shared_ptr<const SemanticAbstractRegionTextPayload> text_page_copy;
 
     /// Materializes the existing owning API value at a public or snapshot boundary.
     /// @return Abstract region with independent strings and optional address storage.
@@ -4171,7 +4181,7 @@ public:
 
     /// Returns a checked non-owning region view.
     /// @param index Dense row index.
-    /// @return View into generation-owned text, valid until table mutation or destruction.
+    /// @return View into generation-owned text, or text owned by the view when the arena is page-backed.
     /// @errors Throws std::out_of_range or std::logic_error for invalid indexes/ranges and std::runtime_error when
     /// a page-backed row or address-space descriptor cannot be read.
     [[nodiscard]] SemanticAbstractRegionView view(std::size_t index) const {
@@ -4181,13 +4191,26 @@ public:
                                      row_result.error().message};
         const auto& row = *row_result;
         validate_row(row);
-        const auto address_space = row.has_address != 0U ? address_space_name(row.address_space_index)
-                                                         : std::string_view{};
+        std::string_view stable_identity;
+        std::string_view address_space;
+        std::shared_ptr<const SemanticAbstractRegionTextPayload> text_page_copy;
+        if (text_bytes_.is_paged_backed()) {
+            auto copied_text = std::make_shared<SemanticAbstractRegionTextPayload>();
+            copied_text->stable_identity = copy_text_range(row.stable_identity_offset, row.stable_identity_size);
+            if (row.has_address != 0U)
+                copied_text->address_space = address_space_name_copy(row.address_space_index);
+            stable_identity = copied_text->stable_identity;
+            address_space = copied_text->address_space;
+            text_page_copy = std::move(copied_text);
+        } else {
+            stable_identity = text_range(row.stable_identity_offset, row.stable_identity_size);
+            if (row.has_address != 0U)
+                address_space = address_space_name_view(row.address_space_index);
+        }
         return SemanticAbstractRegionView{
-            row.id, row.kind, text_range(row.stable_identity_offset, row.stable_identity_size),
-            row.has_address != 0U, address_space, row.address_offset,
+            row.id, row.kind, stable_identity, row.has_address != 0U, address_space, row.address_offset,
             row.has_function_scope != 0U ? std::optional<std::uint32_t>{row.function_scope} : std::nullopt,
-            row.lifetime_epoch, row.open_world != 0U};
+            row.lifetime_epoch, row.open_world != 0U, std::move(text_page_copy)};
     }
 
     /// Reads one independently owned region from its fixed row and text ranges.
@@ -4250,7 +4273,7 @@ public:
             if (source_space.text_offset > source.text_bytes_.size() ||
                 source_space.text_size > source.text_bytes_.size() - source_space.text_offset)
                 throw std::logic_error{"Decoded abstract-region address-space range exceeds its text arena"};
-            const auto name = source.address_space_name(index);
+            const auto name = source.address_space_name_copy(index);
             const auto existing = find_address_space(name);
             if (existing) {
                 address_space_remap[index] = *existing;
@@ -4339,21 +4362,71 @@ private:
     [[nodiscard]] std::string_view text_range(std::uint32_t offset, std::uint32_t size) const {
         if (offset > text_bytes_.size() || size > text_bytes_.size() - offset)
             throw std::logic_error{"Abstract-region text range exceeds its arena"};
+        if (text_bytes_.is_paged_backed())
+            throw std::logic_error{"Abstract-region page-backed text requires an owning range copy"};
         return size == 0U ? std::string_view{}
             : std::string_view{text_bytes_.data() + offset, size};
     }
 
-    /// Returns one checked address-space dictionary name.
+    /// Copies one checked text range without retaining an evictable page.
+    /// @param offset First byte in the shared UTF-8 arena.
+    /// @param size Number of bytes in the selected range.
+    /// @return Independently owned bytes for the selected range.
+    /// @errors Throws std::logic_error or std::runtime_error when the range is malformed or unavailable.
+    [[nodiscard]] std::string copy_text_range(std::uint32_t offset, std::uint32_t size) const {
+        if (offset > text_bytes_.size() || size > text_bytes_.size() - offset)
+            throw std::logic_error{"Abstract-region text range exceeds its arena"};
+        const auto selected = text_bytes_.read_range(offset, size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed abstract-region text range could not be read: " +
+                                     selected.error().message};
+        return {selected->begin(), selected->end()};
+    }
+
+    /// Reads one checked address-space dictionary row.
     /// @param index Dictionary entry index.
-    /// @return Non-owning address-space name view.
-    /// @errors Throws std::out_of_range or std::logic_error for invalid dictionary coordinates.
-    [[nodiscard]] std::string_view address_space_name(std::size_t index) const {
+    /// @return Compact fixed-width descriptor.
+    /// @errors Throws std::runtime_error when a page-backed descriptor cannot be read.
+    [[nodiscard]] SemanticAbstractRegionAddressSpaceRow address_space_row(std::size_t index) const {
         const auto row_result = address_spaces_.read(index);
         if (!row_result)
             throw std::runtime_error{"A page-backed abstract-region address-space row could not be read: " +
                                      row_result.error().message};
-        const auto& row = *row_result;
+        return *row_result;
+    }
+
+    /// Returns a stable address-space view when the text arena is contiguous.
+    /// @param index Dictionary entry index.
+    /// @return Non-owning address-space label.
+    /// @errors Throws std::logic_error when the shared text is page-backed.
+    [[nodiscard]] std::string_view address_space_name_view(std::size_t index) const {
+        const auto row = address_space_row(index);
         return text_range(row.text_offset, row.text_size);
+    }
+
+    /// Copies an address-space label for lookup or a page-backed public view.
+    /// @param index Dictionary entry index.
+    /// @return Independently owned address-space label.
+    [[nodiscard]] std::string address_space_name_copy(std::size_t index) const {
+        const auto row = address_space_row(index);
+        return copy_text_range(row.text_offset, row.text_size);
+    }
+
+    /// Compares one interned label without allocating when the shared arena is contiguous.
+    /// @param index Dictionary entry index.
+    /// @param name Candidate address-space label.
+    /// @return True when the selected label matches the candidate bytes.
+    [[nodiscard]] bool address_space_name_matches(std::size_t index, std::string_view name) const {
+        const auto row = address_space_row(index);
+        if (row.text_offset > text_bytes_.size() || row.text_size > text_bytes_.size() - row.text_offset)
+            throw std::logic_error{"Abstract-region address-space text range exceeds its arena"};
+        if (!text_bytes_.is_paged_backed())
+            return text_range(row.text_offset, row.text_size) == name;
+        const auto selected = text_bytes_.read_range(row.text_offset, row.text_size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed abstract-region address-space label could not be read: " +
+                                     selected.error().message};
+        return selected->size() == name.size() && std::ranges::equal(*selected, name);
     }
 
     /// Finds an already interned address-space entry without changing table state.
@@ -4361,7 +4434,7 @@ private:
     /// @return Existing entry index, or no value when this is the first use.
     [[nodiscard]] std::optional<std::uint32_t> find_address_space(std::string_view name) const {
         for (std::size_t index = 0U; index < address_spaces_.size(); ++index)
-            if (address_space_name(index) == name)
+            if (address_space_name_matches(index, name))
                 return checked_count(index);
         return std::nullopt;
     }
@@ -4426,9 +4499,15 @@ private:
         if (std::to_underlying(row.kind) > std::to_underlying(SemanticAbstractRegionKind::stack_frame) ||
             row.has_address > 1U || row.has_function_scope > 1U || row.open_world > 1U)
             throw std::logic_error{"Abstract-region row contains an invalid category or marker"};
-        static_cast<void>(text_range(row.stable_identity_offset, row.stable_identity_size));
-        if (row.has_address != 0U)
-            static_cast<void>(address_space_name(row.address_space_index));
+        if (row.stable_identity_offset > text_bytes_.size() ||
+            row.stable_identity_size > text_bytes_.size() - row.stable_identity_offset)
+            throw std::logic_error{"Abstract-region text range exceeds its arena"};
+        if (row.has_address != 0U) {
+            const auto address_space = address_space_row(row.address_space_index);
+            if (address_space.text_offset > text_bytes_.size() ||
+                address_space.text_size > text_bytes_.size() - address_space.text_offset)
+                throw std::logic_error{"Abstract-region address-space text range exceeds its arena"};
+        }
     }
 
     /// Fixed abstract-region facts with explicit optional-coordinate markers.

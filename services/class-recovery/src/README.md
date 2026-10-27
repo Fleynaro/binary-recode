@@ -561,8 +561,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   view remains valid when the common cache evicts its pages; contiguous reads remain zero-copy. The regression forces
   row and text eviction and checks membership, exact range values, retained-view validity, telemetry, opt-out storage,
   and file cleanup.
-  `SemanticAbstractRegionTable` pages fixed region rows and interned address-space descriptors, while stable-identity
-  and address-space text stays in the primary mapping. `SemanticCfgEdgeIdentityTable` pages fixed edge rows, and
+  `SemanticAbstractRegionTable` pages fixed region rows, interned address-space descriptors, and identity text;
+  returned views own only selected strings across cache eviction. `SemanticCfgEdgeIdentityTable` pages fixed edge rows, and
   `SemanticTagAssignmentTable` pages assignments plus interned-name descriptors; canonical edge and tag text stays
   mapped for stable views. `SemanticGlobalStorageIdentityTable` also pages fixed range rows, interned address-space and
   module descriptors, the complete stable-anchor/collision-preimage/label text arena, and flat operation-access

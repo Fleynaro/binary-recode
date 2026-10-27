@@ -93,8 +93,8 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for exact-source function/range rows and address-space/module/digest text.
     /// Page-backed range views copy only the selected text bundle so cache eviction cannot invalidate a view.
     bool page_back_source_body_ranges{true};
-    /// Enables bounded page backing for abstract-region rows and address-space descriptors. Identity text remains
-    /// in the ordinary mapping so existing string views retain their generation lifetime.
+    /// Enables bounded page backing for abstract-region rows, address-space descriptors, and identity text.
+    /// Page-backed views copy selected strings so eviction cannot invalidate them.
     bool page_back_abstract_regions{true};
     /// Enables bounded page backing for global-storage identity rows, interned label descriptors, identity text,
     /// and access handles. Returned views copy only the selected text ranges so page eviction cannot invalidate them.
@@ -1124,7 +1124,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 2U> frontier_page_file_offsets{};
     std::array<std::size_t, 3U> source_body_range_page_file_offsets{};
     std::array<std::size_t, 6U> indirect_call_target_page_file_offsets{};
-    std::array<std::size_t, 2U> abstract_region_page_file_offsets{};
+    std::array<std::size_t, 3U> abstract_region_page_file_offsets{};
     std::array<std::size_t, 4U> global_storage_identity_page_file_offsets{};
     std::size_t cfg_edge_identity_page_file_offset{};
     std::array<std::size_t, 2U> semantic_tag_assignment_page_file_offsets{};
@@ -1565,9 +1565,12 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool abstract_region_address_spaces_use_page_file = abstract_regions &&
         !abstract_regions->address_space_segment().empty() && options.page_back_abstract_regions &&
         !abstract_regions->address_space_segment().is_paged_backed();
+    const bool abstract_region_text_use_page_file = abstract_regions &&
+        !abstract_regions->text_segment().empty() && options.page_back_abstract_regions &&
+        !abstract_regions->text_segment().is_paged_backed();
     const bool abstract_regions_need_backing = abstract_regions &&
         (!abstract_regions->is_backed() || abstract_region_rows_use_page_file ||
-         abstract_region_address_spaces_use_page_file);
+         abstract_region_address_spaces_use_page_file || abstract_region_text_use_page_file);
     const bool global_storage_rows_use_page_file = global_storage_identities &&
         !global_storage_identities->row_segment().empty() && options.page_back_global_storage_identities &&
         !global_storage_identities->row_segment().is_paged_backed();
@@ -1729,7 +1732,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                              abstract_region_page_file_offsets[1U]);
         else if (!abstract_regions->address_space_segment().is_backed())
             include_table(60U, abstract_regions->address_space_segment());
-        if (!abstract_regions->text_segment().is_backed())
+        if (abstract_region_text_use_page_file)
+            include_page_backed_fact_metrics(abstract_regions->text_segment(),
+                                             abstract_region_page_file_offsets[2U]);
+        else if (!abstract_regions->text_segment().is_backed())
             include_table(61U, abstract_regions->text_segment());
     }
     if (global_storage_needs_backing) {
@@ -2371,7 +2377,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!abstract_regions_need_backing || abstract_region_address_spaces_use_page_file ||
          abstract_regions->address_space_segment().is_backed() ||
          copy_table(60U, abstract_regions->address_space_segment())) &&
-        (!abstract_regions_need_backing || abstract_regions->text_segment().is_backed() ||
+        (!abstract_regions_need_backing || abstract_region_text_use_page_file ||
+         abstract_regions->text_segment().is_backed() ||
          copy_table(61U, abstract_regions->text_segment())) &&
         (!global_storage_needs_backing || global_storage_rows_use_page_file ||
          global_storage_identities->row_segment().is_backed() ||
@@ -2520,6 +2527,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<SemanticAbstractRegionRow>> paged_abstract_region_rows_view;
     std::optional<SemanticPagedRowView<SemanticAbstractRegionAddressSpaceRow>>
         paged_abstract_region_address_spaces_view;
+    std::optional<SemanticPagedRowView<char>> paged_abstract_region_text_view;
     std::optional<SemanticPagedRowView<SemanticGlobalStorageIdentityRow>> paged_global_storage_rows_view;
     std::optional<SemanticPagedRowView<SemanticGlobalStorageStringRow>> paged_global_storage_strings_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_global_storage_accesses_view;
@@ -2901,6 +2909,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                           "copy_abstract_region_address_spaces");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_abstract_region_address_space_page_copy");
+        }
+        if (abstract_region_text_use_page_file) {
+            auto copied = copy_paged_fact(abstract_regions->text_segment(),
+                                          abstract_region_page_file_offsets[2U],
+                                          "copy_abstract_region_identity_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_abstract_region_text_page_copy");
         }
         if (global_storage_rows_use_page_file) {
             auto copied = copy_paged_fact(global_storage_identities->row_segment(),
@@ -3414,6 +3429,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!rows_view)
                 return fail(rows_view.error(), "abstract_region_address_space_page_view_create");
             paged_abstract_region_address_spaces_view = std::move(*rows_view);
+        }
+        if (abstract_region_text_use_page_file) {
+            auto text_view = SemanticPagedRowView<char>::create(
+                page_store, abstract_region_page_file_offsets[2U], abstract_regions->text_segment().size());
+            if (!text_view)
+                return fail(text_view.error(), "abstract_region_text_page_view_create");
+            paged_abstract_region_text_view = std::move(*text_view);
         }
         if (global_storage_rows_use_page_file) {
             auto rows_view = SemanticPagedRowView<SemanticGlobalStorageIdentityRow>::create(
@@ -3951,8 +3973,15 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             return fail(Error::make(DiagnosticCode::resource_unavailable,
                                     "Abstract-region address-space page view could not be attached"),
                         "abstract_region_address_space_page_view_missing");
-        if (!abstract_regions->text_segment().is_backed())
-            bind_table(61U, abstract_regions->text_segment());
+        if (abstract_region_text_use_page_file && paged_abstract_region_text_view)
+            abstract_regions->text_segment().attach_paged_backing(std::move(*paged_abstract_region_text_view));
+        else if (!abstract_region_text_use_page_file) {
+            if (!abstract_regions->text_segment().is_backed())
+                bind_table(61U, abstract_regions->text_segment());
+        } else
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Abstract-region identity text page view could not be attached"),
+                        "abstract_region_text_page_view_missing");
     }
     if (global_storage_needs_backing) {
         if (global_storage_rows_use_page_file && paged_global_storage_rows_view)
@@ -4347,10 +4376,16 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (abstract_regions->row_segment().empty() || abstract_regions->row_segment().is_paged_backed()) &&
         (abstract_regions->address_space_segment().empty() ||
          abstract_regions->address_space_segment().is_paged_backed()) &&
-        (!abstract_regions->row_segment().empty() || !abstract_regions->address_space_segment().empty());
+        (abstract_regions->text_segment().empty() || abstract_regions->text_segment().is_paged_backed()) &&
+        (!abstract_regions->row_segment().empty() || !abstract_regions->address_space_segment().empty() ||
+         !abstract_regions->text_segment().empty());
     const auto abstract_region_page_row_bytes = abstract_region_rows_page_backed
         ? abstract_regions->row_segment().backed_bytes() + abstract_regions->address_space_segment().backed_bytes()
         : 0U;
+    const bool abstract_region_text_page_backed = abstract_regions &&
+        !abstract_regions->text_segment().empty() && abstract_regions->text_segment().is_paged_backed();
+    const auto abstract_region_text_page_bytes = abstract_region_text_page_backed
+        ? abstract_regions->text_segment().backed_bytes() : 0U;
     const bool cfg_edge_identity_rows_page_backed = cfg_edge_identities &&
         !cfg_edge_identities->row_segment().empty() && cfg_edge_identities->row_segment().is_paged_backed();
     const auto cfg_edge_identity_page_row_bytes = cfg_edge_identity_rows_page_backed
@@ -4576,6 +4611,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                abstract_region_rows_page_backed},
                               telemetry::Field{"page_backed_abstract_region_row_bytes",
                                                detail::telemetry_count(abstract_region_page_row_bytes)},
+                              telemetry::Field{"page_backed_abstract_region_identity_text",
+                                               abstract_region_text_page_backed},
+                              telemetry::Field{"page_backed_abstract_region_identity_text_bytes",
+                                               detail::telemetry_count(abstract_region_text_page_bytes)},
                               telemetry::Field{"page_backed_global_storage_rows",
                                                global_storage_rows_page_backed},
                               telemetry::Field{"page_backed_global_storage_row_bytes",

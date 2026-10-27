@@ -10424,7 +10424,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_EQ(cfg_edge_identities.view(1U).function_index, 3U);
         EXPECT_EQ(cfg_edge_identities.get(1U), second_edge);
 
-        // Keep address-space descriptors independently page-backed while their text stays generation-stable.
+        // Keep address-space descriptors and their selected identity labels in the bounded fact-page cache.
         const SemanticAbstractRegion abstract_region{
             17U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-page-backed",
             recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x401000U},
@@ -10599,10 +10599,12 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         expected_tag_assignment_payload_bytes_for_telemetry = expected_tag_payload_bytes;
         const auto tag_resident_capacity = tag_assignments.resident_capacity_bytes();
         const auto abstract_region_resident_capacity = abstract_regions.resident_capacity_bytes();
+        const auto expected_abstract_region_text_bytes =
+            abstract_region.stable_identity.size() + std::string_view{"ram"}.size();
         const auto expected_abstract_region_payload_bytes =
             abstract_regions.row_segment().size() * sizeof(SemanticAbstractRegionRow) +
             abstract_regions.address_space_segment().size() * sizeof(SemanticAbstractRegionAddressSpaceRow) +
-            abstract_regions.text_segment().size();
+            expected_abstract_region_text_bytes;
         const auto observed_layout_resident_capacity = observed_layout_shapes.resident_capacity_bytes();
         expected_observed_layout_payload_bytes_for_telemetry = observed_layout_shapes.payload_bytes();
         const auto object_group_resident_capacity = object_groups.resident_capacity_bytes();
@@ -10685,10 +10687,19 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_TRUE(abstract_regions.is_backed());
         EXPECT_TRUE(abstract_regions.row_segment().is_paged_backed());
         EXPECT_TRUE(abstract_regions.address_space_segment().is_paged_backed());
-        EXPECT_FALSE(abstract_regions.text_segment().is_paged_backed())
-            << "Stable region identity text remains in the primary mapping.";
+        EXPECT_TRUE(abstract_regions.text_segment().is_paged_backed());
+        EXPECT_EQ(abstract_regions.text_segment().backed_bytes(), expected_abstract_region_text_bytes);
+        const auto abstract_region_text_page_stats = abstract_regions.text_segment().page_store_statistics();
+        ASSERT_TRUE(abstract_region_text_page_stats.has_value());
+        EXPECT_EQ(abstract_region_text_page_stats->page_size_bytes, options.page_size_bytes);
+        EXPECT_EQ(abstract_region_text_page_stats->maximum_resident_pages, 1U);
         EXPECT_EQ(abstract_regions.backed_bytes(), expected_abstract_region_payload_bytes);
         EXPECT_EQ(abstract_regions.resident_capacity_bytes(), 0U);
+        const auto retained_abstract_region_view = abstract_regions.view(0U);
+        ASSERT_TRUE(retained_abstract_region_view.text_page_copy)
+            << "Paged region labels must be owned by the returned view, not pinned in the cache.";
+        EXPECT_EQ(retained_abstract_region_view.stable_identity, abstract_region.stable_identity);
+        EXPECT_EQ(retained_abstract_region_view.address_space, "ram");
         EXPECT_EQ(abstract_regions.get(0U), abstract_region);
         EXPECT_TRUE(cfg_edge_identities.is_backed());
         EXPECT_TRUE(cfg_edge_identities.row_segment().is_backed());
@@ -10839,6 +10850,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_EQ(virtual_table_metadata.payload_bytes(), expected_virtual_table_metadata_payload_bytes_for_telemetry);
         EXPECT_EQ(virtual_table_metadata.resident_capacity_bytes(), 0U);
         EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        const auto abstract_region_text_page_stats_after = abstract_regions.text_segment().page_store_statistics();
+        ASSERT_TRUE(abstract_region_text_page_stats_after.has_value());
+        EXPECT_GT(abstract_region_text_page_stats_after->page_evictions, 0U);
+        EXPECT_EQ(retained_abstract_region_view.stable_identity, abstract_region.stable_identity);
+        EXPECT_EQ(retained_abstract_region_view.address_space, "ram");
+        EXPECT_EQ(retained_abstract_region_view.to_value(), abstract_region);
 
         auto detached_groups = object_groups;
         detached_groups.edit(0U, [](SemanticObjectGroup& group) {
@@ -11051,6 +11069,57 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
     EXPECT_GT(integer_attribute(*fact_page_copy_span,
                                 "class_recovery.query_index_spill.fact_page_file.copied_bytes").value_or(0), 0);
     EXPECT_EQ(fact_page_copy_span->outcome, "ok");
+}
+
+/// Verifies abstract-region identity text can remain mapped through its family opt-out.
+/// @return No value; an owning public region view preserves the exact mapped identity/address-space labels.
+TEST(ClassRecoveryQueryIndexSpillTest, AbstractRegionTextPagingCanBeDisabled) {
+    SemanticModelQueryIndex index;
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+    SemanticAbstractRegionTable abstract_regions;
+    const SemanticAbstractRegion expected{
+        8U, SemanticAbstractRegionKind::absolute_storage, "psm-region-page-opt-out-anchor",
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"data"}}, 0x2400U},
+        std::nullopt, 0U, false};
+    abstract_regions.push_back(expected);
+
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 64U * 1024U;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.page_back_abstract_regions = false;
+    const auto spilled = spill_semantic_model_tables(
+        index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+        semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+        points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &abstract_regions);
+
+    ASSERT_TRUE(spilled) << spilled.error().message;
+    ASSERT_GT(*spilled, 0U);
+    ASSERT_TRUE(abstract_regions.is_backed());
+    EXPECT_TRUE(abstract_regions.row_segment().is_backed());
+    EXPECT_FALSE(abstract_regions.row_segment().is_paged_backed());
+    EXPECT_TRUE(abstract_regions.address_space_segment().is_backed());
+    EXPECT_FALSE(abstract_regions.address_space_segment().is_paged_backed());
+    EXPECT_TRUE(abstract_regions.text_segment().is_backed());
+    EXPECT_FALSE(abstract_regions.text_segment().is_paged_backed());
+    const auto view = abstract_regions.view(0U);
+    EXPECT_FALSE(view.text_page_copy);
+    EXPECT_EQ(view.stable_identity, expected.stable_identity);
+    ASSERT_TRUE(expected.address.has_value());
+    EXPECT_EQ(view.address_space, expected.address->space.name());
+    EXPECT_EQ(abstract_regions.get(0U), expected);
 }
 
 /// Verifies layout headers/payloads, object-group headers/memberships, and ABI metadata paging policies can be disabled independently.
