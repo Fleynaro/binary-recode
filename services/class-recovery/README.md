@@ -912,10 +912,11 @@ Indirect-call target resolution uses a compact authoritative bundle table. Each 
 
 Candidate object interpretations use `SemanticObjectGroupTable`: each fixed row owns offsets into flat root-occurrence,
 field, related-view, and current-memory membership segments. Absolute/TLS origin address-space names are interned once.
-By default `page_back_object_group_rows` and `page_back_object_group_memberships` page the scalar headers and all four
-membership segments through the bounded fact-page cache; address-space and origin text remain in the primary mapping
-to keep their string views stable. `SemanticRowRangeView` keeps membership
+By default `page_back_object_group_rows`, `page_back_object_group_memberships`, and the independent
+`page_back_object_group_origin_text` policy page the scalar headers, all four membership segments, and the interned
+address-space descriptors/text through the bounded fact-page cache. Origin views own their selected address-space
+name, so page eviction cannot invalidate it. `SemanticRowRangeView` keeps membership
 queries lazy and reads one selected index at a time, so the view does not retain a page lease or allocate a copy of a
 large membership range. Contiguous storage still exposes zero-copy ranges. Explicit compatibility reads can materialize
-`SemanticObjectGroup` values, and copy-on-write detaches the full table before edits. Spill telemetry reports header
-and membership bytes separately, and the existing snapshot object-group shape is preserved.
+`SemanticObjectGroup` values, and copy-on-write detaches the full table before edits. Spill telemetry reports header,
+membership, and origin-text bytes separately, and the existing snapshot object-group shape is preserved.

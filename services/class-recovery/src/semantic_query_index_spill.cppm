@@ -122,6 +122,9 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for object-group root, field, related-group, and memory-state memberships.
     /// Checked range views stay lazy and copy one selected membership row at a time; this defaults to true.
     bool page_back_object_group_memberships{true};
+    /// Enables bounded page backing for interned object-group origin address-space descriptors and text.
+    /// Returned origins own their selected address-space name, so page eviction cannot invalidate the view.
+    bool page_back_object_group_origin_text{true};
     /// Enables bounded page backing for ABI virtual-table fact/support/read rows; metadata text remains mapped.
     bool page_back_virtual_table_metadata{true};
     /// Payload size of one immutable page loaded from a fact spill file.
@@ -1031,6 +1034,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                        options.page_back_observed_layout_shape_rows ||
                        options.page_back_observed_layout_shape_payloads || options.page_back_object_group_rows ||
                        options.page_back_object_group_memberships ||
+                       options.page_back_object_group_origin_text ||
                         options.page_back_virtual_table_metadata || options.page_back_implicit_entry_ports ||
                         options.page_back_function_manifests || options.page_back_program_data_manifest);
     span.attribute("class_recovery.query_index_spill.scope",
@@ -1067,6 +1071,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
          options.page_back_observed_layout_shape_rows ||
          options.page_back_observed_layout_shape_payloads || options.page_back_object_group_rows ||
          options.page_back_object_group_memberships ||
+         options.page_back_object_group_origin_text ||
           options.page_back_virtual_table_metadata || options.page_back_implicit_entry_ports ||
           options.page_back_function_manifests || options.page_back_program_data_manifest) &&
         (options.page_size_bytes == 0U || options.maximum_page_cache_bytes < options.page_size_bytes ||
@@ -1130,7 +1135,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 2U> cfg_edge_identity_page_file_offsets{};
     std::array<std::size_t, 3U> semantic_tag_assignment_page_file_offsets{};
     std::array<std::size_t, 7U> observed_layout_shape_page_file_offsets{};
-    std::array<std::size_t, 5U> object_group_page_file_offsets{};
+    std::array<std::size_t, 7U> object_group_page_file_offsets{};
     std::array<std::size_t, 3U> virtual_table_metadata_page_file_offsets{};
     std::array<std::size_t, 2U> function_manifest_page_file_offsets{};
     std::array<std::size_t, 6U> program_data_manifest_page_file_offsets{};
@@ -1655,10 +1660,17 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool object_group_memory_state_use_page_file = object_groups &&
         !object_groups->memory_state_segment().empty() && options.page_back_object_group_memberships &&
         !object_groups->memory_state_segment().is_paged_backed();
+    const bool object_group_address_spaces_use_page_file = object_groups &&
+        !object_groups->address_space_segment().empty() && options.page_back_object_group_origin_text &&
+        !object_groups->address_space_segment().is_paged_backed();
+    const bool object_group_text_use_page_file = object_groups &&
+        !object_groups->text_segment().empty() && options.page_back_object_group_origin_text &&
+        !object_groups->text_segment().is_paged_backed();
     const bool object_groups_need_backing = object_groups &&
         (!object_groups->is_backed() || object_group_rows_use_page_file || object_group_roots_use_page_file ||
          object_group_fields_use_page_file || object_group_related_use_page_file ||
-         object_group_memory_state_use_page_file);
+         object_group_memory_state_use_page_file || object_group_address_spaces_use_page_file ||
+         object_group_text_use_page_file);
     const bool virtual_table_metadata_fact_rows_use_page_file = virtual_table_metadata &&
         !virtual_table_metadata->fact_rows_segment().empty() && options.page_back_virtual_table_metadata &&
         !virtual_table_metadata->fact_rows_segment().is_paged_backed();
@@ -1856,9 +1868,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             include_page_backed_fact_metrics(object_groups->memory_state_segment(), object_group_page_file_offsets[4U]);
         else if (!object_groups->memory_state_segment().is_backed())
             include_table(82U, object_groups->memory_state_segment());
-        if (!object_groups->address_space_segment().is_backed())
+        if (object_group_address_spaces_use_page_file)
+            include_page_backed_fact_metrics(object_groups->address_space_segment(), object_group_page_file_offsets[5U]);
+        else if (!object_groups->address_space_segment().is_backed())
             include_table(83U, object_groups->address_space_segment());
-        if (!object_groups->text_segment().is_backed())
+        if (object_group_text_use_page_file)
+            include_page_backed_fact_metrics(object_groups->text_segment(), object_group_page_file_offsets[6U]);
+        else if (!object_groups->text_segment().is_backed())
             include_table(84U, object_groups->text_segment());
     }
     if (virtual_table_metadata_needs_backing) {
@@ -2456,9 +2472,11 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!object_groups_need_backing || object_group_memory_state_use_page_file ||
          object_groups->memory_state_segment().is_backed() ||
          copy_table(82U, object_groups->memory_state_segment())) &&
-        (!object_groups_need_backing || object_groups->address_space_segment().is_backed() ||
+        (!object_groups_need_backing || object_group_address_spaces_use_page_file ||
+         object_groups->address_space_segment().is_backed() ||
          copy_table(83U, object_groups->address_space_segment())) &&
-        (!object_groups_need_backing || object_groups->text_segment().is_backed() ||
+        (!object_groups_need_backing || object_group_text_use_page_file ||
+         object_groups->text_segment().is_backed() ||
          copy_table(84U, object_groups->text_segment())) &&
         (!source_body_function_rows_need_backing || source_body_function_rows_use_page_file ||
          copy_table(85U, source_body_ranges->function_segment())) &&
@@ -2565,6 +2583,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_object_group_fields_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_object_group_related_groups_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_object_group_memory_state_view;
+    using ObjectGroupAddressSpaceRow = typename std::remove_cvref_t<
+        decltype(std::declval<SemanticObjectGroupTable&>().address_space_segment())>::value_type;
+    std::optional<SemanticPagedRowView<ObjectGroupAddressSpaceRow>> paged_object_group_address_spaces_view;
+    std::optional<SemanticPagedRowView<char>> paged_object_group_text_view;
     using VirtualTableMetadataFactRow = typename std::remove_cvref_t<
         decltype(std::declval<SemanticVirtualTableMetadataFactTable&>().fact_rows_segment())>::value_type;
     using VirtualTableMetadataReadRow = typename std::remove_cvref_t<
@@ -3078,6 +3100,19 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                           "copy_object_group_memory_state_memberships");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_object_group_memory_state_membership_copy");
+        }
+        if (object_group_address_spaces_use_page_file) {
+            auto copied = copy_paged_fact(object_groups->address_space_segment(),
+                                          object_group_page_file_offsets[5U],
+                                          "copy_object_group_origin_address_spaces");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_object_group_origin_address_space_copy");
+        }
+        if (object_group_text_use_page_file) {
+            auto copied = copy_paged_fact(object_groups->text_segment(), object_group_page_file_offsets[6U],
+                                          "copy_object_group_origin_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_object_group_origin_text_copy");
         }
         if (virtual_table_metadata_fact_rows_use_page_file) {
             auto copied = copy_paged_fact(virtual_table_metadata->fact_rows_segment(),
@@ -3626,6 +3661,20 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!rows_view)
                 return fail(rows_view.error(), "object_group_memory_state_membership_page_view_create");
             paged_object_group_memory_state_view = std::move(*rows_view);
+        }
+        if (object_group_address_spaces_use_page_file) {
+            auto rows_view = SemanticPagedRowView<ObjectGroupAddressSpaceRow>::create(
+                page_store, object_group_page_file_offsets[5U], object_groups->address_space_segment().size());
+            if (!rows_view)
+                return fail(rows_view.error(), "object_group_origin_address_space_page_view_create");
+            paged_object_group_address_spaces_view = std::move(*rows_view);
+        }
+        if (object_group_text_use_page_file) {
+            auto rows_view = SemanticPagedRowView<char>::create(
+                page_store, object_group_page_file_offsets[6U], object_groups->text_segment().size());
+            if (!rows_view)
+                return fail(rows_view.error(), "object_group_origin_text_page_view_create");
+            paged_object_group_text_view = std::move(*rows_view);
         }
         if (virtual_table_metadata_fact_rows_use_page_file) {
             auto rows_view = SemanticPagedRowView<VirtualTableMetadataFactRow>::create(
@@ -4236,10 +4285,24 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             return fail(Error::make(DiagnosticCode::resource_unavailable,
                                     "Object-group memory-state membership page view could not be attached"),
                         "object_group_memory_state_membership_page_view_missing");
-        if (!object_groups->address_space_segment().is_backed())
+        if (object_group_address_spaces_use_page_file && paged_object_group_address_spaces_view)
+            object_groups->address_space_segment().attach_paged_backing(
+                std::move(*paged_object_group_address_spaces_view));
+        else if (!object_group_address_spaces_use_page_file &&
+                 !object_groups->address_space_segment().is_backed())
             bind_table(83U, object_groups->address_space_segment());
-        if (!object_groups->text_segment().is_backed())
+        else if (object_group_address_spaces_use_page_file)
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Object-group origin address-space page view could not be attached"),
+                        "object_group_origin_address_space_page_view_missing");
+        if (object_group_text_use_page_file && paged_object_group_text_view)
+            object_groups->text_segment().attach_paged_backing(std::move(*paged_object_group_text_view));
+        else if (!object_group_text_use_page_file && !object_groups->text_segment().is_backed())
             bind_table(84U, object_groups->text_segment());
+        else if (object_group_text_use_page_file)
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Object-group origin text page view could not be attached"),
+                        "object_group_origin_text_page_view_missing");
     }
     if (source_body_ranges_need_backing) {
         if (source_body_function_rows_use_page_file && paged_source_body_function_rows_view)
@@ -4559,6 +4622,17 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
               static_cast<std::uint64_t>(object_groups->memory_state_segment().is_paged_backed()
                   ? object_groups->memory_state_segment().backed_bytes() : 0U)
         : 0U;
+    const bool object_group_origin_text_page_backed = object_groups &&
+        (object_groups->address_space_segment().empty() ||
+         object_groups->address_space_segment().is_paged_backed()) &&
+        (object_groups->text_segment().empty() || object_groups->text_segment().is_paged_backed()) &&
+        (!object_groups->address_space_segment().empty() || !object_groups->text_segment().empty());
+    const std::uint64_t object_group_origin_text_page_bytes = object_groups
+        ? static_cast<std::uint64_t>(object_groups->address_space_segment().is_paged_backed()
+              ? object_groups->address_space_segment().backed_bytes() : 0U) +
+              static_cast<std::uint64_t>(object_groups->text_segment().is_paged_backed()
+                  ? object_groups->text_segment().backed_bytes() : 0U)
+        : 0U;
     const bool virtual_table_metadata_rows_page_backed = virtual_table_metadata &&
         (virtual_table_metadata->fact_rows_segment().empty() ||
          virtual_table_metadata->fact_rows_segment().is_paged_backed()) &&
@@ -4589,6 +4663,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     append_page_backed_family("observed_layout_shape_payloads", observed_layout_shape_payloads_page_backed);
     append_page_backed_family("object_group_rows", object_group_rows_page_backed);
     append_page_backed_family("object_group_memberships", object_group_memberships_page_backed);
+    append_page_backed_family("object_group_origin_text", object_group_origin_text_page_backed);
     append_page_backed_family("virtual_table_metadata_rows", virtual_table_metadata_rows_page_backed);
     const bool function_manifests_page_backed = function_manifests && !function_manifests->empty() &&
         function_manifests->is_paged_backed();
@@ -4655,6 +4730,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                       semantic_tag_family_page_backed ||
                                                       observed_layout_shape_rows_page_backed ||
                                                       object_group_rows_page_backed ||
+                                                      object_group_origin_text_page_backed ||
                                                       virtual_table_metadata_rows_page_backed ||
                                                        function_manifests_page_backed ||
                                                       (implicit_entry_ports_page_backed && implicit_entry_ports &&
@@ -4731,6 +4807,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                detail::telemetry_count(object_group_page_row_bytes)},
                               telemetry::Field{"page_backed_object_group_membership_bytes",
                                                detail::telemetry_count(object_group_page_membership_bytes)},
+                              telemetry::Field{"page_backed_object_group_origin_text",
+                                               object_group_origin_text_page_backed},
+                              telemetry::Field{"page_backed_object_group_origin_text_bytes",
+                                               detail::telemetry_count(object_group_origin_text_page_bytes)},
                               telemetry::Field{"page_backed_virtual_table_metadata_rows",
                                                virtual_table_metadata_rows_page_backed},
                               telemetry::Field{"page_backed_virtual_table_metadata_row_bytes",

@@ -135,6 +135,9 @@ documentation-only oracles and are never passed to the analyzer.
   `CfgEdgesTagsAndObservedLayoutsUseCompactRowsAndSharedSpill` also pages abstract-region stable-identity and
   address-space text, forces shared-cache eviction, and verifies a returned view retains exact strings; the dedicated
   `AbstractRegionTextPagingCanBeDisabled` case checks the mapped-storage opt-out.
+  `ObjectGroupOriginTextPagesSurviveEvictionAndCanBeDisabled` applies a one-page cache to interned object-origin
+  address-space descriptors and long labels, checks retained owning origins across eviction, copy-on-write isolation,
+  exact backing bytes, duplicate interning, and the independent mapped-storage opt-out.
   `ImplicitEntryPortsUseBoundedFactPages` forces symbolic call-input ports through a one-page cache, reads after
   eviction, checks the exact register/stack range and telemetry, and verifies the explicit primary-mapping opt-out.
   The 200,000-function fan-in test checks that every caller port is page-backed and reads exact first, middle, and tail

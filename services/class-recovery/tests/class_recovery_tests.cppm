@@ -10793,13 +10793,17 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_TRUE(object_groups.memory_state_segment().is_backed());
         EXPECT_TRUE(object_groups.memory_state_segment().is_paged_backed());
         EXPECT_TRUE(object_groups.address_space_segment().is_backed());
+        EXPECT_TRUE(object_groups.address_space_segment().is_paged_backed());
         EXPECT_TRUE(object_groups.text_segment().is_backed());
-        EXPECT_FALSE(object_groups.text_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.text_segment().is_paged_backed());
         EXPECT_EQ(object_groups.row_segment().backed_bytes(), 3U * sizeof(SemanticObjectGroupRow));
         EXPECT_EQ(object_groups.root_segment().backed_bytes(), 4U * sizeof(std::uint32_t));
         EXPECT_EQ(object_groups.field_segment().backed_bytes(), 3U * sizeof(std::uint32_t));
         EXPECT_EQ(object_groups.related_group_segment().backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(object_groups.memory_state_segment().backed_bytes(), 3U * sizeof(std::uint32_t));
+        EXPECT_EQ(object_groups.address_space_segment().backed_bytes(),
+                  sizeof(SemanticObjectGroupTable::SemanticObjectGroupAddressSpaceRow));
+        EXPECT_EQ(object_groups.text_segment().backed_bytes(), 3U);
         EXPECT_EQ(object_groups.backed_bytes(), expected_object_group_payload_bytes);
         EXPECT_EQ(object_groups.payload_bytes(), expected_object_group_payload_bytes);
         EXPECT_EQ(object_groups.resident_capacity_bytes(), 0U);
@@ -11051,6 +11055,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
                        families.find("observed_layout_shape_payloads") != std::string::npos &&
                        families.find("object_group_rows") != std::string::npos &&
                        families.find("object_group_memberships") != std::string::npos &&
+                       families.find("object_group_origin_text") != std::string::npos &&
                        families.find("virtual_table_metadata_rows") != std::string::npos;
             });
     })) << "Spill telemetry records the selected page-backed authoritative fact families in one bounded field.";
@@ -11322,6 +11327,112 @@ TEST(ClassRecoveryQueryIndexSpillTest, AbstractRegionTextPagingCanBeDisabled) {
     ASSERT_TRUE(expected.address.has_value());
     EXPECT_EQ(view.address_space, expected.address->space.name());
     EXPECT_EQ(abstract_regions.get(0U), expected);
+}
+
+/// Verifies interned object-origin address-space labels survive single-page eviction and can remain mapped by policy.
+/// @return No value; the selected origin text is owned independently from the bounded page cache.
+TEST(ClassRecoveryQueryIndexSpillTest, ObjectGroupOriginTextPagesSurviveEvictionAndCanBeDisabled) {
+    const auto verify_policy = [](bool page_origin_text) {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticObjectGroupTable object_groups;
+
+        const std::string first_space{"object-origin-address-space-name-longer-than-one-page-A"};
+        const std::string second_space{"object-origin-address-space-name-longer-than-one-page-B"};
+        const auto make_group = [](std::uint32_t id, const std::string& address_space,
+                                   std::uint64_t address) {
+            SemanticObjectGroup group;
+            group.id = id;
+            group.root_occurrences = {id + 10U};
+            group.origin = SemanticObjectOrigin{
+                SemanticObjectOriginKind::absolute_storage,
+                recode::core::Address{recode::core::AddressSpaceId{std::string{address_space}}, address},
+                std::nullopt, SemanticEvidenceStrength::must};
+            return group;
+        };
+        const auto first_group = make_group(0U, first_space, 0x1000U);
+        const auto second_group = make_group(1U, second_space, 0x2000U);
+        const auto duplicate_space_group = make_group(2U, first_space, 0x3000U);
+        object_groups.push_back(first_group);
+        object_groups.push_back(second_group);
+        object_groups.push_back(duplicate_space_group);
+        object_groups.compact();
+        ASSERT_EQ(object_groups.address_space_segment().size(), 2U)
+            << "Repeated address-space labels share one descriptor and one byte range.";
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.page_size_bytes = 16U;
+        options.maximum_page_cache_bytes = 16U;
+        options.page_back_object_group_origin_text = page_origin_text;
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, // fields
+            nullptr, // relations
+            nullptr, // memory-state facts
+            nullptr, // contexts
+            nullptr, // node occurrences
+            nullptr, // machine-data reads
+            nullptr, // unresolved frontiers
+            nullptr, // indirect-call targets
+            nullptr, // abstract regions
+            nullptr, // global-storage identities
+            nullptr, // CFG edge identities
+            nullptr, // semantic-tag assignments
+            nullptr, // observed-layout shapes
+            &object_groups);
+
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_TRUE(object_groups.is_backed());
+        ASSERT_TRUE(object_groups.row_segment().is_paged_backed());
+        ASSERT_TRUE(object_groups.address_space_segment().is_backed());
+        ASSERT_TRUE(object_groups.text_segment().is_backed());
+        EXPECT_EQ(object_groups.address_space_segment().is_paged_backed(), page_origin_text);
+        EXPECT_EQ(object_groups.text_segment().is_paged_backed(), page_origin_text);
+        EXPECT_EQ(object_groups.address_space_segment().backed_bytes(),
+                  2U * sizeof(SemanticObjectGroupTable::SemanticObjectGroupAddressSpaceRow));
+        EXPECT_EQ(object_groups.text_segment().backed_bytes(), first_space.size() + second_space.size());
+
+        const auto retained_first = object_groups.view(0U);
+        const auto read_second = object_groups.view(1U);
+        ASSERT_TRUE(retained_first.origin.has_value());
+        ASSERT_TRUE(retained_first.origin->address.has_value());
+        ASSERT_TRUE(read_second.origin.has_value());
+        ASSERT_TRUE(read_second.origin->address.has_value());
+        EXPECT_EQ(retained_first.origin->address->space.name(), first_space)
+            << "A later origin lookup may evict the first label's pages, but the returned view owns its name.";
+        EXPECT_EQ(read_second.origin->address->space.name(), second_space);
+        EXPECT_EQ(object_groups.get(0U), first_group);
+        EXPECT_EQ(object_groups.get(1U), second_group);
+        EXPECT_EQ(object_groups.get(2U), duplicate_space_group);
+
+        if (page_origin_text) {
+            const auto published_generation = object_groups;
+            const auto appended_group = make_group(3U, second_space, 0x4000U);
+            object_groups.push_back(appended_group);
+            object_groups.compact();
+            EXPECT_EQ(object_groups.get(3U), appended_group);
+            EXPECT_EQ(published_generation.get(0U), first_group);
+            EXPECT_TRUE(published_generation.text_segment().is_paged_backed())
+                << "Thawing and editing a copy must preserve the published generation's page-backed text.";
+        }
+    };
+
+    verify_policy(true);
+    verify_policy(false);
 }
 
 /// Verifies layout headers/payloads, object-group headers/memberships, and ABI metadata paging policies can be disabled independently.

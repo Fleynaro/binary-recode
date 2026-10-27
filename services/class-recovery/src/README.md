@@ -578,8 +578,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   digests in stable mapped text. Its owning `get()` reads copy numeric slices while bounded pages are pinned, bringing
   the selected page-backed family count to twenty-two. Symbolic `SemanticImplicitEntryPortFact` rows now use an
   independent default-on page policy as the twenty-third selected family; exact register/stack slices survive cache
-  eviction while the small deduplicated address-space dictionary remains generation-owned. The observed-layout flat
-  slots, memberships, packed mappings, strides, type kinds, and object-group origin text remain mapped so returned
+  eviction while the small deduplicated address-space dictionary remains generation-owned. P10 adds object-group
+  origin address-space descriptors/text under an independent switch; returned origins own the selected name.
+  The observed-layout flat slots, memberships, packed mappings, strides, and type kinds remain mapped so returned
   spans and strings keep stable storage;
   broader whole-model residency gates remain open.
   `SemanticGlobalStorageIdentityTable` stores stable static-range identities in fixed rows, interns address-space and
@@ -598,12 +599,13 @@ not themselves the semantic evidence or the authority for a recovered type.
   identity/query/codec paths read lazy, page-safe non-owning views. The fixed headers and all six flat numeric payload
   segments use the bounded page cache by default; these views retain source descriptors but no page frames. The public
   and snapshot boundaries keep the nested owning shape representation.
-   `SemanticObjectGroupTable` similarly compacts candidate-view rows and their root, field, related-view, and current-
-   memory memberships; exact origin address spaces use one interned dictionary/text arena. Fixed headers and all four
-  numeric membership segments use the bounded page cache by default, while address-space/text arenas remain mapped so
-  existing string-view lifetimes are unchanged. Lazy membership ranges read one row at a time without pinning cache
-  frames. Explicit compatibility reads materialize owning values, and `edit()` detaches the table before mutation;
-  snapshot schema rows remain unchanged.
+  `SemanticObjectGroupTable` similarly compacts candidate-view rows and their root, field, related-view, and current-
+  memory memberships; exact origin address spaces use one interned dictionary/text arena. Fixed headers, all four
+  numeric membership segments, and the interned address-space descriptors/text use the bounded page cache by default.
+  An origin in `SemanticObjectGroupStorageView` owns its selected address-space name, so cache eviction cannot
+  invalidate it. Lazy membership ranges read one row at a time without pinning cache frames. Explicit compatibility
+  reads materialize owning values, and `edit()` detaches the table before mutation; snapshot schema rows remain
+  unchanged.
 
   Selected page-backed fact segments are copied into their temporary file using positioned writes in chunks of at most
   1 MiB. The fact file has no whole-file writable mapping during migration; resident source tables are written directly,

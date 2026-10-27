@@ -4754,7 +4754,7 @@ struct SemanticObjectGroupStorageView final {
     bool stack_activation_ambiguous{};
     /// Observed layout candidate; this is compatibility evidence, not proof of nominal type identity.
     std::optional<std::uint32_t> observed_layout_shape;
-    /// Explicit storage-origin evidence; its infrequent address string is copied for compatibility.
+    /// Explicit storage-origin evidence; its infrequent address-space text is copied for eviction safety.
     std::optional<SemanticObjectOrigin> origin;
     /// Abstract memory region; shared region membership alone does not establish SameObject or SameType.
     std::optional<std::uint32_t> abstract_region;
@@ -5016,7 +5016,7 @@ public:
                 throw std::logic_error{"Object-group row contains an invalid origin classification"};
             std::optional<Address> address;
             if (row.has_origin_address != 0U)
-                address = Address{AddressSpaceId{std::string{address_space_name(row.origin_address_space)}},
+                address = Address{AddressSpaceId{address_space_name_copy(row.origin_address_space)},
                                   row.origin_address_offset};
             origin = SemanticObjectOrigin{
                 row.origin_kind, address,
@@ -5254,17 +5254,68 @@ private:
     [[nodiscard]] std::string_view text_range(std::uint32_t offset, std::uint32_t size) const {
         if (offset > text_bytes_.size() || size > text_bytes_.size() - offset)
             throw std::logic_error{"Object-group address-space text range is invalid"};
+        if (text_bytes_.is_paged_backed())
+            throw std::logic_error{"Page-backed object-group origin text requires an owning range copy"};
         return size == 0U ? std::string_view{}
                           : std::string_view{text_bytes_.data() + offset, size};
     }
 
-    /// Returns one interned address-space name after checking its dictionary ordinal.
+    /// Copies one checked text range without retaining an evictable page.
+    /// @param offset First byte in the interned address-space arena.
+    /// @param size Exact UTF-8 byte length.
+    /// @return Independently owned address-space name bytes.
+    /// @errors Throws std::logic_error or std::runtime_error for an invalid range or failed page read.
+    [[nodiscard]] std::string copy_text_range(std::uint32_t offset, std::uint32_t size) const {
+        if (offset > text_bytes_.size() || size > text_bytes_.size() - offset)
+            throw std::logic_error{"Object-group address-space text range is invalid"};
+        if (size == 0U)
+            return {};
+        if (!text_bytes_.is_paged_backed())
+            return {text_bytes_.data() + offset, size};
+        const auto selected = text_bytes_.read_range(offset, size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed object-group address-space label could not be read: " +
+                                     selected.error().message};
+        return {selected->begin(), selected->end()};
+    }
+
+    /// Reads one checked address-space dictionary descriptor.
     /// @param index Address-space dictionary ordinal.
-    /// @return Non-owning address-space name.
-    /// @errors Throws std::out_of_range or std::logic_error for malformed dictionary coordinates.
-    [[nodiscard]] std::string_view address_space_name(std::size_t index) const {
-        const auto& row = address_spaces_[index];
-        return text_range(row.text_offset, row.text_size);
+    /// @return Fixed-width descriptor copied from resident, mapped, or paged storage.
+    /// @errors Throws std::runtime_error when a page-backed descriptor cannot be read.
+    [[nodiscard]] SemanticObjectGroupAddressSpaceRow address_space_row(std::size_t index) const {
+        const auto row_result = address_spaces_.read(index);
+        if (!row_result)
+            throw std::runtime_error{"A page-backed object-group address-space row could not be read: " +
+                                     row_result.error().message};
+        return *row_result;
+    }
+
+    /// Copies one interned address-space label for an eviction-safe owning view.
+    /// @param index Address-space dictionary ordinal.
+    /// @return Independently owned UTF-8 label.
+    [[nodiscard]] std::string address_space_name_copy(std::size_t index) const {
+        const auto row = address_space_row(index);
+        return copy_text_range(row.text_offset, row.text_size);
+    }
+
+    /// Compares an interned label without requiring a stable pointer into page-cache memory.
+    /// @param index Address-space dictionary ordinal.
+    /// @param name Candidate label to compare.
+    /// @return True when the dictionary entry contains exactly the candidate bytes.
+    [[nodiscard]] bool address_space_name_matches(std::size_t index, std::string_view name) const {
+        const auto row = address_space_row(index);
+        if (row.text_offset > text_bytes_.size() || row.text_size > text_bytes_.size() - row.text_offset)
+            throw std::logic_error{"Object-group address-space text range is invalid"};
+        if (!text_bytes_.is_paged_backed())
+            return text_range(row.text_offset, row.text_size) == name;
+        if (row.text_size != name.size())
+            return false;
+        const auto selected = text_bytes_.read_range(row.text_offset, row.text_size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed object-group address-space label could not be read: " +
+                                     selected.error().message};
+        return std::ranges::equal(*selected, name);
     }
 
     /// Finds or inserts an address-space label so equal origins share one text range.
@@ -5273,7 +5324,7 @@ private:
     /// @errors Throws std::length_error when text or dictionary coordinates exceed compact limits.
     std::uint32_t intern_address_space(std::string_view name) {
         for (std::size_t index = 0U; index < address_spaces_.size(); ++index)
-            if (address_space_name(index) == name)
+            if (address_space_name_matches(index, name))
                 return checked_count(index);
         const auto text_offset = checked_count(text_bytes_.size());
         const auto text_size = checked_count(name.size());
