@@ -129,34 +129,39 @@ namespace core = recode::core;
     return bytes;
 }
 
-/// Parses one normalized entity payload and checks its family and stable source identity.
-/// @param entity Temporary common record from a source migrator.
+/// Holds a view of one already-parsed normalized record during canonical migration import.
+/// The snapshot loop owns the JSON envelope for the complete duration of each promotion call.
+struct MigrationEntityView final {
+    /// Provider-neutral record family.
+    std::string_view kind;
+    /// Stable identity assigned by the source migrator.
+    std::string_view source_id;
+    /// Parsed JSON payload owned by the current snapshot record.
+    const nlohmann::json& payload;
+};
+
+/// Checks a parsed normalized entity payload and its stable source identity.
+/// @param entity View into the current normalized snapshot record.
 /// @param expected_kind Required common record family.
-/// @return JSON object payload or an integrity diagnostic.
-[[nodiscard]] core::Result<nlohmann::json> migration_payload(
-    const core::contracts::MigrationEntity& entity, std::string_view expected_kind) {
+/// @return Integrity diagnostic, if the view does not satisfy the common entity contract.
+[[nodiscard]] std::optional<core::Error> validate_migration_entity(
+    const MigrationEntityView& entity, std::string_view expected_kind) {
     if (entity.kind != expected_kind || entity.source_id.empty())
-        return std::unexpected(migration_entity_error("A normalized migration entity has an invalid family or identity"));
-    try {
-        auto payload = nlohmann::json::parse(entity.payload_json);
-        if (!payload.is_object())
-            return std::unexpected(migration_entity_error("A normalized migration entity payload is not an object"));
-        return payload;
-    } catch (const nlohmann::json::exception&) {
-        return std::unexpected(migration_entity_error("A normalized migration entity payload contains malformed JSON"));
-    }
+        return migration_entity_error("A normalized migration entity has an invalid family or identity");
+    if (!entity.payload.is_object())
+        return migration_entity_error("A normalized migration entity payload is not an object");
+    return std::nullopt;
 }
 
-/// Converts one temporary normalized function into the ordinary project function snapshot.
-/// @param entity Provider-neutral function and ABI facts.
+/// Converts one normalized function into the ordinary project function snapshot.
+/// @param entity View of provider-neutral function and ABI facts.
 /// @param format_id Stable provider identity retained as the function source.
 /// @return Canonical function snapshot or an integrity diagnostic.
 [[nodiscard]] core::Result<core::FunctionSnapshot> promote_migration_function(
-    const core::contracts::MigrationEntity& entity, std::string_view format_id) {
-    const auto parsed = migration_payload(entity, "function");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto& payload = *parsed;
+    const MigrationEntityView& entity, std::string_view format_id) {
+    if (const auto error = validate_migration_entity(entity, "function"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
     if (format_id.empty() || !payload.contains("name") || !payload["name"].is_string() ||
         payload["name"].get_ref<const std::string&>().empty() || !payload.contains("entry") ||
         !payload["entry"].is_string() || !payload.contains("namespace") || !payload["namespace"].is_string() ||
@@ -234,19 +239,18 @@ namespace core = recode::core;
 }
 
 /// Converts a temporary normalized symbol to the ordinary project symbol model.
-/// @param entity Provider-neutral symbol identity, name, kind, namespace, and address.
+/// @param entity View of symbol identity, name, kind, namespace, and address.
 /// @return Canonical symbol or an integrity diagnostic.
-[[nodiscard]] core::Result<core::Symbol> promote_migration_symbol(const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "symbol");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto& payload = *parsed;
+[[nodiscard]] core::Result<core::Symbol> promote_migration_symbol(const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "symbol"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
     if (!payload.contains("name") || !payload["name"].is_string() || !payload.contains("namespace") ||
         !payload["namespace"].is_string() || !payload.contains("symbol_type") || !payload["symbol_type"].is_string() ||
         !payload.contains("source") || !payload["source"].is_string())
         return std::unexpected(migration_entity_error("A normalized symbol is missing common identity fields"));
     core::Symbol symbol;
-    symbol.id = core::EntityId{entity.source_id};
+    symbol.id = core::EntityId{std::string{entity.source_id}};
     symbol.name = payload["name"].get<std::string>();
     symbol.namespace_name = payload["namespace"].get<std::string>();
     const auto type = payload["symbol_type"].get<std::string>();
@@ -368,29 +372,27 @@ namespace core = recode::core;
 }
 
 /// Converts one normalized datatype entity to the core descriptor graph.
-/// @param entity Temporary type record and nested common descriptor.
+/// @param entity View of a type record and nested common descriptor.
 /// @return Canonical type descriptor or an integrity diagnostic.
 [[nodiscard]] core::Result<core::DataTypeDescriptor> promote_migration_data_type(
-    const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "data_type");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto model = parsed->find("model");
-    if (model == parsed->end())
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "data_type"))
+        return std::unexpected(*error);
+    const auto model = entity.payload.find("model");
+    if (model == entity.payload.end())
         return std::unexpected(migration_entity_error("A normalized datatype entity has no descriptor model"));
     return promote_migration_type(*model);
 }
 
 /// Converts an imported header membership row into the canonical project type-file binding.
-/// @param entity Temporary normalized type-file record.
+/// @param entity View of a normalized type-file record.
 /// @return Type-file binding or an integrity diagnostic.
 [[nodiscard]] core::Result<core::DataTypeFileBinding> promote_migration_data_type_file(
-    const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "data_type_file");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto model = parsed->find("model");
-    if (model == parsed->end() || !model->is_object() || !model->contains("id") || !(*model)["id"].is_string() ||
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "data_type_file"))
+        return std::unexpected(*error);
+    const auto model = entity.payload.find("model");
+    if (model == entity.payload.end() || !model->is_object() || !model->contains("id") || !(*model)["id"].is_string() ||
         !model->contains("relative_path") || !(*model)["relative_path"].is_string() ||
         !model->contains("type_ids") || !(*model)["type_ids"].is_array())
         return std::unexpected(migration_entity_error("A normalized type-file binding is malformed"));
@@ -410,14 +412,13 @@ namespace core = recode::core;
 }
 
 /// Converts one normalized instruction into the normal listing chunk instruction model.
-/// @param entity Saved decoded address, bytes, mnemonic, operands, and flow.
+/// @param entity View of saved address, bytes, mnemonic, operands, and flow.
 /// @return Canonical listing instruction or an integrity diagnostic.
 [[nodiscard]] core::Result<core::Instruction> promote_migration_instruction(
-    const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "instruction");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto& payload = *parsed;
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "instruction"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
     if (!payload.contains("address") || !payload["address"].is_string() || !payload.contains("bytes_hex") ||
         !payload["bytes_hex"].is_string() || !payload.contains("length") || !payload["length"].is_number_unsigned() ||
         !payload.contains("mnemonic") || !payload["mnemonic"].is_string())
@@ -472,14 +473,13 @@ namespace core = recode::core;
 }
 
 /// Converts a saved string record into a canonical typed-data object when its source bytes were available.
-/// @param entity Normalized data item with optional decoded string content.
+/// @param entity View of normalized data item with optional decoded string content.
 /// @return String object or an empty optional when source memory was unavailable.
 [[nodiscard]] core::Result<std::optional<core::DataObject>> promote_migration_string(
-    const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "string");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto& payload = *parsed;
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "string"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
     if (!payload.contains("string_value_status") || !payload["string_value_status"].is_string() ||
         payload["string_value_status"] != "decoded_from_saved_memory")
         return std::optional<core::DataObject>{};
@@ -492,7 +492,7 @@ namespace core = recode::core;
     if (!address || length == 0U || length - 1U > std::numeric_limits<std::uint64_t>::max() - address->offset)
         return std::unexpected(migration_entity_error("A normalized string address range is invalid"));
     core::DataObject object;
-    object.id = core::EntityId{entity.source_id};
+    object.id = core::EntityId{std::string{entity.source_id}};
     object.range = {*address, core::Address{address->space, address->offset + length - 1U}};
     object.value = payload["string_value"].get<std::string>();
     if (object.value.empty())
@@ -510,14 +510,13 @@ namespace core = recode::core;
 }
 
 /// Converts one normalized reference to the existing canonical reference model.
-/// @param entity Provider-neutral source/target reference and provenance.
+/// @param entity View of provider-neutral source/target reference and provenance.
 /// @return Typed reference or an integrity diagnostic.
 [[nodiscard]] core::Result<core::Reference> promote_migration_reference(
-    const core::contracts::MigrationEntity& entity) {
-    const auto parsed = migration_payload(entity, "reference");
-    if (!parsed)
-        return std::unexpected(parsed.error());
-    const auto& payload = *parsed;
+    const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "reference"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
     if (!payload.contains("source_address") || !payload["source_address"].is_string() ||
         !payload.contains("kind") || !payload["kind"].is_string())
         return std::unexpected(migration_entity_error("A normalized reference is missing its source or kind"));
@@ -525,7 +524,7 @@ namespace core = recode::core;
     if (!source)
         return std::unexpected(migration_entity_error("A normalized reference source address is invalid"));
     core::Reference reference;
-    reference.id = core::EntityId{entity.source_id};
+    reference.id = core::EntityId{std::string{entity.source_id}};
     reference.source = *source;
     const auto kind = payload["kind"].get<std::string>();
     static const std::map<std::string_view, core::ReferenceKind> kinds{
@@ -1867,9 +1866,9 @@ public:
                 materialize_span.fail(error, "validate_entity_record");
                 return std::unexpected(error);
             }
-            core::contracts::MigrationEntity entity{
-                record["kind"].get<std::string>(), record["source_id"].get<std::string>(),
-                record["payload"].dump()};
+            const project_session_detail::MigrationEntityView entity{
+                record["kind"].get_ref<const std::string&>(),
+                record["source_id"].get_ref<const std::string&>(), record["payload"]};
             core::Result<void> promoted;
             bool string_materialized{};
             if (entity.kind == "instruction") {
