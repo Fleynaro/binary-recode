@@ -297,9 +297,11 @@ multi-member cycle without a terminal producer remains `Unknown`, as does a comp
 calls, open/indirect edges, incomplete CFGs, or other unsupported shapes. These special cases still do not form the
 general register-value/MemorySSA SCC lattice. The solver preflights cold peer-body estimates against the configurable
 `maximum_recursive_return_component_peer_body_bytes` limit (128 MiB by default) before acquiring any peer body, then
-checks decoded body estimates as each peer is loaded. An over-budget component declines the special proof and lets the
-ordinary conservative resolver continue; its span and structured log report estimated/acquired peer bytes, the budget,
-and peer acquisition count.
+checks decoded body estimates as each peer is loaded. The exact recursive-memory SCC subset uses the same preflight
+discipline with `maximum_recursive_memory_component_peer_body_bytes` (also 128 MiB by default), and follows the
+component's singleton direct-call edges from the selected root rather than reloading graph bodies while ordering it.
+An over-budget component declines the special proof and lets the ordinary conservative resolver continue; its span
+and structured log report estimated/acquired peer bytes, the budget, and peer acquisition count.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods
@@ -457,9 +459,12 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   `INT_SUB` SP expressions when incoming `PHI` alternatives agree. It does not interpret arbitrary stack-pointer
   arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
 - Memory queries do not implement general points-to/alias analysis, symbolic range disambiguation, or arbitrary
-  interprocedural MemorySSA. One exact recursive-memory subset recognizes a complete acyclic function with a single
-  exhaustive direct self-call, an independent effect-free base return, and an exact constant `STORE` immediately
-  after that call; it returns the caller entry-memory alternative, the overwrite, and a partial Unknown cycle frontier.
+  interprocedural MemorySSA. Exact recursive-memory subsets recognize a complete acyclic function with one direct
+  self-call or a closed direct-call cycle of two through 16 functions, an independent guarded base return per member,
+  and an exact constant `STORE` immediately after each recursive call. They return the caller entry-memory alternative,
+  the root function's overwrite, and a partial Unknown cycle frontier. Multi-function proofs preflight aggregate peer
+  body estimates against `maximum_recursive_memory_component_peer_body_bytes` (128 MiB by default), then recheck
+  decoded body estimates during acquisition; an over-budget proof falls back before peer bodies are pinned.
   Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
   arithmetic. Partial byte-fragment-to-scalar mapping requires an explicit data byte order; unknown order produces a
   dotted unresolved route. Dynamic selector mappings remain conservative, and unequal-width call-effect ranges

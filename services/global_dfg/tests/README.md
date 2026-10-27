@@ -363,11 +363,16 @@ revision is returned afterward.
   This is a bounded branch-selected transform subset. Branches inside a post-call computed expression, local loops,
   open or multi-target indirect edges and general symbolic arithmetic remain unsupported. Exact constant-overwrite
   recursive-memory equations are covered by `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` for one
-  member and `MutualRecursiveMemoryWritesComposeAtTheRootContinuation` for a narrow two-member direct-call cycle.
-  The latter proves that the caller's entry value and the root member's final overwrite survive while the partner's
-  intermediate overwrite is excluded; its categorized [report](reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md)
-  includes all three local DFG/CFGs and the call cycle. Larger or more general memory SCCs, symbolic ranges, variable
-  stores, local loops, and general recursive MemorySSA remain unsupported.
+  member, `MutualRecursiveMemoryWritesComposeAtTheRootContinuation` for two members, and
+  `ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation` for three members. The bounded direct-cycle proof
+  follows at most 16 functions, each with one exact call to the next member, a guarded base return, and an exact
+  constant overwrite. The reports verify that the caller's entry value and root member's final overwrite survive,
+  intermediate stores are excluded, and every cycle call remains in the Unknown frontier provenance. See the
+  categorized [two-member](reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md) and
+  [three-member](reports/memory/ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation.md) reports. The
+  three-member case also constrains `maximum_recursive_memory_component_peer_body_bytes` to one byte and checks the
+  body-free preflight returns to conservative resolution with zero peer-body acquisitions. Branched call SCCs,
+  symbolic ranges, variable or partial stores, local loops, and general recursive MemorySSA remain unsupported.
   `GuardedRecursiveBitVectorTransformChainsKeepOperationsAndProvenance` extends the literal transform subset with
   `INT_MULT`, `INT_OR`, `INT_XOR`, `INT_AND`, `INT_LEFT`, `INT_RIGHT`, and `INT_SRIGHT` on two mutually exclusive
   self-call routes. The shift counts are four-byte constants while RAX is eight bytes wide. It checks the exact final

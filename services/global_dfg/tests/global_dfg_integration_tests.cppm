@@ -8235,6 +8235,211 @@ void mutual_memory_caller(void) {
         false, {}, {}, {memory_origin});
 }
 
+/// Ensures the bounded recursive-memory equation follows an arbitrary member count instead of assuming A <-> B.
+TEST(GlobalDfgLowPcodeReports, ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation) {
+    constexpr std::uint64_t first_entry = 0x13f00U;
+    constexpr std::uint64_t second_entry = 0x14000U;
+    constexpr std::uint64_t third_entry = 0x14100U;
+    constexpr std::uint64_t caller_entry = 0x14200U;
+    constexpr std::uint64_t shared_slot = 0x7880U;
+    constexpr std::uint64_t initial_value = 0x55U;
+    constexpr std::uint64_t first_value = 0xa1U;
+    constexpr std::uint64_t second_value = 0xb2U;
+    constexpr std::uint64_t third_value = 0xc3U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto loaded = storage("unique", caller_entry + 0x28U, 4U);
+    const auto memory_location = GlobalDfgLocation{storage("const", shared_slot, 4U), true,
+                                                   AddressSpaceId{"ram"}};
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t next_entry,
+                                 std::uint64_t stored_value) {
+        LowPcodeFixture member{std::move(name), entry};
+        const auto condition = storage("unique", entry + 0x20U, 1U);
+        member.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+        member.cbranch("base_case", condition);
+        member.call(next_entry);
+        member.emit(operation(PcodeOpcode::store, std::nullopt,
+                              {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                               storage("const", stored_value, 4U)}, memory_space("ram")));
+        member.return_from_function();
+        member.label("base_case");
+        member.return_from_function();
+        return member.finish();
+    };
+    const auto first_input = make_member("cycle_memory_A", first_entry, second_entry, first_value);
+    const auto second_input = make_member("cycle_memory_B", second_entry, third_entry, second_value);
+    const auto third_input = make_member("cycle_memory_C", third_entry, first_entry, third_value);
+
+    LowPcodeFixture caller{"cycle_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", initial_value, 4U)}, memory_space("ram")));
+    caller.call(first_entry);
+    caller.emit(operation(PcodeOpcode::load, loaded,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{first_input, second_input, third_input, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto first_graph = service.get_local_graph(first_input.function.key);
+    const auto second_graph = service.get_local_graph(second_input.function.key);
+    const auto third_graph = service.get_local_graph(third_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(first_graph);
+    ASSERT_TRUE(second_graph);
+    ASSERT_TRUE(third_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto* first_call = find_direct_call(**first_graph, second_entry);
+    const auto* second_call = find_direct_call(**second_graph, third_entry);
+    const auto* third_call = find_direct_call(**third_graph, first_entry);
+    const auto* caller_call = find_direct_call(**caller_graph, first_entry);
+    ASSERT_NE(first_call, nullptr);
+    ASSERT_NE(second_call, nullptr);
+    ASSERT_NE(third_call, nullptr);
+    ASSERT_NE(caller_call, nullptr);
+
+    // The shallow expansion budget forces the bounded solver to recognize the complete three-member cycle.
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto resolved = service.resolve_call_output(caller_call->id, memory_location, shallow_policy);
+    ASSERT_TRUE(resolved);
+    EXPECT_TRUE(resolved->has_unresolved_remainder);
+    EXPECT_EQ(resolved->incomplete_reason, "recursive_memory_cycle_frontier");
+    const auto has_constant = [&](std::uint64_t expected) {
+        return std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    EXPECT_TRUE(has_constant(initial_value));
+    EXPECT_TRUE(has_constant(first_value));
+    EXPECT_FALSE(has_constant(second_value));
+    EXPECT_FALSE(has_constant(third_value));
+    const auto cycle_frontier = std::ranges::find_if(resolved->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               alternative.value.detail.find("recursive memory SCC") != std::string::npos;
+    });
+    ASSERT_NE(cycle_frontier, resolved->alternatives.end());
+    for (const auto& [function, boundary] : std::array{
+             std::pair{first_input.function.key, first_call},
+             std::pair{second_input.function.key, second_call},
+             std::pair{third_input.function.key, third_call}}) {
+        EXPECT_TRUE(std::ranges::any_of(cycle_frontier->provenance, [&](const auto& reference) {
+            return reference.function == function && reference.id == boundary->operation;
+        }));
+    }
+
+    // A tiny peer-body allowance must decline the SCC proof using body-free member metadata before pinning peers.
+    GlobalDfgServiceOptions constrained_options;
+    constrained_options.maximum_recursive_memory_component_peer_body_bytes = 1U;
+    GlobalDataFlowService constrained_service{std::move(constrained_options)};
+    ASSERT_TRUE(constrained_service.build_functions(inputs));
+    const auto constrained_caller_graph = constrained_service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(constrained_caller_graph);
+    const auto* constrained_call = find_direct_call(**constrained_caller_graph, first_entry);
+    ASSERT_NE(constrained_call, nullptr);
+    const auto constrained_result = constrained_service.resolve_call_output(
+        constrained_call->id, memory_location, shallow_policy);
+    ASSERT_TRUE(constrained_result);
+    EXPECT_NE(constrained_result->incomplete_reason, "recursive_memory_cycle_frontier")
+        << "An over-budget component must use the ordinary conservative fallback.";
+
+    const auto captured_spans = spans.snapshot_spans();
+    const auto body_preflight = std::ranges::find_if(captured_spans, [](const auto& span) {
+        if (span.name != "global_dfg.recursive_memory_component_peer_body_preflight")
+            return false;
+        const auto outcome = std::ranges::find(
+            span.attributes, "recode.global_dfg.recursive_memory.preflight_outcome", &telemetry::Field::key);
+        return outcome != span.attributes.end() && std::holds_alternative<std::string>(outcome->value) &&
+               std::get<std::string>(outcome->value) == "body_budget";
+    });
+    ASSERT_NE(body_preflight, captured_spans.end());
+    const auto estimated_peer_bytes = std::ranges::find(
+        body_preflight->attributes, "recode.global_dfg.recursive_memory.estimated_peer_body_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(estimated_peer_bytes, body_preflight->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(estimated_peer_bytes->value));
+    EXPECT_GT(std::get<std::int64_t>(estimated_peer_bytes->value), 1);
+    const auto peer_acquisition_count = std::ranges::find(
+        body_preflight->attributes, "recode.global_dfg.recursive_memory.peer_body_acquisition_count",
+        &telemetry::Field::key);
+    ASSERT_NE(peer_acquisition_count, body_preflight->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(peer_acquisition_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(peer_acquisition_count->value), 0);
+
+    const auto equation_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_memory_component";
+    });
+    ASSERT_NE(equation_span, captured_spans.end());
+    const auto component_member_count = std::ranges::find(
+        equation_span->attributes, "recode.global_dfg.recursive_memory.component_member_count", &telemetry::Field::key);
+    ASSERT_NE(component_member_count, equation_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(component_member_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(component_member_count->value), 3);
+
+    GlobalDfgSliceOrigin memory_origin{};
+    memory_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", shared_slot, 4U};
+    const auto caller_load = std::ranges::find_if((*caller_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    ASSERT_NE(caller_load, (*caller_graph)->memory_accesses.end());
+    const auto forward = service.forward_slice(memory_origin);
+    EXPECT_TRUE(std::ranges::any_of(forward.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key && node.is_operation && node.id == caller_load->operation;
+    }));
+
+    report::verify_function_report(
+        service, "ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation",
+        "The caller seeds one RAM slot with 0x55 and calls A. A, B and C form a guarded A -> B -> C -> A cycle; "
+        "each recursive continuation writes its own constant after the callee returns. The query must retain the "
+        "caller seed and A's final overwrite, exclude B and C's intermediate stores, and expose the full cycle "
+        "frontier.",
+        {{first_input, *first_graph, {{"register:0x8:8", "RCX"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned int shared_slot;
+void cycle_memory_B(void);
+void cycle_memory_A(void) {
+    if (RCX == 0U) return;
+    cycle_memory_B();
+    shared_slot = 0xA1U;
+})c"},
+         {second_input, *second_graph, {{"register:0x8:8", "RCX"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned int shared_slot;
+void cycle_memory_C(void);
+void cycle_memory_B(void) {
+    if (RCX == 0U) return;
+    cycle_memory_C();
+    shared_slot = 0xB2U;
+})c"},
+         {third_input, *third_graph, {{"register:0x8:8", "RCX"}},
+          R"c(extern unsigned long long RCX;
+extern unsigned int shared_slot;
+void cycle_memory_A(void);
+void cycle_memory_C(void) {
+    if (RCX == 0U) return;
+    cycle_memory_A();
+    shared_slot = 0xC3U;
+})c"},
+         {caller_input, *caller_graph, {{"unique:0x14228:4", "post-call memory read"}},
+          R"c(extern unsigned int shared_slot;
+void cycle_memory_A(void);
+void cycle_memory_caller(void) {
+    shared_slot = 0x55U;
+    cycle_memory_A();
+    volatile unsigned int observed = shared_slot;
+    (void)observed;
+})c"}},
+        {"A -> B -> C -> A is one closed direct-call cycle with three base routes.",
+         "Every return from B or C reaches A's exact 0xA1 overwrite before the root query completes.",
+         "The exact root result includes caller entry memory 0x55 and A's 0xA1, but excludes 0xB2 and 0xC3.",
+         "The unbounded activation chain remains an explicit Unknown with all three CALL operations in provenance."},
+        false, {}, {}, {memory_origin});
+}
+
 /// Verifies recursive memory summaries distinguish exact adjacent byte ranges from overlapping writes.
 /// The disjoint four-byte query must converge through a self-recursive call, while querying the written range must
 /// retain the recursive uncertainty instead of reusing the preserved result from a different range.

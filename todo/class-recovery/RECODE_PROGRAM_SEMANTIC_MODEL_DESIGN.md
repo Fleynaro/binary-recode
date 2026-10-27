@@ -165,9 +165,10 @@ accepted only after the query's target snapshot proves the singleton self-edge; 
 treated as authoritative. `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` checks the `0x77`/`0x99`
 alternatives, separate guards, caller and recursive provenance, recursive call contexts, two fixed-point iterations,
 the cycle frontier, and the span. Its categorized report was regenerated and its Mermaid diagrams parsed. This closes
-only the exact constant-overwrite self-recursion subset; multi-member memory SCCs, symbolic addresses, variable stores,
-multiple recursive edges, local loops, more general memory transfers, shared value/MemorySSA lattices, widening, and
-general summary-certification invalidation remain open. G06 and P8 are incomplete.
+only exact constant-overwrite recursive cycles with one recursive call and a guarded base route per member; branched
+memory SCCs, symbolic addresses, variable stores, multiple recursive edges, local loops, more general memory transfers,
+shared value/MemorySSA lattices, widening, and general summary-certification invalidation remain open. G06 and P8 are
+incomplete.
 
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
@@ -2187,19 +2188,24 @@ singleton self-recursion shape with an independent base return and an exact cons
 call. It composes the base entry-memory marker with the caller's pre-call state, retains recursive-store provenance,
 and keeps a guarded Unknown frontier for recursion without a termination proof. The categorized report and focused
 integration assertions verify the seed/overwrite alternatives, call contexts, fixed-point iteration count, and span.
-This does not provide multi-member memory SCCs, symbolic ranges, variable stores, local loops, general MemorySSA,
-widening, or general certification invalidation; G06 and P8 remain incomplete.
+This does not provide branched multi-member memory SCCs, symbolic ranges, variable stores, local loops, general
+MemorySSA, widening, or general certification invalidation; G06 and P8 remain incomplete.
 
-2026-10-27 G06 mutual recursive-memory increment: `solve_grounded_mutual_recursive_memory_overwrite_locked` now
-recognizes one bounded two-member direct-call SCC over an exact absolute memory range. Both members must have a
-complete acyclic local CFG, one exact singleton call to the other member, an independent guarded base return, and an
-exact constant STORE followed immediately by RETURN on the recursive continuation. The root summary composes its
-caller-entry route and its own final overwrite, excludes the partner's overwritten intermediate value, and retains
-an Unknown frontier with both recursive call sites as provenance. The regression
-`MutualRecursiveMemoryWritesComposeAtTheRootContinuation` verifies these alternatives and span attributes; its
-[categorized report](../../services/global_dfg/tests/reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md)
-renders the three local DFG/CFGs and call graph. This is a narrow two-member overwrite equation, not a shared
-recursive MemorySSA lattice: larger SCCs, symbolic locations, variable or partial stores, local loops, general
+2026-10-27 G06 mutual recursive-memory increment: `solve_grounded_recursive_memory_cycle_overwrite_locked` now
+recognizes a bounded direct-call cycle of two through 16 members over an exact absolute memory range. Every member
+must have a complete acyclic local CFG, one exact singleton call to the next cycle member, an independent guarded
+base return, and an exact constant STORE followed immediately by RETURN on the recursive continuation. The root
+summary composes its caller-entry route and its own final overwrite, excludes downstream intermediate overwrites,
+and retains an Unknown frontier with every cycle call site as provenance. The two-member regression and its new
+three-member `A -> B -> C -> A` sibling verify these alternatives and span counts. The latter's [categorized report]
+(../../services/global_dfg/tests/reports/memory/ThreeMemberRecursiveMemoryCycleComposesAtTheRootContinuation.md)
+renders all four local DFG/CFGs and the complete call cycle. The component's body-free SCC membership is preflighted
+against the configurable `maximum_recursive_memory_component_peer_body_bytes` budget (128 MiB by default); decoded
+peer estimates are checked again during acquisition. An over-budget component returns to conservative resolution
+before pinning any peer body, with the preflight span/log exposing the estimate, actual bytes, budget, and acquisition
+count. Cycle order then follows the already acquired member bodies and exact singleton call edges, without additional
+body reloads. This bounded exact-overwrite equation is not a shared
+recursive MemorySSA lattice: branched SCCs, symbolic locations, variable or partial stores, local loops, general
 widening, and certification invalidation remain open. G06 and P8 remain incomplete.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.

@@ -346,6 +346,9 @@ struct GlobalDfgServiceOptions final {
     /// Maximum aggregate estimated bytes of cold peer graph bodies retained by one grounded recursive-return SCC proof.
     /// Over-budget components fall back to ordinary conservative resolution before any peer body is acquired.
     std::size_t maximum_recursive_return_component_peer_body_bytes{128U * 1024U * 1024U};
+    /// Maximum aggregate estimated bytes of cold peer graph bodies retained by one grounded recursive-memory SCC proof.
+    /// Over-budget components fall back to ordinary conservative resolution before any peer body is acquired.
+    std::size_t maximum_recursive_memory_component_peer_body_bytes{128U * 1024U * 1024U};
 };
 
 /// Distinguishes canonical values from analysis-created SSA and effect values.

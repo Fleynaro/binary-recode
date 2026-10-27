@@ -12163,22 +12163,23 @@ private:
         return result;
     }
 
-    /// Solves a grounded two-member recursive memory equation when each recursive return is killed by one exact
-    /// constant STORE after its call to the other SCC member.
+    /// Solves a grounded recursive memory cycle when each member's recursive continuation is killed by one exact
+    /// constant STORE after its call to the next SCC member.
     /// @param graph Root member selected by the pinned call-target snapshot.
     /// @param location Exact absolute memory byte range whose post-call contents are requested.
     /// @param policy Target view used to reject open, retargeted, or otherwise non-SCC recursive edges.
     /// @param maximum_work_items Remaining shared query-state budget for proof and fixed-point work.
     /// @param query_lock Active service lock released around exact cold-body reloads when supplied.
     /// @return Partial summary with the grounded entry route, the root member's exact overwrite, and a cycle frontier,
-    ///         or no value when either member falls outside this deliberately narrow transfer shape.
+    ///         or no value when a member falls outside this deliberately narrow transfer shape.
     /// @post The equation starts from independent entry-memory routes; recursive values cannot ground the SCC.
-    [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_mutual_recursive_memory_overwrite_locked(
+    [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_recursive_memory_cycle_overwrite_locked(
         const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location,
         const GlobalDfgQueryPolicy& policy, std::size_t maximum_work_items,
         std::shared_lock<std::shared_mutex>* query_lock) const {
         constexpr std::size_t maximum_proof_items = 256U;
         constexpr std::size_t maximum_fixed_point_iterations = 16U;
+        constexpr std::size_t maximum_component_members = 16U;
         if (!location.memory_contents || !location.memory_space || location.memory_base || location.memory_offset ||
             location.semantic_memory_range || location.storage.space.name() != "const" ||
             location.storage.size == 0U || graph.cfg_incomplete || graph.has_unmodeled_control_flow ||
@@ -12197,17 +12198,117 @@ private:
         const auto& root_boundary = graph.call_boundaries.front();
         if (root_boundary.kind != GlobalDfgCallKind::direct || !root_boundary.direct_target)
             return std::nullopt;
-        const auto [root_targets, root_residual, root_target_revision] =
-            target_keys_locked(root_boundary.id, root_boundary, &policy);
-        static_cast<void>(root_target_revision);
-        if (root_residual || root_targets.size() != 1U || root_targets.front() == root_key)
+        const auto component_snapshot = function_call_components_locked(policy);
+        const auto root_component = component_snapshot->component_by_function.find(root_key);
+        if (root_component == component_snapshot->component_by_function.end())
             return std::nullopt;
-        const auto partner = acquire_query_graph_body_locked(root_targets.front(), policy, query_lock);
-        if (!partner || partner->function.entry.offset != *root_boundary.direct_target ||
-            partner->function.entry.space != graph.function.entry.space ||
-            partner->graph_version == 0U || partner->call_boundaries.size() != 1U)
+        const auto component = component_snapshot->recursive_component_functions.find(root_component->second);
+        if (component == component_snapshot->recursive_component_functions.end() || component->second.size() < 2U)
             return std::nullopt;
-        const auto partner_key = function_key(partner->function);
+        const auto& component_member_keys = component->second;
+        const std::unordered_set<std::string> component_member_key_set(component_member_keys.begin(),
+                                                                       component_member_keys.end());
+        if (!component_member_key_set.contains(root_key))
+            return std::nullopt;
+
+        telemetry::Span body_preflight_span{"global_dfg.recursive_memory_component_peer_body_preflight",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                            "global_dfg"};
+        std::size_t estimated_peer_body_bytes{};
+        std::size_t acquired_peer_body_bytes{};
+        std::size_t peer_body_acquisition_count{};
+        const auto saturating_add = [](std::size_t left, std::size_t right) {
+            return right > std::numeric_limits<std::size_t>::max() - left
+                       ? std::numeric_limits<std::size_t>::max()
+                       : left + right;
+        };
+        const auto finish_body_preflight = [&](std::string_view outcome, std::string_view reason) {
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.component_member_count",
+                                          static_cast<std::int64_t>(component_member_keys.size()));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.estimated_peer_body_bytes",
+                                          static_cast<std::int64_t>(std::min<std::size_t>(
+                                              estimated_peer_body_bytes,
+                                              static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.acquired_peer_body_bytes",
+                                          static_cast<std::int64_t>(std::min<std::size_t>(
+                                              acquired_peer_body_bytes,
+                                              static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.peer_body_acquisition_count",
+                                          static_cast<std::int64_t>(peer_body_acquisition_count));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.peer_body_byte_budget",
+                                          static_cast<std::int64_t>(std::min<std::size_t>(
+                                              options_.maximum_recursive_memory_component_peer_body_bytes,
+                                              static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.maximum_component_member_count",
+                                          static_cast<std::int64_t>(maximum_component_members));
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.preflight_outcome", outcome);
+            body_preflight_span.attribute("recode.global_dfg.recursive_memory.incomplete_reason", reason);
+            body_preflight_span.result(outcome);
+            telemetry::log(outcome == "preflight_passed" ? telemetry::Severity::debug : telemetry::Severity::warning,
+                           "global_dfg", "Recursive memory component body preflight completed",
+                           std::array{telemetry::Field{"recode.global_dfg.recursive_memory.preflight_outcome",
+                                                       std::string{outcome}},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.component_member_count",
+                                                       static_cast<std::int64_t>(component_member_keys.size())},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.estimated_peer_body_bytes",
+                                                       static_cast<std::int64_t>(std::min<std::size_t>(
+                                                           estimated_peer_body_bytes,
+                                                           static_cast<std::size_t>(
+                                                               std::numeric_limits<std::int64_t>::max())))},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.acquired_peer_body_bytes",
+                                                       static_cast<std::int64_t>(std::min<std::size_t>(
+                                                           acquired_peer_body_bytes,
+                                                           static_cast<std::size_t>(
+                                                               std::numeric_limits<std::int64_t>::max())))},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.peer_body_acquisition_count",
+                                                       static_cast<std::int64_t>(peer_body_acquisition_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.incomplete_reason",
+                                                       std::string{reason}}});
+        };
+        if (component_member_keys.size() > maximum_component_members) {
+            finish_body_preflight("member_budget", "recursive_memory_component_member_budget");
+            return std::nullopt;
+        }
+        for (const auto& member_key : component_member_keys) {
+            if (member_key == root_key)
+                continue;
+            const auto metadata = functions_.metadata_for(member_key);
+            if (!metadata) {
+                finish_body_preflight("member_metadata_unavailable",
+                                      "recursive_memory_component_member_metadata_unavailable");
+                return std::nullopt;
+            }
+            estimated_peer_body_bytes = saturating_add(estimated_peer_body_bytes, metadata->estimated_body_bytes);
+        }
+        if (estimated_peer_body_bytes > options_.maximum_recursive_memory_component_peer_body_bytes) {
+            finish_body_preflight("body_budget", "recursive_memory_component_peer_body_byte_budget");
+            return std::nullopt;
+        }
+
+        std::vector<GlobalDfgFunctionGraphDirectory::GraphHandle> peer_handles;
+        peer_handles.reserve(component_member_keys.size() - 1U);
+        std::unordered_map<std::string, const GlobalDfgLocalGraph*> component_graph_by_key;
+        component_graph_by_key.reserve(component_member_keys.size());
+        component_graph_by_key.emplace(root_key, &graph);
+        for (const auto& member_key : component_member_keys) {
+            if (member_key == root_key)
+                continue;
+            ++peer_body_acquisition_count;
+            auto peer = acquire_query_graph_body_locked(member_key, policy, query_lock);
+            if (!peer) {
+                finish_body_preflight("member_body_unavailable", "recursive_memory_component_member_unavailable");
+                return std::nullopt;
+            }
+            acquired_peer_body_bytes = saturating_add(
+                acquired_peer_body_bytes, GlobalDfgFunctionGraphDirectory::estimate_body_bytes(*peer));
+            if (acquired_peer_body_bytes > options_.maximum_recursive_memory_component_peer_body_bytes) {
+                finish_body_preflight("body_budget", "recursive_memory_component_actual_peer_body_byte_budget");
+                return std::nullopt;
+            }
+            peer_handles.push_back(std::move(peer));
+            component_graph_by_key.emplace(member_key, peer_handles.back().get());
+        }
+        finish_body_preflight("preflight_passed", "none");
 
         struct MemberProof final {
             const GlobalDfgCallBoundary* boundary{};
@@ -12396,15 +12497,64 @@ private:
             return proof;
         };
 
-        const auto root_proof = inspect_member(graph, partner_key);
-        const auto partner_proof = inspect_member(*partner, root_key);
-        if (!root_proof || !partner_proof)
+        // The component index supplies a body-free member set; use each member's single resolved call edge to
+        // recover cycle order from the requested root without reacquiring graph bodies.
+        std::vector<const GlobalDfgLocalGraph*> component_graphs{&graph};
+        std::vector<std::string> component_keys{root_key};
+        std::unordered_set<std::string> visited_component_keys{root_key};
+        bool component_closed{};
+        while (component_graphs.size() <= maximum_component_members) {
+            const auto& current = *component_graphs.back();
+            if (current.call_boundaries.size() != 1U)
+                return std::nullopt;
+            const auto& boundary = current.call_boundaries.front();
+            if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)
+                return std::nullopt;
+            const auto [targets, residual, target_revision] = target_keys_locked(boundary.id, boundary, &policy);
+            static_cast<void>(target_revision);
+            if (residual || targets.size() != 1U)
+                return std::nullopt;
+            const auto& next_key = targets.front();
+            if (!component_member_key_set.contains(next_key))
+                return std::nullopt;
+            if (next_key == root_key) {
+                component_closed = component_graphs.size() >= 2U;
+                break;
+            }
+            if (!visited_component_keys.insert(next_key).second ||
+                component_graphs.size() == maximum_component_members)
+                return std::nullopt;
+            const auto next = component_graph_by_key.find(next_key);
+            if (next == component_graph_by_key.end() || !next->second ||
+                next->second->function.entry.offset != *boundary.direct_target ||
+                next->second->function.entry.space != current.function.entry.space ||
+                function_key(next->second->function) != next_key || next->second->graph_version == 0U ||
+                next->second->call_boundaries.size() != 1U)
+                return std::nullopt;
+            component_keys.push_back(next_key);
+            component_graphs.push_back(next->second);
+        }
+        if (!component_closed || component_graphs.size() != component_member_keys.size() ||
+            component_graphs.size() > maximum_component_members)
             return std::nullopt;
+
+        std::vector<MemberProof> component_proofs;
+        component_proofs.reserve(component_graphs.size());
+        for (std::size_t member_index = 0U; member_index < component_graphs.size(); ++member_index) {
+            const auto next_index = member_index + 1U == component_graphs.size() ? 0U : member_index + 1U;
+            auto proof = inspect_member(*component_graphs[member_index], component_keys[next_index]);
+            if (!proof)
+                return std::nullopt;
+            component_proofs.push_back(std::move(*proof));
+        }
+        const auto& root_proof = component_proofs.front();
 
         telemetry::Span span{"global_dfg.solve_grounded_recursive_memory_component",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "global_dfg"};
-        span.attribute("recode.global_dfg.recursive_memory.component_member_count", std::int64_t{2});
-        span.attribute("recode.global_dfg.recursive_memory.recursive_edge_count", std::int64_t{2});
+        span.attribute("recode.global_dfg.recursive_memory.component_member_count",
+                       static_cast<std::int64_t>(component_graphs.size()));
+        span.attribute("recode.global_dfg.recursive_memory.recursive_edge_count",
+                       static_cast<std::int64_t>(component_graphs.size()));
         span.attribute("recode.global_dfg.recursive_memory.range_size_bytes",
                        static_cast<std::int64_t>(location.storage.size));
         span.attribute("recode.global_dfg.recursive_memory.proof_work_item_count",
@@ -12412,23 +12562,25 @@ private:
 
         const auto finish = [&](const GlobalDfgResolutionResult& result, std::size_t iterations,
                                 std::size_t abstract_state_count) {
-            span.attribute(std::string_view{"recode.global_dfg.recursive_memory.base_exit_count"},
-                           static_cast<std::int64_t>(root_proof->base_returns.size() +
-                                                    partner_proof->base_returns.size()));
+            std::size_t base_exit_count{};
+            for (const auto& proof : component_proofs)
+                base_exit_count += proof.base_returns.size();
+            span.attribute("recode.global_dfg.recursive_memory.base_exit_count",
+                           static_cast<std::int64_t>(base_exit_count));
             span.attribute("recode.global_dfg.recursive_memory.fixed_point_iteration_count",
                            static_cast<std::int64_t>(iterations));
             span.attribute("recode.global_dfg.recursive_memory.grounded_state_count",
                            static_cast<std::int64_t>(abstract_state_count));
-            span.attribute("recode.global_dfg.recursive_memory.summary_kind", "mutual_exact_overwrite");
+            span.attribute("recode.global_dfg.recursive_memory.summary_kind", "exact_cycle_overwrite");
             span.attribute("recode.global_dfg.recursive_memory.outcome", "partial_frontier");
             span.attribute("recode.global_dfg.recursive_memory.incomplete_reason", result.incomplete_reason);
             span.result("partial_frontier");
             telemetry::log(telemetry::Severity::debug, "global_dfg",
-                           "Grounded mutual recursive memory equation completed",
+                           "Grounded recursive memory component equation completed",
                            std::array{telemetry::Field{"recode.global_dfg.recursive_memory.component_member_count",
-                                                       std::int64_t{2}},
+                                                       static_cast<std::int64_t>(component_graphs.size())},
                                       telemetry::Field{"recode.global_dfg.recursive_memory.recursive_edge_count",
-                                                       std::int64_t{2}},
+                                                       static_cast<std::int64_t>(component_graphs.size())},
                                       telemetry::Field{"recode.global_dfg.recursive_memory.fixed_point_iteration_count",
                                                        static_cast<std::int64_t>(iterations)},
                                       telemetry::Field{"recode.global_dfg.recursive_memory.grounded_state_count",
@@ -12442,18 +12594,21 @@ private:
             AbstractMemoryStateKind kind{AbstractMemoryStateKind::function_entry};
             std::uint64_t bits{};
         };
-        std::array<std::vector<AbstractMemoryState>, 2U> approximations;
+        std::vector<std::vector<AbstractMemoryState>> approximations(component_graphs.size());
         for (auto& states : approximations)
             states.push_back(AbstractMemoryState{AbstractMemoryStateKind::function_entry, 0U});
-        const std::array<std::uint64_t, 2U> stored_bits{
-            *root_proof->stored_value->constant_value, *partner_proof->stored_value->constant_value};
+        std::vector<std::uint64_t> stored_bits;
+        stored_bits.reserve(component_proofs.size());
+        for (const auto& proof : component_proofs)
+            stored_bits.push_back(*proof.stored_value->constant_value);
         std::size_t fixed_point_iterations{};
         bool changed = true;
         while (changed && fixed_point_iterations < maximum_fixed_point_iterations) {
             changed = false;
             ++fixed_point_iterations;
             for (std::size_t member_index = 0U; member_index < approximations.size(); ++member_index) {
-                const auto child_index = 1U - member_index;
+                const auto child_index =
+                    member_index + 1U == component_graphs.size() ? 0U : member_index + 1U;
                 if (approximations[child_index].empty())
                     continue;
                 const AbstractMemoryState overwritten{AbstractMemoryStateKind::constant, stored_bits[member_index]};
@@ -12476,9 +12631,7 @@ private:
         result.visited_states = proof_work_items + fixed_point_iterations;
         result.has_unresolved_remainder = true;
         result.incomplete_reason = "recursive_memory_cycle_frontier";
-        for (const auto& base_return_and_guard : root_proof->base_returns) {
-            const auto* base_return = base_return_and_guard.first;
-            const auto* guard = base_return_and_guard.second;
+        for (const auto& [base_return, guard] : root_proof.base_returns) {
             auto entry = unknown_alternative(graph.function, location.storage,
                                              "memory state enters the function without a local store");
             entry.guard = guard->expression;
@@ -12488,35 +12641,37 @@ private:
             append_alternative(result, std::move(entry));
         }
         GlobalDfgResolutionAlternative stored;
-        stored.value = symbolic_value(graph, *root_proof->stored_value);
-        stored.guard = root_proof->store_guard->expression;
-        if (stored.guard != "true" && root_proof->call_guard->expression != "true" &&
-            stored.guard.find(root_proof->call_guard->expression) == std::string::npos)
-            stored.guard = conjoin_guard_expressions(root_proof->call_guard->expression + " && " + stored.guard);
+        stored.value = symbolic_value(graph, *root_proof.stored_value);
+        stored.guard = root_proof.store_guard->expression;
+        if (stored.guard != "true" && root_proof.call_guard->expression != "true" &&
+            stored.guard.find(root_proof.call_guard->expression) == std::string::npos)
+            stored.guard = conjoin_guard_expressions(root_proof.call_guard->expression + " && " + stored.guard);
         stored.certainty = GlobalDfgProofState::may;
         stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
-                                                     root_proof->boundary->operation, true});
+                                                     root_proof.boundary->operation, true});
         stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
-                                                     root_proof->store->id, true});
+                                                     root_proof.store->id, true});
         stored.call_context_guards.push_back(
-            GlobalDfgInvocationGuard{root_proof->boundary->id, root_proof->call_guard->expression});
+            GlobalDfgInvocationGuard{root_proof.boundary->id, root_proof.call_guard->expression});
         append_alternative(result, std::move(stored));
 
         auto frontier = unknown_alternative(
             graph.function, location.storage,
             "recursive memory SCC has an unbounded activation frontier beyond grounded finite effects");
-        frontier.guard = root_proof->call_guard->expression;
-        frontier.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
-                                                       root_proof->boundary->operation, true});
-        frontier.provenance.push_back(GlobalDfgNodeRef{partner->function, partner->graph_version,
-                                                       partner_proof->boundary->operation, true});
-        frontier.call_context_guards.push_back(
-            GlobalDfgInvocationGuard{root_proof->boundary->id, root_proof->call_guard->expression});
-        frontier.call_context_guards.push_back(
-            GlobalDfgInvocationGuard{partner_proof->boundary->id, partner_proof->call_guard->expression});
+        frontier.guard = root_proof.call_guard->expression;
+        for (std::size_t member_index = 0U; member_index < component_graphs.size(); ++member_index) {
+            const auto& member = *component_graphs[member_index];
+            const auto& proof = component_proofs[member_index];
+            frontier.provenance.push_back(GlobalDfgNodeRef{member.function, member.graph_version,
+                                                           proof.boundary->operation, true});
+            frontier.call_context_guards.push_back(
+                GlobalDfgInvocationGuard{proof.boundary->id, proof.call_guard->expression});
+        }
         append_alternative(result, std::move(frontier));
-        finish(result, fixed_point_iterations,
-               approximations[0U].size() + approximations[1U].size());
+        std::size_t abstract_state_count{};
+        for (const auto& states : approximations)
+            abstract_state_count += states.size();
+        finish(result, fixed_point_iterations, abstract_state_count);
         return result;
     }
 
@@ -16060,7 +16215,7 @@ private:
                 const auto remaining_recursive_memory_states = policy.maximum_visited_states -
                     std::min(result.visited_states, policy.maximum_visited_states);
                 if (remaining_recursive_memory_states != 0U) {
-                    auto recursive_memory_summary = solve_grounded_mutual_recursive_memory_overwrite_locked(
+                    auto recursive_memory_summary = solve_grounded_recursive_memory_cycle_overwrite_locked(
                         *target, location, policy, remaining_recursive_memory_states, query_lock);
                     if (!recursive_memory_summary)
                         recursive_memory_summary = solve_grounded_recursive_memory_overwrite_locked(
