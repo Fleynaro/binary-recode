@@ -2190,6 +2190,18 @@ integration assertions verify the seed/overwrite alternatives, call contexts, fi
 This does not provide multi-member memory SCCs, symbolic ranges, variable stores, local loops, general MemorySSA,
 widening, or general certification invalidation; G06 and P8 remain incomplete.
 
+2026-10-27 G06 mutual recursive-memory increment: `solve_grounded_mutual_recursive_memory_overwrite_locked` now
+recognizes one bounded two-member direct-call SCC over an exact absolute memory range. Both members must have a
+complete acyclic local CFG, one exact singleton call to the other member, an independent guarded base return, and an
+exact constant STORE followed immediately by RETURN on the recursive continuation. The root summary composes its
+caller-entry route and its own final overwrite, excludes the partner's overwritten intermediate value, and retains
+an Unknown frontier with both recursive call sites as provenance. The regression
+`MutualRecursiveMemoryWritesComposeAtTheRootContinuation` verifies these alternatives and span attributes; its
+[categorized report](../../services/global_dfg/tests/reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md)
+renders the three local DFG/CFGs and call graph. This is a narrow two-member overwrite equation, not a shared
+recursive MemorySSA lattice: larger SCCs, symbolic locations, variable or partial stores, local loops, general
+widening, and certification invalidation remain open. G06 and P8 remain incomplete.
+
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
 
 ### P9 — Layout and semantic tag projections

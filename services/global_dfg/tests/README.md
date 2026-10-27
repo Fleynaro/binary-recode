@@ -361,10 +361,13 @@ revision is returned afterward.
   [report](reports/interprocedural/GuardedBranchingRecursiveComputedReturnRoutesPreserveEachGuard.md) caps only the
   presentation traversal at three call frames and 512 states; direct resolver assertions use the default policy.
   This is a bounded branch-selected transform subset. Branches inside a post-call computed expression, local loops,
-  open or multi-target indirect edges and general symbolic arithmetic remain unsupported. The one exact constant-
-  overwrite recursive-memory equation is covered by `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle`;
-  multi-member memory SCCs, symbolic ranges, variable stores, local loops, and general recursive MemorySSA remain
-  unsupported.
+  open or multi-target indirect edges and general symbolic arithmetic remain unsupported. Exact constant-overwrite
+  recursive-memory equations are covered by `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` for one
+  member and `MutualRecursiveMemoryWritesComposeAtTheRootContinuation` for a narrow two-member direct-call cycle.
+  The latter proves that the caller's entry value and the root member's final overwrite survive while the partner's
+  intermediate overwrite is excluded; its categorized [report](reports/memory/MutualRecursiveMemoryWritesComposeAtTheRootContinuation.md)
+  includes all three local DFG/CFGs and the call cycle. Larger or more general memory SCCs, symbolic ranges, variable
+  stores, local loops, and general recursive MemorySSA remain unsupported.
   `GuardedRecursiveBitVectorTransformChainsKeepOperationsAndProvenance` extends the literal transform subset with
   `INT_MULT`, `INT_OR`, `INT_XOR`, `INT_AND`, `INT_LEFT`, `INT_RIGHT`, and `INT_SRIGHT` on two mutually exclusive
   self-call routes. The shift counts are four-byte constants while RAX is eight bytes wide. It checks the exact final

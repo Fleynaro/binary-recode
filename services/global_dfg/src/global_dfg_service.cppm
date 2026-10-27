@@ -12163,6 +12163,363 @@ private:
         return result;
     }
 
+    /// Solves a grounded two-member recursive memory equation when each recursive return is killed by one exact
+    /// constant STORE after its call to the other SCC member.
+    /// @param graph Root member selected by the pinned call-target snapshot.
+    /// @param location Exact absolute memory byte range whose post-call contents are requested.
+    /// @param policy Target view used to reject open, retargeted, or otherwise non-SCC recursive edges.
+    /// @param maximum_work_items Remaining shared query-state budget for proof and fixed-point work.
+    /// @param query_lock Active service lock released around exact cold-body reloads when supplied.
+    /// @return Partial summary with the grounded entry route, the root member's exact overwrite, and a cycle frontier,
+    ///         or no value when either member falls outside this deliberately narrow transfer shape.
+    /// @post The equation starts from independent entry-memory routes; recursive values cannot ground the SCC.
+    [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_mutual_recursive_memory_overwrite_locked(
+        const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location,
+        const GlobalDfgQueryPolicy& policy, std::size_t maximum_work_items,
+        std::shared_lock<std::shared_mutex>* query_lock) const {
+        constexpr std::size_t maximum_proof_items = 256U;
+        constexpr std::size_t maximum_fixed_point_iterations = 16U;
+        if (!location.memory_contents || !location.memory_space || location.memory_base || location.memory_offset ||
+            location.semantic_memory_range || location.storage.space.name() != "const" ||
+            location.storage.size == 0U || graph.cfg_incomplete || graph.has_unmodeled_control_flow ||
+            graph.blocks.empty() || graph.call_boundaries.size() != 1U || maximum_work_items == 0U)
+            return std::nullopt;
+
+        std::size_t proof_work_items{};
+        const auto add_work = [&](std::size_t amount) {
+            if (amount > maximum_proof_items - std::min(maximum_proof_items, proof_work_items) ||
+                amount > maximum_work_items - std::min(maximum_work_items, proof_work_items))
+                return false;
+            proof_work_items += amount;
+            return true;
+        };
+        const auto root_key = function_key(graph.function);
+        const auto& root_boundary = graph.call_boundaries.front();
+        if (root_boundary.kind != GlobalDfgCallKind::direct || !root_boundary.direct_target)
+            return std::nullopt;
+        const auto [root_targets, root_residual, root_target_revision] =
+            target_keys_locked(root_boundary.id, root_boundary, &policy);
+        static_cast<void>(root_target_revision);
+        if (root_residual || root_targets.size() != 1U || root_targets.front() == root_key)
+            return std::nullopt;
+        const auto partner = acquire_query_graph_body_locked(root_targets.front(), policy, query_lock);
+        if (!partner || partner->function.entry.offset != *root_boundary.direct_target ||
+            partner->function.entry.space != graph.function.entry.space ||
+            partner->graph_version == 0U || partner->call_boundaries.size() != 1U)
+            return std::nullopt;
+        const auto partner_key = function_key(partner->function);
+
+        struct MemberProof final {
+            const GlobalDfgCallBoundary* boundary{};
+            const GlobalDfgOperation* store{};
+            const GlobalDfgValue* stored_value{};
+            const GlobalDfgGuardResult* call_guard{};
+            const GlobalDfgGuardResult* store_guard{};
+            std::vector<std::pair<const GlobalDfgOperation*, const GlobalDfgGuardResult*>> base_returns;
+        };
+        const auto inspect_member = [&](const GlobalDfgLocalGraph& member,
+                                        std::string_view expected_target) -> std::optional<MemberProof> {
+            if (member.cfg_incomplete || member.has_unmodeled_control_flow || member.blocks.empty() ||
+                member.call_boundaries.size() != 1U ||
+                !add_work(member.blocks.size() + member.cfg_edges.size() + member.operations.size() +
+                          member.values.size()))
+                return std::nullopt;
+            const auto& boundary = member.call_boundaries.front();
+            if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)
+                return std::nullopt;
+            const auto [targets, residual, target_revision] = target_keys_locked(boundary.id, boundary, &policy);
+            static_cast<void>(target_revision);
+            if (residual || targets.size() != 1U || targets.front() != expected_target)
+                return std::nullopt;
+
+            std::unordered_map<GlobalDfgId, const GlobalDfgBlock*> blocks_by_id;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations_by_id;
+            std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> successors;
+            std::unordered_map<GlobalDfgId, std::size_t> indegree;
+            blocks_by_id.reserve(member.blocks.size());
+            operations_by_id.reserve(member.operations.size());
+            successors.reserve(member.blocks.size());
+            indegree.reserve(member.blocks.size());
+            for (const auto& block : member.blocks) {
+                if (!blocks_by_id.emplace(block.id, &block).second)
+                    return std::nullopt;
+                indegree.emplace(block.id, 0U);
+            }
+            for (const auto& operation : member.operations)
+                if (!operations_by_id.emplace(operation.id, &operation).second)
+                    return std::nullopt;
+
+            std::optional<GlobalDfgId> entry_block;
+            for (const auto& edge : member.cfg_edges) {
+                if (edge.transfer_kind != GlobalDfgControlTransferKind::normal)
+                    return std::nullopt;
+                if (edge.source == 0U) {
+                    if (entry_block || !edge.destination || edge.external_target)
+                        return std::nullopt;
+                    entry_block = edge.destination;
+                    continue;
+                }
+                if (!edge.destination || edge.external_target || !blocks_by_id.contains(edge.source) ||
+                    !blocks_by_id.contains(*edge.destination))
+                    return std::nullopt;
+                successors[edge.source].push_back(*edge.destination);
+                ++indegree[*edge.destination];
+            }
+            if (!entry_block || !blocks_by_id.contains(*entry_block) ||
+                reachable_block_ids(member).size() != member.blocks.size())
+                return std::nullopt;
+            std::deque<GlobalDfgId> ready;
+            for (const auto& [block_id, degree] : indegree)
+                if (degree == 0U)
+                    ready.push_back(block_id);
+            std::size_t topologically_visited{};
+            while (!ready.empty()) {
+                const auto block_id = ready.front();
+                ready.pop_front();
+                ++topologically_visited;
+                for (const auto successor : successors[block_id])
+                    if (--indegree[successor] == 0U)
+                        ready.push_back(successor);
+            }
+            if (topologically_visited != member.blocks.size())
+                return std::nullopt;
+
+            const auto call_operation = operations_by_id.find(boundary.operation);
+            const auto call_block = blocks_by_id.find(boundary.block);
+            if (call_operation == operations_by_id.end() || call_block == blocks_by_id.end() ||
+                call_operation->second->low_pcode.opcode != PcodeOpcode::call ||
+                call_block->second->operations.empty() || call_block->second->operations.back() != boundary.operation ||
+                call_block->second->successors.size() != 1U)
+                return std::nullopt;
+            const auto continuation_edge_id = call_block->second->successors.front();
+            if (continuation_edge_id == 0U || continuation_edge_id > member.cfg_edges.size())
+                return std::nullopt;
+            const auto& continuation_edge = member.cfg_edges[static_cast<std::size_t>(continuation_edge_id - 1U)];
+            if (continuation_edge.source != boundary.block || !continuation_edge.destination)
+                return std::nullopt;
+            const auto continuation = blocks_by_id.find(*continuation_edge.destination);
+            if (continuation == blocks_by_id.end() || !continuation->second->successors.empty() ||
+                continuation->second->predecessors.size() != 1U ||
+                continuation->second->predecessors.front() != continuation_edge_id ||
+                continuation->second->operations.size() != 2U)
+                return std::nullopt;
+            const auto store = operations_by_id.find(continuation->second->operations.front());
+            const auto return_operation = operations_by_id.find(continuation->second->operations.back());
+            if (store == operations_by_id.end() || return_operation == operations_by_id.end() ||
+                store->second->low_pcode.opcode != PcodeOpcode::store ||
+                return_operation->second->low_pcode.opcode != PcodeOpcode::return_op ||
+                store->second->low_pcode.inputs.size() < 3U ||
+                store->second->low_pcode.memory_space != location.memory_space ||
+                store->second->low_pcode.inputs[1].space.name() != "const" ||
+                store->second->low_pcode.inputs[1].offset != location.storage.offset ||
+                store->second->low_pcode.inputs[2].size != location.storage.size)
+                return std::nullopt;
+            if (store->second->inputs.size() < 3U)
+                return std::nullopt;
+            const auto stored_value = find_value(member, store->second->inputs[2]);
+            if (stored_value == member.values.end() || stored_value->kind != GlobalDfgValueKind::constant ||
+                !stored_value->constant_value)
+                return std::nullopt;
+
+            for (const auto& operation : member.operations) {
+                if (operation.id == boundary.operation || operation.id == store->first ||
+                    operation.low_pcode.opcode == PcodeOpcode::return_op ||
+                    operation.low_pcode.opcode == PcodeOpcode::branch ||
+                    operation.low_pcode.opcode == PcodeOpcode::cbranch)
+                    continue;
+                const auto semantics = recode::core::pcode_operation_semantics(operation.low_pcode.opcode);
+                if (semantics.effects.unknown_effect || semantics.effects.writes_memory || semantics.effects.may_call ||
+                    operation.low_pcode.volatile_access || operation.low_pcode.atomic_access)
+                    return std::nullopt;
+            }
+
+            std::unordered_set<GlobalDfgId> base_reachable{*entry_block};
+            std::deque<GlobalDfgId> base_worklist{*entry_block};
+            while (!base_worklist.empty()) {
+                const auto block_id = base_worklist.front();
+                base_worklist.pop_front();
+                if (block_id == boundary.block)
+                    continue;
+                if (!add_work(1U))
+                    return std::nullopt;
+                const auto block = blocks_by_id.find(block_id);
+                if (block == blocks_by_id.end())
+                    return std::nullopt;
+                for (const auto operation_id : block->second->operations) {
+                    const auto operation = operations_by_id.find(operation_id);
+                    if (operation == operations_by_id.end() || operation_id == store->first)
+                        return std::nullopt;
+                    const auto semantics = recode::core::pcode_operation_semantics(operation->second->low_pcode.opcode);
+                    if (semantics.effects.unknown_effect || semantics.effects.writes_memory ||
+                        semantics.effects.may_call || operation->second->low_pcode.volatile_access ||
+                        operation->second->low_pcode.atomic_access)
+                        return std::nullopt;
+                }
+                for (const auto successor : successors[block_id])
+                    if (base_reachable.insert(successor).second)
+                        base_worklist.push_back(successor);
+            }
+            const auto exact_guard = [&](GlobalDfgId operation_id) -> const GlobalDfgGuardResult* {
+                const auto guard = member.operation_guards.find(operation_id);
+                return guard != member.operation_guards.end() && guard->second.complete &&
+                               !guard->second.expression.empty() && !guard->second.expression.starts_with("unknown")
+                           ? &guard->second
+                           : nullptr;
+            };
+            MemberProof proof;
+            proof.boundary = &boundary;
+            proof.store = store->second;
+            proof.stored_value = &*stored_value;
+            proof.call_guard = exact_guard(boundary.operation);
+            proof.store_guard = exact_guard(store->first);
+            if (!proof.call_guard || !proof.store_guard)
+                return std::nullopt;
+            for (const auto block_id : base_reachable) {
+                const auto block = blocks_by_id.find(block_id);
+                if (block == blocks_by_id.end())
+                    return std::nullopt;
+                if (!successors[block_id].empty())
+                    continue;
+                if (block->second->operations.empty())
+                    return std::nullopt;
+                const auto base_return = operations_by_id.find(block->second->operations.back());
+                if (base_return == operations_by_id.end() ||
+                    base_return->second->low_pcode.opcode != PcodeOpcode::return_op)
+                    return std::nullopt;
+                const auto* guard = exact_guard(base_return->first);
+                if (!guard)
+                    return std::nullopt;
+                proof.base_returns.emplace_back(base_return->second, guard);
+            }
+            if (proof.base_returns.empty())
+                return std::nullopt;
+            return proof;
+        };
+
+        const auto root_proof = inspect_member(graph, partner_key);
+        const auto partner_proof = inspect_member(*partner, root_key);
+        if (!root_proof || !partner_proof)
+            return std::nullopt;
+
+        telemetry::Span span{"global_dfg.solve_grounded_recursive_memory_component",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.recursive_memory.component_member_count", std::int64_t{2});
+        span.attribute("recode.global_dfg.recursive_memory.recursive_edge_count", std::int64_t{2});
+        span.attribute("recode.global_dfg.recursive_memory.range_size_bytes",
+                       static_cast<std::int64_t>(location.storage.size));
+        span.attribute("recode.global_dfg.recursive_memory.proof_work_item_count",
+                       static_cast<std::int64_t>(proof_work_items));
+
+        const auto finish = [&](const GlobalDfgResolutionResult& result, std::size_t iterations,
+                                std::size_t abstract_state_count) {
+            span.attribute(std::string_view{"recode.global_dfg.recursive_memory.base_exit_count"},
+                           static_cast<std::int64_t>(root_proof->base_returns.size() +
+                                                    partner_proof->base_returns.size()));
+            span.attribute("recode.global_dfg.recursive_memory.fixed_point_iteration_count",
+                           static_cast<std::int64_t>(iterations));
+            span.attribute("recode.global_dfg.recursive_memory.grounded_state_count",
+                           static_cast<std::int64_t>(abstract_state_count));
+            span.attribute("recode.global_dfg.recursive_memory.summary_kind", "mutual_exact_overwrite");
+            span.attribute("recode.global_dfg.recursive_memory.outcome", "partial_frontier");
+            span.attribute("recode.global_dfg.recursive_memory.incomplete_reason", result.incomplete_reason);
+            span.result("partial_frontier");
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Grounded mutual recursive memory equation completed",
+                           std::array{telemetry::Field{"recode.global_dfg.recursive_memory.component_member_count",
+                                                       std::int64_t{2}},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.recursive_edge_count",
+                                                       std::int64_t{2}},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.fixed_point_iteration_count",
+                                                       static_cast<std::int64_t>(iterations)},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.grounded_state_count",
+                                                       static_cast<std::int64_t>(abstract_state_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.outcome",
+                                                       std::string{"partial_frontier"}}});
+        };
+
+        enum class AbstractMemoryStateKind : std::uint8_t { function_entry, constant };
+        struct AbstractMemoryState final {
+            AbstractMemoryStateKind kind{AbstractMemoryStateKind::function_entry};
+            std::uint64_t bits{};
+        };
+        std::array<std::vector<AbstractMemoryState>, 2U> approximations;
+        for (auto& states : approximations)
+            states.push_back(AbstractMemoryState{AbstractMemoryStateKind::function_entry, 0U});
+        const std::array<std::uint64_t, 2U> stored_bits{
+            *root_proof->stored_value->constant_value, *partner_proof->stored_value->constant_value};
+        std::size_t fixed_point_iterations{};
+        bool changed = true;
+        while (changed && fixed_point_iterations < maximum_fixed_point_iterations) {
+            changed = false;
+            ++fixed_point_iterations;
+            for (std::size_t member_index = 0U; member_index < approximations.size(); ++member_index) {
+                const auto child_index = 1U - member_index;
+                if (approximations[child_index].empty())
+                    continue;
+                const AbstractMemoryState overwritten{AbstractMemoryStateKind::constant, stored_bits[member_index]};
+                if (std::ranges::none_of(approximations[member_index], [&](const auto& existing) {
+                        return existing.kind == overwritten.kind && existing.bits == overwritten.bits;
+                    })) {
+                    if (proof_work_items + fixed_point_iterations + 1U > maximum_work_items)
+                        return std::nullopt;
+                    approximations[member_index].push_back(overwritten);
+                    changed = true;
+                }
+            }
+        }
+        if (changed)
+            return std::nullopt;
+
+        GlobalDfgResolutionResult result;
+        result.graph_version = graph.graph_version;
+        result.target_snapshot_version = target_snapshot_version_;
+        result.visited_states = proof_work_items + fixed_point_iterations;
+        result.has_unresolved_remainder = true;
+        result.incomplete_reason = "recursive_memory_cycle_frontier";
+        for (const auto& base_return_and_guard : root_proof->base_returns) {
+            const auto* base_return = base_return_and_guard.first;
+            const auto* guard = base_return_and_guard.second;
+            auto entry = unknown_alternative(graph.function, location.storage,
+                                             "memory state enters the function without a local store");
+            entry.guard = guard->expression;
+            entry.certainty = GlobalDfgProofState::may;
+            entry.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                        base_return->id, true});
+            append_alternative(result, std::move(entry));
+        }
+        GlobalDfgResolutionAlternative stored;
+        stored.value = symbolic_value(graph, *root_proof->stored_value);
+        stored.guard = root_proof->store_guard->expression;
+        if (stored.guard != "true" && root_proof->call_guard->expression != "true" &&
+            stored.guard.find(root_proof->call_guard->expression) == std::string::npos)
+            stored.guard = conjoin_guard_expressions(root_proof->call_guard->expression + " && " + stored.guard);
+        stored.certainty = GlobalDfgProofState::may;
+        stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                     root_proof->boundary->operation, true});
+        stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                     root_proof->store->id, true});
+        stored.call_context_guards.push_back(
+            GlobalDfgInvocationGuard{root_proof->boundary->id, root_proof->call_guard->expression});
+        append_alternative(result, std::move(stored));
+
+        auto frontier = unknown_alternative(
+            graph.function, location.storage,
+            "recursive memory SCC has an unbounded activation frontier beyond grounded finite effects");
+        frontier.guard = root_proof->call_guard->expression;
+        frontier.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                       root_proof->boundary->operation, true});
+        frontier.provenance.push_back(GlobalDfgNodeRef{partner->function, partner->graph_version,
+                                                       partner_proof->boundary->operation, true});
+        frontier.call_context_guards.push_back(
+            GlobalDfgInvocationGuard{root_proof->boundary->id, root_proof->call_guard->expression});
+        frontier.call_context_guards.push_back(
+            GlobalDfgInvocationGuard{partner_proof->boundary->id, partner_proof->call_guard->expression});
+        append_alternative(result, std::move(frontier));
+        finish(result, fixed_point_iterations,
+               approximations[0U].size() + approximations[1U].size());
+        return result;
+    }
+
     /// Solves a grounded one-member recursive memory equation when every recursive return is killed by one exact
     /// constant STORE after the self-call.
     /// @param graph Immutable candidate self-recursive function selected by the pinned call-target snapshot.
@@ -15703,8 +16060,11 @@ private:
                 const auto remaining_recursive_memory_states = policy.maximum_visited_states -
                     std::min(result.visited_states, policy.maximum_visited_states);
                 if (remaining_recursive_memory_states != 0U) {
-                    auto recursive_memory_summary = solve_grounded_recursive_memory_overwrite_locked(
-                        *target, location, policy, remaining_recursive_memory_states);
+                    auto recursive_memory_summary = solve_grounded_mutual_recursive_memory_overwrite_locked(
+                        *target, location, policy, remaining_recursive_memory_states, query_lock);
+                    if (!recursive_memory_summary)
+                        recursive_memory_summary = solve_grounded_recursive_memory_overwrite_locked(
+                            *target, location, policy, remaining_recursive_memory_states);
                     if (recursive_memory_summary) {
                         accumulate_nested_cost(recursive_memory_summary->visited_states);
                         const auto target_guard = "target(" + target_key + ")";

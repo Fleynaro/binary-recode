@@ -8035,6 +8035,206 @@ void recursive_memory_caller(void) {
         false, {}, {}, {memory_origin});
 }
 
+/// Verifies a two-function recursive memory SCC composes exact post-call stores while retaining the caller seed and
+/// an explicit frontier for the unbounded activation chain.
+TEST(GlobalDfgLowPcodeReports, MutualRecursiveMemoryWritesComposeAtTheRootContinuation) {
+    constexpr std::uint64_t first_entry = 0x13c00U;
+    constexpr std::uint64_t second_entry = 0x13d00U;
+    constexpr std::uint64_t caller_entry = 0x13e00U;
+    constexpr std::uint64_t shared_slot = 0x7840U;
+    constexpr std::uint64_t initial_value = 0x77U;
+    constexpr std::uint64_t first_value = 0xa1U;
+    constexpr std::uint64_t second_value = 0xb2U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto first_condition = storage("unique", first_entry + 0x20U, 1U);
+    const auto second_condition = storage("unique", second_entry + 0x20U, 1U);
+    const auto loaded = storage("unique", caller_entry + 0x28U, 4U);
+    const auto memory_location = GlobalDfgLocation{storage("const", shared_slot, 4U), true,
+                                                   AddressSpaceId{"ram"}};
+
+    LowPcodeFixture first{"mutual_memory_A", first_entry};
+    first.emit(operation(PcodeOpcode::int_equal, first_condition, {rcx, storage("const", 0U, 8U)}));
+    first.cbranch("base_case", first_condition);
+    const auto first_to_second_address = first.call(second_entry);
+    first.emit(operation(PcodeOpcode::store, std::nullopt,
+                         {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                          storage("const", first_value, 4U)}, memory_space("ram")));
+    first.return_from_function();
+    first.label("base_case");
+    first.return_from_function();
+    const auto first_input = first.finish();
+
+    LowPcodeFixture second{"mutual_memory_B", second_entry};
+    second.emit(operation(PcodeOpcode::int_equal, second_condition, {rcx, storage("const", 0U, 8U)}));
+    second.cbranch("base_case", second_condition);
+    const auto second_to_first_address = second.call(first_entry);
+    second.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", second_value, 4U)}, memory_space("ram")));
+    second.return_from_function();
+    second.label("base_case");
+    second.return_from_function();
+    const auto second_input = second.finish();
+
+    LowPcodeFixture caller{"mutual_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", initial_value, 4U)}, memory_space("ram")));
+    const auto call_address = caller.call(first_entry);
+    caller.emit(operation(PcodeOpcode::load, loaded,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{first_input, second_input, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto first_graph = service.get_local_graph(first_input.function.key);
+    const auto second_graph = service.get_local_graph(second_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(first_graph);
+    ASSERT_TRUE(second_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto* first_call = find_direct_call(**first_graph, second_entry);
+    const auto* second_call = find_direct_call(**second_graph, first_entry);
+    const auto* caller_call = find_direct_call(**caller_graph, first_entry);
+    ASSERT_NE(first_call, nullptr);
+    ASSERT_NE(second_call, nullptr);
+    ASSERT_NE(caller_call, nullptr);
+    const auto first_call_operation = std::ranges::find((*first_graph)->operations, first_call->operation,
+                                                        &GlobalDfgOperation::id);
+    const auto second_call_operation = std::ranges::find((*second_graph)->operations, second_call->operation,
+                                                         &GlobalDfgOperation::id);
+    ASSERT_NE(first_call_operation, (*first_graph)->operations.end());
+    ASSERT_NE(second_call_operation, (*second_graph)->operations.end());
+    EXPECT_EQ(first_call_operation->instruction_address.offset, first_to_second_address);
+    EXPECT_EQ(second_call_operation->instruction_address.offset, second_to_first_address);
+
+    // One expansion step is insufficient to enumerate the mutual cycle; the SCC summary must solve it as one unit.
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto resolved = service.resolve_call_output(caller_call->id, memory_location, shallow_policy);
+    ASSERT_TRUE(resolved);
+    EXPECT_TRUE(resolved->has_unresolved_remainder);
+    EXPECT_EQ(resolved->incomplete_reason, "recursive_memory_cycle_frontier");
+    const auto has_constant = [&](std::uint64_t expected) {
+        return std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    EXPECT_TRUE(has_constant(initial_value)) << "The A base exit preserves the caller's entry memory.";
+    EXPECT_TRUE(has_constant(first_value)) << "The root A continuation overwrites every returning B result.";
+    EXPECT_FALSE(has_constant(second_value))
+        << "B's intermediate overwrite must not escape through A's later exact STORE.";
+    const auto root_store = std::ranges::find_if((*first_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    const auto caller_store = std::ranges::find_if((*caller_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    ASSERT_NE(root_store, (*first_graph)->memory_accesses.end());
+    ASSERT_NE(caller_store, (*caller_graph)->memory_accesses.end());
+    const auto root_reference = [&](GlobalDfgId operation_id) {
+        return GlobalDfgNodeRef{first_input.function.key, (*first_graph)->graph_version, operation_id, true};
+    };
+    const auto caller_reference = [&](GlobalDfgId operation_id) {
+        return GlobalDfgNodeRef{caller_input.function.key, (*caller_graph)->graph_version, operation_id, true};
+    };
+    const auto first_alternative = std::ranges::find_if(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == first_value;
+    });
+    ASSERT_NE(first_alternative, resolved->alternatives.end());
+    EXPECT_NE(std::ranges::find(first_alternative->provenance, root_reference(first_call->operation)),
+              first_alternative->provenance.end());
+    EXPECT_NE(std::ranges::find(first_alternative->provenance, root_reference(root_store->operation)),
+              first_alternative->provenance.end());
+    const auto initial_alternative = std::ranges::find_if(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == initial_value;
+    });
+    ASSERT_NE(initial_alternative, resolved->alternatives.end());
+    EXPECT_NE(std::ranges::find(initial_alternative->provenance, caller_reference(caller_store->operation)),
+              initial_alternative->provenance.end());
+    const auto cycle_frontier = std::ranges::find_if(resolved->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               alternative.value.detail.find("recursive memory SCC") != std::string::npos;
+    });
+    ASSERT_NE(cycle_frontier, resolved->alternatives.end());
+    EXPECT_TRUE(std::ranges::any_of(cycle_frontier->provenance, [&](const auto& reference) {
+        return reference.function == first_input.function.key && reference.id == first_call->operation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(cycle_frontier->provenance, [&](const auto& reference) {
+        return reference.function == second_input.function.key && reference.id == second_call->operation;
+    })) << "The Unknown frontier must retain the complete A -> B -> A cycle witness.";
+
+    const auto captured_spans = spans.snapshot_spans();
+    const auto equation_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "global_dfg.solve_grounded_recursive_memory_component";
+    });
+    ASSERT_NE(equation_span, captured_spans.end());
+    const auto component_member_count = std::ranges::find(
+        equation_span->attributes, "recode.global_dfg.recursive_memory.component_member_count", &telemetry::Field::key);
+    ASSERT_NE(component_member_count, equation_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(component_member_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(component_member_count->value), 2);
+
+    GlobalDfgSliceOrigin memory_origin{};
+    memory_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", shared_slot, 4U};
+    const auto backward = service.backward_slice(memory_origin);
+    const auto forward = service.forward_slice(memory_origin);
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == first_input.function.key || node.function == second_input.function.key;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key;
+    }));
+    const auto caller_load = std::ranges::find_if((*caller_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    ASSERT_NE(caller_load, (*caller_graph)->memory_accesses.end());
+    EXPECT_TRUE(std::ranges::any_of(forward.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key && node.is_operation && node.id == caller_load->operation;
+    }));
+
+    report::verify_function_report(
+        service, "MutualRecursiveMemoryWritesComposeAtTheRootContinuation",
+        "The caller seeds a shared RAM slot with 0x77 and invokes A. A and B mutually recurse on unchanged RCX, "
+        "each with a terminating RCX == 0 branch. B writes 0xB2 after its recursive call, then A writes 0xA1 "
+        "after B returns. The exact SCC summary must retain the caller seed and A's final overwrite, exclude B's "
+        "overwritten intermediate value, and report an Unknown frontier for unbounded recursion.",
+        {{first_input, *first_graph, {{"register:0x8:8", "RCX"}},
+          R"c(void mutual_memory_A(void) {
+    if (RCX == 0U) return;
+    mutual_memory_B();
+    shared_slot = 0xA1U;
+})c"},
+         {second_input, *second_graph, {{"register:0x8:8", "RCX"}},
+          R"c(void mutual_memory_B(void) {
+    if (RCX == 0U) return;
+    mutual_memory_A();
+    shared_slot = 0xB2U;
+})c"},
+         {caller_input, *caller_graph, {{"unique:0x28:4", "post-call memory read"}},
+          R"c(void mutual_memory_A(void);
+extern uint32_t shared_slot;
+void mutual_memory_caller(void) {
+    shared_slot = 0x77U;
+    mutual_memory_A();
+    volatile uint32_t observed = shared_slot;
+    (void)observed;
+})c"}},
+        {"A and B form one exact two-member recursive call SCC with one post-call overwrite per member.",
+         "Either function can return its incoming memory through an independent RCX == 0 base route.",
+         "A's final 0xA1 STORE overwrites B's intermediate 0xB2 value on every returning root-A recursive route.",
+         "The incoming caller value 0x77 and root A value 0xA1 are concrete; 0xB2 is not a root-A result.",
+         "An Unknown frontier is retained with both recursive CALL operations as its A -> B -> A witness."},
+        false, {}, {}, {memory_origin});
+}
+
 /// Verifies recursive memory summaries distinguish exact adjacent byte ranges from overlapping writes.
 /// The disjoint four-byte query must converge through a self-recursive call, while querying the written range must
 /// retain the recursive uncertainty instead of reusing the preserved result from a different range.
