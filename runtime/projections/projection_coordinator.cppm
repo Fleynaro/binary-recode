@@ -281,15 +281,21 @@ private:
         span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
         if (const auto valid = validate_active_event_drafts(drafts); !valid)
             return std::unexpected(record_commit_failure(valid.error(), "validate_active_event_schema", false, span));
-        telemetry::Span head_span{"projection.commit.read_head", telemetry::current_operation_id(),
-                                  telemetry::SpanKind::internal, "projections"};
-        auto current = store_->last_revision(project);
+        auto current = [&] {
+            telemetry::Span head_span{"projection.commit.read_head", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "projections"};
+            auto revision = store_->last_revision(project);
+            if (!revision) {
+                head_span.fail(revision.error().message);
+                return revision;
+            }
+            head_span.attribute("recode.project.revision", static_cast<std::int64_t>(revision->value));
+            head_span.result("loaded");
+            return revision;
+        }();
         if (!current) {
-            head_span.fail(current.error().message);
             return std::unexpected(record_commit_failure(current.error(), "read_head", false, span));
         }
-        head_span.attribute("recode.project.revision", static_cast<std::int64_t>(current->value));
-        head_span.result("loaded");
         span.attribute("recode.project.revision.before", static_cast<std::int64_t>(current->value));
         if (expected && expected->value != current->value)
             return std::unexpected(
@@ -307,11 +313,26 @@ private:
             if (const auto prepared = hooks.before_append(*current, drafts); !prepared)
                 return std::unexpected(record_commit_failure(prepared.error(), "before_append_hook", false, span));
         }
-        telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "projections"};
-        auto append = store_->append(project, drafts);
+        auto append = [&] {
+            telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "projections"};
+            auto result = store_->append(project, drafts);
+            if (!result) {
+                append_span.fail(result.error().message);
+                return result;
+            }
+            append_span.attribute("recode.projection.commit.returned_event_count",
+                                  static_cast<std::int64_t>(result->batch.events.size()));
+            append_span.attribute("recode.project.revision.previous", static_cast<std::int64_t>(result->previous_revision.value));
+            append_span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(result->committed_revision.value));
+            const bool advanced = result->committed_revision.value > result->previous_revision.value;
+            append_span.attribute("recode.projection.commit.history_advanced", advanced);
+            append_span.attribute("recode.projection.commit.idempotent_replay",
+                                  !drafts.empty() && !advanced);
+            append_span.result(advanced ? "appended" : "idempotent_replay_or_empty");
+            return result;
+        }();
         if (!append) {
-            append_span.fail(append.error().message);
             // The project event did not become authoritative, so releasing this batch permits only harmless extra
             // work. If gate release itself fails, startup recovery will release it after replaying the log.
             if (hooks.after_boundary) {
@@ -322,16 +343,7 @@ private:
             }
             return std::unexpected(record_commit_failure(append.error(), "append", false, span));
         }
-        append_span.attribute("recode.projection.commit.returned_event_count",
-                              static_cast<std::int64_t>(append->batch.events.size()));
-        append_span.attribute("recode.project.revision.previous", static_cast<std::int64_t>(append->previous_revision.value));
-        append_span.attribute("recode.project.revision.committed",
-                              static_cast<std::int64_t>(append->committed_revision.value));
         const bool history_advanced = append->committed_revision.value > append->previous_revision.value;
-        append_span.attribute("recode.projection.commit.history_advanced", history_advanced);
-        append_span.attribute("recode.projection.commit.idempotent_replay",
-                              !drafts.empty() && !history_advanced);
-        append_span.result(history_advanced ? "appended" : "idempotent_replay_or_empty");
         span.attribute("recode.projection.commit.returned_event_count",
                        static_cast<std::int64_t>(append->batch.events.size()));
         span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(append->committed_revision.value));
@@ -342,26 +354,38 @@ private:
         // log is already flushed, and SQLite's FULL-synchronous WAL commit is durable without an extra checkpoint.
         // A passive checkpoint after each batch only rewrites database pages; SQLite's bounded auto-checkpoint keeps
         // the WAL managed while avoiding redundant checkpoint work on every project command.
-        telemetry::Span persist_span{"projection.commit.sqlite_persist", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "storage"};
-        persist_span.attribute("recode.projection.commit.event_count",
-                               static_cast<std::int64_t>(append->batch.events.size()));
-        if (const auto persisted = projection_store_->persist_batch(append->batch.events); !persisted) {
-            persist_span.fail(persisted.error().message);
+        const auto persisted = [&] {
+            telemetry::Span persist_span{"projection.commit.sqlite_persist", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "storage"};
+            persist_span.attribute("recode.projection.commit.event_count",
+                                   static_cast<std::int64_t>(append->batch.events.size()));
+            auto result = projection_store_->persist_batch(append->batch.events);
+            if (!result)
+                persist_span.fail(result.error().message);
+            else
+                persist_span.result("persisted");
+            return result;
+        }();
+        if (!persisted) {
             return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
         }
-        persist_span.result("persisted");
-        telemetry::Span apply_span{"projection.commit.apply", telemetry::current_operation_id(),
-                                   telemetry::SpanKind::internal, "projections"};
-        apply_span.attribute("recode.projection.commit.event_count",
-                             static_cast<std::int64_t>(append->batch.events.size()));
         // The event log and SQLite projection are already durable. Do not pass caller cancellation into this step:
         // the visible in-memory head must catch up to the same revision or report a recoverable projection failure.
-        if (const auto applied = projection_->apply_batch(append->batch.events); !applied) {
-            apply_span.fail(applied.error().message);
+        const auto applied = [&] {
+            telemetry::Span apply_span{"projection.commit.apply", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "projections"};
+            apply_span.attribute("recode.projection.commit.event_count",
+                                 static_cast<std::int64_t>(append->batch.events.size()));
+            auto result = projection_->apply_batch(append->batch.events);
+            if (!result)
+                apply_span.fail(result.error().message);
+            else
+                apply_span.result("applied");
+            return result;
+        }();
+        if (!applied) {
             return std::unexpected(record_commit_failure(applied.error(), "projection_apply", true, span));
         }
-        apply_span.result("applied");
         // A handler may now capture the committed query revision. Notification delivery is independent of project
         // state visibility, so the queue gate opens after durable and in-memory projection application.
         if (hooks.after_boundary) {

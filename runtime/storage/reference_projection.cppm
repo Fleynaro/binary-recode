@@ -596,4 +596,264 @@ namespace core = recode::core;
     return {};
 }
 
+/// Carries one decoded instruction boundary and its optional direct-flow target into the bounded chunk writer.
+struct ListingFlowReferenceInput final {
+    /// Named address space containing the source instruction.
+    std::string source_space;
+    /// Unsigned decimal source offset from the listing snapshot.
+    std::string source_address;
+    /// Serialized `FlowKind` discriminator from the listing snapshot.
+    std::string flow_kind;
+    /// Optional named address space containing the direct destination.
+    std::string target_space;
+    /// Optional unsigned decimal direct destination offset.
+    std::string target_address;
+};
+
+/// Replaces all direct-flow rows for a bounded listing chunk using batched address deletes and multi-row inserts.
+/// @param connection Open SQLite connection inside the listing event transaction.
+/// @param inputs All instruction boundaries in one bounded immutable listing chunk.
+/// @param provenance Source service that produced the durable chunk event.
+/// @param sequence Global event sequence that owns the derived flow facts.
+/// @return Success after every instruction's current direct-flow row is replaced atomically.
+[[nodiscard]] core::Result<void> persist_listing_flow_reference_batch(
+    SqliteConnection& connection, std::span<const ListingFlowReferenceInput> inputs,
+    std::string_view provenance, std::uint64_t sequence) {
+    struct ParsedFlow final {
+        const ListingFlowReferenceInput* input{};
+        std::uint64_t source_address{};
+        std::uint64_t target_address{};
+        std::int64_t source_space_id{};
+        std::int64_t target_space_id{};
+        std::optional<core::ReferenceKind> reference_kind;
+        std::string source_decimal;
+        std::string target_decimal;
+        std::array<std::byte, sizeof(std::uint64_t)> source_key{};
+        std::array<std::byte, sizeof(std::uint64_t)> target_key{};
+        std::string resource_scope;
+        std::string identity;
+        std::string normalized_kind;
+        std::string kind_value;
+    };
+    std::vector<ParsedFlow> rows;
+    rows.reserve(inputs.size());
+    std::unordered_map<std::string, std::int64_t> address_space_ids;
+    address_space_ids.reserve(std::min<std::size_t>(inputs.size() * 2U, 16U));
+    const auto address_space_id = [&](std::string_view name) -> core::Result<std::int64_t> {
+        if (name.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing reference has an empty address-space identity"));
+        const auto found = address_space_ids.find(std::string{name});
+        if (found != address_space_ids.end())
+            return found->second;
+        auto resolved = ensure_reference_address_space_id(connection, name);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        address_space_ids.emplace(std::string{name}, *resolved);
+        return *resolved;
+    };
+    const auto parse_unsigned = [](std::string_view text, std::string_view subject)
+        -> core::Result<std::uint64_t> {
+        std::uint64_t parsed{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (text.empty() || error != std::errc{} || end != text.data() + text.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing reference has an invalid " + std::string{subject}));
+        return parsed;
+    };
+    for (const auto& input : inputs) {
+        if (input.source_space.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing reference has an empty source address space"));
+        const auto source = parse_unsigned(input.source_address, "source address");
+        const auto flow = parse_unsigned(input.flow_kind, "flow kind");
+        if (!source || !flow)
+            return std::unexpected(!source ? source.error() : flow.error());
+        if (*flow > std::to_underlying(core::FlowKind::return_op))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing reference has an unsupported flow kind"));
+        ParsedFlow row;
+        row.input = &input;
+        row.source_address = *source;
+        row.source_decimal = std::to_string(*source);
+        row.source_key = packed_reference_address_key(*source);
+        const auto source_id = address_space_id(input.source_space);
+        if (!source_id)
+            return std::unexpected(source_id.error());
+        row.source_space_id = *source_id;
+        row.resource_scope = input.source_space + ":" + row.source_decimal;
+
+        if (input.target_address.empty()) {
+            if (!input.target_space.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Listing reference has a target space without a target"));
+        } else {
+            if (input.target_space.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Listing reference target has no address space"));
+            const auto target = parse_unsigned(input.target_address, "direct target");
+            if (!target)
+                return std::unexpected(target.error());
+            row.target_address = *target;
+            row.target_decimal = std::to_string(*target);
+            row.target_key = packed_reference_address_key(*target);
+            const auto target_id = address_space_id(input.target_space);
+            if (!target_id)
+                return std::unexpected(target_id.error());
+            row.target_space_id = *target_id;
+        }
+
+        switch (static_cast<core::FlowKind>(*flow)) {
+            case core::FlowKind::branch:
+                row.reference_kind = core::ReferenceKind::unconditional_jump;
+                break;
+            case core::FlowKind::conditional_branch:
+                row.reference_kind = core::ReferenceKind::conditional_jump;
+                break;
+            case core::FlowKind::conditional_call:
+                row.reference_kind = core::ReferenceKind::conditional_call;
+                break;
+            case core::FlowKind::call:
+                row.reference_kind = core::ReferenceKind::unconditional_call;
+                break;
+            case core::FlowKind::none:
+            case core::FlowKind::indirect_branch:
+            case core::FlowKind::indirect_call:
+            case core::FlowKind::return_op:
+                break;
+        }
+        if (row.reference_kind && input.target_address.empty())
+            row.reference_kind.reset();
+        if (row.reference_kind) {
+            const auto reference_kind = core::reference_kind_name(*row.reference_kind);
+            row.normalized_kind = reference_kind;
+            std::ranges::replace(row.normalized_kind, '_', '-');
+            row.kind_value = std::to_string(std::to_underlying(*row.reference_kind));
+            const auto append_component = [](std::string& identity, std::string_view component) {
+                identity += std::to_string(component.size());
+                identity.push_back(':');
+                identity.append(component);
+            };
+            row.identity = "listing-flow-reference.v1:";
+            append_component(row.identity, input.source_space);
+            append_component(row.identity, row.source_decimal);
+            append_component(row.identity, row.normalized_kind);
+            append_component(row.identity, input.target_space);
+            append_component(row.identity, row.target_decimal);
+        }
+        rows.push_back(std::move(row));
+    }
+
+    // One indexed delete replaces the prior row for every source instruction, including non-flow instructions.
+    const auto variable_limit = std::max<std::size_t>(1U, connection.variable_limit());
+    std::unordered_map<std::int64_t, std::vector<const ParsedFlow*>> sources_by_space;
+    sources_by_space.reserve(address_space_ids.size());
+    for (const auto& row : rows)
+        sources_by_space[row.source_space_id].push_back(&row);
+    for (const auto& [space_id, sources] : sources_by_space) {
+        const auto rows_per_delete = std::max<std::size_t>(1U, variable_limit > 2U ? variable_limit - 2U : 1U);
+        for (std::size_t first{}; first < sources.size(); first += rows_per_delete) {
+            const auto count = std::min(rows_per_delete, sources.size() - first);
+            std::string sql{"DELETE FROM references_projection WHERE producer_id='listing_flow_projection' "
+                            "AND source_space_id=? AND source_address_key IN ("};
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+            }
+            sql += ");";
+            std::vector<SqliteParameter> values;
+            values.reserve(count + 1U);
+            values.emplace_back(space_id);
+            for (std::size_t index{}; index < count; ++index)
+                values.emplace_back(sources[first + index]->source_key);
+            if (const auto removed = connection.execute_cached(sql, values); !removed)
+                return std::unexpected(removed.error());
+        }
+    }
+
+    constexpr std::size_t reference_columns{38U};
+    constexpr std::size_t maximum_insert_rows{128U};
+    const auto rows_per_insert = std::max<std::size_t>(1U, std::min(maximum_insert_rows, variable_limit / reference_columns));
+    const std::string access_value = std::to_string(std::to_underlying(core::ReferenceAccess::unspecified));
+    const auto insert_rows = [&](std::span<const ParsedFlow* const> batch) -> core::Result<void> {
+        if (batch.empty())
+            return {};
+        std::string sql{
+            "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
+            "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
+            "target_address_key,target_entity,operand_index,kind,origin,location_kind,offset_present,reference_offset,"
+            "shift_present,reference_shift,location_name,primary_reference,source_reference,flow_override_present,"
+            "flow_override_space,flow_override_address,flow_override_kind,flow_override_target_present,"
+            "flow_override_target_space,flow_override_target_address,stack_offset,external,entry_point,access,provenance,"
+            "order_sequence,order_index) VALUES "};
+        for (std::size_t row{}; row < batch.size(); ++row) {
+            if (row != 0U)
+                sql.push_back(',');
+            sql.append("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        }
+        sql.push_back(';');
+        std::vector<SqliteParameter> values;
+        values.reserve(batch.size() * reference_columns);
+        for (const auto* row : batch) {
+            values.emplace_back(std::string{});
+            values.emplace_back(SqliteTextView{row->identity});
+            values.emplace_back(SqliteTextView{"listing_flow_projection"});
+            values.emplace_back(SqliteTextView{row->resource_scope});
+            values.emplace_back(SqliteTextView{"1"});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(row->source_space_id);
+            values.emplace_back(SqliteTextView{row->source_decimal});
+            values.emplace_back(row->source_key);
+            values.emplace_back(row->target_space_id);
+            values.emplace_back(SqliteTextView{row->target_decimal});
+            values.emplace_back(row->target_key);
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{row->kind_value});
+            values.emplace_back(SqliteTextView{"default"});
+            values.emplace_back(SqliteTextView{"memory"});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(std::int64_t{1});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(SqliteTextView{""});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(std::int64_t{0});
+            values.emplace_back(SqliteTextView{access_value});
+            values.emplace_back(SqliteTextView{provenance});
+            values.emplace_back(sqlite_integer_or_text(std::to_string(sequence)));
+            values.emplace_back(std::int64_t{0});
+        }
+        const auto inserted = connection.execute_cached(sql, values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        return {};
+    };
+
+    std::vector<const ParsedFlow*> insert_batch;
+    insert_batch.reserve(rows_per_insert);
+    for (const auto& row : rows) {
+        if (!row.reference_kind)
+            continue;
+        insert_batch.push_back(&row);
+        if (insert_batch.size() == rows_per_insert) {
+            if (const auto inserted = insert_rows(insert_batch); !inserted)
+                return inserted;
+            insert_batch.clear();
+        }
+    }
+    return insert_rows(insert_batch);
+}
+
 } // namespace recode::runtime::storage

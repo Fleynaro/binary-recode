@@ -88,6 +88,8 @@ struct MigrationProgressSnapshot final {
     std::uint64_t total_work{};
     /// Current count and completion status for every family already discovered.
     std::vector<MigrationEntityProgress> entities;
+    /// Counts already committed through the destination event log and SQLite projection.
+    std::vector<MigrationEntityProgress> projection_entities;
 };
 
 /// Holds the final source identity and entity counts reported by a migration provider.

@@ -251,10 +251,13 @@ public:
     [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
         const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
         std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
-        std::string source_metadata_json) {
+        std::string source_metadata_json,
+        const std::vector<core::contracts::MigrationEntityProgress>& extraction_entities,
+        const core::contracts::MigrationProgressHandler& report) {
         return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
                                                    std::move(source_path), std::move(source_snapshot_id),
-                                                   std::move(entity_counts_json), std::move(source_metadata_json));
+                                                   std::move(entity_counts_json), std::move(source_metadata_json),
+                                                   extraction_entities, report);
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.

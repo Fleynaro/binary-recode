@@ -1690,7 +1690,9 @@ public:
     [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
         const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
         std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
-        std::string source_metadata_json) {
+        std::string source_metadata_json,
+        const std::vector<core::contracts::MigrationEntityProgress>& extraction_entities,
+        const core::contracts::MigrationProgressHandler& report) {
         std::scoped_lock lock{mutex_};
         if (state_.status == ProjectStatus::closed || !object_store_)
             return std::unexpected(core::Error::make(
@@ -1719,6 +1721,23 @@ public:
         std::uint64_t materialized_entity_count{};
         std::uint64_t unsupported_entity_count{};
         std::uint64_t instruction_count{};
+        std::uint64_t extraction_work{};
+        for (const auto& entity : extraction_entities)
+            extraction_work = entity.total > std::numeric_limits<std::uint64_t>::max() - extraction_work
+                                  ? std::numeric_limits<std::uint64_t>::max()
+                                  : extraction_work + entity.total;
+        const auto total_work = extraction_work > std::numeric_limits<std::uint64_t>::max() / 2U
+                                    ? std::numeric_limits<std::uint64_t>::max()
+                                    : extraction_work * 2U;
+        auto projection_entities = extraction_entities;
+        for (auto& entity : projection_entities) {
+            entity.completed = 0U;
+            entity.complete = entity.total == 0U;
+        }
+        std::map<std::string, std::size_t, std::less<>> projection_entity_indices;
+        for (std::size_t index{}; index < projection_entities.size(); ++index)
+            projection_entity_indices.emplace(projection_entities[index].kind, index);
+        std::vector<std::uint64_t> pending_projection_counts(projection_entities.size());
         std::uint64_t expected_reference_count{};
         try {
             const auto counts = nlohmann::json::parse(entity_counts_json);
@@ -1759,16 +1778,48 @@ public:
         std::optional<std::uint64_t> active_instruction_scope;
         std::optional<core::Address> previous_instruction_address;
         const auto flush_events = [&]() -> core::Result<void> {
-            if (event_batch.empty())
+            const bool has_pending_entity_counts = std::ranges::any_of(
+                pending_projection_counts, [](std::uint64_t count) { return count != 0U; });
+            if (event_batch.empty() && !has_pending_entity_counts)
                 return {};
-            const auto appended = commit(event_batch, std::nullopt);
-            if (!appended)
-                return std::unexpected(appended.error());
-            event_batch.clear();
-            event_batch_payload_bytes = 0U;
+            if (!event_batch.empty()) {
+                const auto appended = commit(event_batch, std::nullopt);
+                if (!appended)
+                    return std::unexpected(appended.error());
+                event_batch.clear();
+                event_batch_payload_bytes = 0U;
+            }
+            for (std::size_t index{}; index < pending_projection_counts.size(); ++index) {
+                auto& entity = projection_entities[index];
+                const auto remaining = entity.total > entity.completed ? entity.total - entity.completed : 0U;
+                entity.completed += std::min(remaining, pending_projection_counts[index]);
+                entity.complete = entity.completed >= entity.total;
+                pending_projection_counts[index] = 0U;
+            }
+            if (report) {
+                std::uint64_t completed_projection_work{};
+                for (const auto& entity : projection_entities)
+                    completed_projection_work = entity.completed >
+                                                        std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                                    ? std::numeric_limits<std::uint64_t>::max()
+                                                    : completed_projection_work + entity.completed;
+                const auto completed_work = extraction_work >
+                                                    std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                                ? std::numeric_limits<std::uint64_t>::max()
+                                                : extraction_work + completed_projection_work;
+                report(core::contracts::MigrationProgressSnapshot{
+                    .phase = "projection",
+                    .message = "Writing canonical events and updating the SQLite projection",
+                    .active_kind = {},
+                    .completed_work = std::min(completed_work, total_work),
+                    .total_work = total_work,
+                    .entities = extraction_entities,
+                    .projection_entities = projection_entities});
+            }
             return {};
         };
-        const auto queue_event = [&](core::events::EventDraft event) -> core::Result<void> {
+        const auto queue_event = [&](core::events::EventDraft event, std::string_view entity_kind = {},
+                                     std::uint64_t entity_count = 0U) -> core::Result<void> {
             if (!event_batch.empty() &&
                 (event_batch.size() >= maximum_event_batch_count ||
                  event.payload.size() > maximum_event_batch_payload_bytes -
@@ -1778,6 +1829,15 @@ public:
             }
             event_batch_payload_bytes += event.payload.size();
             event_batch.push_back(std::move(event));
+            if (!entity_kind.empty() && entity_count > 0U) {
+                const auto family = projection_entity_indices.find(entity_kind);
+                if (family != projection_entity_indices.end()) {
+                    auto& pending_count = pending_projection_counts[family->second];
+                    pending_count = entity_count > std::numeric_limits<std::uint64_t>::max() - pending_count
+                                        ? std::numeric_limits<std::uint64_t>::max()
+                                        : pending_count + entity_count;
+                }
+            }
             if (event_batch.size() >= maximum_event_batch_count ||
                 event_batch_payload_bytes >= maximum_event_batch_payload_bytes)
                 return flush_events();
@@ -1803,8 +1863,9 @@ public:
             if (!event)
                 return std::unexpected(event.error());
             reference_part_digests.push_back(core::sha256_digest_hex(event->payload));
+            const auto part_size = static_cast<std::uint64_t>(reference_part.size());
             ++next_reference_part_index;
-            if (const auto queued = queue_event(std::move(*event)); !queued)
+            if (const auto queued = queue_event(std::move(*event), "reference", part_size); !queued)
                 return queued;
             reference_part.clear();
             return {};
@@ -1831,7 +1892,8 @@ public:
             // migrated entities. One commit per chunk needlessly amplifies event-log flushes and SQLite transactions
             // for binaries containing millions of instructions; queue_event preserves event order and the existing
             // count/byte caps bound memory independently of the project size.
-            if (const auto queued = queue_event(std::move(*publication)); !queued)
+            if (const auto queued = queue_event(std::move(*publication), "instruction",
+                                                static_cast<std::uint64_t>(instruction_scope.size())); !queued)
                 return queued;
             instruction_scope.clear();
             active_instruction_scope.reset();
@@ -1912,28 +1974,32 @@ public:
                     materialize_span.fail(function.error(), "decode_function");
                     return std::unexpected(function.error());
                 }
-                promoted = queue_event(core::events::function_state_changed(config_.id, *function, correlation));
+                promoted = queue_event(core::events::function_state_changed(config_.id, *function, correlation),
+                                       entity.kind, 1U);
             } else if (entity.kind == "symbol") {
                 auto symbol = project_session_detail::promote_migration_symbol(entity);
                 if (!symbol) {
                     materialize_span.fail(symbol.error(), "decode_symbol");
                     return std::unexpected(symbol.error());
                 }
-                promoted = queue_event(core::events::symbol_state_changed(config_.id, *symbol, correlation));
+                promoted = queue_event(core::events::symbol_state_changed(config_.id, *symbol, correlation),
+                                       entity.kind, 1U);
             } else if (entity.kind == "data_type") {
                 auto type = project_session_detail::promote_migration_data_type(entity);
                 if (!type) {
                     materialize_span.fail(type.error(), "decode_data_type");
                     return std::unexpected(type.error());
                 }
-                promoted = queue_event(core::events::type_state_changed(config_.id, *type, correlation));
+                promoted = queue_event(core::events::type_state_changed(config_.id, *type, correlation),
+                                       entity.kind, 1U);
             } else if (entity.kind == "data_type_file") {
                 auto file = project_session_detail::promote_migration_data_type_file(entity);
                 if (!file) {
                     materialize_span.fail(file.error(), "decode_data_type_file");
                     return std::unexpected(file.error());
                 }
-                promoted = queue_event(core::events::type_file_state_changed(config_.id, *file, correlation));
+                promoted = queue_event(core::events::type_file_state_changed(config_.id, *file, correlation),
+                                       entity.kind, 1U);
             } else if (entity.kind == "string") {
                 auto string = project_session_detail::promote_migration_string(entity);
                 if (!string) {
@@ -1942,7 +2008,7 @@ public:
                 }
                 if (string->has_value()) {
                     promoted = queue_event(core::events::data_object_state_changed(
-                        config_.id, **string, correlation, "project-migrator.ghidra-gzf"));
+                        config_.id, **string, correlation, "project-migrator.ghidra-gzf"), entity.kind, 1U);
                     string_materialized = true;
                 } else {
                     ++unsupported_entity_count;
@@ -1970,6 +2036,13 @@ public:
                 entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
                 entity.kind == "reference")
                 ++materialized_entity_count;
+            if (entity.kind != "instruction" && entity.kind != "reference" &&
+                entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
+                entity.kind != "data_type_file" && !string_materialized) {
+                const auto family = projection_entity_indices.find(entity.kind);
+                if (family != projection_entity_indices.end())
+                    ++pending_projection_counts[family->second];
+            }
         }
         if (snapshot.bad()) {
             const auto error = core::Error::make(

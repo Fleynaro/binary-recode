@@ -297,3 +297,35 @@ At the last committed revision 146,857, the canonical log contains 119,443 funct
 - Current rerun update: the earlier 15.32%/1.80 GB checkpoint referred to a different clean attempt. This second clean run began 09:28 UTC after the user freed space. At 09:34 UTC it had reached 42.54% (7.03M of 16.52M records), with a 3.95 GB normalized snapshot and about 455 MiB RSS. Import into the project event log/SQLite, open latency, RPC probes, complete backend-suite rerun, migration-time optimization, and frontend real E2E remain outstanding.
 
 - In progress: committed migration/event-store optimizations remain at `a9281f76` and `330d2936`; the latest working-tree event batching/reference-allocation changes pass focused tests but are not committed. A clean GTA5 migration is active from `C:\Users\Fleynaro\GTA5-base.exe.gzf` into `C:\RE\projects\gta5` with the 500-function cap. Live evidence: unpack 25.057 s, reference counting 45.916 s overlapped with source indexing, source index about 154 s, then extraction at 15.32% overall by 09:32:52 UTC; current normalized snapshot was 1.80 GB with backend RSS about 0.75 GiB. Canonical import/projection, project open, RPC timing, full backend suite, ≤10-minute target, and frontend real E2E work remain outstanding. `refresh_model()` remains bounded to 512 functions and zero instruction/symbol rows; cold explicit `source/tree` still walks project-wide metadata.
+
+## User-directed fixture batching and progress work
+
+### Task Statement
+
+Optimize the ordinary GZF migration event-log and SQLite projection write path using real batch operations, targeting a fixture migration time of 5 seconds and accepting 10 seconds as an interim target. Validate with `dev:extension:real:migration` on the bundled integration archive; do not use GTA5 for this phase. Extend migration progress so the UI distinguishes archive extraction from canonical event-log and SQLite projection materialization, with per-entity progress for the latter rather than leaving the overall bar at 50%.
+
+### Execution Timeline
+
+- 2026-10-27 10:16:54 UTC UTC - Resumed from the user's stop instruction with explicit scope limited to the integration fixture. Confirmed the prior GTA5 process had been stopped; initial code review found `import_migration_snapshot()` commits at most 1,024 events/4 MiB and the frontend currently shows one extraction entity ledger with a generic 50% state during persistence.
+
+### Implementation Details
+
+- Pending: inspect batch projection write amplification and add bounded set-oriented persistence while preserving canonical event history, SQLite indexes, and event order.
+- Pending: publish a distinct materialization phase with per-family progress and render it separately from extraction in the migration dialog.
+
+### Problems and Resolutions
+
+- The prior GTA5 run was stopped at 70.3% function materialization after over 44 minutes. This request narrows iteration to the integration fixture; no GTA5 rerun is planned in this phase.
+
+### Validation
+
+- Pending focused backend migration/projection checks and `pnpm run dev:extension:real:migration` fixture validation.
+
+### Performance and Process Reflection
+
+- Started at 2026-10-27 10:16:54 UTC UTC. Timing breakdown will be updated after implementation and validation; baseline fixture end-to-end timing has not yet been captured in this resumed phase.
+
+### Final Outcome
+
+- In progress.
+

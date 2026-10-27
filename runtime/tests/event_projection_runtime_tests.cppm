@@ -3275,5 +3275,223 @@ TEST(RuntimeInfrastructureTest, CommitHooksEnqueueBeforeEventLogAndReleaseOnlyAt
 
 }
 
+/// Verifies homogeneous function batches write only the latest current indexes while retaining every event.
+TEST(RuntimeInfrastructureTest, SqliteFunctionProjectionBatchUpdatesCurrentIndexesAtomically) {
+    const auto directory = temporary_project_path("sqlite-function-projection-batch");
+    const core::ProjectId project{"sqlite-function-projection-batch-project"};
+    const core::CorrelationId correlation{"sqlite-function-projection-batch-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot initial;
+    initial.key = core::FunctionKey{core::EntityId{"batched-function"}, core::Address{ram, 0x1000U}};
+    initial.name = "before_batch_name";
+    initial.namespace_name = "before";
+    initial.body.add(core::AddressRange{initial.key.entry, core::Address{ram, 0x1004U}});
+    core::FunctionSignature initial_signature;
+    initial_signature.return_type = core::DataTypeId{"before-return-type"};
+    initial.signature = initial_signature;
+
+    auto moved = initial;
+    moved.key.entry = core::Address{ram, 0x2000U};
+    moved.name = "after_batch_name";
+    moved.namespace_name = "after";
+    moved.body = {};
+    moved.body.add(core::AddressRange{moved.key.entry, core::Address{ram, 0x2002U}});
+    moved.body.add(core::AddressRange{core::Address{ram, 0x2010U}, core::Address{ram, 0x2014U}});
+    core::FunctionSignature moved_signature;
+    moved_signature.return_type = core::DataTypeId{"after-return-type"};
+    moved.signature = moved_signature;
+
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, initial, correlation), 1U, "function-batch-first"),
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, moved, correlation), 2U, "function-batch-second"),
+    };
+    std::vector<telemetry::CapturedSpanRecord> captured_batch_spans;
+    {
+        telemetry::SpanCaptureScope captured_spans{"storage.sqlite_projection.persist_batch"};
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+        captured_batch_spans = captured_spans.spans();
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(captured_batch_spans.size(), 1U);
+    const auto& batch_span = captured_batch_spans.front();
+    const auto fast_path = std::ranges::find_if(batch_span.attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.sqlite.function_projection_batch";
+    });
+    ASSERT_NE(fast_path, batch_span.attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(fast_path->value));
+    EXPECT_TRUE(std::get<bool>(fast_path->value));
+    const auto batch_count = std::ranges::find_if(batch_span.attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.sqlite.function_projection_batch_entity_count";
+    });
+    ASSERT_NE(batch_count, batch_span.attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(batch_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(batch_count->value), 2);
+
+    const auto reader = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(reader);
+    const auto query_rows = [&](std::string_view sql, std::initializer_list<std::string_view> values) {
+        std::vector<std::string> parameters;
+        parameters.reserve(values.size());
+        for (const auto value : values)
+            parameters.emplace_back(value);
+        return (*reader)->query_text_rows(sql, parameters);
+    };
+    const auto query_count = [&](std::string_view sql, std::initializer_list<std::string_view> values) {
+        std::vector<std::string> parameters;
+        parameters.reserve(values.size());
+        for (const auto value : values)
+            parameters.emplace_back(value);
+        return (*reader)->scalar_u64(sql, parameters);
+    };
+    const auto function_rows = query_rows(
+        "SELECT CAST(entry_address AS TEXT),name FROM functions WHERE entity_id=?;", {"batched-function"});
+    ASSERT_TRUE(function_rows);
+    ASSERT_EQ(function_rows->size(), 1U);
+    ASSERT_EQ(function_rows->front().size(), 2U);
+    EXPECT_EQ(function_rows->front()[0], "8192");
+    EXPECT_EQ(function_rows->front()[1], "after_batch_name");
+
+    const auto name_index = query_rows(
+        "SELECT name,namespace,event_id FROM function_current_by_name WHERE project_id=? AND entity_id=?;",
+        {project.value(), "batched-function"});
+    ASSERT_TRUE(name_index);
+    ASSERT_EQ(name_index->size(), 1U);
+    EXPECT_EQ(name_index->front()[0], "after_batch_name");
+    EXPECT_EQ(name_index->front()[1], "after");
+    EXPECT_EQ(name_index->front()[2], "function-batch-second");
+    const auto stale_name_count = query_count(
+        "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=?;",
+        {project.value(), "before_batch_name"});
+    ASSERT_TRUE(stale_name_count);
+    EXPECT_EQ(*stale_name_count, 0U);
+
+    const auto entry_rows = query_rows(
+        "SELECT entry_key,event_id FROM function_current_by_entry WHERE project_id=? AND entity_id=?;",
+        {project.value(), "batched-function"});
+    ASSERT_TRUE(entry_rows);
+    ASSERT_EQ(entry_rows->size(), 1U);
+    EXPECT_EQ(entry_rows->front()[0], "00000000000000008192");
+    EXPECT_EQ(entry_rows->front()[1], "function-batch-second");
+    const auto stale_entry_count = query_count(
+        "SELECT COUNT(*) FROM function_current_by_entry WHERE project_id=? AND entity_id=? AND entry_key=?;",
+        {project.value(), "batched-function", "00000000000000004096"});
+    ASSERT_TRUE(stale_entry_count);
+    EXPECT_EQ(*stale_entry_count, 0U);
+
+    const auto ranges = query_rows(
+        "SELECT start_key,end_key,range_ordinal,event_id FROM function_current_by_range "
+        "WHERE project_id=? AND entity_id=? ORDER BY range_ordinal;",
+        {project.value(), "batched-function"});
+    ASSERT_TRUE(ranges);
+    ASSERT_EQ(ranges->size(), 2U);
+    EXPECT_EQ((*ranges)[0][0], "00000000000000008192");
+    EXPECT_EQ((*ranges)[0][1], "00000000000000008194");
+    EXPECT_EQ((*ranges)[0][2], "0");
+    EXPECT_EQ((*ranges)[0][3], "function-batch-second");
+    EXPECT_EQ((*ranges)[1][0], "00000000000000008208");
+    EXPECT_EQ((*ranges)[1][1], "00000000000000008212");
+    EXPECT_EQ((*ranges)[1][2], "1");
+    EXPECT_EQ((*ranges)[1][3], "function-batch-second");
+
+    const auto prototype = query_rows(
+        "SELECT signature_id,event_id FROM function_current_prototypes WHERE project_id=? AND entity_id=?;",
+        {project.value(), "batched-function"});
+    ASSERT_TRUE(prototype);
+    ASSERT_EQ(prototype->size(), 1U);
+    EXPECT_EQ(prototype->front()[0], core::events::decode_fields(events.back().payload).at("signature_id"));
+    EXPECT_EQ(prototype->front()[1], "function-batch-second");
+
+    for (const auto table : {"applied_events", "event_history", "event_history_fts_v2_keys"}) {
+        const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
+        ASSERT_TRUE(count) << table;
+        EXPECT_EQ(*count, 2U) << table;
+    }
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies large type-file bindings replace membership rows through a bounded bulk projection write.
+TEST(RuntimeInfrastructureTest, SqliteTypeFileMembershipBatchReplacesLatestFileRows) {
+    const auto directory = temporary_project_path("sqlite-type-file-membership-batch");
+    const core::ProjectId project{"sqlite-type-file-membership-batch-project"};
+    const core::CorrelationId correlation{"sqlite-type-file-membership-batch-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+
+    core::DataTypeFileBinding initial;
+    initial.id = "batched-type-file-a";
+    initial.relative_path = "types/before.h";
+    initial.type_ids = {"type-a", "type-b"};
+    auto replacement = initial;
+    replacement.relative_path = "types/after.h";
+    replacement.type_ids = {"type-b", "type-c", "type-d"};
+    core::DataTypeFileBinding other;
+    other.id = "batched-type-file-b";
+    other.relative_path = "types/other.h";
+    other.type_ids = {"type-z"};
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::type_file_state_changed(project, initial, correlation), 1U, "type-file-batch-first"),
+        make_projection_test_envelope(
+            core::events::type_file_state_changed(project, other, correlation), 2U, "type-file-batch-other"),
+        make_projection_test_envelope(
+            core::events::type_file_state_changed(project, replacement, correlation), 3U, "type-file-batch-latest"),
+    };
+    std::vector<telemetry::CapturedSpanRecord> captured_batch_spans;
+    {
+        telemetry::SpanCaptureScope captured_spans{"storage.sqlite_projection.persist_batch"};
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+        captured_batch_spans = captured_spans.spans();
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(captured_batch_spans.size(), 1U);
+    const auto& attributes = captured_batch_spans.front().attributes;
+    const auto batch_enabled = std::ranges::find_if(attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.sqlite.type_file_membership_batch";
+    });
+    ASSERT_NE(batch_enabled, attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(batch_enabled->value));
+    EXPECT_TRUE(std::get<bool>(batch_enabled->value));
+    const auto member_count = std::ranges::find_if(attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.sqlite.type_file_membership_batch_member_count";
+    });
+    ASSERT_NE(member_count, attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(member_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(member_count->value), 4);
+
+    const auto reader = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(reader);
+    const std::vector<std::string> project_parameter{project.value()};
+    const auto memberships = (*reader)->query_text_rows(
+        "SELECT file_id,CAST(ordinal AS TEXT),type_id FROM current_type_file_members "
+        "WHERE project_id=? ORDER BY file_id,ordinal;",
+        project_parameter);
+    ASSERT_TRUE(memberships);
+    ASSERT_EQ(memberships->size(), 4U);
+    EXPECT_EQ((*memberships)[0], (std::vector<std::string>{"batched-type-file-a", "0", "type-b"}));
+    EXPECT_EQ((*memberships)[1], (std::vector<std::string>{"batched-type-file-a", "1", "type-c"}));
+    EXPECT_EQ((*memberships)[2], (std::vector<std::string>{"batched-type-file-a", "2", "type-d"}));
+    EXPECT_EQ((*memberships)[3], (std::vector<std::string>{"batched-type-file-b", "0", "type-z"}));
+
+    const std::vector<std::string> file_parameter{initial.id};
+    const auto current_file = (*reader)->query_text_rows(
+        "SELECT relative_path FROM data_type_files WHERE entity_id=?;", file_parameter);
+    ASSERT_TRUE(current_file);
+    ASSERT_EQ(current_file->size(), 1U);
+    EXPECT_EQ(current_file->front().front(), "types/after.h");
+    const auto event_count = (*reader)->scalar_u64("SELECT COUNT(*) FROM event_history;");
+    ASSERT_TRUE(event_count);
+    EXPECT_EQ(*event_count, 3U);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 } // namespace
 } // namespace recode::runtime::tests

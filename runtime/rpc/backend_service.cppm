@@ -2328,6 +2328,15 @@ private:
                                        {"total", bounded_json_integer(entity.total)},
                                        {"complete", entity.complete}}));
         }
+        JsonValue::Array projection_entities;
+        projection_entities.reserve(snapshot.projection_entities.size());
+        for (const auto& entity : snapshot.projection_entities) {
+            projection_entities.push_back(object({{"kind", entity.kind},
+                                                  {"displayName", entity.display_name},
+                                                  {"completed", bounded_json_integer(entity.completed)},
+                                                  {"total", bounded_json_integer(entity.total)},
+                                                  {"complete", entity.complete}}));
+        }
         const auto percent = snapshot.total_work == 0U
                                  ? JsonValue{}
                                  : JsonValue{static_cast<std::int64_t>(std::min<long double>(
@@ -2342,7 +2351,8 @@ private:
                                                   {"completedWork", bounded_json_integer(snapshot.completed_work)},
                                                   {"totalWork", bounded_json_integer(snapshot.total_work)},
                                                   {"percent", percent},
-                                                  {"entities", JsonValue{std::move(entities)}}}));
+                                                  {"entities", JsonValue{std::move(entities)}},
+                                                  {"projectionEntities", JsonValue{std::move(projection_entities)}}}));
         } catch (...) {
             telemetry::log(telemetry::Severity::warning, "migration",
                            "Migration progress notification could not be delivered",
@@ -2416,12 +2426,21 @@ private:
         } outcome;
         // Publish before validation so early source and destination failures still reach the new-window progress report.
         std::uint64_t notification_sequence{};
+        std::vector<core::contracts::MigrationEntityProgress> extraction_progress_entities;
         core::contracts::MigrationProgressSnapshot last_progress{
             .phase = "validation", .message = "Validating migration source and destination", .active_kind = {},
             .completed_work = 0U, .total_work = 0U, .entities = {}};
         const core::contracts::MigrationProgressHandler report = [&](const auto& progress) {
-            last_progress = progress;
-            publish_migration_progress(progress, ++notification_sequence);
+            auto visible = progress;
+            if (visible.phase == "projection") {
+                visible.entities = extraction_progress_entities;
+            } else if (visible.phase != "failed" && visible.phase != "complete") {
+                extraction_progress_entities = visible.entities;
+                if (visible.total_work <= std::numeric_limits<std::uint64_t>::max() / 2U)
+                    visible.total_work *= 2U;
+            }
+            last_progress = visible;
+            publish_migration_progress(visible, ++notification_sequence);
         };
         publish_migration_progress(last_progress, ++notification_sequence);
         bool terminal_progress_published{};
@@ -2701,10 +2720,16 @@ private:
         projected_progress.phase = "projection";
         projected_progress.message = "Building the ReCode event log and entity projection";
         projected_progress.active_kind.clear();
-        projected_progress.completed_work = projected_progress.total_work == 0U
-                                                ? 0U
-                                                : projected_progress.total_work / 2U;
+        projected_progress.total_work = entity_total > std::numeric_limits<std::uint64_t>::max() / 2U
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : entity_total * 2U;
+        projected_progress.completed_work = std::min(entity_total, projected_progress.total_work);
         projected_progress.entities = manifest.entities;
+        projected_progress.projection_entities = manifest.entities;
+        for (auto& entity : projected_progress.projection_entities) {
+            entity.completed = 0U;
+            entity.complete = entity.total == 0U;
+        }
         last_progress = projected_progress;
         publish_migration_progress(projected_progress, ++notification_sequence);
 
@@ -2759,7 +2784,8 @@ private:
             source_metadata.object().emplace("program", std::move(program_metadata));
             const auto persisted = project_state_.facade->import_migration_snapshot(
                 temporary->path(), format.id, source_program_name, inspection->path.generic_string(),
-                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify());
+                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify(), manifest.entities,
+                report);
             if (!persisted) {
                 outcome.failure_category = "project_persistence_failed";
                 publish_failure(persisted.error().message);
@@ -2807,6 +2833,7 @@ private:
             completed_progress.active_kind.clear();
             completed_progress.completed_work = completed_progress.total_work;
             completed_progress.entities = manifest.entities;
+            completed_progress.projection_entities = manifest.entities;
             last_progress = completed_progress;
             publish_migration_progress(completed_progress, ++notification_sequence);
             span.attribute("recode.migration.entity_count", bounded_json_integer(entity_total).integer());
