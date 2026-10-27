@@ -100,7 +100,8 @@ struct SemanticVirtualTableMetadataFact final {
 ///
 /// This table removes the independently allocated occurrence/read vectors and strings from every candidate. The
 /// stable model keeps the existing owning fact as its public interchange shape; reads materialize it only at a query
-/// or serialization boundary. A later spill transaction can bind each fixed segment independently.
+/// or serialization boundary. A spill transaction can bind each fixed segment independently, including the shared
+/// text arena; materialized facts always own their selected strings so page eviction cannot invalidate them.
 export class SemanticVirtualTableMetadataFactTable final {
 private:
     /// Address represented by an offset and a shared-text slice in the fact arena.
@@ -353,7 +354,7 @@ public:
     }
 
     /// Reports the bytes currently supplied by immutable backing across all four physical segments.
-    /// @return Total mapped bytes belonging to candidate rows and their flat payloads.
+    /// @return Total backed bytes belonging to candidate rows and their flat payloads.
     [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
         return saturated_add(saturated_add(rows_.backed_bytes(), call_occurrences_.backed_bytes()),
                              saturated_add(reads_.backed_bytes(), text_bytes_.backed_bytes()));
@@ -568,17 +569,22 @@ private:
         return offset;
     }
 
-    /// Returns a checked string view over a shared-text slice.
+    /// Copies one checked shared-text slice into an owning string.
     /// @param offset First text byte.
     /// @param count Number of bytes in the text slice.
-    /// @return View into the table's resident text arena.
-    /// @errors Throws std::logic_error if the slice escapes the arena.
-    [[nodiscard]] std::string_view text_range(std::uint32_t offset, std::uint32_t count) const {
+    /// @return Independent string that remains valid after backing-page eviction.
+    /// @errors Throws std::logic_error if the slice escapes the arena and std::runtime_error if its backing row range
+    /// cannot be read.
+    [[nodiscard]] std::string text_range(std::uint32_t offset, std::uint32_t count) const {
         if (offset > text_bytes_.size() || count > text_bytes_.size() - offset)
             throw std::logic_error{"Semantic virtual-table metadata text slice escapes its arena"};
         if (count == 0U)
             return {};
-        return {text_bytes_.data() + offset, count};
+        auto bytes = text_bytes_.read_range(offset, count);
+        if (!bytes)
+            throw std::runtime_error{"Semantic virtual-table metadata text slice could not be read: " +
+                                     bytes.error().message};
+        return {bytes->begin(), bytes->end()};
     }
 
     /// Creates a checked span over one flat row slice.

@@ -128,8 +128,11 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for interned object-group origin address-space descriptors and text.
     /// Returned origins own their selected address-space name, so page eviction cannot invalidate the view.
     bool page_back_object_group_origin_text{true};
-    /// Enables bounded page backing for ABI virtual-table fact/support/read rows; metadata text remains mapped.
+    /// Enables bounded page backing for ABI virtual-table fact/support/read rows.
     bool page_back_virtual_table_metadata{true};
+    /// Enables bounded page backing for virtual-table ABI labels, explanations, address-space names, and digests.
+    /// Returned facts own copied text so page eviction cannot invalidate their strings.
+    bool page_back_virtual_table_metadata_text{true};
     /// Payload size of one immutable page loaded from a fact spill file.
     std::size_t page_size_bytes{64U * 1024U};
     /// Hard per-model payload budget for cached fact pages; allocator metadata is additional bounded overhead.
@@ -952,7 +955,6 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.page_backed_use_observations", false);
     span.attribute("class_recovery.query_index_spill.page_backed_use_observations_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_query_postings", false);
-    span.attribute("class_recovery.query_index_spill.page_backed_query_postings_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_fact_file_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_function_manifests", false);
     span.attribute("class_recovery.query_index_spill.page_backed_function_manifest_bytes", std::int64_t{0});
@@ -1041,10 +1043,11 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                        options.page_back_observed_layout_shape_payloads || options.page_back_object_group_rows ||
                        options.page_back_object_group_memberships ||
                        options.page_back_object_group_origin_text ||
-                        options.page_back_virtual_table_metadata || options.page_back_implicit_entry_ports ||
+                       options.page_back_virtual_table_metadata || options.page_back_virtual_table_metadata_text ||
+                       options.page_back_implicit_entry_ports ||
                         options.page_back_function_manifests || options.page_back_program_data_manifest);
     span.attribute("class_recovery.query_index_spill.scope",
-                    "query_postings_type_use_roles_exact_groups_semantic_domains_points_to_provenance_escape_facts_resume_cursors_field_relation_provenance_bundles_memory_state_context_node_identity_occurrence_machine_image_read_unresolved_frontier_indirect_call_target_abstract_region_global_storage_cfg_edge_identity_semantic_tag_observed_layout_shape_headers_and_payloads_object_group_source_body_range_virtual_table_metadata_implicit_entry_function_and_program_data_manifest_tables");
+                    "query_postings_type_use_roles_exact_groups_semantic_domains_points_to_provenance_escape_facts_resume_cursors_field_relation_provenance_bundles_memory_state_context_node_identity_occurrence_machine_image_read_unresolved_frontier_indirect_call_target_abstract_region_global_storage_cfg_edge_identity_semantic_tag_observed_layout_shape_headers_and_payloads_object_group_source_body_range_virtual_table_metadata_rows_and_text_implicit_entry_function_and_program_data_manifest_tables");
     span.attribute("class_recovery.query_index_spill.authoritative_object_groups_compacted",
                    object_groups && object_groups->is_compacted());
     span.attribute("class_recovery.query_index_spill.cancellation_probe_present", static_cast<bool>(is_cancelled));
@@ -1079,7 +1082,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
          options.page_back_observed_layout_shape_payloads || options.page_back_object_group_rows ||
          options.page_back_object_group_memberships ||
          options.page_back_object_group_origin_text ||
-          options.page_back_virtual_table_metadata || options.page_back_implicit_entry_ports ||
+         options.page_back_virtual_table_metadata || options.page_back_virtual_table_metadata_text ||
+         options.page_back_implicit_entry_ports ||
           options.page_back_function_manifests || options.page_back_program_data_manifest) &&
         (options.page_size_bytes == 0U || options.maximum_page_cache_bytes < options.page_size_bytes ||
          options.maximum_page_cache_bytes > detail::query_index_process_page_cache_byte_limit))
@@ -1143,7 +1147,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 3U> semantic_tag_assignment_page_file_offsets{};
     std::array<std::size_t, 7U> observed_layout_shape_page_file_offsets{};
     std::array<std::size_t, 7U> object_group_page_file_offsets{};
-    std::array<std::size_t, 3U> virtual_table_metadata_page_file_offsets{};
+    std::array<std::size_t, 4U> virtual_table_metadata_page_file_offsets{};
     std::array<std::size_t, 2U> function_manifest_page_file_offsets{};
     std::array<std::size_t, 6U> program_data_manifest_page_file_offsets{};
     std::array<std::size_t, 17U> query_posting_page_file_offsets{};
@@ -1718,9 +1722,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool virtual_table_metadata_read_rows_use_page_file = virtual_table_metadata &&
         !virtual_table_metadata->reads_segment().empty() && options.page_back_virtual_table_metadata &&
         !virtual_table_metadata->reads_segment().is_paged_backed();
+    const bool virtual_table_metadata_text_use_page_file = virtual_table_metadata &&
+        !virtual_table_metadata->text_segment().empty() && options.page_back_virtual_table_metadata_text &&
+        !virtual_table_metadata->text_segment().is_paged_backed();
     const bool virtual_table_metadata_needs_backing = virtual_table_metadata &&
         (!virtual_table_metadata->is_backed() || virtual_table_metadata_fact_rows_use_page_file ||
-         virtual_table_metadata_call_rows_use_page_file || virtual_table_metadata_read_rows_use_page_file);
+         virtual_table_metadata_call_rows_use_page_file || virtual_table_metadata_read_rows_use_page_file ||
+         virtual_table_metadata_text_use_page_file);
     if (frontiers_need_backing) {
         if (frontiers_use_page_file) {
             include_page_backed_fact_metrics(frontiers->row_segment(), frontier_page_file_offsets[0U]);
@@ -1931,7 +1939,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                              virtual_table_metadata_page_file_offsets[2U]);
         else if (!virtual_table_metadata->reads_segment().is_backed())
             include_table(90U, virtual_table_metadata->reads_segment());
-        if (!virtual_table_metadata->text_segment().is_backed())
+        if (virtual_table_metadata_text_use_page_file)
+            include_page_backed_fact_metrics(virtual_table_metadata->text_segment(),
+                                             virtual_table_metadata_page_file_offsets[3U]);
+        else if (!virtual_table_metadata->text_segment().is_backed())
             include_table(91U, virtual_table_metadata->text_segment());
     }
     span.attribute("class_recovery.query_index_spill.authoritative_occurrence_count",
@@ -2540,7 +2551,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!virtual_table_metadata_needs_backing || virtual_table_metadata_read_rows_use_page_file ||
          virtual_table_metadata->reads_segment().is_backed() ||
          copy_table(90U, virtual_table_metadata->reads_segment())) &&
-        (!virtual_table_metadata_needs_backing || virtual_table_metadata->text_segment().is_backed() ||
+        (!virtual_table_metadata_needs_backing || virtual_table_metadata_text_use_page_file ||
+         virtual_table_metadata->text_segment().is_backed() ||
          copy_table(91U, virtual_table_metadata->text_segment()));
     if (!copy_completed) {
         const auto error = copy_error.value_or(
@@ -2646,6 +2658,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<VirtualTableMetadataFactRow>> paged_virtual_table_metadata_fact_rows_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_virtual_table_metadata_call_rows_view;
     std::optional<SemanticPagedRowView<VirtualTableMetadataReadRow>> paged_virtual_table_metadata_read_rows_view;
+    std::optional<SemanticPagedRowView<char>> paged_virtual_table_metadata_text_view;
     std::optional<SemanticPagedRowView<SemanticIndirectCallTargetFactRow>> paged_indirect_call_target_rows_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_indirect_call_image_reads_view;
     std::optional<SemanticPagedRowView<SemanticIndirectCallFlowEdge>> paged_indirect_call_flow_edges_view;
@@ -3248,6 +3261,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                           "copy_virtual_table_metadata_read_rows");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_virtual_table_metadata_read_row_copy");
+        }
+        if (virtual_table_metadata_text_use_page_file) {
+            auto copied = copy_paged_fact(virtual_table_metadata->text_segment(),
+                                          virtual_table_metadata_page_file_offsets[3U],
+                                          "copy_virtual_table_metadata_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_virtual_table_metadata_text_copy");
         }
         if (indirect_call_targets_use_page_file) {
             auto copied = copy_paged_fact(indirect_call_targets->row_segment(),
@@ -3896,6 +3916,14 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!rows_view)
                 return fail(rows_view.error(), "virtual_table_metadata_read_row_page_view_create");
             paged_virtual_table_metadata_read_rows_view = std::move(*rows_view);
+        }
+        if (virtual_table_metadata_text_use_page_file) {
+            auto text_view = SemanticPagedRowView<char>::create(
+                page_store, virtual_table_metadata_page_file_offsets[3U],
+                virtual_table_metadata->text_segment().size());
+            if (!text_view)
+                return fail(text_view.error(), "virtual_table_metadata_text_page_view_create");
+            paged_virtual_table_metadata_text_view = std::move(*text_view);
         }
         if (indirect_call_targets_use_page_file) {
             auto rows_view = SemanticPagedRowView<SemanticIndirectCallTargetFactRow>::create(
@@ -4605,8 +4633,16 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             return fail(Error::make(DiagnosticCode::resource_unavailable,
                                     "Virtual-table metadata image-read page view could not be attached"),
                         "virtual_table_metadata_read_row_page_view_missing");
-        if (!virtual_table_metadata->text_segment().is_backed())
+        if (virtual_table_metadata_text_use_page_file && paged_virtual_table_metadata_text_view)
+            virtual_table_metadata->text_segment().attach_paged_backing(
+                std::move(*paged_virtual_table_metadata_text_view));
+        else if (!virtual_table_metadata_text_use_page_file &&
+                 !virtual_table_metadata->text_segment().is_backed())
             bind_table(91U, virtual_table_metadata->text_segment());
+        else if (virtual_table_metadata_text_use_page_file)
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Virtual-table metadata text page view could not be attached"),
+                        "virtual_table_metadata_text_page_view_missing");
     }
 
     span.attribute("class_recovery.query_index_spill.spilled", true);
@@ -4901,6 +4937,11 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
               virtual_table_metadata->call_occurrences_segment().backed_bytes() +
               virtual_table_metadata->reads_segment().backed_bytes()
         : 0U;
+    const bool virtual_table_metadata_text_page_backed = virtual_table_metadata &&
+        !virtual_table_metadata->text_segment().empty() &&
+        virtual_table_metadata->text_segment().is_paged_backed();
+    const auto virtual_table_metadata_text_page_bytes = virtual_table_metadata_text_page_backed
+        ? virtual_table_metadata->text_segment().backed_bytes() : 0U;
     std::string page_backed_additional_fact_families;
     const auto append_page_backed_family = [&](std::string_view family, bool enabled) {
         if (!enabled)
@@ -4919,6 +4960,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     append_page_backed_family("object_group_memberships", object_group_memberships_page_backed);
     append_page_backed_family("object_group_origin_text", object_group_origin_text_page_backed);
     append_page_backed_family("virtual_table_metadata_rows", virtual_table_metadata_rows_page_backed);
+    append_page_backed_family("virtual_table_metadata_text", virtual_table_metadata_text_page_backed);
     const bool function_manifests_page_backed = function_manifests && !function_manifests->empty() &&
         function_manifests->is_paged_backed();
     append_page_backed_family("function_manifests", function_manifests_page_backed);
@@ -4997,8 +5039,6 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                        ? index.stable_global_storage_index_rows.backed_bytes() : 0U);
     span.attribute("class_recovery.query_index_spill.page_backed_query_postings",
                    any_query_postings && query_postings_page_backed);
-    span.attribute("class_recovery.query_index_spill.page_backed_query_postings_bytes",
-                   detail::telemetry_count(query_posting_page_bytes));
     const bool indirect_call_targets_page_backed = indirect_call_targets &&
         indirect_call_targets->row_segment().is_paged_backed() &&
         (indirect_call_targets->image_read_index_segment().empty() ||
@@ -5060,6 +5100,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                       (implicit_entry_ports_page_backed && implicit_entry_ports &&
                                                        !implicit_entry_ports->empty()) ||
                                                       indirect_call_targets_page_backed ||
+                                                      virtual_table_metadata_text_page_backed ||
                                                       (occurrences && occurrences->is_paged_backed())
                                                   ? "primary_mapping_plus_bounded_fact_pages"
                                                   : "temporary_file_mapping_os_paged";
@@ -5139,6 +5180,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                virtual_table_metadata_rows_page_backed},
                               telemetry::Field{"page_backed_virtual_table_metadata_row_bytes",
                                                detail::telemetry_count(virtual_table_metadata_page_row_bytes)},
+                              telemetry::Field{"page_backed_virtual_table_metadata_text",
+                                               virtual_table_metadata_text_page_backed},
+                              telemetry::Field{"page_backed_virtual_table_metadata_text_bytes",
+                                               detail::telemetry_count(virtual_table_metadata_text_page_bytes)},
                                telemetry::Field{"function_manifest_count",
                                                 detail::telemetry_count(function_manifests
                                                     ? function_manifests->size() : 0U)},

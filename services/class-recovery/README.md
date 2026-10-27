@@ -121,9 +121,11 @@ unrelated primary-mapped payloads or whole-build peak memory.
 
 Optional ABI table[-1] evidence is owned by `SemanticVirtualTableMetadataFactTable`. Fixed rows retain the Itanium/MSVC
 schema result and address coordinates; CALLIND support ordinals, digest-only image reads, and address/name/reason text
-live in flat segments. Probe merges replace one fact row and compact unreachable payload before publication. Snapshot
-encoding keeps the existing owning wire shape, while the four compact segments participate in model spill and
-copy-on-write detachment.
+live in flat segments. Probe merges replace one fact row and compact unreachable payload before publication. The
+default spill policy pages all four flat segments, including the potentially large shared text arena, through the
+shared bounded cache; `page_back_virtual_table_metadata_text` keeps this text policy independently measurable.
+Materialized facts own their selected strings, so eviction cannot invalidate metadata returned to clients. Snapshot
+encoding keeps the existing owning wire shape, and copy-on-write detachment preserves the published generation.
 
 The value-only codec provides cancellable deterministic encode/decode operations and can be paired with the injected
 [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
@@ -238,8 +240,9 @@ immutable row order regardless of backing. The OS manages primary mapping pages,
 The 17 derived occurrence, context, owner, and stable-identity posting tables now use the same bounded fact-page
 cache by default. Posting lookup performs indexed binary searches over checked row reads and returns a lazy
 `SemanticRowRangeView`, so neither the query nor a retained result pins an evictable frame. Query-index posting bytes
-and page-backed status are reported separately in spill telemetry; page eviction counts are available from the shared
-page-store statistics and are checked by the one-frame regression. Explicitly disabled page-backed families can still
+are reported in the structured spill event, and the span records whether the posting family is page-backed; page
+eviction counts are available from shared page-store statistics and are checked by the one-frame regression.
+Explicitly disabled page-backed families can still
 remain in the OS-managed primary mapping; this migration reduces mapped residency but does not close the whole-model
 P10 working-set gate.
 After spill, canonical type-evidence, use-observation, pending pointer-dependency cursor, points-to membership,

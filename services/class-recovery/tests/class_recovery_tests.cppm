@@ -10928,8 +10928,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_TRUE(virtual_table_metadata.reads_segment().is_backed());
         EXPECT_TRUE(virtual_table_metadata.reads_segment().is_paged_backed());
         EXPECT_TRUE(virtual_table_metadata.text_segment().is_backed());
-        EXPECT_FALSE(virtual_table_metadata.text_segment().is_paged_backed())
-            << "Owned metadata strings are reconstructed from the generation-stable primary text mapping.";
+        EXPECT_TRUE(virtual_table_metadata.text_segment().is_paged_backed())
+            << "The ABI metadata text arena is served from the bounded shared page cache.";
         EXPECT_GT(virtual_table_metadata.fact_rows_segment().backed_bytes(), 0U);
         EXPECT_EQ(virtual_table_metadata.call_occurrences_segment().backed_bytes(),
                   2U * sizeof(std::uint32_t));
@@ -11141,7 +11141,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
                        families.find("object_group_rows") != std::string::npos &&
                        families.find("object_group_memberships") != std::string::npos &&
                        families.find("object_group_origin_text") != std::string::npos &&
-                       families.find("virtual_table_metadata_rows") != std::string::npos;
+                       families.find("virtual_table_metadata_rows") != std::string::npos &&
+                       families.find("virtual_table_metadata_text") != std::string::npos;
             });
     })) << "Spill telemetry records the selected page-backed authoritative fact families in one bounded field.";
     const auto fact_page_copy_span = std::ranges::find(
@@ -11520,11 +11521,12 @@ TEST(ClassRecoveryQueryIndexSpillTest, ObjectGroupOriginTextPagesSurviveEviction
     verify_policy(false);
 }
 
-/// Verifies layout headers/payloads, object-group headers/memberships, and ABI metadata paging policies can be disabled independently.
+/// Verifies layout/object-group/ABI-row policies and ABI text pages can be disabled independently.
 /// @return No value; each opt-out keeps its selected segments mapped without changing sibling family policies.
 TEST(ClassRecoveryQueryIndexSpillTest, LayoutObjectGroupAndVirtualMetadataPagingCanBeDisabledIndependently) {
     const auto verify_policy = [](bool page_layout_rows, bool page_layout_payloads, bool page_object_group_rows,
-                                  bool page_virtual_metadata_rows, bool page_object_group_memberships) {
+                                  bool page_virtual_metadata_rows, bool page_object_group_memberships,
+                                  bool page_virtual_metadata_text) {
         SemanticModelQueryIndex index;
         SemanticRowTable<SemanticTypeEvidence> type_evidence;
         SemanticRowTable<SemanticUseObservation> use_observations;
@@ -11580,6 +11582,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, LayoutObjectGroupAndVirtualMetadataPaging
         options.page_back_observed_layout_shape_payloads = page_layout_payloads;
         options.page_back_object_group_rows = page_object_group_rows;
         options.page_back_virtual_table_metadata = page_virtual_metadata_rows;
+        options.page_back_virtual_table_metadata_text = page_virtual_metadata_text;
         options.page_back_object_group_memberships = page_object_group_memberships;
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
@@ -11615,15 +11618,104 @@ TEST(ClassRecoveryQueryIndexSpillTest, LayoutObjectGroupAndVirtualMetadataPaging
         EXPECT_EQ(virtual_table_metadata.fact_rows_segment().is_paged_backed(), page_virtual_metadata_rows);
         EXPECT_EQ(virtual_table_metadata.call_occurrences_segment().is_paged_backed(), page_virtual_metadata_rows);
         EXPECT_EQ(virtual_table_metadata.reads_segment().is_paged_backed(), page_virtual_metadata_rows);
-        EXPECT_FALSE(virtual_table_metadata.text_segment().is_paged_backed());
+        EXPECT_EQ(virtual_table_metadata.text_segment().is_paged_backed(), page_virtual_metadata_text);
         EXPECT_EQ(virtual_table_metadata.get(0U), expected_metadata);
     };
 
-    verify_policy(false, true, true, true, true);
-    verify_policy(true, false, true, true, true);
-    verify_policy(true, true, false, true, true);
-    verify_policy(true, true, true, false, true);
-    verify_policy(true, true, true, true, false);
+    verify_policy(false, true, true, true, true, true);
+    verify_policy(true, false, true, true, true, true);
+    verify_policy(true, true, false, true, true, true);
+    verify_policy(true, true, true, false, true, true);
+    verify_policy(true, true, true, true, false, true);
+    verify_policy(true, true, true, true, true, false);
+}
+
+/// Verifies long ABI metadata strings remain exact when their shared text arena is paged through a one-frame cache.
+/// @return No value; returned facts own all selected text after repeated page eviction.
+TEST(ClassRecoveryQueryIndexSpillTest, VirtualTableMetadataTextUsesBoundedPagesAndOwnsReads) {
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-vtable-text-pages-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticModelQueryIndex index;
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+    const auto make_fact = [](std::uint64_t address, char marker) {
+        const auto address_space = std::string{"vtable-space-"} + std::string(24U, marker);
+        const auto digest = std::string{"sha256-"} + std::string(72U, marker);
+        SemanticVirtualTableMetadataFact fact;
+        fact.call_occurrences = {static_cast<std::uint32_t>(address)};
+        fact.table_address_point = recode::core::Address{
+            recode::core::AddressSpaceId{address_space}, address};
+        fact.metadata_slot = recode::core::Address{
+            recode::core::AddressSpaceId{address_space + "-slot"}, address + 8U};
+        fact.metadata_record = recode::core::Address{
+            recode::core::AddressSpaceId{address_space + "-record"}, address + 16U};
+        fact.schema = SemanticVirtualTableMetadataSchema::itanium_type_info;
+        fact.resolution = SemanticVirtualTableMetadataResolution::schema_validated;
+        fact.encoded_type_name = std::string{"type-"} + std::string(48U, marker);
+        fact.unresolved_reason = std::string{"reason-"} + std::string(52U, marker);
+        fact.reads.push_back(SemanticVirtualTableMetadataRead{
+            recode::core::Address{recode::core::AddressSpaceId{address_space + "-read"}, address + 24U},
+            8U, 8U, true, false, GlobalDfgRelocationKind::absolute,
+            SemanticMachineDataReadResolution::absolute_relocation, digest});
+        return fact;
+    };
+    const auto first_fact = make_fact(0x7100U, 'A');
+    const auto second_fact = make_fact(0x8200U, 'B');
+
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 64U * 1024U;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.temporary_directory = temporary_directory;
+    {
+        SemanticVirtualTableMetadataFactTable metadata;
+        metadata.push_back(first_fact);
+        metadata.push_back(second_fact);
+        metadata.push_back(first_fact);
+        metadata.push_back(second_fact);
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, &metadata);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_TRUE(metadata.is_backed());
+        EXPECT_TRUE(metadata.fact_rows_segment().is_paged_backed());
+        EXPECT_TRUE(metadata.call_occurrences_segment().is_paged_backed());
+        EXPECT_TRUE(metadata.reads_segment().is_paged_backed());
+        ASSERT_TRUE(metadata.text_segment().is_paged_backed());
+        EXPECT_EQ(metadata.text_segment().backed_bytes(), metadata.text_segment().size());
+        EXPECT_EQ(metadata.resident_capacity_bytes(), 0U);
+
+        const auto retained_first = metadata.get(0U);
+        const auto loaded_second = metadata.get(1U);
+        EXPECT_EQ(loaded_second, second_fact);
+        EXPECT_EQ(retained_first, first_fact)
+            << "Reading the second candidate evicts the first candidate's pages but cannot invalidate owned strings.";
+        const auto stats = metadata.text_segment().page_store_statistics();
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_GT(stats->page_evictions, 0U);
+        EXPECT_LE(stats->resident_pages, 1U);
+        EXPECT_LE(stats->peak_resident_pages, 1U);
+    }
+
+    std::error_code cleanup_error;
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, cleanup_error));
+    EXPECT_FALSE(cleanup_error);
+    std::filesystem::remove(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
 }
 
 /// Verifies public model queries and snapshot round trips are identical with resident and page-backed canonical facts.
@@ -11831,10 +11923,6 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
             }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.page_backed_query_postings" &&
                        std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
-            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
-                return field.key == "class_recovery.query_index_spill.page_backed_query_postings_bytes" &&
-                       std::holds_alternative<std::int64_t>(field.value) &&
-                       std::get<std::int64_t>(field.value) > 0;
             }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.page_backed_node_identities" &&
                        std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);

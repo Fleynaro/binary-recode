@@ -132,8 +132,11 @@ documentation-only oracles and are never passed to the analyzer.
   complete object group across snapshot reload. The same spill fixture covers `SemanticSourceBodyRangeTable` with
   mapped and absolute ranges, an empty per-function segment, decoded-batch offset rebasing, all three mapped segments,
   exact payload telemetry, budget/cancellation atomicity, and reads after backing. The same fixture verifies all four
-  virtual-table metadata segments, mapped payload byte totals, failed-spill atomicity, digest-only provenance reads,
-  and copy-on-write after backing; `VirtualTableMetadataFactTableCompactsMergedProvenance` proves replacement compacts
+  virtual-table metadata segments, page-backed payload byte totals, failed-spill atomicity, digest-only provenance
+  reads, and copy-on-write after backing; `VirtualTableMetadataTextUsesBoundedPagesAndOwnsReads` forces long labels,
+  address-space names, reasons, and digests through a one-page cache and checks returned strings survive eviction.
+  `LayoutObjectGroupAndVirtualMetadataPagingCanBeDisabledIndependently` checks the text opt-out separately from row
+  paging. `VirtualTableMetadataFactTableCompactsMergedProvenance` proves replacement compacts
   superseded CALLIND/read/text payload without changing the public owning fact. Source-body provenance tests verify
   the unchanged snapshot range shape across reload and reject an RVA that conflicts with the mapped address.
   `CfgEdgesTagsAndObservedLayoutsUseCompactRowsAndSharedSpill` also pages abstract-region stable-identity and
