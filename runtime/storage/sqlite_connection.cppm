@@ -459,7 +459,8 @@ struct SqliteTextView final {
 };
 
 /// Represents one parameter whose SQLite storage class must remain explicit at bind time.
-using SqliteParameter = std::variant<std::string, SqliteTextView, std::int64_t, std::vector<std::byte>>;
+using SqliteParameter =
+    std::variant<std::string, SqliteTextView, std::int64_t, std::vector<std::byte>, std::array<std::byte, 8U>>;
 
 /// Uses SQLite's integer storage class when a decimal value fits exactly without signed-range narrowing.
 /// @param value Decimal integer text whose existing affinity behavior must remain exact.
@@ -1249,6 +1250,8 @@ private:
                     return statement.bind_text(index, typed_value.value);
                 else if constexpr (std::is_same_v<Value, std::int64_t>)
                     return statement.bind_int64(index, typed_value);
+                else if constexpr (std::is_same_v<Value, std::array<std::byte, 8U>>)
+                    return statement.bind_blob(index, std::span<const std::byte>{typed_value});
                 else
                     return statement.bind_blob(index, typed_value);
             },
@@ -1275,6 +1278,8 @@ private:
                     return static_cast<std::uint64_t>(typed_value.size());
                 else if constexpr (std::is_same_v<Value, SqliteTextView>)
                     return static_cast<std::uint64_t>(typed_value.value.size());
+                else if constexpr (std::is_same_v<Value, std::array<std::byte, 8U>>)
+                    return static_cast<std::uint64_t>(typed_value.size());
                 else
                     return sizeof(typed_value);
             },

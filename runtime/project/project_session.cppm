@@ -1812,8 +1812,6 @@ public:
         const auto flush_instruction_scope = [&]() -> core::Result<void> {
             if (!active_instruction_scope || instruction_scope.empty())
                 return {};
-            if (const auto flushed = flush_events(); !flushed)
-                return flushed;
             const auto start = *active_instruction_scope;
             const auto end = start + listing::instruction_chunk_scope_size - 1U;
             const auto input_digest = core::sha256_digest_hex(source_snapshot_id);
@@ -1829,9 +1827,12 @@ public:
                 core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
             if (!publication)
                 return std::unexpected(publication.error());
-            const auto appended = commit(std::span{&*publication, 1U}, std::nullopt);
-            if (!appended)
-                return std::unexpected(appended.error());
+            // Keep the normal immutable object and publication event, but batch its durable event commit with nearby
+            // migrated entities. One commit per chunk needlessly amplifies event-log flushes and SQLite transactions
+            // for binaries containing millions of instructions; queue_event preserves event order and the existing
+            // count/byte caps bound memory independently of the project size.
+            if (const auto queued = queue_event(std::move(*publication)); !queued)
+                return queued;
             instruction_scope.clear();
             active_instruction_scope.reset();
             return {};

@@ -60,8 +60,8 @@ namespace core = recode::core;
 /// Packs one unsigned address into a fixed-width big-endian key for compact SQLite equality and ordering indexes.
 /// @param address Exact 64-bit offset whose unsigned order the BLOB must preserve.
 /// @return Eight bytes in network order; empty target addresses use a separate zero-length sentinel.
-[[nodiscard]] std::vector<std::byte> packed_reference_address_key(std::uint64_t address) {
-    std::vector<std::byte> packed(sizeof(address));
+[[nodiscard]] std::array<std::byte, sizeof(std::uint64_t)> packed_reference_address_key(std::uint64_t address) {
+    std::array<std::byte, sizeof(std::uint64_t)> packed{};
     for (std::size_t index = 0; index < packed.size(); ++index) {
         const auto shift = static_cast<unsigned>((packed.size() - index - 1U) * 8U);
         packed[index] = static_cast<std::byte>((address >> shift) & 0xFFU);
@@ -204,8 +204,8 @@ namespace core = recode::core;
             values.emplace_back(packed_reference_address_key(reference.source.offset));
             values.emplace_back(target_space_id);
             values.emplace_back(reference.target ? std::to_string(reference.target->offset) : std::string{});
-            values.emplace_back(reference.target ? packed_reference_address_key(reference.target->offset)
-                                                 : std::vector<std::byte>{});
+            values.emplace_back(reference.target ? SqliteParameter{packed_reference_address_key(reference.target->offset)}
+                                                 : SqliteParameter{std::vector<std::byte>{}});
             values.emplace_back(SqliteTextView{reference.target_entity
                                                    ? std::string_view{reference.target_entity->value()}
                                                    : std::string_view{}});

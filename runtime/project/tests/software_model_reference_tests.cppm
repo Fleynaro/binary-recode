@@ -514,6 +514,25 @@ TEST(SoftwareModelReferenceProjection, MultipartReferenceManifestKeepsOldRowsVis
         project, set_id, 0U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
         "readset-new", first_rows, correlation);
     ASSERT_TRUE(first_part) << (first_part ? "" : first_part.error().message);
+    const auto compatibility_base = core::events::analyzer_reference_set_state_changed(
+        project, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new", "readset-new",
+        first_rows, correlation);
+    ASSERT_TRUE(compatibility_base) << (compatibility_base ? "" : compatibility_base.error().message);
+    auto compatibility_fields = core::events::decode_fields(compatibility_base->payload);
+    compatibility_fields["payload_schema"] = "analyzer-reference-set-part.v1";
+    compatibility_fields["publication_id"] = set_id;
+    compatibility_fields["part_index"] = "0";
+    compatibility_fields["part_count"] = "2";
+    EXPECT_EQ(first_part->payload, core::events::encode_fields(compatibility_fields));
+    const auto decoded_first_part = core::events::decode_analyzer_reference_set_part(
+        core::events::analyzer_reference_set_part_event_type,
+        core::events::analyzer_reference_part_event_schema_version, first_part->payload);
+    ASSERT_TRUE(decoded_first_part) << (decoded_first_part ? "" : decoded_first_part.error().message);
+    EXPECT_EQ(decoded_first_part->set_id, set_id);
+    EXPECT_EQ(decoded_first_part->part_index, 0U);
+    EXPECT_EQ(decoded_first_part->part_count, 2U);
+    ASSERT_EQ(decoded_first_part->rows.references.size(), 1U);
+    EXPECT_EQ(decoded_first_part->rows.references.front().id, first_reference.id);
     const auto second_part = core::events::analyzer_reference_set_part(
         project, set_id, 1U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
         "readset-new", second_rows, correlation);
