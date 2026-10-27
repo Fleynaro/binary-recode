@@ -113,6 +113,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     EXPECT_EQ(counts.at("function").integer(), 408);
     EXPECT_EQ(counts.at("data_type").integer(), 4'837);
     EXPECT_EQ(counts.at("instruction").integer(), 11'178);
+    EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0)
+        << "The compatibility byte count records streamed entity bytes, not a staged snapshot file";
+    EXPECT_EQ(imported.at("storage").at("snapshotStoredBytes").integer(), 0)
+        << "The direct stream leaves no normalized snapshot object behind";
     ASSERT_FALSE(progress.empty());
     EXPECT_EQ(progress.back().at("phase").string(), "complete");
     EXPECT_EQ(progress.back().at("percent").integer(), 100);
@@ -362,7 +366,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("defined_data").integer(), 3179);
     EXPECT_EQ(counts.at("string").integer(), 800);
     EXPECT_EQ(counts.at("instruction").integer(), 11178);
-    EXPECT_GT(counts.at("reference_storage").integer(), 0);
+    EXPECT_GT(counts.at("reference").integer(), 0);
     EXPECT_EQ(counts.at("comment").integer(), 940);
     EXPECT_GT(counts.at("comment_history").integer(), 0);
     EXPECT_EQ(counts.at("bookmark").integer(), 19);

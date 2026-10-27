@@ -46,6 +46,9 @@ struct MigrationSourceInspection final {
     std::string source_name;
     /// Physical source size when the source is one file; zero for a directory or unavailable size.
     std::uint64_t source_size_bytes{};
+    /// Stable provider snapshot identity available before extraction when the format can compute one.
+    /// The final manifest must report this identity unchanged so streamed imports can publish deterministic records.
+    std::string source_snapshot_id;
     /// Provider-neutral JSON object containing format-specific metadata that downstream import can retain.
     std::string metadata_json{"{}"};
 };
@@ -105,6 +108,12 @@ struct MigrationManifest final {
     /// Count of each normalized entity family emitted by the provider.
     std::vector<MigrationEntityProgress> entities;
 };
+
+/// Pulls the next normalized entity from a bounded provider stream; an empty optional marks successful end-of-stream.
+using MigrationEntityReader = std::function<Result<std::optional<MigrationEntity>>() >;
+
+/// Reads the latest bounded extraction counters while a destination consumes the stream concurrently.
+using MigrationEntityProgressReader = std::function<std::vector<MigrationEntityProgress>()>;
 
 /// Consumes one extracted record and returns a project-layer diagnostic when it cannot be retained.
 using MigrationEntityHandler = std::function<Result<void>(MigrationEntity)>;

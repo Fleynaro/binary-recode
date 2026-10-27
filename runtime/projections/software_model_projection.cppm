@@ -2998,6 +2998,24 @@ public:
             undo.activate();
     }
 
+    /// Erases one idempotent membership without copying its containing set, retaining the removed node for rollback.
+    /// @tparam Set Ordered identity set participating in one projection batch.
+    /// @param rows Set that owns the member.
+    /// @param key Stable member identity to remove.
+    /// @param journal Batch journal, or null during exclusive full-history rebuild.
+    template <typename Set>
+    static void erase_member(Set& rows, const typename Set::key_type& key, ChangeJournal* journal) {
+        const auto existing = rows.find(key);
+        if (existing == rows.end())
+            return;
+        if (!journal) {
+            rows.erase(existing);
+            return;
+        }
+        auto& undo = journal->record(rows, key);
+        undo.capture(rows.extract(existing));
+    }
+
     /// Reports failures from compatibility lookups that cannot return a `Result` under the legacy query contract.
     /// @param operation Stable lookup name used for bounded telemetry grouping.
     /// @param error Storage or decoding diagnostic returned by the checked query path.
@@ -3749,13 +3767,13 @@ public:
                     continue;
                 }
                 const auto owner = current->first;
-                auto scopes = current->second;
-                scopes.erase(metadata->scope_start);
-                ++current;
-                if (scopes.empty())
+                if (current->second.size() == 1U) {
+                    ++current;
                     erase_row(listing_chunk_scopes_, owner, journal);
-                else
-                    replace_row(listing_chunk_scopes_, owner, std::move(scopes), journal);
+                } else {
+                    erase_member(current->second, metadata->scope_start, journal);
+                    ++current;
+                }
             }
         };
 
@@ -3765,48 +3783,38 @@ public:
             return {};
         }
 
-        if (!object_store_)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable,
-                "Project replay cannot resolve an instruction chunk without its object store"));
-        auto chunk = listing::load_instruction_chunk(*object_store_, event);
-        if (!chunk)
-            return std::unexpected(chunk.error());
         std::vector<core::Instruction> instructions;
-        if (!reference_store_)
-            instructions.reserve(chunk->records().size());
-        for (const auto& record : chunk->records()) {
-            if (reference_store_) {
-                // Durable projects validate snapshot boundaries and flow fields in the SQLite event transaction.
-                // Keep replay lazy by checking only that the required compatibility extension exists here; decoding
-                // every extension into a temporary Instruction would expand the whole chunk just to discard it.
-                if (const auto payload = listing::listing_snapshot_payload(record); !payload)
-                    return std::unexpected(payload.error());
-                // Preserve the legacy map's last-writer rule without constructing a temporary Instruction value.
-                const core::Address address{address_space, record.address_offset};
-                erase_row(instructions_, address, journal);
-                erase_row(instruction_sequences_, address, journal);
-                continue;
-            }
-            auto payload = listing::listing_snapshot_payload(record);
-            if (!payload)
-                return std::unexpected(payload.error());
-            auto instruction = listing::decode_listing_snapshot(*payload, record.provenance);
-            if (!instruction)
-                return std::unexpected(instruction.error());
-            if (instruction->key.address.space.name() != metadata->owner.address_space ||
-                instruction->key.address.offset != record.address_offset || instruction->length != record.length)
+        if (!reference_store_) {
+            if (!object_store_)
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Instruction chunk snapshot disagrees with its candidate boundary record"));
-            instructions.push_back(std::move(*instruction));
+                    core::DiagnosticCode::resource_unavailable,
+                    "Project replay cannot resolve an instruction chunk without its object store"));
+            auto chunk = listing::load_instruction_chunk(*object_store_, event);
+            if (!chunk)
+                return std::unexpected(chunk.error());
+            instructions.reserve(chunk->records().size());
+            for (const auto& record : chunk->records()) {
+                auto payload = listing::listing_snapshot_payload(record);
+                if (!payload)
+                    return std::unexpected(payload.error());
+                auto instruction = listing::decode_listing_snapshot(*payload, record.provenance);
+                if (!instruction)
+                    return std::unexpected(instruction.error());
+                if (instruction->key.address.space.name() != metadata->owner.address_space ||
+                    instruction->key.address.offset != record.address_offset || instruction->length != record.length)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Instruction chunk snapshot disagrees with its candidate boundary record"));
+                instructions.push_back(std::move(*instruction));
+            }
         }
         if (metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope) {
             erase_owned_rows();
             erase_scope_ownership();
         }
-        // Persistent projects resolve immutable chunks from SQLite and object storage, so retaining their decoded
-        // instructions here would turn one bounded publication page back into an unbounded project-wide map.
+        // SQLite has already loaded and validated this immutable chunk in the same durable event transaction.
+        // Persistent projects query it on demand, so repeating that full record walk here only duplicates the work;
+        // detached reducers still decode into their bounded local view below.
         if (!reference_store_) {
             // Detached reducers have no durable query provider and keep the local view needed by isolated callers.
             for (auto& instruction : instructions) {
@@ -3815,11 +3823,12 @@ public:
                 replace_row(instruction_sequences_, address, event.global_sequence, journal);
             }
         }
-        auto scopes = listing_chunk_scopes_.contains(metadata->owner)
-                          ? listing_chunk_scopes_.at(metadata->owner)
-                          : std::set<std::uint64_t>{};
-        scopes.insert(metadata->scope_start);
-        replace_row(listing_chunk_scopes_, metadata->owner, std::move(scopes), journal);
+        auto owner_scopes = listing_chunk_scopes_.find(metadata->owner);
+        if (owner_scopes == listing_chunk_scopes_.end()) {
+            replace_row(listing_chunk_scopes_, metadata->owner, std::set<std::uint64_t>{}, journal);
+            owner_scopes = listing_chunk_scopes_.find(metadata->owner);
+        }
+        insert_member(owner_scopes->second, metadata->scope_start, journal);
         return {};
     }
 

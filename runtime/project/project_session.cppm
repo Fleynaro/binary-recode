@@ -46,6 +46,45 @@ import recode.core.digest;
 namespace project_session_detail {
 
 namespace core = recode::core;
+namespace storage = recode::runtime::storage;
+namespace telemetry = recode::observability::telemetry;
+
+/// Restores SQLite's normal cache budget on every success and early-return path of a migration import.
+class BulkProjectionBuildCacheScope final {
+public:
+    explicit BulkProjectionBuildCacheScope(storage::SqliteProjectionStore* store) : store_{store} {}
+
+    BulkProjectionBuildCacheScope(const BulkProjectionBuildCacheScope&) = delete;
+    BulkProjectionBuildCacheScope& operator=(const BulkProjectionBuildCacheScope&) = delete;
+
+    ~BulkProjectionBuildCacheScope() {
+        if (!active_ || store_ == nullptr)
+            return;
+        try {
+            const auto restored = store_->finish_bulk_projection_build();
+            if (!restored)
+                telemetry::log(telemetry::Severity::warning, "storage",
+                               "Unable to release the SQLite bulk-build cache after project migration",
+                               std::array{telemetry::Field{"recode.error.message", restored.error().message}});
+        } catch (...) {
+            telemetry::log(telemetry::Severity::warning, "storage",
+                           "Exception while releasing the SQLite bulk-build cache after project migration");
+        }
+    }
+
+    [[nodiscard]] core::Result<void> finish() {
+        if (!active_ || store_ == nullptr)
+            return {};
+        const auto restored = store_->finish_bulk_projection_build();
+        if (restored)
+            active_ = false;
+        return restored;
+    }
+
+private:
+    storage::SqliteProjectionStore* store_{};
+    bool active_{true};
+};
 
 /// Creates an integrity diagnostic for malformed normalized records held only during project import.
 /// @param message Explanation of the invalid record.
@@ -129,19 +168,19 @@ namespace core = recode::core;
     return bytes;
 }
 
-/// Holds a view of one already-parsed normalized record during canonical migration import.
-/// The snapshot loop owns the JSON envelope for the complete duration of each promotion call.
+/// Holds a view of one parsed normalized payload during canonical migration import.
+/// The bounded stream batch owns the parsed JSON value for the complete duration of each promotion call.
 struct MigrationEntityView final {
     /// Provider-neutral record family.
     std::string_view kind;
     /// Stable identity assigned by the source migrator.
     std::string_view source_id;
-    /// Parsed JSON payload owned by the current snapshot record.
+    /// Parsed JSON payload owned by the current bounded stream worker.
     const nlohmann::json& payload;
 };
 
 /// Checks a parsed normalized entity payload and its stable source identity.
-/// @param entity View into the current normalized snapshot record.
+/// @param entity View into the current normalized entity.
 /// @param expected_kind Required common record family.
 /// @return Integrity diagnostic, if the view does not satisfy the common entity contract.
 [[nodiscard]] std::optional<core::Error> validate_migration_entity(
@@ -575,7 +614,7 @@ struct MigrationEntityView final {
     return reference;
 }
 
-/// Holds one normalized snapshot record after its JSON has been parsed and its typed value promoted.
+/// Holds one normalized stream entity after its payload has been parsed and its typed value promoted.
 using PromotedMigrationEntity =
     std::variant<std::monostate, core::Instruction, core::FunctionSnapshot, core::Symbol,
                  core::DataTypeDescriptor, core::DataTypeFileBinding, std::optional<core::DataObject>, core::Reference>;
@@ -589,47 +628,40 @@ struct PreparedMigrationEntity final {
     std::optional<core::Error> error;
     /// Stable stage label retained for failure telemetry.
     std::string failure_stage;
-    /// Complete-snapshot marker records delimit the file but do not produce project entities.
-    bool complete_record{};
 };
 
 /// Parses and promotes one independent migration record without touching ordered project state.
-/// @param line Complete NDJSON record borrowed from the bounded caller-owned work batch.
+/// @param source Provider-neutral migration entity borrowed from the bounded caller-owned work batch.
 /// @param format_id Provider identity used when validating normalized function prototypes.
 /// @return A promoted canonical value, an intentionally unsupported value, or a stage-tagged validation error.
-[[nodiscard]] PreparedMigrationEntity prepare_migration_entity(std::string_view line, std::string_view format_id) {
+[[nodiscard]] PreparedMigrationEntity prepare_migration_entity(
+    const core::contracts::MigrationEntity& source, std::string_view format_id) {
     PreparedMigrationEntity prepared;
-    nlohmann::json record;
+    prepared.kind = source.kind;
+    const bool supported = source.kind == "instruction" || source.kind == "function" || source.kind == "symbol" ||
+                           source.kind == "data_type" || source.kind == "data_type_file" ||
+                           source.kind == "string" || source.kind == "reference";
+    if (!supported)
+        return prepared;
+
+    nlohmann::json payload;
     try {
-        record = nlohmann::json::parse(line);
+        payload = nlohmann::json::parse(source.payload_json);
     } catch (const nlohmann::json::exception&) {
         prepared.error = core::Error::make(
-            core::DiagnosticCode::event_corrupt, "The normalized migration snapshot contains malformed JSON");
-        prepared.failure_stage = "parse_snapshot_record";
+            core::DiagnosticCode::event_corrupt, "A migration entity contains malformed JSON payload data");
+        prepared.failure_stage = "parse_entity_payload";
         return prepared;
     }
-    if (!record.is_object() || !record.contains("record") || !record["record"].is_string()) {
+    if (!payload.is_object()) {
         prepared.error = core::Error::make(
-            core::DiagnosticCode::event_corrupt, "The normalized migration snapshot record envelope is invalid");
-        prepared.failure_stage = "validate_snapshot_record";
-        return prepared;
-    }
-    if (record["record"] == "complete") {
-        prepared.complete_record = true;
-        return prepared;
-    }
-    if (record["record"] != "entity" || !record.contains("kind") || !record["kind"].is_string() ||
-        !record.contains("source_id") || !record["source_id"].is_string() ||
-        !record.contains("payload") || !record["payload"].is_object()) {
-        prepared.error = core::Error::make(
-            core::DiagnosticCode::event_corrupt, "A normalized migration entity has an invalid envelope");
-        prepared.failure_stage = "validate_entity_record";
+            core::DiagnosticCode::event_corrupt, "A migration entity payload must be a JSON object");
+        prepared.failure_stage = "validate_entity_payload";
         return prepared;
     }
 
-    const auto& kind = record["kind"].get_ref<const std::string&>();
-    const MigrationEntityView entity{kind, record["source_id"].get_ref<const std::string&>(), record["payload"]};
-    prepared.kind = kind;
+    const auto& kind = source.kind;
+    const MigrationEntityView entity{kind, source.source_id, payload};
     const auto fail = [&](const core::Error& error, std::string stage) {
         prepared.error = error;
         prepared.failure_stage = std::move(stage);
@@ -683,7 +715,7 @@ struct MigrationNormalizationWorkerBatch final {
     std::string failure_stage;
     /// Work duration for aggregate worker utilization telemetry.
     std::uint64_t worker_duration_ms{};
-    /// NDJSON bytes assigned to this worker in the current bounded batch.
+    /// Entity bytes assigned to this worker in the current bounded batch.
     std::uint64_t input_bytes{};
 };
 
@@ -721,17 +753,18 @@ public:
         workers_.clear();
     }
 
-    /// Divides one bounded line batch into stable contiguous ranges and waits for each typed conversion to finish.
-    /// @param lines Caller-owned strings that remain unchanged until every worker returns.
-    /// @param line_count Number of initialized lines at the start of `lines`.
+    /// Divides one bounded entity batch into stable contiguous ranges and waits for each typed conversion to finish.
+    /// @param entities Caller-owned entities that remain unchanged until every worker returns.
+    /// @param entity_count Number of initialized entities at the start of `entities`.
     /// @param format_id Provider identity used by normalized function validation.
     /// @param batch_index One-based batch index used for correlated worker traces.
     /// @param context Migration RPC context inherited by all bounded worker spans.
     /// @return Worker results in source order, or a shutdown diagnostic.
     [[nodiscard]] core::Result<std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>>>
-    normalize(const std::vector<std::string>& lines, std::size_t line_count, std::string format_id,
+    normalize(const std::vector<core::contracts::MigrationEntity>& entities, std::size_t entity_count,
+              std::string format_id,
               std::uint64_t batch_index, recode::observability::telemetry::ContextSnapshot context) {
-        const auto active_worker_count = std::min(worker_count_, line_count);
+        const auto active_worker_count = std::min(worker_count_, entity_count);
         if (active_worker_count == 0U)
             return std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>>{};
         {
@@ -752,8 +785,8 @@ public:
                     core::DiagnosticCode::resource_unavailable,
                     "Migration normalization could not allocate its bounded worker batches", error.what()));
             }
-            lines_ = &lines;
-            line_count_ = line_count;
+            entities_ = &entities;
+            entity_count_ = entity_count;
             format_id_ = std::move(format_id);
             batch_index_ = batch_index;
             context_ = std::move(context);
@@ -768,7 +801,7 @@ public:
             if (stopping_)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable, "Migration normalization stopped before batch completion"));
-            lines_ = nullptr;
+            entities_ = nullptr;
             std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>> completed;
             completed.reserve(active_worker_count_);
             for (std::size_t index{}; index < active_worker_count_; ++index)
@@ -787,7 +820,7 @@ private:
     void worker_loop(std::size_t worker_index) {
         std::uint64_t observed_generation{};
         while (true) {
-            const std::vector<std::string>* lines{};
+            const std::vector<core::contracts::MigrationEntity>* entities{};
             std::size_t first{};
             std::size_t last{};
             std::string_view format_id;
@@ -801,9 +834,9 @@ private:
                 observed_generation = generation_;
                 if (worker_index >= active_worker_count_)
                     continue;
-                lines = lines_;
-                first = line_count_ * worker_index / active_worker_count_;
-                last = line_count_ * (worker_index + 1U) / active_worker_count_;
+                entities = entities_;
+                first = entity_count_ * worker_index / active_worker_count_;
+                last = entity_count_ * (worker_index + 1U) / active_worker_count_;
                 format_id = format_id_;
                 batch_index = batch_index_;
                 context = context_;
@@ -826,8 +859,10 @@ private:
             try {
                 result->records.reserve(last - first);
                 for (std::size_t index = first; index < last; ++index) {
-                    result->input_bytes += static_cast<std::uint64_t>((*lines)[index].size()) + 1U;
-                    auto prepared = prepare_migration_entity((*lines)[index], format_id);
+                    const auto& entity = (*entities)[index];
+                    result->input_bytes += static_cast<std::uint64_t>(entity.kind.size() + entity.source_id.size() +
+                                                                      entity.payload_json.size());
+                    auto prepared = prepare_migration_entity(entity, format_id);
                     if (prepared.error) {
                         result->error = std::move(prepared.error);
                         result->failure_stage = std::move(prepared.failure_stage);
@@ -884,9 +919,9 @@ private:
     /// Monotonically increasing batch generation observed by every worker.
     std::uint64_t generation_{};
     /// Borrowed line batch, valid only while `pending_workers_` is nonzero.
-    const std::vector<std::string>* lines_{};
+    const std::vector<core::contracts::MigrationEntity>* entities_{};
     /// Number of initialized source lines in the borrowed batch.
-    std::size_t line_count_{};
+    std::size_t entity_count_{};
     /// Active worker count for the current batch; remaining private workers skip that generation.
     std::size_t active_worker_count_{};
     /// Number of current worker ranges that have not yet published their result.
@@ -1255,9 +1290,9 @@ inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 struct ProjectMigrationCommitSummary final {
     /// Project revision after the ordinary entity events and listing-chunk publications commit.
     core::Revision revision;
-    /// Canonical NDJSON snapshot length consumed from the temporary migration staging file.
+    /// UTF-8 entity kind, source identity, and JSON payload bytes consumed from the bounded provider stream.
     std::uint64_t snapshot_bytes{};
-    /// Physical bytes retained for the temporary normalized snapshot (zero after import).
+    /// Physical bytes retained for a normalized snapshot file; streaming imports keep this at zero.
     std::uint64_t snapshot_stored_bytes{};
     /// Current size of the authoritative append-only event log.
     std::uint64_t events_log_bytes{};
@@ -2005,37 +2040,46 @@ public:
     }
 
     /// Streams normalized migration rows into the ordinary project event and listing-chunk stores.
-    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param read_entity Pulls the next provider-neutral entity from a bounded stream; empty means end-of-stream.
     /// @param format_id Stable migration format identity registered by a provider.
     /// @param source_name Display-safe source Program name.
     /// @param source_path Canonical file or folder path selected for migration.
     /// @param source_snapshot_id Provider identity or digest describing the exported source state.
-    /// @param entity_counts_json Compact JSON object mapping normalized entity families to exact counts.
+    /// @param extraction_entities Source-side family totals and current extraction progress.
     /// @param source_metadata_json Provider-neutral source metadata retained for the completion response only.
     /// @return Durable revision and measured project storage totals, or a model/event diagnostic.
-    [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
-        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
-        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+    [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_stream(
+        const core::contracts::MigrationEntityReader& read_entity, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id,
         std::string source_metadata_json,
         const std::vector<core::contracts::MigrationEntityProgress>& extraction_entities,
+        const core::contracts::MigrationEntityProgressReader& extraction_progress,
         const core::contracts::MigrationProgressHandler& report) {
         std::scoped_lock lock{mutex_};
         if (state_.status == ProjectStatus::closed || !object_store_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::project_closed, "Project migration requires an open project session"));
+        if (!projection_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project migration requires an open SQLite projection store"));
+        project_session_detail::BulkProjectionBuildCacheScope projection_cache_scope{projection_store_.get()};
+        const auto bulk_projection_build = projection_store_->begin_bulk_projection_build();
+        const bool bulk_projection_build_enabled = bulk_projection_build.has_value();
+        if (!bulk_projection_build)
+            telemetry::log(telemetry::Severity::warning, "storage",
+                           "Continuing project migration without the optional bulk SQLite cache reservation",
+                           std::array{telemetry::Field{"recode.error.message", bulk_projection_build.error().message}});
         telemetry::Span span{"project.migration.materialize_project_entities", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
         span.attribute("recode.project.id", config_.id.value());
         span.attribute("recode.migration.format_id", format_id);
         static_cast<void>(source_name);
         static_cast<void>(source_path);
-        static_cast<void>(entity_counts_json);
         static_cast<void>(source_metadata_json);
-        std::ifstream snapshot(snapshot_path, std::ios::binary);
-        if (!snapshot)
+        if (!read_entity)
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
-                "Verify temporary-file access and retry the migration."));
+                core::DiagnosticCode::invalid_argument, "Project migration requires a normalized entity stream"));
         const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
         // Migration is a single explicit bulk operation, so one bounded atomic batch avoids repeated event-log flushes
         // and SQLite transactions. The payload cap stays below the event store's 64 MiB input limit.
@@ -2055,31 +2099,54 @@ public:
             extraction_work = entity.total > std::numeric_limits<std::uint64_t>::max() - extraction_work
                                   ? std::numeric_limits<std::uint64_t>::max()
                                   : extraction_work + entity.total;
-        const auto total_work = extraction_work > std::numeric_limits<std::uint64_t>::max() / 2U
-                                    ? std::numeric_limits<std::uint64_t>::max()
-                                    : extraction_work * 2U;
+        const auto base_total_work = extraction_work > std::numeric_limits<std::uint64_t>::max() / 2U
+                                         ? std::numeric_limits<std::uint64_t>::max()
+                                         : extraction_work * 2U;
+        const auto current_extraction_entities = [&] {
+            auto entities = extraction_progress ? extraction_progress() : extraction_entities;
+            return entities.empty() ? extraction_entities : entities;
+        };
+        const auto completed_extraction_work = [&] {
+            std::uint64_t completed{};
+            for (const auto& entity : current_extraction_entities())
+                completed = entity.completed > std::numeric_limits<std::uint64_t>::max() - completed
+                                ? std::numeric_limits<std::uint64_t>::max()
+                                : completed + entity.completed;
+            return completed;
+        };
         auto projection_entities = extraction_entities;
         for (auto& entity : projection_entities) {
             entity.completed = 0U;
             entity.complete = entity.total == 0U;
         }
+        std::optional<std::size_t> search_index_progress_index;
+        std::uint64_t total_work = base_total_work;
+        if (bulk_projection_build_enabled) {
+            const auto symbol_entity = std::ranges::find(
+                extraction_entities, "symbol", &core::contracts::MigrationEntityProgress::kind);
+            if (symbol_entity != extraction_entities.end() && symbol_entity->total > 0U) {
+                search_index_progress_index = projection_entities.size();
+                projection_entities.push_back(core::contracts::MigrationEntityProgress{
+                    .kind = "symbol_search_index",
+                    .display_name = "Global search index",
+                    .completed = 0U,
+                    .total = symbol_entity->total,
+                    .complete = false});
+                total_work = symbol_entity->total > std::numeric_limits<std::uint64_t>::max() - total_work
+                                 ? std::numeric_limits<std::uint64_t>::max()
+                                 : total_work + symbol_entity->total;
+            }
+        }
         std::map<std::string, std::size_t, std::less<>> projection_entity_indices;
         for (std::size_t index{}; index < projection_entities.size(); ++index)
             projection_entity_indices.emplace(projection_entities[index].kind, index);
         std::vector<std::uint64_t> pending_projection_counts(projection_entities.size());
-        std::uint64_t expected_reference_count{};
-        try {
-            const auto counts = nlohmann::json::parse(entity_counts_json);
-            const auto found = counts.find("reference");
-            if (!counts.is_object() || found == counts.end() || !found->is_number_unsigned())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "The migration manifest does not contain a valid reference count"));
-            expected_reference_count = found->get<std::uint64_t>();
-        } catch (const nlohmann::json::exception&) {
+        const auto expected_reference = std::ranges::find(
+            extraction_entities, "reference", &core::contracts::MigrationEntityProgress::kind);
+        if (expected_reference == extraction_entities.end())
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "The migration entity-count manifest is malformed"));
-        }
+                core::DiagnosticCode::event_corrupt, "The migration plan does not contain a reference count"));
+        const auto expected_reference_count = expected_reference->total;
         constexpr std::size_t reference_part_row_limit{1024U};
         const auto reference_part_count_u64 = expected_reference_count / reference_part_row_limit +
                                               (expected_reference_count % reference_part_row_limit == 0U ? 0U : 1U);
@@ -2137,17 +2204,18 @@ public:
                                                         std::numeric_limits<std::uint64_t>::max() - completed_projection_work
                                                     ? std::numeric_limits<std::uint64_t>::max()
                                                     : completed_projection_work + entity.completed;
-                const auto completed_work = extraction_work >
+                const auto extraction_completed = completed_extraction_work();
+                const auto completed_work = extraction_completed >
                                                     std::numeric_limits<std::uint64_t>::max() - completed_projection_work
                                                 ? std::numeric_limits<std::uint64_t>::max()
-                                                : extraction_work + completed_projection_work;
+                                                : extraction_completed + completed_projection_work;
                 report(core::contracts::MigrationProgressSnapshot{
                     .phase = "projection",
                     .message = "Writing canonical events and updating the SQLite projection",
                     .active_kind = {},
                     .completed_work = std::min(completed_work, total_work),
                     .total_work = total_work,
-                    .entities = extraction_entities,
+                    .entities = current_extraction_entities(),
                     .projection_entities = projection_entities});
             }
             return {};
@@ -2169,17 +2237,18 @@ public:
                                                 ? std::numeric_limits<std::uint64_t>::max()
                                                 : completed_projection_work + staged_entities[index].completed;
             }
-            const auto completed_work = extraction_work >
+            const auto extraction_completed = completed_extraction_work();
+            const auto completed_work = extraction_completed >
                                                 std::numeric_limits<std::uint64_t>::max() - completed_projection_work
                                             ? std::numeric_limits<std::uint64_t>::max()
-                                            : extraction_work + completed_projection_work;
+                                            : extraction_completed + completed_projection_work;
             report(core::contracts::MigrationProgressSnapshot{
                 .phase = "projection",
                 .message = "Preparing the bounded event batch for its atomic log and SQLite commit",
                 .active_kind = {},
                 .completed_work = std::min(completed_work, total_work),
                 .total_work = total_work,
-                .entities = extraction_entities,
+                .entities = current_extraction_entities(),
                 .projection_entities = staged_entities});
         };
         const auto queue_event = [&](core::events::EventDraft event, std::string_view entity_kind = {},
@@ -2280,48 +2349,85 @@ public:
         if (normalization_worker_count > 1U)
             normalization_pool = std::make_unique<project_session_detail::MigrationNormalizationPool>(
                 normalization_worker_count, config_.id.value());
-        std::vector<std::string> snapshot_lines(normalization_batch_record_limit);
-        std::uint64_t snapshot_read_ms{};
+        std::vector<core::contracts::MigrationEntity> entity_batch;
+        entity_batch.reserve(normalization_batch_record_limit);
+        std::optional<core::contracts::MigrationEntity> pending_entity;
+        std::map<std::string, std::uint64_t, std::less<>> observed_entity_counts;
+        std::uint64_t entity_stream_wait_ms{};
         std::uint64_t normalization_wall_ms{};
         std::uint64_t normalization_worker_ms{};
         std::uint64_t ordered_materialization_ms{};
         std::uint64_t normalized_record_count{};
-        std::uint64_t normalized_snapshot_bytes{};
+        std::uint64_t normalized_entity_bytes{};
         std::uint64_t normalization_batch_count{};
         std::uint64_t normalization_maximum_batch_bytes{};
         std::uint64_t normalization_maximum_batch_records{};
+        bool stream_complete{};
         while (true) {
-            const auto read_started = std::chrono::steady_clock::now();
-            std::size_t line_count{};
+            entity_batch.clear();
             std::uint64_t batch_bytes{};
-            while (line_count < normalization_batch_record_limit) {
-                if (!std::getline(snapshot, snapshot_lines[line_count]))
+            while (entity_batch.size() < normalization_batch_record_limit) {
+                std::optional<core::contracts::MigrationEntity> next_entity;
+                if (pending_entity) {
+                    next_entity = std::move(pending_entity);
+                    pending_entity.reset();
+                } else if (!stream_complete) {
+                    const auto read_started = std::chrono::steady_clock::now();
+                    auto next = read_entity();
+                    entity_stream_wait_ms += static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - read_started)
+                            .count());
+                    if (!next) {
+                        materialize_span.fail(next.error(), "read_entity_stream");
+                        return std::unexpected(next.error());
+                    }
+                    if (!next->has_value()) {
+                        stream_complete = true;
+                        break;
+                    }
+                    next_entity = std::move(**next);
+                } else {
                     break;
-                const auto line_bytes = static_cast<std::uint64_t>(snapshot_lines[line_count].size()) + 1U;
-                batch_bytes = line_bytes > std::numeric_limits<std::uint64_t>::max() - batch_bytes
+                }
+                const auto entity_bytes = static_cast<std::uint64_t>(
+                    next_entity->kind.size() + next_entity->source_id.size() + next_entity->payload_json.size());
+                if (!entity_batch.empty() &&
+                    entity_bytes > normalization_batch_payload_limit -
+                                       std::min<std::uint64_t>(batch_bytes, normalization_batch_payload_limit)) {
+                    pending_entity = std::move(next_entity);
+                    break;
+                }
+                auto& observed_count = observed_entity_counts[next_entity->kind];
+                if (observed_count != std::numeric_limits<std::uint64_t>::max())
+                    ++observed_count;
+                batch_bytes = entity_bytes > std::numeric_limits<std::uint64_t>::max() - batch_bytes
                                   ? std::numeric_limits<std::uint64_t>::max()
-                                  : batch_bytes + line_bytes;
-                ++line_count;
+                                  : batch_bytes + entity_bytes;
+                entity_batch.push_back(std::move(*next_entity));
                 if (batch_bytes >= normalization_batch_payload_limit)
                     break;
             }
-            snapshot_read_ms += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                               std::chrono::steady_clock::now() - read_started)
-                                                               .count());
-            if (line_count == 0U)
+            if (entity_batch.empty()) {
+                if (stream_complete)
+                    break;
+                continue;
+            }
+            const auto entity_count = entity_batch.size();
+            if (entity_count == 0U)
                 break;
             ++normalization_batch_count;
-            normalized_snapshot_bytes = batch_bytes > std::numeric_limits<std::uint64_t>::max() - normalized_snapshot_bytes
-                                            ? std::numeric_limits<std::uint64_t>::max()
-                                            : normalized_snapshot_bytes + batch_bytes;
+            normalized_entity_bytes = batch_bytes > std::numeric_limits<std::uint64_t>::max() - normalized_entity_bytes
+                                         ? std::numeric_limits<std::uint64_t>::max()
+                                         : normalized_entity_bytes + batch_bytes;
             normalization_maximum_batch_bytes = std::max(normalization_maximum_batch_bytes, batch_bytes);
             normalization_maximum_batch_records = std::max(
-                normalization_maximum_batch_records, static_cast<std::uint64_t>(line_count));
+                normalization_maximum_batch_records, static_cast<std::uint64_t>(entity_count));
 
             telemetry::Span batch_span{"project.migration.normalize_batch", telemetry::current_operation_id(),
                                         telemetry::SpanKind::internal, "project"};
             batch_span.attribute("recode.migration.batch.index", static_cast<std::int64_t>(normalization_batch_count));
-            batch_span.attribute("recode.migration.batch.input_records", static_cast<std::int64_t>(line_count));
+            batch_span.attribute("recode.migration.batch.input_records", static_cast<std::int64_t>(entity_count));
             batch_span.attribute("recode.migration.batch.input_bytes", static_cast<std::int64_t>(batch_bytes));
             batch_span.attribute("recode.migration.normalization.worker_count",
                                  static_cast<std::int64_t>(normalization_worker_count));
@@ -2330,16 +2436,18 @@ public:
             auto normalized = [&]() -> core::Result<
                 std::vector<std::shared_ptr<project_session_detail::MigrationNormalizationWorkerBatch>>> {
                 if (normalization_pool)
-                    return normalization_pool->normalize(snapshot_lines, line_count, format_id,
+                    return normalization_pool->normalize(entity_batch, entity_count, format_id,
                                                          normalization_batch_count,
                                                          telemetry::capture_context());
                 auto batch = std::make_shared<project_session_detail::MigrationNormalizationWorkerBatch>();
                 try {
-                    batch->records.reserve(line_count);
+                    batch->records.reserve(entity_count);
                     const auto started = std::chrono::steady_clock::now();
-                    for (std::size_t index{}; index < line_count; ++index) {
-                        batch->input_bytes += static_cast<std::uint64_t>(snapshot_lines[index].size()) + 1U;
-                        auto prepared = project_session_detail::prepare_migration_entity(snapshot_lines[index], format_id);
+                    for (std::size_t index{}; index < entity_count; ++index) {
+                        const auto& entity = entity_batch[index];
+                        batch->input_bytes += static_cast<std::uint64_t>(entity.kind.size() + entity.source_id.size() +
+                                                                         entity.payload_json.size());
+                        auto prepared = project_session_detail::prepare_migration_entity(entity, format_id);
                         if (prepared.error) {
                             batch->error = std::move(prepared.error);
                             batch->failure_stage = std::move(prepared.failure_stage);
@@ -2353,7 +2461,7 @@ public:
                 } catch (const std::exception& error) {
                     batch->error = core::Error::make(
                         core::DiagnosticCode::resource_unavailable,
-                        "The migration importer could not prepare a bounded snapshot batch", error.what());
+                        "The migration importer could not prepare a bounded entity batch", error.what());
                     batch->failure_stage = "normalize_inline_exception";
                 } catch (...) {
                     batch->error = core::Error::make(
@@ -2403,8 +2511,6 @@ public:
             const auto ordered_started = std::chrono::steady_clock::now();
             for (auto& normalized_batch : normalized_batches) {
                 for (auto& entity : normalized_batch->records) {
-                    if (entity.complete_record)
-                        continue;
                     core::Result<void> promoted;
                     bool string_materialized{};
                     if (entity.kind == "instruction") {
@@ -2493,19 +2599,32 @@ public:
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - ordered_started)
                     .count());
-            normalized_record_count += line_count;
-            for (std::size_t index{}; index < line_count; ++index) {
-                if (snapshot_lines[index].capacity() > 64U * 1024U * 1024U)
-                    std::string{}.swap(snapshot_lines[index]);
-                else
-                    snapshot_lines[index].clear();
+            normalized_record_count += entity_count;
+        }
+        for (const auto& entity : extraction_entities) {
+            const auto found = observed_entity_counts.find(entity.kind);
+            const auto observed = found == observed_entity_counts.end() ? 0U : found->second;
+            if (observed != entity.total) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "The streamed migration entity count disagrees with the extraction plan",
+                    "Retry the import with a compatible source archive.");
+                materialize_span.fail(error, "validate_streamed_entity_count");
+                return std::unexpected(error);
             }
         }
-        if (snapshot.bad()) {
-            const auto error = core::Error::make(
-                core::DiagnosticCode::io_failure, "The normalized migration snapshot could not be read completely");
-            materialize_span.fail(error, "read_snapshot");
-            return std::unexpected(error);
+        for (const auto& [kind, observed] : observed_entity_counts) {
+            if (observed == 0U)
+                continue;
+            const auto planned = std::ranges::find(
+                extraction_entities, kind, &core::contracts::MigrationEntityProgress::kind);
+            if (planned == extraction_entities.end()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_mismatch,
+                    "The entity stream contains a family that is missing from the extraction plan");
+                materialize_span.fail(error, "validate_unplanned_entity_family");
+                return std::unexpected(error);
+            }
         }
         materialize_span.attribute("recode.migration.normalization.worker_count",
                                    static_cast<std::int64_t>(normalization_worker_count));
@@ -2514,13 +2633,13 @@ public:
         materialize_span.attribute("recode.migration.normalization.record_count",
                                    static_cast<std::int64_t>(normalized_record_count));
         materialize_span.attribute("recode.migration.normalization.input_bytes",
-                                   static_cast<std::int64_t>(normalized_snapshot_bytes));
+                                   static_cast<std::int64_t>(normalized_entity_bytes));
         materialize_span.attribute("recode.migration.normalization.batch_max_records",
                                    static_cast<std::int64_t>(normalization_maximum_batch_records));
         materialize_span.attribute("recode.migration.normalization.batch_max_bytes",
                                    static_cast<std::int64_t>(normalization_maximum_batch_bytes));
-        materialize_span.attribute("recode.migration.normalization.read_ms",
-                                   static_cast<std::int64_t>(snapshot_read_ms));
+        materialize_span.attribute("recode.migration.normalization.stream_wait_ms",
+                                   static_cast<std::int64_t>(entity_stream_wait_ms));
         materialize_span.attribute("recode.migration.normalization.parallel_wall_ms",
                                    static_cast<std::int64_t>(normalization_wall_ms));
         materialize_span.attribute("recode.migration.normalization.worker_work_ms",
@@ -2558,6 +2677,46 @@ public:
             materialize_span.fail(flushed.error(), "commit_final_entity_batch");
             return std::unexpected(flushed.error());
         }
+        if (search_index_progress_index && report) {
+            std::uint64_t completed_projection_work{};
+            for (const auto& entity : projection_entities)
+                completed_projection_work = entity.completed >
+                                                    std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                                ? std::numeric_limits<std::uint64_t>::max()
+                                                : completed_projection_work + entity.completed;
+            const auto extraction_completed = completed_extraction_work();
+            const auto completed_work = extraction_completed >
+                                                std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : extraction_completed + completed_projection_work;
+            report(core::contracts::MigrationProgressSnapshot{
+                .phase = "projection",
+                .message = "Building the global search index",
+                .active_kind = "symbol_search_index",
+                .completed_work = std::min(completed_work, total_work),
+                .total_work = total_work,
+                .entities = current_extraction_entities(),
+                .projection_entities = projection_entities});
+        }
+        const auto restored = projection_cache_scope.finish();
+        if (!restored) {
+            materialize_span.fail(restored.error(), "finalize_sqlite_projection");
+            return std::unexpected(restored.error());
+        }
+        if (search_index_progress_index) {
+            auto& search_index = projection_entities[*search_index_progress_index];
+            search_index.completed = search_index.total;
+            search_index.complete = true;
+            if (report)
+                report(core::contracts::MigrationProgressSnapshot{
+                    .phase = "projection",
+                    .message = "Global search index is ready",
+                    .active_kind = {},
+                    .completed_work = total_work,
+                    .total_work = total_work,
+                    .entities = extraction_entities,
+                    .projection_entities = projection_entities});
+        }
         materialize_span.attribute("recode.migration.canonical_entity_count",
                                    static_cast<std::int64_t>(materialized_entity_count));
         materialize_span.attribute("recode.migration.unsupported_entity_count",
@@ -2572,16 +2731,13 @@ public:
                                    static_cast<std::int64_t>(maximum_committed_event_batch_payload_bytes));
         materialize_span.result("canonical_event_import_completed");
         std::error_code error;
-        const auto snapshot_bytes = std::filesystem::file_size(snapshot_path, error);
-        if (error) {
-            const auto failure = core::Error::make(
-                core::DiagnosticCode::io_failure, "Unable to measure the temporary normalized migration snapshot");
-            span.fail(failure, "measure_snapshot");
-            return std::unexpected(failure);
-        }
         span.attribute("recode.migration.snapshot_bytes",
-                       static_cast<std::int64_t>(std::min<std::uintmax_t>(
-                           snapshot_bytes, static_cast<std::uintmax_t>(std::numeric_limits<std::int64_t>::max()))));
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           normalized_entity_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.migration.stream_payload_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           normalized_entity_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.migration.intermediate_snapshot_file_bytes", std::int64_t{0});
         span.attribute("recode.migration.unsupported_entity_count",
                        static_cast<std::int64_t>(unsupported_entity_count));
 
@@ -2645,7 +2801,7 @@ public:
         span.attribute("recode.project.migration.object_store_bytes", static_cast<std::int64_t>(object_store_bytes));
         span.attribute("recode.project.migration.project_bytes", static_cast<std::int64_t>(project_bytes));
         span.result("canonical_entities_committed");
-        return ProjectMigrationCommitSummary{state_.revision, snapshot_bytes, 0U, *log_bytes, projection_bytes,
+        return ProjectMigrationCommitSummary{state_.revision, normalized_entity_bytes, 0U, *log_bytes, projection_bytes,
                                              object_store_bytes, project_bytes};
     }
 

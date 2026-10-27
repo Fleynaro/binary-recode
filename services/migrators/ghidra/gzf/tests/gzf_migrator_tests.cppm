@@ -535,6 +535,21 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto manifest =
         gzf::GzfEntityExtractor::extract(output.path(), inspection, accept, report);
     ASSERT_TRUE(manifest.has_value()) << (manifest ? "" : manifest.error().message);
+    ASSERT_GE(entities.size(), 2U);
+    EXPECT_EQ(entities[0].kind, "program");
+    EXPECT_EQ(entities[1].kind, "memory_file_bytes")
+        << "The primary binary must be available before the extractor streams the remaining project entities";
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.front().phase, "extraction");
+    ASSERT_FALSE(progress.front().entities.empty());
+    const auto planned_functions = std::ranges::find(
+        progress.front().entities, "function", &recode::core::contracts::MigrationEntityProgress::kind);
+    const auto manifest_functions = std::ranges::find(
+        manifest->entities, "function", &recode::core::contracts::MigrationEntityProgress::kind);
+    ASSERT_NE(planned_functions, progress.front().entities.end());
+    ASSERT_NE(manifest_functions, manifest->entities.end());
+    EXPECT_EQ(planned_functions->total, manifest_functions->total);
+    EXPECT_EQ(planned_functions->completed, 0U);
 
     // The reference-count scan overlaps source indexing, while the later edge-transform pool reports its own bounded
     // worker and batch metrics after the snapshot sink accepts every relationship in source order.
@@ -649,6 +664,19 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                *std::get_if<std::int64_t>(&completed->value) > 0 &&
                *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value);
     }));
+    const auto receiver_type_index_log = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF receiver datatype lookup index completed";
+    });
+    ASSERT_NE(receiver_type_index_log, migration_logs.logs().end());
+    const auto receiver_index_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(receiver_type_index_log->fields, key, &telemetry::Field::key);
+        if (field == receiver_type_index_log->fields.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+    };
+    EXPECT_GT(receiver_index_count("recode.migration.receiver_class_rows_indexed").value_or(0), 0);
+    EXPECT_GT(receiver_index_count("recode.migration.receiver_pointer_rows_indexed").value_or(0), 0);
     EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
         if (log.message != "GZF migration entity family planned")
             return false;
@@ -839,42 +867,18 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                    24 * 1024 * 1024 &&
                read_count("recode.migration.function_parameter_empty_owner_skips").value_or(0) > 0;
     }));
-    const bool raw_auxiliary_record_import_completed = std::ranges::any_of(
-        migration_logs.logs(), [](const auto& log) {
-            if (log.message != "GZF raw-record import completed")
-                return false;
-            const auto kind = std::ranges::find(
-                log.fields, "recode.migration.entity_kind", &telemetry::Field::key);
-            const auto rows = std::ranges::find(
-                log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
-            return kind != log.fields.end() && rows != log.fields.end() &&
-                   std::get_if<std::string>(&kind->value) != nullptr &&
-                   *std::get_if<std::string>(&kind->value) == "database_record" &&
-                   std::get_if<std::int64_t>(&rows->value) != nullptr &&
-                   *std::get_if<std::int64_t>(&rows->value) >= 256;
-        });
-    EXPECT_TRUE(raw_auxiliary_record_import_completed);
-    const auto raw_parallel_decode_log = std::ranges::find_if(
-        migration_logs.logs(), [](const auto& log) {
-            if (log.message != "GZF raw-record import completed")
-                return false;
-            const auto workers = std::ranges::find(
-                log.fields, "recode.migration.raw_record_decode_worker_count", &telemetry::Field::key);
-            const auto rows = std::ranges::find(
-                log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
-            const auto peak_bytes = std::ranges::find(
-                log.fields, "recode.migration.raw_record_peak_batch_accounted_bytes", &telemetry::Field::key);
-            return workers != log.fields.end() && rows != log.fields.end() && peak_bytes != log.fields.end() &&
-                   std::get_if<std::int64_t>(&workers->value) != nullptr &&
-                   *std::get_if<std::int64_t>(&workers->value) >= 2 &&
-                   *std::get_if<std::int64_t>(&workers->value) <= 8 &&
-                   std::get_if<std::int64_t>(&rows->value) != nullptr &&
-                   *std::get_if<std::int64_t>(&rows->value) >= 2'048 &&
-                   std::get_if<std::int64_t>(&peak_bytes->value) != nullptr &&
-                   *std::get_if<std::int64_t>(&peak_bytes->value) > 0 &&
-                   *std::get_if<std::int64_t>(&peak_bytes->value) <= 16 * 1024 * 1024;
-        });
-    EXPECT_NE(raw_parallel_decode_log, migration_logs.logs().end());
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF noncanonical source rows excluded from entity history")
+            return false;
+        const auto omitted_rows = std::ranges::find(
+            log.fields, "recode.migration.raw_payload_rows_omitted", &telemetry::Field::key);
+        const auto normalized_side_rows = std::ranges::find(
+            log.fields, "recode.migration.normalized_reference_side_rows", &telemetry::Field::key);
+        return omitted_rows != log.fields.end() && normalized_side_rows != log.fields.end() &&
+               std::get_if<std::int64_t>(&omitted_rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&omitted_rows->value) > 0 &&
+               std::get_if<std::int64_t>(&normalized_side_rows->value) != nullptr;
+    }));
 
     // Compare embedded source provenance with the archive rows so direct JSON-byte reuse cannot omit or rewrite fields.
     const auto function_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
@@ -934,9 +938,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::string known_string_record{"No string entity had the Ghidra address 0x14000c290"};
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
-    std::size_t validated_reference_storage_rows{};
     std::string program_payload;
-    std::map<std::string, std::map<std::string, nlohmann::json>> source_fields_by_raw_table;
     nlohmann::json update_entity_pointer_model;
     nlohmann::json qsort_model;
     for (const auto& entity : entities) {
@@ -1080,44 +1082,6 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             incoming_reference_to_engine_state_found |= payload.at("target_address") == "0x140017ab4";
             if (payload.at("target_address") == "0x140017ab4")
                 engine_state_reference_sources.insert(payload.at("source_address").get<std::string>());
-        } else if (entity.kind == "reference_storage") {
-            const auto payload = nlohmann::json::parse(entity.payload_json);
-            ASSERT_TRUE(payload.at("fields").is_array()) << entity.source_id;
-            EXPECT_EQ(payload.at("schema_version"), 1) << entity.source_id;
-            ASSERT_TRUE(payload.at("source_key").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("source_table").is_string()) << entity.source_id;
-            const auto source_table = payload.at("source_table").get<std::string>();
-            EXPECT_TRUE(source_table == "FROM REFS" || source_table == "TO REFS") << entity.source_id;
-            EXPECT_EQ(entity.source_id, source_table + ":" + payload.at("source_key").get<std::string>());
-            ++validated_reference_storage_rows;
-        } else if (entity.kind == "database_record") {
-            const auto payload = nlohmann::json::parse(entity.payload_json);
-            ASSERT_TRUE(payload.at("fields").is_array()) << entity.source_id;
-            EXPECT_EQ(payload.at("schema_version"), 1) << entity.source_id;
-            ASSERT_TRUE(payload.at("source_key").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("source_table").is_string()) << entity.source_id;
-            EXPECT_EQ(entity.source_id,
-                      payload.at("source_table").get<std::string>() + ":" +
-                          payload.at("source_key").get<std::string>());
-            const auto& table_name = payload.at("source_table").get_ref<const std::string&>();
-            auto source_table_rows = source_fields_by_raw_table.find(table_name);
-            if (source_table_rows == source_fields_by_raw_table.end()) {
-                const auto source_table = std::ranges::find_if(*source_catalog, [&](const auto& table) {
-                    return table.name == table_name && table.indexed_column == -1;
-                });
-                ASSERT_NE(source_table, source_catalog->end()) << entity.source_id;
-                const auto rows = gzf::GzfDatabaseReader::read_table_records(output.path(), *source_table);
-                ASSERT_TRUE(rows.has_value()) << (rows ? "" : rows.error().message);
-                auto [inserted, unused] = source_fields_by_raw_table.try_emplace(table_name);
-                static_cast<void>(unused);
-                for (const auto& row : *rows)
-                    inserted->second.emplace(row.key, nlohmann::json::parse(row.fields_json));
-                source_table_rows = inserted;
-                EXPECT_EQ(payload.at("source_schema_version"), source_table->schema_version) << entity.source_id;
-            }
-            const auto source_fields = source_table_rows->second.find(payload.at("source_key").get<std::string>());
-            ASSERT_NE(source_fields, source_table_rows->second.end()) << entity.source_id;
-            EXPECT_EQ(payload.at("fields"), source_fields->second) << entity.source_id;
         } else if (entity.kind == "program") {
             program_payload = entity.payload_json;
         } else if (entity.kind == "instruction") {
@@ -1184,7 +1148,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         } else if (entity.kind == "memory_file_bytes") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             ASSERT_TRUE(payload.at("original_bytes_hex").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("modified_bytes_hex").is_string()) << entity.source_id;
+            EXPECT_FALSE(payload.contains("modified_bytes_hex"))
+                << "Modified bytes are reconstructed from bounded memory sub-blocks and must not be duplicated in the primary-input payload";
             source_file_header_bytes_found =
                 payload.at("original_bytes_hex").get<std::string>().starts_with("4d5a90000300000004000000ffff0000");
         }
@@ -1209,8 +1174,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             return table.indexed_column == -1 && (table.name == "FROM REFS" || table.name == "TO REFS");
         }), std::uint64_t{}, [](std::uint64_t total, const auto& table) { return total + table.record_count; });
     EXPECT_GT(reference_table_row_count, 0U);
-    EXPECT_EQ(counts["reference_storage"], reference_table_row_count);
-    EXPECT_EQ(validated_reference_storage_rows, reference_table_row_count);
+    EXPECT_EQ(counts["reference_storage"], 0U);
+    EXPECT_EQ(counts["database_record"], 0U);
+    EXPECT_GT(counts["reference"], 0U);
     EXPECT_EQ(counts["bookmark"], 19U);
     EXPECT_EQ(counts["comment"], 940U);
     EXPECT_EQ(counts["memory_block"], 10U);

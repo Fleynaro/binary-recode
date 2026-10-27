@@ -133,10 +133,11 @@ namespace core = recode::core;
                                                         const core::events::AnalyzerReferenceSet& rows,
                                                         std::string_view set_id,
                                                         std::uint64_t order_index_offset = 0U) {
-    // Stay within the active connection's bind-variable limit and cap each temporary parameter batch at 512 rows.
-    // This replaces SQLite's historic 999-variable assumption without growing projection working memory with the set.
+    // Stay within the active connection's bind-variable limit and cap each temporary parameter batch at 1,024 rows.
+    // At SQLite's common 32,766-variable limit this permits 861 rows per statement instead of 512, cutting statement
+    // executions by about 40% for large reference sets while keeping the temporary binding array bounded (~1 MiB).
     constexpr std::size_t columns_per_reference{38U};
-    constexpr std::size_t maximum_batch_rows{512U};
+    constexpr std::size_t maximum_batch_rows{1024U};
     const auto bind_limit = connection.variable_limit();
     if (bind_limit < columns_per_reference)
         return std::unexpected(core::Error::make(
@@ -401,6 +402,261 @@ namespace core = recode::core;
     return persist_reference_rows(connection, event, part->rows, part->set_id);
 }
 
+/// Stages consecutive parts together so one SQLite multi-row statement may span event boundaries.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param events Consecutive ordered part envelopes from one bounded event batch.
+/// @return Success after every part and reference row is staged, or the first validation/SQLite error.
+[[nodiscard]] core::Result<void> persist_analyzer_reference_set_part_batch(
+    SqliteConnection& connection, std::span<const core::events::EventEnvelope* const> events) {
+    if (events.empty())
+        return {};
+
+    constexpr std::size_t reference_columns{38U};
+    constexpr std::size_t maximum_reference_rows_per_insert{1024U};
+    constexpr std::size_t maximum_part_rows_per_insert{256U};
+    const auto variable_limit = std::max<std::size_t>(1U, connection.variable_limit());
+    if (variable_limit < reference_columns || variable_limit < 9U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::projection_failure,
+            "SQLite bind-variable limit is too small for a reference-set part batch"));
+    const auto reference_rows_per_insert = std::max<std::size_t>(
+        1U, std::min(maximum_reference_rows_per_insert, variable_limit / reference_columns));
+    const auto parts_per_insert = std::max<std::size_t>(
+        1U, std::min(maximum_part_rows_per_insert, variable_limit / 9U));
+
+    std::array<std::string, maximum_reference_rows_per_insert + 1U> reference_insert_sql;
+    const auto reference_sql = [&](std::size_t row_count) -> const std::string& {
+        auto& sql = reference_insert_sql[row_count];
+        if (!sql.empty())
+            return sql;
+        sql = "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
+              "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
+              "target_address_key,target_entity,operand_index,kind,origin,location_kind,offset_present,"
+              "reference_offset,shift_present,reference_shift,location_name,primary_reference,source_reference,"
+              "flow_override_present,flow_override_space,flow_override_address,flow_override_kind,"
+              "flow_override_target_present,flow_override_target_space,flow_override_target_address,stack_offset,"
+              "external,entry_point,access,provenance,order_sequence,order_index) VALUES ";
+        for (std::size_t row{}; row < row_count; ++row) {
+            if (row != 0U)
+                sql.push_back(',');
+            sql.append("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        }
+        sql.push_back(';');
+        return sql;
+    };
+    std::array<std::string, maximum_part_rows_per_insert + 1U> part_insert_sql;
+    const auto part_sql = [&](std::size_t row_count) -> const std::string& {
+        auto& sql = part_insert_sql[row_count];
+        if (!sql.empty())
+            return sql;
+        sql = "INSERT INTO reference_set_parts(set_id,producer_id,resource_scope,producer_version,read_set_fingerprint,"
+              "part_index,part_count,row_count,payload_sha256) VALUES ";
+        for (std::size_t row{}; row < row_count; ++row) {
+            if (row != 0U)
+                sql.push_back(',');
+            sql.append("(?,?,?,?,?,?,?,?,?)");
+        }
+        sql.push_back(';');
+        return sql;
+    };
+
+    std::vector<SqliteParameter> reference_values;
+    reference_values.reserve(reference_rows_per_insert * reference_columns);
+    std::vector<SqliteParameter> part_values;
+    part_values.reserve(parts_per_insert * 9U);
+    std::size_t pending_reference_rows{};
+    std::size_t pending_parts{};
+
+    const auto flush_references = [&]() -> core::Result<void> {
+        if (pending_reference_rows == 0U)
+            return {};
+        const auto inserted = connection.execute_cached(reference_sql(pending_reference_rows), reference_values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        reference_values.clear();
+        pending_reference_rows = 0U;
+        return {};
+    };
+    const auto flush_parts = [&]() -> core::Result<void> {
+        if (pending_parts == 0U)
+            return {};
+        const auto inserted = connection.execute_cached(part_sql(pending_parts), part_values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        part_values.clear();
+        pending_parts = 0U;
+        return {};
+    };
+
+    std::optional<std::string> current_set_id;
+    std::optional<std::size_t> previous_part_index;
+    std::optional<std::size_t> current_part_count;
+    std::string current_producer;
+    std::string current_scope;
+    std::string current_producer_version;
+    std::string current_read_set_fingerprint;
+    const auto append_values = [](std::vector<SqliteParameter>& output, auto&&... values) {
+        (output.emplace_back(std::forward<decltype(values)>(values)), ...);
+    };
+    for (const auto* event : events) {
+        if (event == nullptr)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite received a null reference-set part event"));
+        const auto part = core::events::decode_analyzer_reference_set_part(
+            event->event_type, event->schema_version, event->payload);
+        if (!part)
+            return std::unexpected(part.error());
+        if (event->source_service != "legacy_analysis" || event->aggregate_kind != "analyzer_reference_set")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "SQLite received an analyzer reference-set part from an unexpected source or aggregate family"));
+
+        if (!current_set_id || *current_set_id != part->set_id || current_producer != part->rows.producer_id ||
+            current_scope != part->rows.scope) {
+            if (const auto references = flush_references(); !references)
+                return references;
+            if (const auto parts = flush_parts(); !parts)
+                return parts;
+            current_set_id = part->set_id;
+            current_producer = part->rows.producer_id;
+            current_scope = part->rows.scope;
+            current_part_count = part->part_count;
+            current_producer_version = part->rows.producer_version;
+            current_read_set_fingerprint = part->rows.read_set_fingerprint;
+            previous_part_index.reset();
+
+            if (part->part_index != 0U) {
+                // Parts can span several projection transactions. Validate the prior committed part zero once at the
+                // start of this run, instead of doing two indexed COUNT/metadata queries for every part.
+                const std::vector<std::string> first_part_values{part->set_id, part->rows.producer_id,
+                                                                 part->rows.scope};
+                const auto first_part = connection.query_text_rows(
+                    "SELECT part_count,producer_version,read_set_fingerprint FROM reference_set_parts "
+                    "WHERE set_id=? AND producer_id=? AND resource_scope=? AND part_index=0 LIMIT 1;",
+                    first_part_values);
+                if (!first_part)
+                    return std::unexpected(first_part.error());
+                if (first_part->size() != 1U || first_part->front().size() != 3U ||
+                    first_part->front()[0] != std::to_string(part->part_count) ||
+                    first_part->front()[1] != part->rows.producer_version ||
+                    first_part->front()[2] != part->rows.read_set_fingerprint)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Analyzer reference-set part arrived before a matching publication's first part"));
+            }
+        }
+        if (part->part_count != *current_part_count ||
+            part->rows.producer_version != current_producer_version ||
+            part->rows.read_set_fingerprint != current_read_set_fingerprint)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set parts disagree about their declared publication metadata"));
+        if (previous_part_index && part->part_index != *previous_part_index + 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Consecutive analyzer reference-set parts are not in increasing part order"));
+        previous_part_index = part->part_index;
+
+        if (part->part_index == 0U) {
+            // A new publication retires stale hidden rows once, without probing the parts table for every part.
+            const std::vector<std::string> stale_values{part->rows.producer_id, part->rows.scope,
+                                                        part->rows.producer_id, part->rows.scope};
+            if (const auto removed = connection.execute_cached(
+                    "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=? AND set_id<>"
+                    "COALESCE((SELECT active_set_id FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?),'');",
+                    stale_values);
+                !removed)
+                return std::unexpected(removed.error());
+            if (const auto removed = connection.execute_cached(
+                    "DELETE FROM reference_set_parts WHERE producer_id=? AND resource_scope=? AND set_id<>"
+                    "COALESCE((SELECT active_set_id FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?),'');",
+                    stale_values);
+                !removed)
+                return std::unexpected(removed.error());
+        }
+
+        const auto payload_sha256 = core::sha256_digest_hex(event->payload);
+        append_values(
+            part_values, part->set_id, part->rows.producer_id, part->rows.scope, part->rows.producer_version,
+            part->rows.read_set_fingerprint, static_cast<std::int64_t>(part->part_index),
+            static_cast<std::int64_t>(part->part_count), static_cast<std::int64_t>(part->rows.references.size()),
+            payload_sha256);
+        ++pending_parts;
+        if (pending_parts >= parts_per_insert) {
+            if (const auto inserted = flush_parts(); !inserted)
+                return inserted;
+        }
+
+        for (std::size_t row_index{}; row_index < part->rows.references.size(); ++row_index) {
+            const auto& reference = part->rows.references[row_index];
+            if (reference.kind == core::ReferenceKind::fallthrough &&
+                reference.origin != core::ReferenceOrigin::user_defined)
+                continue;
+            const auto source_space_id = ensure_reference_address_space_id(connection, reference.source.space.name());
+            if (!source_space_id)
+                return std::unexpected(source_space_id.error());
+            std::int64_t target_space_id{};
+            if (reference.target) {
+                const auto target = ensure_reference_address_space_id(connection, reference.target->space.name());
+                if (!target)
+                    return std::unexpected(target.error());
+                target_space_id = *target;
+            }
+            const bool flow_present = reference.flow_override.has_value();
+            const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
+            append_values(
+                reference_values,
+                part->set_id,
+                reference.id.value(),
+                part->rows.producer_id,
+                part->rows.scope,
+                part->rows.producer_version,
+                part->rows.read_set_fingerprint,
+                *source_space_id,
+                std::to_string(reference.source.offset),
+                packed_reference_address_key(reference.source.offset),
+                target_space_id,
+                reference.target ? std::to_string(reference.target->offset) : std::string{},
+                reference.target ? SqliteParameter{packed_reference_address_key(reference.target->offset)}
+                                 : SqliteParameter{std::vector<std::byte>{}},
+                reference.target_entity ? std::string{reference.target_entity->value()} : std::string{},
+                reference.operand_index ? std::to_string(*reference.operand_index) : std::string{},
+                std::to_string(std::to_underlying(reference.kind)),
+                std::string{core::reference_origin_name(reference.origin)},
+                std::string{core::reference_location_kind_name(reference.location_kind)},
+                static_cast<std::int64_t>(reference.offset.has_value()),
+                reference.offset ? std::to_string(*reference.offset) : std::string{},
+                static_cast<std::int64_t>(reference.shift.has_value()),
+                reference.shift ? std::to_string(*reference.shift) : std::string{},
+                reference.location_name,
+                static_cast<std::int64_t>(reference.primary),
+                static_cast<std::int64_t>(reference.source_reference),
+                static_cast<std::int64_t>(flow_present),
+                flow_present ? std::string{reference.flow_override->address.space.name()} : std::string{},
+                flow_present ? std::to_string(reference.flow_override->address.offset) : std::string{},
+                flow_present ? reference.flow_override->kind : std::string{},
+                static_cast<std::int64_t>(flow_target_present),
+                flow_target_present ? std::string{reference.flow_override->target->space.name()} : std::string{},
+                flow_target_present ? std::to_string(reference.flow_override->target->offset) : std::string{},
+                reference.stack_offset ? std::to_string(*reference.stack_offset) : std::string{},
+                static_cast<std::int64_t>(reference.external),
+                static_cast<std::int64_t>(reference.entry_point),
+                std::to_string(std::to_underlying(reference.access)),
+                reference.provenance,
+                sqlite_integer_or_text(std::to_string(event->global_sequence)),
+                sqlite_integer_or_text(std::to_string(row_index)));
+            ++pending_reference_rows;
+            if (pending_reference_rows >= reference_rows_per_insert) {
+                if (const auto inserted = flush_references(); !inserted)
+                    return inserted;
+            }
+        }
+    }
+    if (const auto references = flush_references(); !references)
+        return references;
+    return flush_parts();
+}
+
 /// Verifies a complete set and atomically switches its producer/scope head to the staged generation.
 /// @param connection Open SQLite connection inside the caller's event transaction.
 /// @param event Committed manifest whose ordered part digests must match all staged rows.
@@ -599,15 +855,13 @@ namespace core = recode::core;
 /// Carries one decoded instruction boundary and its optional direct-flow target into the bounded chunk writer.
 struct ListingFlowReferenceInput final {
     /// Named address space containing the source instruction.
-    std::string source_space;
-    /// Unsigned decimal source offset from the listing snapshot.
-    std::string source_address;
-    /// Serialized `FlowKind` discriminator from the listing snapshot.
-    std::string flow_kind;
-    /// Optional named address space containing the direct destination.
-    std::string target_space;
-    /// Optional unsigned decimal direct destination offset.
-    std::string target_address;
+    std::string_view source_space;
+    /// Unsigned source offset already decoded from the immutable chunk record.
+    std::uint64_t source_address{};
+    /// Decoded control-flow classification already validated by the chunk writer or legacy snapshot parser.
+    core::FlowKind flow_kind{core::FlowKind::none};
+    /// Optional direct destination already decoded from the immutable chunk record.
+    std::optional<core::Address> target;
 };
 
 /// Replaces all direct-flow rows for a bounded listing chunk using batched address deletes and multi-row inserts.
@@ -652,58 +906,23 @@ struct ListingFlowReferenceInput final {
         address_space_ids.emplace(std::string{name}, *resolved);
         return *resolved;
     };
-    const auto parse_unsigned = [](std::string_view text, std::string_view subject)
-        -> core::Result<std::uint64_t> {
-        std::uint64_t parsed{};
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
-        if (text.empty() || error != std::errc{} || end != text.data() + text.size())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "Listing reference has an invalid " + std::string{subject}));
-        return parsed;
-    };
     for (const auto& input : inputs) {
         if (input.source_space.empty())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Listing reference has an empty source address space"));
-        const auto source = parse_unsigned(input.source_address, "source address");
-        const auto flow = parse_unsigned(input.flow_kind, "flow kind");
-        if (!source || !flow)
-            return std::unexpected(!source ? source.error() : flow.error());
-        if (*flow > std::to_underlying(core::FlowKind::return_op))
+        if (std::to_underlying(input.flow_kind) > std::to_underlying(core::FlowKind::return_op))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Listing reference has an unsupported flow kind"));
         ParsedFlow row;
         row.input = &input;
-        row.source_address = *source;
-        row.source_decimal = std::to_string(*source);
-        row.source_key = packed_reference_address_key(*source);
+        row.source_address = input.source_address;
+        row.source_key = packed_reference_address_key(input.source_address);
         const auto source_id = address_space_id(input.source_space);
         if (!source_id)
             return std::unexpected(source_id.error());
         row.source_space_id = *source_id;
-        row.resource_scope = input.source_space + ":" + row.source_decimal;
 
-        if (input.target_address.empty()) {
-            if (!input.target_space.empty())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Listing reference has a target space without a target"));
-        } else {
-            if (input.target_space.empty())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Listing reference target has no address space"));
-            const auto target = parse_unsigned(input.target_address, "direct target");
-            if (!target)
-                return std::unexpected(target.error());
-            row.target_address = *target;
-            row.target_decimal = std::to_string(*target);
-            row.target_key = packed_reference_address_key(*target);
-            const auto target_id = address_space_id(input.target_space);
-            if (!target_id)
-                return std::unexpected(target_id.error());
-            row.target_space_id = *target_id;
-        }
-
-        switch (static_cast<core::FlowKind>(*flow)) {
+        switch (input.flow_kind) {
             case core::FlowKind::branch:
                 row.reference_kind = core::ReferenceKind::unconditional_jump;
                 break;
@@ -722,9 +941,22 @@ struct ListingFlowReferenceInput final {
             case core::FlowKind::return_op:
                 break;
         }
-        if (row.reference_kind && input.target_address.empty())
+        if (row.reference_kind && !input.target)
             row.reference_kind.reset();
         if (row.reference_kind) {
+            const auto target_space = input.target->space.name();
+            if (target_space.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Listing reference target has no address space"));
+            const auto target_id = address_space_id(target_space);
+            if (!target_id)
+                return std::unexpected(target_id.error());
+            row.target_space_id = *target_id;
+            row.target_address = input.target->offset;
+            row.source_decimal = std::to_string(input.source_address);
+            row.target_decimal = std::to_string(input.target->offset);
+            row.target_key = packed_reference_address_key(input.target->offset);
+            row.resource_scope = std::string{input.source_space} + ":" + row.source_decimal;
             const auto reference_kind = core::reference_kind_name(*row.reference_kind);
             row.normalized_kind = reference_kind;
             std::ranges::replace(row.normalized_kind, '_', '-');
@@ -738,7 +970,7 @@ struct ListingFlowReferenceInput final {
             append_component(row.identity, input.source_space);
             append_component(row.identity, row.source_decimal);
             append_component(row.identity, row.normalized_kind);
-            append_component(row.identity, input.target_space);
+            append_component(row.identity, target_space);
             append_component(row.identity, row.target_decimal);
         }
         rows.push_back(std::move(row));
@@ -773,7 +1005,9 @@ struct ListingFlowReferenceInput final {
     }
 
     constexpr std::size_t reference_columns{38U};
-    constexpr std::size_t maximum_insert_rows{128U};
+    // Match the analyzer-reference writer: the active SQLite bind limit is the natural cap. A 128-row cap forced
+    // thousands of small statements while replaying multi-million-instruction listing chunks.
+    constexpr std::size_t maximum_insert_rows{1024U};
     const auto rows_per_insert = std::max<std::size_t>(1U, std::min(maximum_insert_rows, variable_limit / reference_columns));
     const std::string access_value = std::to_string(std::to_underlying(core::ReferenceAccess::unspecified));
     const auto insert_rows = [&](std::span<const ParsedFlow* const> batch) -> core::Result<void> {

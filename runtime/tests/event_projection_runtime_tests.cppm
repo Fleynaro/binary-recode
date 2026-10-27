@@ -20,6 +20,7 @@ import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.sqlite_listing_query;
+import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.format_versions;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.listing.instruction_chunk;
@@ -57,6 +58,17 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
     ASSERT_FALSE(function_plan->empty());
     EXPECT_TRUE(std::ranges::any_of(*function_plan, [](const auto& row) {
         return !row.empty() && row.back().find("function_current_by_entry") != std::string::npos;
+    }));
+    const std::vector<std::string> function_rank_parameters{
+        "ram", "4096", "8192"};
+    const auto function_rank_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT CAST(entry_address AS TEXT),COUNT(*) FROM functions WHERE space=? AND "
+        "entry_address BETWEEN ? AND ? GROUP BY entry_address ORDER BY entry_address;",
+        function_rank_parameters);
+    ASSERT_TRUE(function_rank_plan);
+    ASSERT_FALSE(function_rank_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*function_rank_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("functions_by_space_entry") != std::string::npos;
     }));
     const std::vector<std::string> function_cursor_parameters{
         "address-ordered-entity-indexes-project", "ram", "00000000000000004096", "", "65"};
@@ -316,6 +328,58 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
         "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='projection_events';");
     ASSERT_TRUE(redundant_payload_table);
     EXPECT_EQ(*redundant_payload_table, 0U);
+}
+
+/// Verifies listing-flow inserts use the connection's bind-variable budget rather than a small fixed row cap.
+TEST(RuntimeInfrastructureTest, ListingFlowReferenceBatchUsesSqliteVariableLimit) {
+    constexpr std::size_t reference_count{1024U};
+    constexpr std::size_t reference_column_count{38U};
+    constexpr std::size_t maximum_rows_per_insert{1024U};
+    const auto directory = temporary_project_path("listing-flow-reference-batch-limit");
+    const auto connection_result = storage::SqliteConnection::open(directory / "projection.sqlite");
+    ASSERT_TRUE(connection_result) << (connection_result ? "" : connection_result.error().message);
+    auto& connection = **connection_result;
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(connection));
+    ASSERT_TRUE(connection.execute("BEGIN;"));
+
+    std::vector<storage::ListingFlowReferenceInput> references;
+    references.reserve(reference_count);
+    constexpr std::uint64_t source_base{0x140001000ULL};
+    constexpr std::uint64_t target_base{0x140100000ULL};
+    for (std::size_t index{}; index < reference_count; ++index) {
+        references.push_back(storage::ListingFlowReferenceInput{
+            .source_space = "ram",
+            .source_address = source_base + static_cast<std::uint64_t>(index) * 2U,
+            .flow_kind = core::FlowKind::branch,
+            .target = core::Address{core::AddressSpaceId{"ram"},
+                                    target_base + static_cast<std::uint64_t>(index) * 2U}});
+    }
+
+    const auto before = connection.statement_statistics();
+    const auto persisted = storage::persist_listing_flow_reference_batch(connection, references, "fixture", 7U);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    const auto after = connection.statement_statistics();
+    const auto variable_limit = connection.variable_limit();
+    ASSERT_GE(variable_limit, reference_column_count);
+    const auto rows_per_insert = std::min(maximum_rows_per_insert, variable_limit / reference_column_count);
+    const auto rows_per_delete = std::max<std::size_t>(1U, variable_limit > 2U ? variable_limit - 2U : 1U);
+    // The connection query used to resolve the address-space ID is not counted as a cached write execution.
+    const auto expected_execution_count = 1U +
+        (reference_count + rows_per_delete - 1U) / rows_per_delete +
+        (reference_count + rows_per_insert - 1U) / rows_per_insert;
+    EXPECT_EQ(after.execution_calls - before.execution_calls, expected_execution_count)
+        << "expected one address-space insert, bounded source deletes, and maximally batched flow inserts";
+    ASSERT_TRUE(connection.execute("COMMIT;"));
+
+    const auto projected_count = connection.scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(projected_count) << (projected_count ? "" : projected_count.error().message);
+    EXPECT_EQ(*projected_count, reference_count);
+    const auto matching_targets = connection.scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection' "
+        "AND target_address='" + std::to_string(target_base + (reference_count - 1U) * 2U) + "';");
+    ASSERT_TRUE(matching_targets) << (matching_targets ? "" : matching_targets.error().message);
+    EXPECT_EQ(*matching_targets, 1U);
 }
 
 TEST(RuntimeInfrastructureTest, SqliteListingRankBackfillRebuildsExactCountsBeforePublishingReady) {
@@ -888,7 +952,27 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
         **object_store, project, header, instructions,
         core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
     ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
-    ASSERT_TRUE(coordinator.commit(project, std::span{&*draft, 1U}));
+    std::int64_t compact_flow_count{-1};
+    std::int64_t legacy_json_count{-1};
+    {
+        telemetry::SpanCaptureScope captured_projection;
+        const auto committed = coordinator.commit(project, std::span{&*draft, 1U});
+        ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+        const auto flow_span = std::ranges::find(captured_projection.spans(),
+                                                  "storage.sqlite.listing_flow_projection",
+                                                  &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(flow_span, captured_projection.spans().end());
+        for (const auto& attribute : flow_span->attributes) {
+            if (attribute.key == "recode.storage.listing.compact_flow_snapshot_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                compact_flow_count = std::get<std::int64_t>(attribute.value);
+            if (attribute.key == "recode.storage.listing.legacy_json_snapshot_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                legacy_json_count = std::get<std::int64_t>(attribute.value);
+        }
+    }
+    EXPECT_EQ(compact_flow_count, static_cast<std::int64_t>(instruction_count));
+    EXPECT_EQ(legacy_json_count, 0);
 
     std::vector<core::Instruction> materialized;
     std::size_t chunk_deserializations{};
@@ -921,6 +1005,30 @@ TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) 
     EXPECT_EQ(materialization_mode, "bounded_cursor_stream_merge");
     // Six hundred rows cross the positional page limit, but the full scan must decode their shared scope only once.
     EXPECT_EQ(chunk_deserializations, 1U);
+
+    const auto boundary_query = projection_store->listing_snapshot(projection->current_revision());
+    ASSERT_TRUE(boundary_query) << (boundary_query ? "" : boundary_query.error().message);
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> compact_boundaries;
+    ASSERT_TRUE((*boundary_query)->visit_scope_boundaries(
+        "ram", scope_start,
+        [&](std::uint64_t address, std::uint32_t length) -> core::Result<void> {
+            compact_boundaries.emplace_back(address, length);
+            return {};
+        }));
+    ASSERT_EQ(compact_boundaries.size(), instruction_count);
+    for (std::size_t index{}; index < compact_boundaries.size(); ++index)
+        EXPECT_EQ(compact_boundaries[index], (std::pair{first_address + index, std::uint32_t{1U}}));
+
+    // The compact visitor and the compatibility decoder must expose the same effective address/length candidates.
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> decoded_boundaries;
+    ASSERT_TRUE((*boundary_query)->visit_scope_records(
+        "ram", scope_start,
+        [&](const core::contracts::ListingQueryRecord& record) -> core::Result<void> {
+            decoded_boundaries.emplace_back(record.instruction.key.address.offset,
+                                            static_cast<std::uint32_t>(record.instruction.length));
+            return {};
+        }));
+    EXPECT_EQ(compact_boundaries, decoded_boundaries);
 }
 
 /// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
@@ -997,7 +1105,25 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
 
     // Publishing an object without committing its event may leave an orphan, but it cannot create visible instructions.
     EXPECT_TRUE(projection->instructions().empty());
-    ASSERT_TRUE(coordinator.commit(project, std::span{&*first_draft, 1U}));
+    const auto first_commit = coordinator.commit(project, std::span{&*first_draft, 1U});
+    ASSERT_TRUE(first_commit) << (first_commit ? "" : first_commit.error().message);
+    ASSERT_EQ(first_commit->batch.events.size(), 1U);
+    const auto compact_chunk = recode::runtime::storage::listing::load_instruction_chunk(
+        **object_store, first_commit->batch.events.front());
+    ASSERT_TRUE(compact_chunk) << (compact_chunk ? "" : compact_chunk.error().message);
+    ASSERT_EQ(compact_chunk->records().size(), original_instructions.size());
+    EXPECT_EQ(compact_chunk->header().feature_flags,
+              recode::runtime::storage::listing::instruction_chunk_feature_compact_flow_projection);
+    for (std::size_t index{}; index < compact_chunk->records().size(); ++index) {
+        const auto compact_flow = recode::runtime::storage::listing::decode_listing_flow_projection_snapshot(
+            compact_chunk->records()[index], "ram");
+        ASSERT_TRUE(compact_flow) << (compact_flow ? "" : compact_flow.error().message);
+        ASSERT_TRUE(*compact_flow);
+        EXPECT_EQ((**compact_flow).kind, original_instructions[index].flow.kind);
+        ASSERT_TRUE((**compact_flow).target);
+        EXPECT_EQ((**compact_flow).target->space.name(), "ram");
+        EXPECT_EQ((**compact_flow).target->offset, original_instructions[index].flow.target->offset);
+    }
     // The event-history record explains the new manifest effect rather than claiming per-instruction SQL rows exist.
     const auto publication_history = projection_store->event_history_page(core::events::EventHistoryFilter{
         .kind = std::string{"ListingChunkPublished"}, .page_size = 10U});
@@ -1137,6 +1263,16 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
     ASSERT_TRUE(direct_flow_rows);
     EXPECT_EQ(*direct_flow_rows, 0U);
+    const auto chunks_after_replacement = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_chunks WHERE project_id='listing-chunk-event-project';");
+    ASSERT_TRUE(chunks_after_replacement);
+    EXPECT_EQ(*chunks_after_replacement, 1U);
+    const auto orphan_chunks_after_replacement = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_chunks chunk WHERE chunk.project_id='listing-chunk-event-project' AND "
+        "NOT EXISTS (SELECT 1 FROM listing_active_publications active WHERE active.project_id=chunk.project_id AND "
+        "active.publication_id=chunk.publication_id);");
+    ASSERT_TRUE(orphan_chunks_after_replacement);
+    EXPECT_EQ(*orphan_chunks_after_replacement, 0U);
 
     auto changed_retry = recode::runtime::storage::listing::publish_instruction_chunk(
         **object_store, project, make_header(), std::span{&replacement, 1U},
@@ -1203,8 +1339,11 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     auto recovered_coordinator =
         projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
-    // Chunk payloads remain canonical after replay; opening them by address must not require duplicate instruction rows.
-    EXPECT_TRUE(recovered_projection->instructions().empty());
+    // The older direct event remains in its own source scope. The chunk owns the visible replacement,
+    // and its records must not be duplicated into the instructions table.
+    const auto recovered_instructions = recovered_projection->instructions();
+    ASSERT_EQ(recovered_instructions.size(), 1U);
+    EXPECT_EQ(recovered_instructions.front().mnemonic, "manual");
     const auto recovered_instruction = recovered_projection->instruction_at(replacement.key.address);
     ASSERT_TRUE(recovered_instruction);
     EXPECT_EQ(recovered_instruction->mnemonic, "ret");
@@ -1233,6 +1372,10 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
         << "Checkpoint validation must not decompress every immutable listing object on project open";
     auto recovered_connection = storage::SqliteConnection::open_readonly(directory / "recovered-projection.sqlite");
     ASSERT_TRUE(recovered_connection);
+    const auto recovered_direct_instruction_rows = (*recovered_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM instructions WHERE entity_id='listing-chunk-instruction';");
+    ASSERT_TRUE(recovered_direct_instruction_rows);
+    EXPECT_EQ(*recovered_direct_instruction_rows, 1U);
     direct_flow_rows = (*recovered_connection)->scalar_u64(
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
     ASSERT_TRUE(direct_flow_rows);
@@ -1258,7 +1401,10 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
         project, "ram", module_id, scope_start, scope_end, candidate, producer, input_digest, decoder_fingerprint,
         correlation);
     ASSERT_TRUE(coordinator.commit(project, std::span{&invalidation, 1U}));
-    EXPECT_TRUE(projection->instructions().empty());
+    // Unpublishing the chunk reveals the older direct ListingStateChanged event at the same address.
+    const auto instructions_after_unpublish = projection->instructions();
+    ASSERT_EQ(instructions_after_unpublish.size(), 1U);
+    EXPECT_EQ(instructions_after_unpublish.front().mnemonic, "manual");
     const auto scopes = (*flow_connection)->scalar_u64("SELECT COUNT(*) FROM listing_chunk_scopes;");
     ASSERT_TRUE(scopes);
     EXPECT_EQ(*scopes, 0U);
@@ -1310,6 +1456,44 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     const auto next_scope_range_page = projection->listing_range_page(next_scope_range);
     ASSERT_TRUE(next_scope_range_page) << (next_scope_range_page ? "" : next_scope_range_page.error().message);
     EXPECT_EQ(next_scope_range_page->total_count, 1U);
+
+    const recode::runtime::storage::listing::ListingChunkScopeOwner scope_owner{
+        "ram", module_id, std::string{producer}, std::string{candidate}};
+    const auto third_scope_start = next_scope_start +
+                                   recode::runtime::storage::listing::instruction_chunk_scope_size;
+    const auto third_scope_end = third_scope_start +
+                                 recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto third_scope_instruction = next_scope_instruction;
+    third_scope_instruction.key = core::InstructionKey{
+        core::EntityId{"listing-chunk-third-scope"}, {core::AddressSpaceId{"ram"}, third_scope_start + 13U}};
+    const auto third_scope_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, third_scope_start, third_scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint},
+        std::span{&third_scope_instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(third_scope_draft) << (third_scope_draft ? "" : third_scope_draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*third_scope_draft, 1U}));
+    EXPECT_EQ(projection->listing_chunk_scopes(scope_owner),
+              (std::vector<std::uint64_t>{next_scope_start, third_scope_start}));
+
+    auto replaced_next_scope = next_scope_instruction;
+    replaced_next_scope.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    replaced_next_scope.length = 1U;
+    replaced_next_scope.mnemonic = "int3";
+    replaced_next_scope.assembly = "int3";
+    const auto replaced_next_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, next_scope_start, next_scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint},
+        std::span{&replaced_next_scope, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(replaced_next_draft) << (replaced_next_draft ? "" : replaced_next_draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*replaced_next_draft, 1U}));
+    EXPECT_EQ(projection->listing_chunk_scopes(scope_owner),
+              (std::vector<std::uint64_t>{next_scope_start, third_scope_start}));
 }
 
 /// Verifies sparse listing edits preserve the base chunk, compose with alternatives, and replay undo state.
@@ -1939,6 +2123,171 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchesSearchIndexUpdates) {
         "SELECT COUNT(*) FROM symbol_search_fts WHERE name=?;", current_name);
     ASSERT_TRUE(renamed_rows);
     EXPECT_EQ(*renamed_rows, 1U);
+}
+
+/// Defers current-symbol trigram maintenance during bulk import, then publishes a complete search index at finalize.
+TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchOnceAtFinalize) {
+    const auto directory = temporary_project_path("sqlite-bulk-symbol-search-rebuild");
+    const core::ProjectId project{"sqlite-bulk-symbol-search-rebuild-project"};
+    const core::CorrelationId correlation{"migration-sqlite-bulk-symbol-search-rebuild-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+    auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    const auto deferred_index_count = [&] {
+        return (*connection)->scalar_u64(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+            "('event_history_recent','event_history_kind_recent','event_history_source_recent',"
+            "'event_history_target_recent','event_history_operation_recent','references_projection_target_key',"
+            "'functions_by_name','functions_by_space_entry','symbols_by_classification',"
+            "'symbols_by_name_namespace','symbols_by_scope_address','symbols_by_address','regions_by_address',"
+            "'data_objects_by_range','data_objects_by_string_identity','data_type_files_by_path',"
+            "'data_type_search_by_category');");
+    };
+    auto secondary_index_count = deferred_index_count();
+    ASSERT_TRUE(secondary_index_count);
+    EXPECT_EQ(*secondary_index_count, 17U);
+    ASSERT_TRUE(projection_store.begin_bulk_projection_build());
+
+    std::vector<core::events::EventEnvelope> events;
+    for (std::size_t index{}; index < 3U; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"bulk-search-symbol-" + std::to_string(index)};
+        symbol.name = "bulk_search_marker_" + std::to_string(index);
+        events.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project, symbol, correlation), index + 1U,
+            "bulk-search-symbol-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection_store.persist_batch(events));
+
+    secondary_index_count = deferred_index_count();
+    ASSERT_TRUE(secondary_index_count);
+    EXPECT_EQ(*secondary_index_count, 0U);
+    const auto canonical_symbol_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbols;");
+    ASSERT_TRUE(canonical_symbol_rows);
+    EXPECT_EQ(*canonical_symbol_rows, events.size());
+    const auto deferred_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbol_search_fts;");
+    ASSERT_TRUE(deferred_search_rows);
+    EXPECT_EQ(*deferred_search_rows, 0U);
+    const auto deferred_event_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2;");
+    ASSERT_TRUE(deferred_event_search_rows);
+    EXPECT_EQ(*deferred_event_search_rows, 0U);
+    const auto deferred_event_search_keys = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history_fts_v2_keys;");
+    ASSERT_TRUE(deferred_event_search_keys);
+    EXPECT_EQ(*deferred_event_search_keys, 0U);
+
+    ASSERT_TRUE(projection_store.finish_bulk_projection_build());
+    secondary_index_count = deferred_index_count();
+    ASSERT_TRUE(secondary_index_count);
+    EXPECT_EQ(*secondary_index_count, 17U);
+    const std::vector<std::string> reference_query_values{"1", "00000000000000000000", "1"};
+    const auto reference_query_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM references_projection WHERE target_space_id=? AND "
+        "target_address_key=? ORDER BY order_sequence,order_index,entity_id,kind LIMIT ?;",
+        reference_query_values);
+    ASSERT_TRUE(reference_query_plan);
+    EXPECT_TRUE(std::ranges::any_of(*reference_query_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("references_projection_target_key") != std::string::npos;
+    }));
+    const std::vector<std::string> function_query_values{"ram", "4096"};
+    const auto function_query_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM functions WHERE space=? AND entry_address=?;",
+        function_query_values);
+    ASSERT_TRUE(function_query_plan);
+    EXPECT_TRUE(std::ranges::any_of(*function_query_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("functions_by_space_entry") != std::string::npos;
+    }));
+    const auto symbol_query_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM symbols WHERE space=? AND address=?;",
+        function_query_values);
+    ASSERT_TRUE(symbol_query_plan);
+    EXPECT_TRUE(std::ranges::any_of(*symbol_query_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("symbols_by_address") != std::string::npos;
+    }));
+    const auto completed_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbol_search_fts;");
+    ASSERT_TRUE(completed_search_rows);
+    EXPECT_EQ(*completed_search_rows, events.size());
+    const std::array<std::string, 1> search_name{"bulk_search_marker_2"};
+    const auto searchable_rows = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM symbol_search_fts WHERE name=?;", search_name);
+    ASSERT_TRUE(searchable_rows);
+    EXPECT_EQ(*searchable_rows, 1U);
+    const auto completed_event_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2;");
+    ASSERT_TRUE(completed_event_search_rows);
+    EXPECT_EQ(*completed_event_search_rows, events.size());
+    const auto completed_event_search_keys = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history_fts_v2_keys;");
+    ASSERT_TRUE(completed_event_search_keys);
+    EXPECT_EQ(*completed_event_search_keys, events.size());
+}
+
+/// Defers exact Listing rank scopes across migration batches and rebuilds each dirty scope once at finalization.
+TEST(RuntimeInfrastructureTest, SqliteBulkMigrationDefersListingRanksUntilFinalize) {
+    const auto directory = temporary_project_path("sqlite-bulk-listing-rank-rebuild");
+    const core::ProjectId project{"sqlite-bulk-listing-rank-project"};
+    const core::CorrelationId correlation{"migration-bulk-listing-rank-correlation"};
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    ASSERT_TRUE(projection_store.open(project));
+    auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    const auto deferred_index_count = [&] {
+        return (*connection)->scalar_u64(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+            "('event_history_recent','event_history_kind_recent','event_history_source_recent',"
+            "'event_history_target_recent','event_history_operation_recent','references_projection_target_key');");
+    };
+    auto secondary_index_count = deferred_index_count();
+    ASSERT_TRUE(secondary_index_count);
+    EXPECT_EQ(*secondary_index_count, 6U);
+    ASSERT_TRUE(projection_store.begin_bulk_projection_build());
+
+    constexpr std::size_t function_count{3U};
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(function_count + 1U);
+    core::MemoryRegion region;
+    region.id = core::EntityId{"bulk-rank-executable-region"};
+    region.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+                                      core::Address{core::AddressSpaceId{"ram"}, 0x103fU}};
+    region.name = ".text";
+    region.permissions.executable = true;
+    region.initialized = true;
+    region.provenance = "pe_loader";
+    events.push_back(make_projection_test_envelope(
+        core::events::memory_state_changed(project, region, correlation), 1U, "bulk-rank-region-event"));
+    for (std::size_t index{}; index < function_count; ++index) {
+        const auto address = core::Address{core::AddressSpaceId{"ram"}, 0x1000U + index * 0x10U};
+        core::FunctionSnapshot function;
+        function.key = core::FunctionKey{core::EntityId{"bulk-rank-function-" + std::to_string(index)}, address};
+        function.name = "bulk_rank_function_" + std::to_string(index);
+        function.body.add(core::AddressRange{address, address});
+        events.push_back(make_projection_test_envelope(
+            core::events::function_state_changed(project, function, correlation), index + 2U,
+            "bulk-rank-function-event-" + std::to_string(index)));
+    }
+    ASSERT_TRUE(projection_store.persist_batch(events));
+
+    const std::array<std::string, 1> project_value{project.value()};
+    const auto deferred_dirty_scopes = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_rank_dirty_scopes WHERE project_id=?;", project_value);
+    ASSERT_TRUE(deferred_dirty_scopes);
+    EXPECT_GT(*deferred_dirty_scopes, 0U);
+    const auto deferred_function_headers = (*connection)->scalar_u64(
+        "SELECT COALESCE(SUM(function_header_rows),0) FROM listing_scope_row_counts WHERE project_id=?;",
+        project_value);
+    ASSERT_TRUE(deferred_function_headers);
+    EXPECT_EQ(*deferred_function_headers, 0U);
+
+    ASSERT_TRUE(projection_store.finish_bulk_projection_build());
+    const auto completed_dirty_scopes = (*connection)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_rank_dirty_scopes WHERE project_id=?;", project_value);
+    ASSERT_TRUE(completed_dirty_scopes);
+    EXPECT_EQ(*completed_dirty_scopes, 0U);
+    const auto completed_function_headers = (*connection)->scalar_u64(
+        "SELECT COALESCE(SUM(function_header_rows),0) FROM listing_scope_row_counts WHERE project_id=?;",
+        project_value);
+    ASSERT_TRUE(completed_function_headers);
+    EXPECT_EQ(*completed_function_headers, function_count);
 }
 
 /// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.

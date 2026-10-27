@@ -85,12 +85,216 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 export namespace recode::runtime::rpc {
 
-/// Owns the normalized NDJSON interchange file until its bytes have been copied into project storage.
-class MigrationSnapshotFile final {
+/// Transfers extracted entities between the provider and importer with a fixed memory and queue-count budget.
+class MigrationEntityPipe final {
 public:
-    /// Creates a unique temporary snapshot filename without reusing caller-owned data.
+    /// Limits queued JSON payload bytes; one oversized entity is allowed only while the queue is otherwise empty.
+    static constexpr std::size_t maximum_queued_bytes{64U * 1024U * 1024U};
+    /// Bounds per-entity string/container overhead even when payloads are unusually small.
+    static constexpr std::size_t maximum_queued_entities{8192U};
+
+    /// Publishes one entity from the extraction worker, applying backpressure when the bounded queue is full.
+    [[nodiscard]] core::Result<void> push(core::contracts::MigrationEntity entity) {
+        const auto entity_bytes = entity.kind.size() + entity.source_id.size() + entity.payload_json.size();
+        std::unique_lock lock{mutex_};
+        not_full_.wait(lock, [&] {
+            return cancelled_ || closed_ ||
+                   (queue_.size() < maximum_queued_entities &&
+                    (entity_bytes <= maximum_queued_bytes - std::min(queued_bytes_, maximum_queued_bytes) ||
+                     queue_.empty()));
+        });
+        if (cancelled_ || closed_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The destination stopped consuming the migration entity stream"));
+        queued_bytes_ += entity_bytes;
+        queue_.push_back(std::move(entity));
+        not_empty_.notify_one();
+        return {};
+    }
+
+    /// Coalesces provider progress snapshots so the consumer can forward them without cross-thread RPC calls.
+    void publish_progress(const core::contracts::MigrationProgressSnapshot& progress) {
+        {
+            std::scoped_lock lock{mutex_};
+            latest_progress_ = progress;
+            has_progress_ = true;
+            ++progress_version_;
+        }
+        not_empty_.notify_all();
+    }
+
+    /// Waits for the provider's planned family counts while forwarding stage progress on the caller thread.
+    [[nodiscard]] core::Result<std::vector<core::contracts::MigrationEntityProgress>>
+    wait_for_extraction_plan(const core::contracts::MigrationProgressHandler& report) {
+        while (true) {
+            std::optional<core::contracts::MigrationProgressSnapshot> update;
+            {
+                std::unique_lock lock{mutex_};
+                if (has_progress_ && delivered_progress_version_ != progress_version_) {
+                    update = latest_progress_;
+                    delivered_progress_version_ = progress_version_;
+                } else if (closed_) {
+                    if (failure_)
+                        return std::unexpected(*failure_);
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "The migration provider ended before publishing its entity plan"));
+                } else {
+                    not_empty_.wait_for(lock, std::chrono::milliseconds{100});
+                    continue;
+                }
+            }
+            if (!update)
+                continue;
+            if (report)
+                report(*update);
+            if (update->phase == "extraction" && !update->entities.empty())
+                return update->entities;
+        }
+    }
+
+    /// Returns the next entity, forwarding coalesced extraction progress and waiting with bounded wake intervals.
+    [[nodiscard]] core::Result<std::optional<core::contracts::MigrationEntity>>
+    next(const core::contracts::MigrationProgressHandler& report) {
+        while (true) {
+            std::optional<core::contracts::MigrationProgressSnapshot> update;
+            std::optional<core::contracts::MigrationEntity> entity;
+            {
+                std::unique_lock lock{mutex_};
+                if (has_progress_ && delivered_progress_version_ != progress_version_) {
+                    update = latest_progress_;
+                    delivered_progress_version_ = progress_version_;
+                } else if (!queue_.empty()) {
+                    entity = std::move(queue_.front());
+                    queue_.pop_front();
+                    const auto entity_bytes = entity->kind.size() + entity->source_id.size() + entity->payload_json.size();
+                    queued_bytes_ -= std::min(queued_bytes_, entity_bytes);
+                    not_full_.notify_one();
+                } else if (failure_) {
+                    return std::unexpected(*failure_);
+                } else if (closed_) {
+                    return std::optional<core::contracts::MigrationEntity>{};
+                } else {
+                    not_empty_.wait_for(lock, std::chrono::milliseconds{100});
+                    continue;
+                }
+            }
+            if (update) {
+                if (report)
+                    report(*update);
+                continue;
+            }
+            return entity;
+        }
+    }
+
+    /// Finishes the channel after every final entity has been queued and retains the exact provider manifest.
+    void complete(core::contracts::MigrationManifest manifest) {
+        {
+            std::scoped_lock lock{mutex_};
+            manifest_ = std::move(manifest);
+            closed_ = true;
+        }
+        not_empty_.notify_all();
+        not_full_.notify_all();
+    }
+
+    /// Fails the channel and discards unconsumed entities so a partial source cannot look like a complete import.
+    void fail(core::Error error) {
+        {
+            std::scoped_lock lock{mutex_};
+            if (closed_ || cancelled_)
+                return;
+            failure_ = std::move(error);
+            queue_.clear();
+            queued_bytes_ = 0U;
+            closed_ = true;
+        }
+        not_empty_.notify_all();
+        not_full_.notify_all();
+    }
+
+    /// Returns the final manifest after successful end-of-stream.
+    [[nodiscard]] core::Result<core::contracts::MigrationManifest> manifest() const {
+        std::scoped_lock lock{mutex_};
+        if (failure_)
+            return std::unexpected(*failure_);
+        if (!closed_ || !manifest_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The migration provider manifest is not ready before the entity stream ends"));
+        return *manifest_;
+    }
+
+    /// Returns the latest provider counters without transferring ownership of the stream.
+    [[nodiscard]] std::vector<core::contracts::MigrationEntityProgress> latest_entities() const {
+        std::scoped_lock lock{mutex_};
+        return latest_progress_.entities;
+    }
+
+    /// Cancels a producer blocked by backpressure when the importer exits early.
+    void cancel() {
+        {
+            std::scoped_lock lock{mutex_};
+            cancelled_ = true;
+            closed_ = true;
+            queue_.clear();
+            queued_bytes_ = 0U;
+        }
+        not_empty_.notify_all();
+        not_full_.notify_all();
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable not_empty_;
+    std::condition_variable not_full_;
+    std::deque<core::contracts::MigrationEntity> queue_;
+    std::size_t queued_bytes_{};
+    bool has_progress_{};
+    bool closed_{};
+    bool cancelled_{};
+    std::uint64_t progress_version_{};
+    std::uint64_t delivered_progress_version_{};
+    core::contracts::MigrationProgressSnapshot latest_progress_;
+    std::optional<core::contracts::MigrationManifest> manifest_;
+    std::optional<core::Error> failure_;
+};
+
+/// Cancels a blocked entity producer before joining it during early RPC unwind.
+class MigrationExtractionThread final {
+public:
+    MigrationExtractionThread(std::shared_ptr<MigrationEntityPipe> pipe, std::jthread worker)
+        : pipe_(std::move(pipe)), worker_(std::move(worker)) {}
+
+    ~MigrationExtractionThread() {
+        if (worker_.joinable()) {
+            pipe_->cancel();
+            worker_.request_stop();
+            worker_.join();
+        }
+    }
+
+    MigrationExtractionThread(const MigrationExtractionThread&) = delete;
+    MigrationExtractionThread& operator=(const MigrationExtractionThread&) = delete;
+
+    void join() {
+        if (worker_.joinable())
+            worker_.join();
+    }
+
+private:
+    std::shared_ptr<MigrationEntityPipe> pipe_;
+    std::jthread worker_;
+};
+
+/// Owns one temporary file until its bytes have been copied into project storage.
+class MigrationTemporaryFile final {
+public:
+    /// Creates a unique temporary filename without reusing caller-owned data.
     /// @return Owned temporary path, or a filesystem diagnostic when no safe name can be reserved.
-    [[nodiscard]] static core::Result<MigrationSnapshotFile> create(std::string_view extension = ".ndjson") {
+    [[nodiscard]] static core::Result<MigrationTemporaryFile> create(std::string_view extension = ".tmp") {
         std::error_code error;
         const auto directory = std::filesystem::temp_directory_path(error);
         if (error)
@@ -108,39 +312,39 @@ public:
         auto path = directory / ("recode-migration-" + std::to_string(token) + std::string{extension});
         if (std::filesystem::exists(path, error) || error)
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::io_failure, "Unable to reserve a unique temporary migration snapshot"));
-        return MigrationSnapshotFile{std::move(path)};
+                core::DiagnosticCode::io_failure, "Unable to reserve a unique temporary migration file"));
+        return MigrationTemporaryFile{std::move(path)};
     }
 
-    /// Removes only the unique normalized snapshot owned by this migration request.
-    ~MigrationSnapshotFile() {
+    /// Removes only the unique temporary file owned by this migration request.
+    ~MigrationTemporaryFile() {
         std::error_code error;
         std::filesystem::remove(path_, error);
     }
 
     /// Prevents two owners from deleting the same migration output.
-    MigrationSnapshotFile(const MigrationSnapshotFile&) = delete;
+    MigrationTemporaryFile(const MigrationTemporaryFile&) = delete;
     /// Prevents assignment from replacing another request's temporary output.
-    MigrationSnapshotFile& operator=(const MigrationSnapshotFile&) = delete;
+    MigrationTemporaryFile& operator=(const MigrationTemporaryFile&) = delete;
     /// Transfers sole cleanup ownership of the generated snapshot path.
-    MigrationSnapshotFile(MigrationSnapshotFile&& other) noexcept : path_(std::move(other.path_)) {
+    MigrationTemporaryFile(MigrationTemporaryFile&& other) noexcept : path_(std::move(other.path_)) {
         other.path_.clear();
     }
     /// Prevents moving a second cleanup owner over this snapshot.
-    MigrationSnapshotFile& operator=(MigrationSnapshotFile&&) = delete;
+    MigrationTemporaryFile& operator=(MigrationTemporaryFile&&) = delete;
 
-    /// Returns the private path used by the extractor sink and object-store writer.
-    /// @return Unique normalized snapshot path owned by this value.
+    /// Returns the private temporary path owned by this value.
+    /// @return Unique temporary path.
     [[nodiscard]] const std::filesystem::path& path() const noexcept {
         return path_;
     }
 
 private:
-    /// Retains the request-specific snapshot path until its immutable object is published.
+    /// Retains the request-specific temporary path.
     /// @param path Unique temporary file path returned by the operating system temp directory.
-    explicit MigrationSnapshotFile(std::filesystem::path path) : path_(std::move(path)) {}
+    explicit MigrationTemporaryFile(std::filesystem::path path) : path_(std::move(path)) {}
 
-    /// Unique normalized snapshot file removed when this guard leaves scope.
+    /// Unique temporary file removed when this guard leaves scope.
     std::filesystem::path path_;
 };
 
@@ -2360,36 +2564,7 @@ private:
         }
     }
 
-    /// Appends a UTF-8 JSON string to a compact record buffer without constructing a generic JSON DOM.
-    /// @param destination Reusable snapshot line that receives one quoted and escaped string value.
-    /// @param value UTF-8 entity kind or source identity supplied by the validated migration provider.
-    /// @return Nothing; bytes outside JSON's required quote, backslash, and control escaping remain unchanged.
-    static void append_migration_json_string(std::string& destination, std::string_view value) {
-        static constexpr std::string_view hexadecimal_digits{"0123456789abcdef"};
-        destination.push_back('"');
-        for (const unsigned char character : value) {
-            switch (character) {
-            case '"': destination.append("\\\""); break;
-            case '\\': destination.append("\\\\"); break;
-            case '\b': destination.append("\\b"); break;
-            case '\f': destination.append("\\f"); break;
-            case '\n': destination.append("\\n"); break;
-            case '\r': destination.append("\\r"); break;
-            case '\t': destination.append("\\t"); break;
-            default:
-                if (character < 0x20U) {
-                    destination.append("\\u00");
-                    destination.push_back(hexadecimal_digits[character >> 4U]);
-                    destination.push_back(hexadecimal_digits[character & 0x0fU]);
-                } else {
-                    destination.push_back(static_cast<char>(character));
-                }
-            }
-        }
-        destination.push_back('"');
-    }
-
-    /// Validates a source, extracts a common snapshot, and publishes one durable migrated project.
+    /// Validates a source, streams normalized entities, and publishes one durable migrated project.
     /// @param params RPC object with formatId, sourcePath, destinationPath, and optional projectName.
     /// @param state_lock Backend-state lock protecting the current project transition and cleanup.
     /// @return Project identity, exact entity counts, and event/projection/object-store sizes.
@@ -2427,12 +2602,18 @@ private:
         // Publish before validation so early source and destination failures still reach the new-window progress report.
         std::uint64_t notification_sequence{};
         std::vector<core::contracts::MigrationEntityProgress> extraction_progress_entities;
+        std::shared_ptr<MigrationEntityPipe> extraction_pipe;
         core::contracts::MigrationProgressSnapshot last_progress{
             .phase = "validation", .message = "Validating migration source and destination", .active_kind = {},
             .completed_work = 0U, .total_work = 0U, .entities = {}};
         const core::contracts::MigrationProgressHandler report = [&](const auto& progress) {
             auto visible = progress;
             if (visible.phase == "projection") {
+                if (extraction_pipe) {
+                    auto latest = extraction_pipe->latest_entities();
+                    if (!latest.empty())
+                        extraction_progress_entities = std::move(latest);
+                }
                 visible.entities = extraction_progress_entities;
             } else if (visible.phase != "failed" && visible.phase != "complete") {
                 extraction_progress_entities = visible.entities;
@@ -2534,21 +2715,9 @@ private:
             throw RpcError{-32602, message};
         }
 
-        const auto temporary = MigrationSnapshotFile::create();
-        if (!temporary)
-            throw RpcError{-32001, temporary.error().message};
-        const auto temporary_primary_binary = MigrationSnapshotFile::create(".exe");
+        const auto temporary_primary_binary = MigrationTemporaryFile::create(".exe");
         if (!temporary_primary_binary)
             throw RpcError{-32001, temporary_primary_binary.error().message};
-        // One bounded reusable stream buffer and one line write per entity avoid formatted iostream/DOM work in the
-        // multi-million-record hot path. A previous unusually large payload cannot keep its capacity forever.
-        std::vector<char> snapshot_stream_buffer(1024U * 1024U);
-        std::ofstream snapshot_output;
-        static_cast<void>(snapshot_output.rdbuf()->pubsetbuf(
-            snapshot_stream_buffer.data(), static_cast<std::streamsize>(snapshot_stream_buffer.size())));
-        snapshot_output.open(temporary->path(), std::ios::binary | std::ios::trunc);
-        if (!snapshot_output)
-            throw RpcError{-32001, "Unable to create the normalized migration snapshot"};
         outcome.stage = "extract_source";
         JsonValue program_metadata{JsonValue::Object{}};
         JsonValue::Array imported_bookmarks;
@@ -2557,165 +2726,163 @@ private:
         std::string compiler = "unknown";
         std::uint64_t primary_binary_byte_size{};
         std::uint64_t primary_file_bytes_record_count{};
-        std::string snapshot_line;
-        snapshot_line.reserve(1024U);
-        const core::contracts::MigrationEntityHandler accept = [&](core::contracts::MigrationEntity entity)
-            -> core::Result<void> {
-            // Migration providers serialize typed entity values into JSON objects before invoking this handler.
-            // Keep the payload opaque here: parsing each of millions of records only to serialize it again would
-            // duplicate the provider's work and stall projection, while Projected references decode their fields.
-            if (entity.kind == "memory_file_bytes") {
-                if (primary_file_bytes_record_count++ != 0U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "The migration source contains more than one primary file-bytes record"));
-                const auto extracted = write_migration_hex_field(
-                    entity.payload_json, "original_bytes_hex", temporary_primary_binary->path());
-                if (!extracted)
-                    return std::unexpected(extracted.error());
-                if (*extracted == 0U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::parse_failure, "The migration source executable is empty"));
-                primary_binary_byte_size = *extracted;
-            }
-            if (entity.kind == "program") {
-                JsonValue payload;
+        if (inspection->source_snapshot_id.empty())
+            throw RpcError{-32001, "The migration provider did not expose a stable source identity before extraction"};
+
+        extraction_pipe = std::make_shared<MigrationEntityPipe>();
+        const auto extraction_context = telemetry::capture_context();
+        MigrationExtractionThread extraction_worker{
+            extraction_pipe,
+            std::jthread{[pipe = extraction_pipe, &migrator, source_inspection = *inspection,
+                          extraction_context]() mutable {
+                telemetry::ContextScope context_scope{extraction_context};
+                telemetry::Span extraction_span{"rpc.project.migrate.extract_entities",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "project"};
+                extraction_span.attribute("recode.migration.format_id", source_inspection.format.id);
                 try {
-                    payload = JsonValue::parse(entity.payload_json);
-                } catch (const std::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid Program JSON"));
-                }
-                program_metadata = payload;
-                if (const auto* name = payload.find("name"); name != nullptr && name->is_string())
-                    source_program_name = name->string();
-                if (const auto* language = payload.find("language_id"); language != nullptr && language->is_string())
-                    architecture = language->string();
-                if (const auto* compiler_id = payload.find("compiler_spec_id");
-                    compiler_id != nullptr && compiler_id->is_string())
-                    compiler = compiler_id->string();
-            }
-            if (entity.kind == "bookmark") {
-                JsonValue payload;
-                try {
-                    payload = JsonValue::parse(entity.payload_json);
-                } catch (const std::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid bookmark JSON"));
-                }
-                const auto* address = payload.find("address");
-                if (!payload.is_object() || address == nullptr || !address->is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated bookmark has no listing address"));
-                std::string category;
-                std::string comment;
-                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
-                    for (const auto& field : fields->array()) {
-                        if (!field.is_object())
-                            continue;
-                        const auto* name = field.find("name");
-                        const auto* values = field.find("value");
-                        if (name == nullptr || !name->is_string() || values == nullptr)
-                            continue;
-                        const auto* value = values->is_array() && !values->array().empty()
-                                                ? &values->array().front()
-                                                : values;
-                        if (!value->is_string())
-                            continue;
-                        if (name->string() == "Category")
-                            category = value->string();
-                        else if (name->string() == "Comment")
-                            comment = value->string();
+                    auto result = migrator.extract(
+                        source_inspection,
+                        [pipe](core::contracts::MigrationEntity entity) {
+                            return pipe->push(std::move(entity));
+                        },
+                        [pipe](const core::contracts::MigrationProgressSnapshot& progress) {
+                            pipe->publish_progress(progress);
+                        });
+                    if (!result) {
+                        extraction_span.fail(result.error(), "extract_source");
+                        pipe->fail(result.error());
+                        return;
                     }
+                    extraction_span.attribute("recode.migration.entity_family_count",
+                                              bounded_json_integer(result->entities.size()).integer());
+                    extraction_span.result("completed");
+                    pipe->complete(std::move(*result));
+                } catch (const std::exception& error) {
+                    auto failure = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The migration extraction worker stopped unexpectedly", error.what());
+                    extraction_span.fail(failure, "extract_worker_exception");
+                    pipe->fail(std::move(failure));
+                } catch (...) {
+                    auto failure = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The migration extraction worker stopped unexpectedly");
+                    extraction_span.fail(failure, "extract_worker_exception");
+                    pipe->fail(std::move(failure));
                 }
-                const auto name = !comment.empty() ? comment : !category.empty() ? category : entity.source_id;
-                imported_bookmarks.push_back(object({
-                    {"id", "bookmark.ghidra." + core::sha256_digest_hex(entity.source_id)},
-                    {"entryId", "ghidra-import"},
-                    {"address", address->string()},
-                    {"color", "blue"},
-                    {"comment", comment},
-                    {"name", name},
-                    {"category", category},
-                    {"lastModified", std::int64_t{0}},
-                }));
-            }
-            if (entity.payload_json.size() >
-                static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_mismatch, "A migration entity exceeds the snapshot write limit"));
-            snapshot_line.clear();
-            snapshot_line.append("{\"record\":\"entity\",\"schema_version\":1,\"kind\":");
-            append_migration_json_string(snapshot_line, entity.kind);
-            snapshot_line.append(",\"source_id\":");
-            append_migration_json_string(snapshot_line, entity.source_id);
-            snapshot_line.append(",\"payload\":");
-            snapshot_line.append(entity.payload_json);
-            snapshot_line.append("}\n");
-            snapshot_output.write(snapshot_line.data(), static_cast<std::streamsize>(snapshot_line.size()));
-            if (!snapshot_output)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::io_failure, "Unable to write the normalized migration snapshot"));
-            if (snapshot_line.capacity() > 64U * 1024U * 1024U) {
-                std::string{}.swap(snapshot_line);
-                snapshot_line.reserve(1024U);
-            }
-            return {};
-        };
-        const auto manifest_result = [&]() -> core::Result<core::contracts::MigrationManifest> {
-            telemetry::Span snapshot_span{"rpc.project.migrate.extract_snapshot", telemetry::current_operation_id(),
-                                          telemetry::SpanKind::internal, "project"};
-            snapshot_span.attribute("recode.migration.format_id", format.id);
-            auto result = migrator.extract(*inspection, accept, report);
-            if (!result) {
-                snapshot_span.fail(result.error(), "extract_source");
+            }}};
+
+        const auto plan_result = extraction_pipe->wait_for_extraction_plan(report);
+        if (!plan_result) {
+            outcome.failure_category = "source_extraction_failed";
+            publish_failure(plan_result.error().message);
+            span.fail(plan_result.error(), "extract_source_plan");
+            throw RpcError{-32001, plan_result.error().message};
+        }
+        auto extraction_entities = *plan_result;
+        const auto program_plan = std::ranges::find(
+            extraction_entities, "program", &core::contracts::MigrationEntityProgress::kind);
+        const auto file_bytes_plan = std::ranges::find(
+            extraction_entities, "memory_file_bytes", &core::contracts::MigrationEntityProgress::kind);
+        if (program_plan == extraction_entities.end() || program_plan->total != 1U ||
+            (file_bytes_plan != extraction_entities.end() && file_bytes_plan->total > 1U)) {
+            outcome.failure_category = "source_extraction_failed";
+            const auto message = "The migration extraction plan has invalid Program or primary file-byte counts";
+            publish_failure(message);
+            throw RpcError{-32001, message};
+        }
+        std::vector<core::contracts::MigrationEntity> prefetched_entities;
+        prefetched_entities.reserve(2U);
+        auto first_entity = extraction_pipe->next(report);
+        if (!first_entity || !first_entity->has_value() || (**first_entity).kind != "program") {
+            const auto error = first_entity
+                                   ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "The migration source did not begin with its Program entity")
+                                   : first_entity.error();
+            outcome.failure_category = "source_extraction_failed";
+            publish_failure(error.message);
+            throw RpcError{-32001, error.message};
+        }
+        auto program_entity = std::move(**first_entity);
+        try {
+            program_metadata = JsonValue::parse(program_entity.payload_json);
+        } catch (const std::exception&) {
+            const auto message = "A migration provider emitted invalid Program JSON";
+            outcome.failure_category = "source_extraction_failed";
+            publish_failure(message);
+            throw RpcError{-32001, message};
+        }
+        if (!program_metadata.is_object())
+            throw RpcError{-32001, "A migration provider emitted a non-object Program payload"};
+        if (const auto* name = program_metadata.find("name"); name != nullptr && name->is_string())
+            source_program_name = name->string();
+        if (const auto* language = program_metadata.find("language_id"); language != nullptr && language->is_string())
+            architecture = language->string();
+        if (const auto* compiler_id = program_metadata.find("compiler_spec_id");
+            compiler_id != nullptr && compiler_id->is_string())
+            compiler = compiler_id->string();
+        prefetched_entities.push_back(std::move(program_entity));
+
+        if (file_bytes_plan != extraction_entities.end() && file_bytes_plan->total == 1U) {
+            auto bytes_entity_result = extraction_pipe->next(report);
+            if (!bytes_entity_result || !bytes_entity_result->has_value() ||
+                (**bytes_entity_result).kind != "memory_file_bytes") {
+                const auto error = bytes_entity_result
+                                       ? core::Error::make(
+                                             core::DiagnosticCode::event_corrupt,
+                                             "The migration source did not emit saved file bytes before project entities")
+                                       : bytes_entity_result.error();
                 outcome.failure_category = "source_extraction_failed";
-                publish_failure(result.error().message);
-                span.fail(result.error(), "extract_source");
-                return std::unexpected(result.error());
+                publish_failure(error.message);
+                throw RpcError{-32001, error.message};
             }
-            snapshot_span.result("completed");
-            return result;
-        }();
-        if (!manifest_result)
-            throw RpcError{-32001, manifest_result.error().message};
-        const auto& manifest = *manifest_result;
+            auto bytes_entity = std::move(**bytes_entity_result);
+            const auto extracted = write_migration_hex_field(
+                bytes_entity.payload_json, "original_bytes_hex", temporary_primary_binary->path());
+            if (!extracted || *extracted == 0U) {
+                const auto error = extracted
+                                       ? core::Error::make(core::DiagnosticCode::parse_failure,
+                                                           "The migration source executable is empty")
+                                       : extracted.error();
+                outcome.failure_category = "source_extraction_failed";
+                publish_failure(error.message);
+                throw RpcError{-32001, error.message};
+            }
+            primary_binary_byte_size = *extracted;
+            primary_file_bytes_record_count = 1U;
+            // The binary was written directly to its bounded temporary file. The importer only needs the family
+            // and source identity for progress accounting because file bytes are not a canonical project event.
+            bytes_entity.payload_json.clear();
+            prefetched_entities.push_back(std::move(bytes_entity));
+        }
+
+        extraction_entities = extraction_pipe->latest_entities();
+        if (extraction_entities.empty())
+            extraction_entities = *plan_result;
         std::uint64_t entity_total{};
         JsonValue::Object entity_counts;
         JsonValue::Array entity_summaries;
-        for (const auto& entity : manifest.entities) {
+        for (const auto& entity : extraction_entities) {
             if (entity.total > std::numeric_limits<std::uint64_t>::max() - entity_total)
                 throw RpcError{-32001, "The migration entity total exceeds the supported project range"};
             entity_total += entity.total;
             entity_counts.emplace(entity.kind, bounded_json_integer(entity.total));
             entity_summaries.push_back(object({{"kind", entity.kind},
                                                {"displayName", entity.display_name},
-                                               {"completed", bounded_json_integer(entity.completed)},
+                                               {"completed", bounded_json_integer(entity.total)},
                                                {"total", bounded_json_integer(entity.total)},
                                                {"complete", true}}));
         }
-        snapshot_output << object({{"record", "complete"},
-                                   {"schema_version", std::int64_t{1}},
-                                   {"entity_count", bounded_json_integer(entity_total)}}).stringify()
-                       << '\n';
-        snapshot_output.flush();
-        snapshot_output.close();
-        if (!snapshot_output)
-            throw RpcError{-32001, "Unable to finish the normalized migration snapshot"};
-        std::error_code snapshot_size_error;
-        const auto normalized_snapshot_bytes = std::filesystem::file_size(temporary->path(), snapshot_size_error);
-        if (snapshot_size_error)
-            throw RpcError{-32001, "Unable to measure the normalized migration snapshot"};
+        core::contracts::MigrationManifest manifest;
         telemetry::log_required(
-            telemetry::Severity::info, "project", "Normalized migration snapshot extraction completed",
+            telemetry::Severity::info, "project", "Streaming normalized migration entities into the project",
             std::array{telemetry::Field{"recode.migration.format_id", format.id},
-                       telemetry::Field{"recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
-                           entity_total, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
-                       telemetry::Field{"recode.migration.snapshot_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
-                           normalized_snapshot_bytes,
-                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
-        const auto entity_counts_json = JsonValue{entity_counts}.stringify();
-
+                       telemetry::Field{"recode.migration.entity_count",
+                                        bounded_json_integer(entity_total).integer()},
+                       telemetry::Field{"recode.migration.stream_queue_byte_limit",
+                                        static_cast<std::int64_t>(MigrationEntityPipe::maximum_queued_bytes)},
+                       telemetry::Field{"recode.migration.intermediate_snapshot_file_bytes", std::int64_t{0}}});
         auto projected_progress = last_progress;
         projected_progress.phase = "projection";
         projected_progress.message = "Building the ReCode event log and entity projection";
@@ -2723,9 +2890,9 @@ private:
         projected_progress.total_work = entity_total > std::numeric_limits<std::uint64_t>::max() / 2U
                                             ? std::numeric_limits<std::uint64_t>::max()
                                             : entity_total * 2U;
-        projected_progress.completed_work = std::min(entity_total, projected_progress.total_work);
-        projected_progress.entities = manifest.entities;
-        projected_progress.projection_entities = manifest.entities;
+        projected_progress.completed_work = std::min(last_progress.completed_work, projected_progress.total_work);
+        projected_progress.entities = extraction_entities;
+        projected_progress.projection_entities = extraction_entities;
         for (auto& entity : projected_progress.projection_entities) {
             entity.completed = 0U;
             entity.complete = entity.total == 0U;
@@ -2782,15 +2949,134 @@ private:
             open_descriptor(descriptor, state_lock, true);
             auto source_metadata = JsonValue::parse(inspection->metadata_json);
             source_metadata.object().emplace("program", std::move(program_metadata));
-            const auto persisted = project_state_.facade->import_migration_snapshot(
-                temporary->path(), format.id, source_program_name, inspection->path.generic_string(),
-                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify(), manifest.entities,
-                report);
+            const auto retain_bookmark = [&](const core::contracts::MigrationEntity& entity) -> core::Result<void> {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid bookmark JSON"));
+                }
+                const auto* address = payload.find("address");
+                if (!payload.is_object() || address == nullptr || !address->is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated bookmark has no listing address"));
+                std::string category;
+                std::string comment;
+                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
+                    for (const auto& field : fields->array()) {
+                        if (!field.is_object())
+                            continue;
+                        const auto* name = field.find("name");
+                        const auto* values = field.find("value");
+                        if (name == nullptr || !name->is_string() || values == nullptr)
+                            continue;
+                        const auto* value = values->is_array() && !values->array().empty()
+                                                ? &values->array().front()
+                                                : values;
+                        if (!value->is_string())
+                            continue;
+                        if (name->string() == "Category")
+                            category = value->string();
+                        else if (name->string() == "Comment")
+                            comment = value->string();
+                    }
+                }
+                const auto name = !comment.empty() ? comment : !category.empty() ? category : entity.source_id;
+                imported_bookmarks.push_back(object({
+                    {"id", "bookmark.ghidra." + core::sha256_digest_hex(entity.source_id)},
+                    {"entryId", "ghidra-import"},
+                    {"address", address->string()},
+                    {"color", "blue"},
+                    {"comment", comment},
+                    {"name", name},
+                    {"category", category},
+                    {"lastModified", std::int64_t{0}},
+                }));
+                return {};
+            };
+            std::size_t prefetched_index{};
+            bool final_manifest_verified{};
+            const auto verify_final_manifest = [&]() -> core::Result<void> {
+                auto result = extraction_pipe->manifest();
+                if (!result)
+                    return std::unexpected(result.error());
+                if (result->format_id != format.id ||
+                    result->source_snapshot_id != inspection->source_snapshot_id)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "The final migration manifest does not match the inspected source identity"));
+                for (const auto& expected : extraction_entities) {
+                    const auto actual = std::ranges::find(
+                        result->entities, expected.kind, &core::contracts::MigrationEntityProgress::kind);
+                    if (actual == result->entities.end() || actual->total != expected.total ||
+                        actual->completed != expected.total)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_mismatch,
+                            "The final migration manifest disagrees with streamed entity counts"));
+                }
+                if (result->entities.size() != extraction_entities.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_mismatch,
+                        "The final migration manifest contains unplanned entity families"));
+                manifest = std::move(*result);
+                final_manifest_verified = true;
+                return {};
+            };
+            const core::contracts::MigrationEntityReader read_entity = [&]()
+                -> core::Result<std::optional<core::contracts::MigrationEntity>> {
+                std::optional<core::contracts::MigrationEntity> entity;
+                if (prefetched_index < prefetched_entities.size()) {
+                    entity = std::move(prefetched_entities[prefetched_index++]);
+                } else {
+                    auto next = extraction_pipe->next(report);
+                    if (!next)
+                        return std::unexpected(next.error());
+                    entity = std::move(*next);
+                    if (!entity) {
+                        const auto verified = verify_final_manifest();
+                        if (!verified) {
+                            outcome.failure_category = "source_extraction_failed";
+                            publish_failure(verified.error().message);
+                            span.fail(verified.error(), "validate_extraction_manifest");
+                            return std::unexpected(verified.error());
+                        }
+                    }
+                }
+                if (entity && entity->kind == "bookmark") {
+                    const auto retained = retain_bookmark(*entity);
+                    if (!retained)
+                        return std::unexpected(retained.error());
+                }
+                return entity;
+            };
+            const core::contracts::MigrationEntityProgressReader extraction_progress = [pipe = extraction_pipe] {
+                return pipe->latest_entities();
+            };
+            const auto persisted = project_state_.facade->import_migration_stream(
+                read_entity, format.id, source_program_name, inspection->path.generic_string(),
+                inspection->source_snapshot_id, source_metadata.stringify(), extraction_entities,
+                extraction_progress, report);
             if (!persisted) {
                 outcome.failure_category = "project_persistence_failed";
                 publish_failure(persisted.error().message);
-                span.fail(persisted.error(), "persist_project_snapshot");
+                span.fail(persisted.error(), "persist_project_stream");
+                extraction_pipe->cancel();
                 throw RpcError{-32001, persisted.error().message};
+            }
+            extraction_worker.join();
+            if (!final_manifest_verified)
+                throw RpcError{-32001, "The migration stream ended without a verified source manifest."};
+            extraction_entities = manifest.entities;
+            entity_counts.clear();
+            entity_summaries.clear();
+            for (const auto& entity : manifest.entities) {
+                entity_counts.emplace(entity.kind, bounded_json_integer(entity.total));
+                entity_summaries.push_back(object({{"kind", entity.kind},
+                                                   {"displayName", entity.display_name},
+                                                   {"completed", bounded_json_integer(entity.completed)},
+                                                   {"total", bounded_json_integer(entity.total)},
+                                                   {"complete", entity.complete}}));
             }
             listing_state_.bookmarks = std::move(imported_bookmarks);
             project_state_.analyzed = true;
@@ -2838,6 +3124,9 @@ private:
             publish_migration_progress(completed_progress, ++notification_sequence);
             span.attribute("recode.migration.entity_count", bounded_json_integer(entity_total).integer());
             span.attribute("recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer());
+            span.attribute("recode.migration.stream_payload_bytes",
+                           bounded_json_integer(persisted->snapshot_bytes).integer());
+            span.attribute("recode.migration.intermediate_snapshot_file_bytes", std::int64_t{0});
             span.attribute("recode.project.migration.events_log_bytes",
                            bounded_json_integer(persisted->events_log_bytes).integer());
             span.attribute("recode.project.migration.projection_bytes",

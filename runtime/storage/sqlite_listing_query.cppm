@@ -410,40 +410,41 @@ public:
         const std::function<core::Result<void>(const contracts::ListingQueryRecord&)>& visitor,
         std::stop_token cancellation = {},
         contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan) const {
-        std::scoped_lock lock(cache_mutex_);
-        if (!visitor || cancellation.stop_requested())
-            return std::unexpected(!visitor
-                                       ? core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                           "Listing scope visitor is required")
-                                       : sqlite_listing_query_detail::cancelled_error());
-        auto manifest = load_scope_manifest(address_space, scope_start, cancellation);
-        if (!manifest)
-            return std::unexpected(manifest.error());
-        if (manifest->empty())
-            return {};
-        const ScopeCacheKey cache_key{std::string{address_space}, scope_start};
-        const bool already_cached = cached_groups_.contains(cache_key);
-        std::vector<OverlayRecord> scope_overlays;
-        if (!already_cached) {
-            auto overlays = load_scope_overlays(*manifest, cancellation);
-            if (!overlays)
-                return std::unexpected(overlays.error());
-            scope_overlays = std::move(*overlays);
-        }
-        auto group = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access,
-                                already_cached ? nullptr : std::addressof(scope_overlays));
-        if (!group)
-            return std::unexpected(group.error());
-        for (const auto& record : (*group)->records) {
-            if (cancellation.stop_requested())
-                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-            auto decoded = decode_record(**group, record, access);
-            if (!decoded)
-                return std::unexpected(decoded.error());
-            if (const auto accepted = visitor(*decoded); !accepted)
-                return accepted;
-        }
-        return {};
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Listing scope visitor is required"));
+        return visit_scope_candidates(
+            address_space, scope_start,
+            [this, &visitor, access](auto& group, const auto& record) -> core::Result<void> {
+                auto decoded = decode_record(group, record, access);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                return visitor(*decoded);
+            },
+            cancellation, access);
+    }
+
+    /// Visits effective candidate boundaries without parsing or allocating compatibility instruction snapshots.
+    /// @param address_space Exact address-space identity.
+    /// @param scope_start Aligned 16 KiB scope start.
+    /// @param visitor Receives one active candidate's address offset and byte length.
+    /// @param cancellation Cooperative cancellation checked between candidate records.
+    /// @param access Cache policy for the bounded scope's immutable objects.
+    /// @return Success after all boundaries are visited, or a cancellation, storage, or chunk-integrity diagnostic.
+    [[nodiscard]] core::Result<void> visit_scope_boundaries(
+        std::string_view address_space, std::uint64_t scope_start,
+        const std::function<core::Result<void>(std::uint64_t, std::uint32_t)>& visitor,
+        std::stop_token cancellation = {},
+        contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan) const {
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Listing boundary visitor is required"));
+        return visit_scope_candidates(
+            address_space, scope_start,
+            [&visitor](auto& group, const auto& record) {
+                return visitor(record_address(group, record), record_length(group, record));
+            },
+            cancellation, access);
     }
 
     /// Returns one positional page in stable address order without retaining a project-wide instruction vector.
@@ -1530,6 +1531,47 @@ private:
         if (reference.effective_record)
             return static_cast<std::uint32_t>(reference.effective_record->instruction.length);
         return group.chunks[reference.chunk_index].second.records()[reference.record_index].length;
+    }
+
+    /// Loads one bounded effective scope and dispatches its compact candidate references to a purpose-specific visitor.
+    /// @param address_space Exact address-space identity.
+    /// @param scope_start Aligned 16 KiB scope start.
+    /// @param visitor Receives the loaded group and one ordered candidate boundary reference at a time.
+    /// @param cancellation Cooperative cancellation checked before IO and between candidates.
+    /// @param access Cache policy for the bounded scope's immutable objects.
+    /// @return Success after the active scope is visited, or a cancellation, storage, or chunk-integrity diagnostic.
+    template <class Visitor>
+    [[nodiscard]] core::Result<void> visit_scope_candidates(
+        std::string_view address_space, std::uint64_t scope_start, Visitor&& visitor,
+        std::stop_token cancellation, contracts::QueryAccessPattern access) const {
+        std::scoped_lock lock{cache_mutex_};
+        if (cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        auto manifest = load_scope_manifest(address_space, scope_start, cancellation);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        if (manifest->empty())
+            return {};
+        const ScopeCacheKey cache_key{std::string{address_space}, scope_start};
+        const bool already_cached = cached_groups_.contains(cache_key);
+        std::vector<OverlayRecord> scope_overlays;
+        if (!already_cached) {
+            auto overlays = load_scope_overlays(*manifest, cancellation);
+            if (!overlays)
+                return std::unexpected(overlays.error());
+            scope_overlays = std::move(*overlays);
+        }
+        auto group = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access,
+                                already_cached ? nullptr : std::addressof(scope_overlays));
+        if (!group)
+            return std::unexpected(group.error());
+        for (const auto& record : (*group)->records) {
+            if (cancellation.stop_requested())
+                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+            if (auto accepted = std::invoke(visitor, **group, record); !accepted)
+                return accepted;
+        }
+        return {};
     }
 
     /// Returns the stable candidate identity used for deterministic ordering and overlay lookup.

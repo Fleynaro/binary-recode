@@ -30,8 +30,8 @@ inline constexpr std::uint32_t instruction_chunk_object_schema{2U};
 inline constexpr std::string_view instruction_chunk_magic{"RELIST02"};
 /// Major version of the canonical instruction-chunk payload header.
 inline constexpr std::uint16_t instruction_chunk_binary_major{2U};
-/// Minor version of the canonical instruction-chunk payload header.
-inline constexpr std::uint16_t instruction_chunk_binary_minor{0U};
+/// Minor version of the canonical instruction-chunk payload header; version one adds declared optional feature bits.
+inline constexpr std::uint16_t instruction_chunk_binary_minor{1U};
 /// Active primary-input object schema.
 inline constexpr std::uint32_t primary_input_object_schema{1U};
 /// Active primary-input manifest text schema.

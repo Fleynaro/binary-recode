@@ -239,25 +239,26 @@ public:
         return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
-    /// Commits a normalized source snapshot through the project's immutable-object, event, and projection path.
-    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// Commits a bounded provider stream through the project's immutable-object, event, and projection path.
+    /// @param read_entity Pulls normalized provider-neutral entities until it returns an empty optional.
     /// @param format_id Stable source-format identity registered by a migration provider.
     /// @param source_name Display-safe source Program name.
     /// @param source_path Canonical source file or folder selected for migration.
     /// @param source_snapshot_id Provider identity or digest describing the exported source state.
-    /// @param entity_counts_json Compact JSON object with exact normalized entity family counts.
+    /// @param extraction_entities Exact normalized entity family totals from the provider's extraction plan.
     /// @param source_metadata_json Provider-neutral source metadata retained with the event.
     /// @return Durable revision and measured project storage totals, or a persistence diagnostic.
-    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
-        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
-        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_stream(
+        const core::contracts::MigrationEntityReader& read_entity, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id,
         std::string source_metadata_json,
         const std::vector<core::contracts::MigrationEntityProgress>& extraction_entities,
+        const core::contracts::MigrationEntityProgressReader& extraction_progress,
         const core::contracts::MigrationProgressHandler& report) {
-        return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
-                                                   std::move(source_path), std::move(source_snapshot_id),
-                                                   std::move(entity_counts_json), std::move(source_metadata_json),
-                                                   extraction_entities, report);
+        return session_->import_migration_stream(read_entity, std::move(format_id), std::move(source_name),
+                                                 std::move(source_path), std::move(source_snapshot_id),
+                                                 std::move(source_metadata_json), extraction_entities,
+                                                 extraction_progress, report);
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
