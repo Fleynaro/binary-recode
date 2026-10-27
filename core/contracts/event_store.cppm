@@ -50,7 +50,11 @@ struct EventHistoryPosition final {
 };
 
 /// Maximum number of envelopes allowed in one atomic physical event-log frame.
-inline constexpr std::size_t maximum_event_batch_event_count{4096U};
+/// Large one-shot migration imports use this bounded ceiling to publish one log/projection transaction.
+inline constexpr std::size_t maximum_event_batch_event_count{16'384U};
+
+/// Maximum number of envelopes returned by one indexed multi-event lookup.
+inline constexpr std::size_t maximum_event_read_batch_event_count{4096U};
 
 /// Maximum source payload bytes staged by one atomic physical event-log frame.
 inline constexpr std::uint64_t maximum_event_batch_input_bytes{64U * 1024U * 1024U};

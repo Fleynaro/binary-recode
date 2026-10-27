@@ -465,12 +465,21 @@ using SqliteParameter =
 /// Uses SQLite's integer storage class when a decimal value fits exactly without signed-range narrowing.
 /// @param value Decimal integer text whose existing affinity behavior must remain exact.
 /// @return Signed integer parameter for representable values, otherwise the original text parameter.
-[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::string value) {
+[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::string_view value) {
     std::int64_t integer{};
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), integer);
     if (error == std::errc{} && end == value.data() + value.size())
         return integer;
-    return value;
+    return std::string{value};
+}
+
+/// Uses SQLite's integer storage class for a representable unsigned value without first allocating decimal text.
+/// @param value Unsigned value supplied by a migration or projection reducer.
+/// @return Signed SQLite integer when representable, otherwise exact decimal text.
+[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::uint64_t value) {
+    if (value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return static_cast<std::int64_t>(value);
+    return std::to_string(value);
 }
 
 /// Owns one SQLite connection, its bounded cached-write statements, and the synchronization boundary for SQL access.

@@ -717,7 +717,7 @@ public:
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.event_store.read.event_count", static_cast<std::int64_t>(event_ids.size()));
-        if (event_ids.size() > core::contracts::maximum_event_batch_event_count) {
+        if (event_ids.size() > core::contracts::maximum_event_read_batch_event_count) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Selected event batch exceeds the supported bounded read size");
             span.fail(error, "validate_batch_size");

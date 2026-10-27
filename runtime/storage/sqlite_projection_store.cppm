@@ -22,12 +22,90 @@ import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.observability.telemetry;
 
+namespace recode::runtime::storage::detail {
+
+namespace {
+
+namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
+
+/// Temporary page-cache limit used only while one canonical project-migration batch is being projected.
+constexpr std::uint32_t migration_projection_cache_kib{256U * 1024U};
+constexpr std::string_view migration_correlation_prefix{"migration-"};
+constexpr std::size_t migration_search_index_batch_size{1500U};
+
+/// One bounded event's fields decoded once for history and current-entity projection writes.
+struct DecodedProjectionEvent final {
+    const core::events::EventEnvelope* envelope{};
+    std::map<std::string, std::string> fields;
+};
+
+/// One bounded event's history text prepared on migration workers before ordered SQLite projection writes.
+struct PreparedEventHistory final {
+    std::string search_text;
+    std::string title;
+    std::string summary;
+    std::string description;
+    bool ready{};
+};
+
+/// Appends bound values in place so large projection batches do not copy an initializer_list of temporary variants.
+template <class Value>
+void append_sqlite_parameter(std::vector<SqliteParameter>& output, Value&& value) {
+    output.emplace_back(std::forward<Value>(value));
+}
+
+/// Appends one row's already ordered SQLite values without constructing an intermediate initializer_list.
+template <class... Values>
+void append_sqlite_parameters(std::vector<SqliteParameter>& output, Values&&... values) {
+    (append_sqlite_parameter(output, std::forward<Values>(values)), ...);
+}
+
+/// Restores the writer's normal cache budget and releases pages after a migration batch, including failed batches.
+struct MigrationProjectionCacheRestore final {
+    SqliteConnection* connection{};
+    std::int64_t previous_cache_setting{};
+    bool active{};
+
+    [[nodiscard]] core::Result<void> restore() {
+        if (!active)
+            return {};
+        active = false;
+        const auto restored = connection->execute("PRAGMA cache_size=" +
+                                                  std::to_string(previous_cache_setting) + ";");
+        const auto shrunk = connection->execute("PRAGMA shrink_memory;");
+        if (!restored)
+            return std::unexpected(restored.error());
+        if (!shrunk)
+            return std::unexpected(shrunk.error());
+        return {};
+    }
+
+    ~MigrationProjectionCacheRestore() {
+        if (!active)
+            return;
+        try {
+            const auto result = restore();
+            if (!result)
+                telemetry::log(telemetry::Severity::warning, "storage",
+                               "Unable to restore SQLite page-cache settings after migration batch",
+                               std::array{telemetry::Field{"recode.error.message", result.error().message}});
+        } catch (...) {
+            telemetry::log(telemetry::Severity::warning, "storage",
+                           "Exception while restoring SQLite page-cache settings after migration batch");
+        }
+    }
+};
+
+} // namespace
+
+} // namespace recode::runtime::storage::detail
+
 export namespace recode::runtime::storage {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
-
 
 /// Couples entity, reference, and listing readers to one SQLite transaction so a query snapshot cannot mix revisions.
 struct SqliteProjectQuerySnapshot final {
@@ -185,6 +263,13 @@ public:
                 }
                 return open(project);
             }
+        }
+        // Keep fresh-schema DDL in one SQLite transaction. Without this, each CREATE TABLE/INDEX/FTS statement can
+        // force its own FULL-synchronous DELETE-journal commit while opening a new project.
+        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+            span.attribute("recode.storage.sqlite.failure_stage", "begin_schema_transaction");
+            span.fail(begun.error(), "begin_schema_transaction");
+            return std::unexpected(begun.error());
         }
         const auto schema = connection_->execute(
             "CREATE TABLE IF NOT EXISTS projection_checkpoint(project_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
@@ -486,6 +571,7 @@ public:
             "CREATE INDEX IF NOT EXISTS symbols_by_address ON symbols(space,address,entity_id);"
             "CREATE INDEX IF NOT EXISTS regions_by_address ON memory_regions(space,start_address,end_address);");
         if (!schema) {
+            static_cast<void>(connection_->execute("ROLLBACK;"));
             if (is_rebuildable_sqlite_corruption(schema.error())) {
                 if (const auto removed = remove_projection_database_files(); !removed) {
                     span.fail(removed.error(), "remove_corrupt_projection");
@@ -496,6 +582,12 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
+        if (const auto committed = connection_->execute("COMMIT;"); !committed) {
+            static_cast<void>(connection_->execute("ROLLBACK;"));
+            span.attribute("recode.storage.sqlite.failure_stage", "commit_schema_transaction");
+            span.fail(committed.error(), "commit_schema_transaction");
+            return std::unexpected(committed.error());
         }
         // Candidate APIs share the same persistent count-only rank hierarchy as the mixed Listing. Upgrade old
         // disposable projections additively; no entity rows or payloads are copied into process memory.
@@ -1143,6 +1235,53 @@ public:
                                  return left->global_sequence == right->global_sequence;
                              }),
                              pending_events.end());
+        detail::MigrationProjectionCacheRestore migration_cache_restore{connection_.get(), 0, false};
+        const auto& migration_correlation = pending_events.front()->correlation.value();
+        const bool migration_batch = pending_events.size() > 1U &&
+                                     migration_correlation.starts_with(detail::migration_correlation_prefix) &&
+                                     std::ranges::all_of(pending_events, [&](const auto* event) {
+                                         return event->correlation.value() == migration_correlation;
+                                     });
+        const auto sqlite_variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
+        const auto search_batch_limit = migration_batch
+                                            ? std::max<std::size_t>(
+                                                  1U, std::min(detail::migration_search_index_batch_size,
+                                                               sqlite_variable_limit > 1U ? sqlite_variable_limit - 1U
+                                                                                         : 1U))
+                                            : search_index_batch_size;
+        span.attribute("recode.storage.sqlite.search_index_batch_size",
+                       static_cast<std::int64_t>(search_batch_limit));
+        if (migration_batch) {
+            // The one-shot migration may use a larger bounded SQLite page cache than ordinary interactive writes.
+            // The limit is scoped to this atomic projection batch and shrunk before returning to normal project use.
+            const auto settings = connection_->pragma_settings();
+            if (settings) {
+                span.attribute("recode.storage.sqlite.migration_cache.previous_setting", settings->cache_size);
+                const auto target_cache_setting =
+                    -static_cast<std::int64_t>(detail::migration_projection_cache_kib);
+                if (settings->cache_size != target_cache_setting) {
+                    const auto configured = connection_->execute("PRAGMA cache_size=-" +
+                        std::to_string(detail::migration_projection_cache_kib) + ";");
+                    if (configured) {
+                        migration_cache_restore.previous_cache_setting = settings->cache_size;
+                        migration_cache_restore.active = true;
+                        span.attribute("recode.storage.sqlite.migration_cache.enabled", true);
+                        span.attribute("recode.storage.sqlite.migration_cache.limit_kib",
+                                       static_cast<std::int64_t>(detail::migration_projection_cache_kib));
+                    } else {
+                        span.attribute("recode.storage.sqlite.migration_cache.enabled", false);
+                        telemetry::log(telemetry::Severity::warning, "storage",
+                                       "Unable to raise the bounded SQLite page cache for migration projection",
+                                       std::array{telemetry::Field{"recode.error.message", configured.error().message}});
+                    }
+                }
+            } else {
+                span.attribute("recode.storage.sqlite.migration_cache.enabled", false);
+                telemetry::log(telemetry::Severity::warning, "storage",
+                               "Unable to inspect SQLite page-cache settings for migration projection",
+                               std::array{telemetry::Field{"recode.error.message", settings.error().message}});
+            }
+        }
         const auto maximum_sequence = pending_events.back()->global_sequence;
         std::uint64_t payload_bytes{};
         bool object_manifest_changed{};
@@ -1159,25 +1298,194 @@ public:
         span.attribute("recode.storage.sqlite.batch.payload_bytes",
                        static_cast<std::int64_t>(std::min(
                            payload_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-        // One transaction applies the full batch and prevents a failed projection from advancing its checkpoint.
+        // FTS5 maintenance is set-oriented within the transaction. Retain only a bounded list of entity IDs; event
+        // search text is read back from the just-updated event_history rows when the batch is flushed.
+        std::vector<std::string> pending_event_history_fts_ids;
+        std::vector<std::string> pending_symbol_fts_ids;
+        pending_event_history_fts_ids.reserve(search_batch_limit);
+        pending_symbol_fts_ids.reserve(search_batch_limit);
+        std::vector<detail::DecodedProjectionEvent> pending_function_events;
+        std::vector<detail::DecodedProjectionEvent> pending_type_events;
+        std::vector<detail::DecodedProjectionEvent> pending_type_file_events;
+        std::vector<detail::DecodedProjectionEvent> pending_symbol_events;
+        std::vector<detail::DecodedProjectionEvent> pending_data_object_events;
+        std::size_t function_event_count{};
+        std::size_t type_event_count{};
+        std::size_t type_file_event_count{};
+        std::size_t symbol_event_count{};
+        std::size_t data_object_event_count{};
+        for (const auto* event : pending_events) {
+            if (event->event_type == "FunctionStateChanged")
+                ++function_event_count;
+            else if (event->event_type == "TypeStateChanged")
+                ++type_event_count;
+            else if (event->event_type == "TypeFileStateChanged")
+                ++type_file_event_count;
+            else if (event->event_type == "SymbolStateChanged")
+                ++symbol_event_count;
+            else if (event->event_type == "DataObjectStateChanged")
+                ++data_object_event_count;
+        }
+        pending_function_events.reserve(function_event_count);
+        pending_type_events.reserve(type_event_count);
+        pending_type_file_events.reserve(type_file_event_count);
+        pending_symbol_events.reserve(symbol_event_count);
+        pending_data_object_events.reserve(data_object_event_count);
+        std::vector<detail::DecodedProjectionEvent*> decoded_event_by_input_index(pending_events.size(), nullptr);
+        for (std::size_t index{}; index < pending_events.size(); ++index) {
+            const auto* event = pending_events[index];
+            auto* destination = event->event_type == "FunctionStateChanged" ? &pending_function_events
+                              : event->event_type == "TypeStateChanged" ? &pending_type_events
+                              : event->event_type == "TypeFileStateChanged" ? &pending_type_file_events
+                              : event->event_type == "SymbolStateChanged" ? &pending_symbol_events
+                              : event->event_type == "DataObjectStateChanged" ? &pending_data_object_events
+                                                                             : nullptr;
+            if (destination != nullptr) {
+                destination->push_back(detail::DecodedProjectionEvent{event, {}});
+                decoded_event_by_input_index[index] = &destination->back();
+            }
+        }
+
+        std::vector<detail::DecodedProjectionEvent*> migration_field_decode_work;
+        migration_field_decode_work.reserve(function_event_count + type_event_count + type_file_event_count +
+                                            symbol_event_count + data_object_event_count);
+        const auto append_decode_targets = [&migration_field_decode_work](
+                                              std::vector<detail::DecodedProjectionEvent>& events) {
+            for (auto& event : events)
+                migration_field_decode_work.push_back(&event);
+        };
+        append_decode_targets(pending_function_events);
+        append_decode_targets(pending_type_events);
+        append_decode_targets(pending_type_file_events);
+        append_decode_targets(pending_symbol_events);
+        append_decode_targets(pending_data_object_events);
+
+        std::size_t field_decode_worker_count{};
+        double field_decode_elapsed_ms{};
+        if (!migration_field_decode_work.empty()) {
+            telemetry::Span decode_span{"storage.sqlite_projection.decode_event_fields",
+                                        telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            const auto decode_started = std::chrono::steady_clock::now();
+            constexpr std::size_t migration_field_decode_worker_limit{16U};
+            constexpr std::size_t parallel_field_decode_minimum_events{256U};
+            const auto hardware_workers = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            const auto requested_workers = migration_batch && migration_field_decode_work.size() >=
+                                                               parallel_field_decode_minimum_events
+                                               ? std::min(migration_field_decode_worker_limit,
+                                                          std::max<std::size_t>(1U, hardware_workers))
+                                               : 1U;
+            std::atomic_size_t next_decode_target{};
+            std::atomic_bool decode_failed{};
+            std::mutex decode_failure_mutex;
+            std::exception_ptr decode_failure;
+            const auto decode_worker = [&] {
+                while (!decode_failed.load(std::memory_order_relaxed)) {
+                    const auto index = next_decode_target.fetch_add(1U, std::memory_order_relaxed);
+                    if (index >= migration_field_decode_work.size())
+                        return;
+                    auto* decoded_event = migration_field_decode_work[index];
+                    try {
+                        decoded_event->fields = core::events::decode_fields(decoded_event->envelope->payload);
+                    } catch (...) {
+                        {
+                            const std::scoped_lock lock{decode_failure_mutex};
+                            if (!decode_failure)
+                                decode_failure = std::current_exception();
+                        }
+                        decode_failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            };
+            std::vector<std::jthread> decode_workers;
+            if (requested_workers > 1U) {
+                decode_workers.reserve(requested_workers - 1U);
+                try {
+                    for (std::size_t index = 1U; index < requested_workers; ++index)
+                        decode_workers.emplace_back(decode_worker);
+                } catch (const std::system_error& error) {
+                    telemetry::log(telemetry::Severity::warning, "storage",
+                                   "SQLite migration field decoder pool started fewer workers than requested",
+                                   std::array{telemetry::Field{"recode.storage.sqlite.decode_worker_start_error",
+                                                               std::string{error.what()}},
+                                              telemetry::Field{"recode.storage.sqlite.decode_workers_started",
+                                                               static_cast<std::int64_t>(decode_workers.size() + 1U)}});
+                }
+            }
+            field_decode_worker_count = decode_workers.size() + 1U;
+            decode_worker();
+            for (auto& worker : decode_workers)
+                if (worker.joinable())
+                    worker.join();
+            field_decode_elapsed_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - decode_started)
+                                          .count();
+            decode_span.attribute("recode.storage.sqlite.decode_event_count",
+                                  static_cast<std::int64_t>(migration_field_decode_work.size()));
+            decode_span.attribute("recode.storage.sqlite.decode_worker_count",
+                                  static_cast<std::int64_t>(field_decode_worker_count));
+            decode_span.attribute("recode.storage.sqlite.decode_elapsed_ms", field_decode_elapsed_ms);
+            if (decode_failure) {
+                std::string detail;
+                try {
+                    std::rethrow_exception(decode_failure);
+                } catch (const std::exception& error) {
+                    detail = error.what();
+                } catch (...) {
+                    detail = "unknown worker exception";
+                }
+                auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                               "SQLite projection could not decode a bounded migration event batch",
+                                               std::move(detail));
+                record_statement_metrics();
+                decode_span.fail(error, "decode_event_fields");
+                span.fail(error, "decode_event_fields");
+                return std::unexpected(std::move(error));
+            }
+            decode_span.result("completed");
+        }
+        span.attribute("recode.storage.sqlite.decode_event_count",
+                       static_cast<std::int64_t>(migration_field_decode_work.size()));
+        span.attribute("recode.storage.sqlite.decode_worker_count",
+                       static_cast<std::int64_t>(field_decode_worker_count));
+        span.attribute("recode.storage.sqlite.decode_elapsed_ms", field_decode_elapsed_ms);
+
+        // Keep JSON parsing and bounded work-list allocation outside the exclusive writer transaction. One atomic
+        // transaction still covers every projection row, FTS posting, and the exact event-history checkpoint.
         if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
             record_statement_metrics();
             span.fail(begun.error(), "begin_transaction");
             return std::unexpected(begun.error());
         }
+        const bool function_projection_batch = pending_function_events.size() > 1U;
+        const bool type_projection_batch = pending_type_events.size() > 1U;
+        const bool type_file_membership_batch = pending_type_file_events.size() > 1U;
+        const bool symbol_projection_batch = pending_symbol_events.size() > 1U;
+        const bool data_object_projection_batch = pending_data_object_events.size() > 1U;
+        if (symbol_projection_batch)
+            pending_symbol_fts_ids.reserve(pending_symbol_events.size());
 
-        // FTS5 maintenance is set-oriented within the transaction. Retain only a bounded list of entity IDs; event
-        // search text is read back from the just-updated event_history rows when the batch is flushed.
-        std::vector<std::string> pending_event_history_fts_ids;
-        std::vector<std::string> pending_symbol_fts_ids;
-        pending_event_history_fts_ids.reserve(search_index_batch_size);
-        pending_symbol_fts_ids.reserve(search_index_batch_size);
-        const bool function_only_batch = pending_events.size() > 1U && std::ranges::all_of(
-            pending_events, [](const auto* event) { return event->event_type == "FunctionStateChanged"; });
-        const bool type_only_batch = pending_events.size() > 1U && std::ranges::all_of(
-            pending_events, [](const auto* event) { return event->event_type == "TypeStateChanged"; });
-        const bool type_file_only_batch = std::ranges::all_of(
-            pending_events, [](const auto* event) { return event->event_type == "TypeFileStateChanged"; });
+        // Type history descriptions can refer to an earlier type event from the same input batch. Keep the original
+        // ordered write path for such batches; all other event histories can be coalesced without changing reducers.
+        std::unordered_set<std::string> type_history_event_ids;
+        type_history_event_ids.reserve(pending_events.size());
+        bool defer_event_history_batch = pending_events.size() > 1U;
+        if (defer_event_history_batch) {
+            for (const auto* event : pending_events) {
+                if (event->event_type != "TypeStateChanged" && event->event_type != "TypeRemoved")
+                    continue;
+                if (!type_history_event_ids.emplace(event->aggregate_id).second) {
+                    defer_event_history_batch = false;
+                    break;
+                }
+            }
+        }
+        DeferredEventHistoryWrites deferred_event_history;
+        if (defer_event_history_batch) {
+            deferred_event_history.applied_rows.reserve(search_batch_limit * 3U);
+            deferred_event_history.history_rows.reserve(search_batch_limit * 19U);
+            deferred_event_history.event_ids.reserve(search_batch_limit);
+        }
 
         // Preserve the original write error while making a rollback failure actionable to the recovery caller.
         const auto rollback = [&](const core::Error& error) -> core::Result<void> {
@@ -1198,13 +1506,14 @@ public:
         // indexed queries so the event loop need not issue one preceding-state query for every first definition.
         std::unordered_set<std::string> type_ids_with_history;
         bool skip_type_history_lookup_for_new_ids{};
-        if (type_only_batch) {
+        if (type_projection_batch) {
             std::vector<std::string> type_ids;
-            type_ids.reserve(pending_events.size());
+            type_ids.reserve(pending_type_events.size());
             std::unordered_set<std::string> unique_type_ids;
-            unique_type_ids.reserve(pending_events.size());
+            unique_type_ids.reserve(pending_type_events.size());
             bool unique_identities = true;
-            for (const auto* event : pending_events) {
+            for (const auto& decoded_event : pending_type_events) {
+                const auto* event = decoded_event.envelope;
                 if (!unique_type_ids.emplace(event->aggregate_id).second) {
                     unique_identities = false;
                     break;
@@ -1250,13 +1559,156 @@ public:
             }
         }
 
+        // History presentation is a pure transformation over each event's already decoded fields. Prepare these
+        // bounded rows concurrently, then retain the existing ordered single-writer reducer for SQLite correctness.
+        constexpr std::size_t migration_history_prepare_worker_limit{16U};
+        constexpr std::size_t parallel_history_prepare_minimum_events{256U};
+        std::vector<detail::PreparedEventHistory> prepared_history_by_input_index;
+        std::size_t history_prepare_worker_count{};
+        double history_prepare_elapsed_ms{};
+        double history_prepare_worker_work_ms{};
+        if (migration_batch) {
+            std::vector<std::size_t> history_prepare_work;
+            history_prepare_work.reserve(decoded_event_by_input_index.size());
+            for (std::size_t index{}; index < decoded_event_by_input_index.size(); ++index) {
+                if (decoded_event_by_input_index[index] == nullptr)
+                    continue;
+                const auto& event = *pending_events[index];
+                const bool requires_prior_type_state = event.event_type == "TypeStateChanged" &&
+                    (!skip_type_history_lookup_for_new_ids || type_ids_with_history.contains(event.aggregate_id));
+                if (!requires_prior_type_state)
+                    history_prepare_work.push_back(index);
+            }
+
+            if (history_prepare_work.size() >= parallel_history_prepare_minimum_events) {
+                telemetry::Span history_span{"storage.sqlite_projection.prepare_event_history",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "storage"};
+                const auto history_started = std::chrono::steady_clock::now();
+                prepared_history_by_input_index.resize(pending_events.size());
+                const auto hardware_workers = static_cast<std::size_t>(std::thread::hardware_concurrency());
+                const auto requested_workers = std::min(migration_history_prepare_worker_limit,
+                                                        std::max<std::size_t>(1U, hardware_workers));
+                std::vector<double> worker_work_ms(requested_workers);
+                std::atomic_size_t next_history_item{};
+                std::atomic_bool history_failed{};
+                std::mutex history_failure_mutex;
+                std::exception_ptr history_failure;
+                const auto prepare_worker = [&](std::size_t worker_index) {
+                    while (!history_failed.load(std::memory_order_relaxed)) {
+                        const auto work_index = next_history_item.fetch_add(1U, std::memory_order_relaxed);
+                        if (work_index >= history_prepare_work.size())
+                            return;
+                        const auto input_index = history_prepare_work[work_index];
+                        const auto& event = *pending_events[input_index];
+                        const auto* decoded = decoded_event_by_input_index[input_index];
+                        try {
+                            const auto item_started = std::chrono::steady_clock::now();
+                            const auto fields = history_fields(event.event_type, event.schema_version,
+                                                               event.payload, &decoded->fields);
+                            auto presentation = history_presentation(event, fields);
+                            auto& prepared = prepared_history_by_input_index[input_index];
+                            prepared.search_text = history_search_text(event, fields);
+                            prepared.title = std::move(presentation.first);
+                            prepared.summary = std::move(presentation.second);
+                            prepared.description = history_description(event, fields);
+                            prepared.ready = true;
+                            worker_work_ms[worker_index] += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - item_started).count();
+                        } catch (...) {
+                            {
+                                const std::scoped_lock lock{history_failure_mutex};
+                                if (!history_failure)
+                                    history_failure = std::current_exception();
+                            }
+                            history_failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                };
+                std::vector<std::jthread> workers;
+                if (requested_workers > 1U) {
+                    workers.reserve(requested_workers - 1U);
+                    try {
+                        for (std::size_t worker_index = 1U; worker_index < requested_workers; ++worker_index)
+                            workers.emplace_back(prepare_worker, worker_index);
+                    } catch (const std::system_error& error) {
+                        telemetry::log(telemetry::Severity::warning, "storage",
+                                       "SQLite migration history workers started below the requested count",
+                                       std::array{telemetry::Field{"recode.storage.history_worker_start_error",
+                                                                   std::string{error.what()}},
+                                                  telemetry::Field{"recode.storage.history_workers_started",
+                                                                   static_cast<std::int64_t>(workers.size() + 1U)}});
+                    }
+                }
+                history_prepare_worker_count = workers.size() + 1U;
+                prepare_worker(0U);
+                for (auto& worker : workers)
+                    if (worker.joinable())
+                        worker.join();
+                history_prepare_elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - history_started).count();
+                for (const auto work_ms : worker_work_ms)
+                    history_prepare_worker_work_ms += work_ms;
+                history_span.attribute("recode.storage.sqlite.history_event_count",
+                                       static_cast<std::int64_t>(history_prepare_work.size()));
+                history_span.attribute("recode.storage.sqlite.history_worker_count",
+                                       static_cast<std::int64_t>(history_prepare_worker_count));
+                history_span.attribute("recode.storage.sqlite.history_elapsed_ms", history_prepare_elapsed_ms);
+                history_span.attribute("recode.storage.sqlite.history_worker_work_ms",
+                                       history_prepare_worker_work_ms);
+                if (history_failure) {
+                    std::string detail;
+                    try {
+                        std::rethrow_exception(history_failure);
+                    } catch (const std::exception& error) {
+                        detail = error.what();
+                    } catch (...) {
+                        detail = "unknown worker exception";
+                    }
+                    auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "SQLite projection could not prepare a bounded migration history batch", std::move(detail));
+                    auto rolled_back = rollback(error);
+                    record_statement_metrics();
+                    history_span.fail(rolled_back.error(), "prepare_event_history");
+                    span.fail(rolled_back.error(), "prepare_event_history");
+                    return rolled_back;
+                }
+                history_span.result("completed");
+            }
+        }
+
+        std::size_t function_fields_index{};
+        std::size_t type_fields_index{};
+        std::size_t type_file_fields_index{};
+        std::size_t symbol_fields_index{};
+        std::size_t data_object_fields_index{};
+        const auto event_reducer_started = std::chrono::steady_clock::now();
         // Event encoding remains unchanged; already durable events are excluded from tail replay.
         for (std::size_t index = 0U; index < pending_events.size(); ++index) {
             const auto& event = *pending_events[index];
+            const std::map<std::string, std::string>* decoded_fields{};
+            if (event.event_type == "FunctionStateChanged")
+                decoded_fields = &pending_function_events[function_fields_index++].fields;
+            else if (event.event_type == "TypeStateChanged")
+                decoded_fields = &pending_type_events[type_fields_index++].fields;
+            else if (event.event_type == "TypeFileStateChanged")
+                decoded_fields = &pending_type_file_events[type_file_fields_index++].fields;
+            else if (event.event_type == "SymbolStateChanged")
+                decoded_fields = &pending_symbol_events[symbol_fields_index++].fields;
+            else if (event.event_type == "DataObjectStateChanged")
+                decoded_fields = &pending_data_object_events[data_object_fields_index++].fields;
+            auto* prepared_history = !prepared_history_by_input_index.empty() &&
+                                             prepared_history_by_input_index[index].ready
+                                         ? &prepared_history_by_input_index[index]
+                                         : nullptr;
             if (const auto persisted = persist_event_in_transaction(
-                    event, pending_event_history_fts_ids, pending_symbol_fts_ids, function_only_batch,
-                    type_file_only_batch, type_only_batch,
-                    skip_type_history_lookup_for_new_ids && !type_ids_with_history.contains(event.aggregate_id));
+                    event, pending_event_history_fts_ids, pending_symbol_fts_ids, function_projection_batch,
+                    type_file_membership_batch, type_projection_batch, symbol_projection_batch,
+                    data_object_projection_batch, defer_event_history_batch ? &deferred_event_history : nullptr,
+                    skip_type_history_lookup_for_new_ids && !type_ids_with_history.contains(event.aggregate_id),
+                    decoded_fields, prepared_history);
                 !persisted) {
                 span.attribute("recode.storage.sqlite.failure_event_index", static_cast<std::int64_t>(index));
                 span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
@@ -1266,16 +1718,30 @@ public:
                 span.fail(error.error(), "persist_event");
                 return error;
             }
-            if (pending_event_history_fts_ids.size() >= search_index_batch_size) {
-                if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids); !indexed) {
+            if (defer_event_history_batch &&
+                (deferred_event_history.event_ids.size() >= search_batch_limit ||
+                 deferred_event_history.payload_bytes >= event_history_buffer_payload_limit)) {
+                if (const auto flushed = flush_event_history_writes(deferred_event_history,
+                                                                      pending_event_history_fts_ids,
+                                                                      search_batch_limit);
+                    !flushed) {
+                    auto error = rollback(flushed.error());
+                    record_statement_metrics();
+                    span.fail(error.error(), "persist_event_history_batch");
+                    return error;
+                }
+            }
+            if (pending_event_history_fts_ids.size() >= search_batch_limit) {
+                if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids,
+                                                                search_batch_limit); !indexed) {
                     auto error = rollback(indexed.error());
                     record_statement_metrics();
                     span.fail(error.error(), "index_event_history_search_batch");
                     return error;
                 }
             }
-            if (pending_symbol_fts_ids.size() >= search_index_batch_size) {
-                if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids); !indexed) {
+            if (!symbol_projection_batch && pending_symbol_fts_ids.size() >= search_batch_limit) {
+                if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids, search_batch_limit); !indexed) {
                     auto error = rollback(indexed.error());
                     record_statement_metrics();
                     span.fail(error.error(), "index_symbol_search_batch");
@@ -1283,8 +1749,24 @@ public:
                 }
             }
         }
-        if (function_only_batch) {
-            if (const auto projected = persist_function_projection_batch(pending_events); !projected) {
+        span.attribute("recode.storage.sqlite.event_reducer_duration_ms",
+                       std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - event_reducer_started).count());
+        if (const auto flushed = flush_event_history_writes(deferred_event_history, pending_event_history_fts_ids,
+                                                             search_batch_limit);
+            !flushed) {
+            auto error = rollback(flushed.error());
+            record_statement_metrics();
+            span.fail(error.error(), "persist_event_history_batch");
+            return error;
+        }
+        if (function_projection_batch) {
+            const auto projection_started = std::chrono::steady_clock::now();
+            const auto projected = persist_function_projection_batch(pending_function_events);
+            span.attribute("recode.storage.sqlite.function_projection_duration_ms",
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - projection_started).count());
+            if (!projected) {
                 auto error = rollback(projected.error());
                 record_statement_metrics();
                 span.fail(error.error(), "persist_function_projection_batch");
@@ -1292,11 +1774,16 @@ public:
             }
             span.attribute("recode.storage.sqlite.function_projection_batch", true);
             span.attribute("recode.storage.sqlite.function_projection_batch_entity_count",
-                           static_cast<std::int64_t>(pending_events.size()));
+                           static_cast<std::int64_t>(pending_function_events.size()));
         }
-        if (type_only_batch) {
+        if (type_projection_batch) {
             std::uint64_t search_document_count{};
-            if (const auto projected = persist_type_projection_batch(pending_events, search_document_count); !projected) {
+            const auto projection_started = std::chrono::steady_clock::now();
+            const auto projected = persist_type_projection_batch(pending_type_events, search_document_count);
+            span.attribute("recode.storage.sqlite.type_projection_duration_ms",
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - projection_started).count());
+            if (!projected) {
                 auto error = rollback(projected.error());
                 record_statement_metrics();
                 span.fail(error.error(), "persist_type_projection_batch");
@@ -1304,14 +1791,19 @@ public:
             }
             span.attribute("recode.storage.sqlite.type_projection_batch", true);
             span.attribute("recode.storage.sqlite.type_projection_batch_entity_count",
-                           static_cast<std::int64_t>(pending_events.size()));
+                           static_cast<std::int64_t>(pending_type_events.size()));
             span.attribute("recode.storage.sqlite.type_projection_batch_search_document_count",
                            static_cast<std::int64_t>(std::min<std::uint64_t>(
                                search_document_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         }
-        if (type_file_only_batch) {
+        if (type_file_membership_batch) {
             std::uint64_t member_count{};
-            if (const auto projected = persist_type_file_membership_batch(pending_events, member_count); !projected) {
+            const auto projection_started = std::chrono::steady_clock::now();
+            const auto projected = persist_type_file_membership_batch(pending_type_file_events, member_count);
+            span.attribute("recode.storage.sqlite.type_file_projection_duration_ms",
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - projection_started).count());
+            if (!projected) {
                 auto error = rollback(projected.error());
                 record_statement_metrics();
                 span.fail(error.error(), "persist_type_file_membership_batch");
@@ -1319,18 +1811,50 @@ public:
             }
             span.attribute("recode.storage.sqlite.type_file_membership_batch", true);
             span.attribute("recode.storage.sqlite.type_file_membership_batch_entity_count",
-                           static_cast<std::int64_t>(pending_events.size()));
+                           static_cast<std::int64_t>(pending_type_file_events.size()));
             span.attribute("recode.storage.sqlite.type_file_membership_batch_member_count",
                            static_cast<std::int64_t>(std::min<std::uint64_t>(
                                member_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         }
-        if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids); !indexed) {
+        if (symbol_projection_batch) {
+            const auto projection_started = std::chrono::steady_clock::now();
+            const auto projected = persist_symbol_projection_batch(pending_symbol_events);
+            span.attribute("recode.storage.sqlite.symbol_projection_duration_ms",
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - projection_started).count());
+            if (!projected) {
+                auto error = rollback(projected.error());
+                record_statement_metrics();
+                span.fail(error.error(), "persist_symbol_projection_batch");
+                return error;
+            }
+            span.attribute("recode.storage.sqlite.symbol_projection_batch", true);
+            span.attribute("recode.storage.sqlite.symbol_projection_batch_entity_count",
+                           static_cast<std::int64_t>(pending_symbol_events.size()));
+        }
+        if (data_object_projection_batch) {
+            const auto projection_started = std::chrono::steady_clock::now();
+            const auto projected = persist_data_object_projection_batch(pending_data_object_events);
+            span.attribute("recode.storage.sqlite.data_object_projection_duration_ms",
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - projection_started).count());
+            if (!projected) {
+                auto error = rollback(projected.error());
+                record_statement_metrics();
+                span.fail(error.error(), "persist_data_object_projection_batch");
+                return error;
+            }
+            span.attribute("recode.storage.sqlite.data_object_projection_batch", true);
+            span.attribute("recode.storage.sqlite.data_object_projection_batch_entity_count",
+                           static_cast<std::int64_t>(pending_data_object_events.size()));
+        }
+        if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids, search_batch_limit); !indexed) {
             auto error = rollback(indexed.error());
             record_statement_metrics();
             span.fail(error.error(), "index_event_history_search_batch");
             return error;
         }
-        if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids); !indexed) {
+        if (const auto indexed = flush_symbol_search_fts(pending_symbol_fts_ids, search_batch_limit); !indexed) {
             auto error = rollback(indexed.error());
             record_statement_metrics();
             span.fail(error.error(), "index_symbol_search_batch");
@@ -1406,6 +1930,14 @@ public:
             record_statement_metrics();
             span.fail(error.error(), "commit_transaction");
             return error;
+        }
+        if (migration_cache_restore.active) {
+            const auto restored = migration_cache_restore.restore();
+            span.attribute("recode.storage.sqlite.migration_cache.restored", static_cast<bool>(restored));
+            if (!restored)
+                telemetry::log(telemetry::Severity::warning, "storage",
+                               "Migration projection committed but SQLite page-cache memory was not fully released",
+                               std::array{telemetry::Field{"recode.error.message", restored.error().message}});
         }
         checkpoint_revision_ = core::Revision{maximum_sequence};
         object_manifest_identity_ = std::move(object_manifest_identity);
@@ -1611,6 +2143,138 @@ public:
 private:
     /// Maximum number of IDs retained while coalescing FTS5 updates inside one SQLite transaction.
     static constexpr std::size_t search_index_batch_size = 400U;
+    /// Maximum source-payload bytes represented by one deferred event-history working set.
+    static constexpr std::uint64_t event_history_buffer_payload_limit = 8U * 1024U * 1024U;
+
+    /// Bounded staging rows used to replace per-event applied/history/key writes with set-oriented SQL.
+    struct DeferredEventHistoryWrites final {
+        std::vector<SqliteParameter> applied_rows;
+        std::vector<SqliteParameter> history_rows;
+        std::vector<std::string> event_ids;
+        std::uint64_t payload_bytes{};
+    };
+
+    /// Persists the buffered canonical event-history rows and adds FTS postings only for newly indexed event IDs.
+    [[nodiscard]] core::Result<void> flush_event_history_writes(
+        DeferredEventHistoryWrites& writes, std::vector<std::string>& pending_event_history_fts_ids,
+        std::size_t search_batch_limit) {
+        if (writes.event_ids.empty())
+            return {};
+        if (!connection_ || !project_ || writes.applied_rows.size() != writes.event_ids.size() * 3U ||
+            writes.history_rows.size() != writes.event_ids.size() * 19U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Deferred event-history write batch has an invalid shape"));
+
+        const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
+        const auto make_rows_sql = [](std::string_view prefix, std::size_t count, std::size_t columns,
+                                      std::string_view suffix) {
+            std::string sql{prefix};
+            sql.reserve(prefix.size() + count * (columns * 2U + 3U) + suffix.size());
+            for (std::size_t row{}; row < count; ++row) {
+                if (row != 0U)
+                    sql.push_back(',');
+                sql.push_back('(');
+                for (std::size_t column{}; column < columns; ++column) {
+                    if (column != 0U)
+                        sql.push_back(',');
+                    sql.push_back('?');
+                }
+                sql.push_back(')');
+            }
+            sql.append(suffix);
+            return sql;
+        };
+        const auto execute_rows = [&](std::string_view prefix, std::string_view suffix, std::size_t columns,
+                                      const std::vector<SqliteParameter>& values) -> core::Result<void> {
+            const auto total_rows = values.size() / columns;
+            const auto rows_per_statement = std::max<std::size_t>(1U, variable_limit / columns);
+            for (std::size_t first{}; first < total_rows;) {
+                const auto count = std::min(rows_per_statement, total_rows - first);
+                const auto sql = make_rows_sql(prefix, count, columns, suffix);
+                const auto offset = first * columns;
+                const auto parameter_count = count * columns;
+                if (const auto inserted = connection_->execute_cached(
+                        sql, std::span<const SqliteParameter>{values}.subspan(offset, parameter_count));
+                    !inserted)
+                    return std::unexpected(inserted.error());
+                first += count;
+            }
+            return {};
+        };
+
+        if (const auto applied = execute_rows(
+                "INSERT OR IGNORE INTO applied_events(event_id,sequence,event_type) VALUES ", ";", 3U,
+                writes.applied_rows);
+            !applied)
+            return applied;
+        if (const auto history = execute_rows(
+                "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,aggregate_id,"
+                "event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,payload_length,"
+                "checksum,search_text,title,summary,description,operation_id) VALUES ",
+                " ON CONFLICT(project_id,event_id) DO UPDATE SET search_text=excluded.search_text,title=excluded.title,"
+                "summary=excluded.summary,description=excluded.description,operation_id=excluded.operation_id;",
+                19U, writes.history_rows);
+            !history)
+            return history;
+
+        // event_history_fts_v2_keys is the idempotency guard for the external-content-free FTS table. Query it in
+        // bounded indexed chunks, then batch-insert keys and FTS rows without adding duplicate postings on retries.
+        std::vector<std::string> unique_event_ids;
+        unique_event_ids.reserve(writes.event_ids.size());
+        std::unordered_set<std::string> unique_event_id_set;
+        unique_event_id_set.reserve(writes.event_ids.size());
+        for (const auto& event_id : writes.event_ids)
+            if (unique_event_id_set.emplace(event_id).second)
+                unique_event_ids.push_back(event_id);
+        const auto ids_per_query = std::max<std::size_t>(
+            1U, std::min(search_batch_limit, variable_limit > 1U ? variable_limit - 1U : 1U));
+        std::unordered_set<std::string> existing_event_ids;
+        existing_event_ids.reserve(unique_event_ids.size());
+        for (std::size_t first{}; first < unique_event_ids.size();) {
+            const auto count = std::min(ids_per_query, unique_event_ids.size() - first);
+            std::string sql{
+                "SELECT event_id FROM event_history_fts_v2_keys WHERE project_id=? AND event_id IN ("};
+            sql += search_index_placeholders(count);
+            sql += ");";
+            std::vector<std::string> values;
+            values.reserve(count + 1U);
+            values.push_back(project_->value());
+            values.insert(values.end(), unique_event_ids.begin() + static_cast<std::ptrdiff_t>(first),
+                          unique_event_ids.begin() + static_cast<std::ptrdiff_t>(first + count));
+            const auto existing = connection_->query_text_rows(sql, values);
+            if (!existing)
+                return std::unexpected(existing.error());
+            for (const auto& row : *existing) {
+                if (row.size() != 1U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Event-history FTS key lookup returned an unexpected row shape"));
+                existing_event_ids.emplace(row.front());
+            }
+            first += count;
+        }
+        std::vector<SqliteParameter> fts_key_rows;
+        fts_key_rows.reserve(unique_event_ids.size() * 2U);
+        for (const auto& event_id : unique_event_ids) {
+            fts_key_rows.emplace_back(project_->value());
+            fts_key_rows.emplace_back(event_id);
+            if (!existing_event_ids.contains(event_id))
+                pending_event_history_fts_ids.push_back(event_id);
+        }
+        if (const auto keys = execute_rows(
+                "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) VALUES ", ";", 2U,
+                fts_key_rows);
+            !keys)
+            return keys;
+        if (const auto indexed = flush_event_history_fts(pending_event_history_fts_ids, search_batch_limit); !indexed)
+            return indexed;
+
+        writes.applied_rows.clear();
+        writes.history_rows.clear();
+        writes.event_ids.clear();
+        writes.payload_bytes = 0U;
+        return {};
+    }
 
     /// Builds the bounded placeholder list used by the two batched trigram indexes.
     [[nodiscard]] static std::string search_index_placeholders(std::size_t count) {
@@ -1625,10 +2289,11 @@ private:
     }
 
     /// Inserts the pending event-history FTS rows from indexed event metadata in one bounded statement.
-    [[nodiscard]] core::Result<void> flush_event_history_fts(std::vector<std::string>& event_ids) {
+    [[nodiscard]] core::Result<void> flush_event_history_fts(std::vector<std::string>& event_ids,
+                                                             std::size_t search_batch_limit) {
         if (event_ids.empty())
             return {};
-        if (!connection_ || !project_ || event_ids.size() > search_index_batch_size)
+        if (!connection_ || !project_ || event_ids.size() > search_batch_limit)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "Event-history search batch exceeds its bounded write limit"));
         std::string sql =
@@ -1648,31 +2313,42 @@ private:
         return {};
     }
 
-    /// Replaces the selected current-symbol FTS rows in two set-oriented statements.
-    [[nodiscard]] core::Result<void> flush_symbol_search_fts(std::vector<std::string>& entity_ids) {
+    /// Replaces the selected current-symbol FTS rows with bounded set-oriented statements.
+    [[nodiscard]] core::Result<void> flush_symbol_search_fts(std::vector<std::string>& entity_ids,
+                                                             std::size_t search_batch_limit) {
         if (entity_ids.empty())
             return {};
-        if (!connection_ || entity_ids.size() > search_index_batch_size)
+        // A migration transaction may contain a larger, still globally bounded entity family than a search-index
+        // statement. Keep the family buffer under the event-frame cap and split SQL writes by SQLite's variable limit.
+        if (!connection_ || entity_ids.size() > core::contracts::maximum_event_batch_event_count)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "Symbol search batch exceeds its bounded write limit"));
-        const auto placeholders = search_index_placeholders(entity_ids.size());
-        std::vector<std::string> values(entity_ids.begin(), entity_ids.end());
-        std::string delete_sql =
-            "DELETE FROM symbol_search_fts WHERE rowid IN "
-            "(SELECT rowid FROM symbols WHERE entity_id IN (";
-        delete_sql += placeholders;
-        delete_sql += "));";
-        const auto deleted = connection_->execute_cached(delete_sql, values);
-        if (!deleted)
-            return std::unexpected(deleted.error());
-        std::string insert_sql =
-            "INSERT INTO symbol_search_fts(rowid,name,global_text) "
-            "SELECT rowid,name,global_search_text FROM symbols WHERE entity_id IN (";
-        insert_sql += placeholders;
-        insert_sql += ");";
-        const auto inserted = connection_->execute_cached(insert_sql, values);
-        if (!inserted)
-            return std::unexpected(inserted.error());
+        const auto ids_per_statement = std::max<std::size_t>(
+            1U, std::min(search_batch_limit, connection_->variable_limit()));
+        for (std::size_t first{}; first < entity_ids.size();) {
+            const auto count = std::min(ids_per_statement, entity_ids.size() - first);
+            const auto placeholders = search_index_placeholders(count);
+            const std::vector<std::string> values(
+                entity_ids.begin() + static_cast<std::ptrdiff_t>(first),
+                entity_ids.begin() + static_cast<std::ptrdiff_t>(first + count));
+            std::string delete_sql =
+                "DELETE FROM symbol_search_fts WHERE rowid IN "
+                "(SELECT rowid FROM symbols WHERE entity_id IN (";
+            delete_sql += placeholders;
+            delete_sql += "));";
+            const auto deleted = connection_->execute_cached(delete_sql, values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+            std::string insert_sql =
+                "INSERT INTO symbol_search_fts(rowid,name,global_text) "
+                "SELECT rowid,name,global_search_text FROM symbols WHERE entity_id IN (";
+            insert_sql += placeholders;
+            insert_sql += ");";
+            const auto inserted = connection_->execute_cached(insert_sql, values);
+            if (!inserted)
+                return std::unexpected(inserted.error());
+            first += count;
+        }
         entity_ids.clear();
         return {};
     }
@@ -3423,7 +4099,7 @@ private:
     /// @param events Ordered function events already written to the canonical event history in this transaction.
     /// @return Success after all current function rows and indexes are replaced atomically, or a validation/SQL error.
     [[nodiscard]] core::Result<void> persist_function_projection_batch(
-        std::span<const core::events::EventEnvelope* const> events) {
+        std::span<const detail::DecodedProjectionEvent> events) {
         struct BodyRangeRow final {
             std::string space;
             std::string start;
@@ -3462,13 +4138,14 @@ private:
         rows.reserve(events.size());
         std::unordered_map<std::string, std::size_t> row_by_identity;
         row_by_identity.reserve(events.size());
-        for (const auto* event : events) {
+        for (const auto& decoded_event : events) {
+            const auto* event = decoded_event.envelope;
             if (event == nullptr || event->event_type != "FunctionStateChanged" ||
                 event->schema_version != core::events::function_event_schema_version ||
                 event->aggregate_kind != "function")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Function projection batch contains a non-function event"));
-            const auto fields = core::events::decode_fields(event->payload);
+            const auto& fields = decoded_event.fields;
             if (!core::events::has_supported_function_event_fields_v3(fields))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Function event schema or field set is unsupported"));
@@ -3593,22 +4270,29 @@ private:
         entries.reserve(rows.size() * 7U);
         prototypes.reserve(rows.size() * 5U);
         for (const auto& row : rows) {
-            functions.insert(functions.end(), {row.entity_id, row.space,
-                                               sqlite_integer_or_text(std::to_string(row.entry)),
-                                               sqlite_integer_or_text(std::to_string(row.end)), row.name, row.status,
-                                               row.source_service});
-            current_events.insert(current_events.end(), {project_->value(), std::string{"function"}, row.entity_id,
-                                                         row.event_id, row.sequence_key, row.created_key});
-            names.insert(names.end(), {project_->value(), row.entity_id, row.name, row.name_space, row.event_id,
-                                       row.sequence_key});
-            entries.insert(entries.end(), {project_->value(), row.space, padded_decimal(row.entry),
-                                           padded_decimal(row.end), row.entity_id, row.event_id, row.sequence_key});
-            prototypes.insert(prototypes.end(), {project_->value(), row.entity_id, row.signature_id, row.event_id,
-                                                 row.sequence_key});
+            detail::append_sqlite_parameters(functions, SqliteTextView{row.entity_id}, SqliteTextView{row.space},
+                                     sqlite_integer_or_text(row.entry), sqlite_integer_or_text(row.end),
+                                     SqliteTextView{row.name}, SqliteTextView{row.status},
+                                     SqliteTextView{row.source_service});
+            detail::append_sqlite_parameters(current_events, SqliteTextView{project_->value()},
+                                     SqliteTextView{"function"}, SqliteTextView{row.entity_id},
+                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key},
+                                     SqliteTextView{row.created_key});
+            detail::append_sqlite_parameters(names, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
+                                     SqliteTextView{row.name}, SqliteTextView{row.name_space},
+                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key});
+            detail::append_sqlite_parameters(entries, SqliteTextView{project_->value()}, SqliteTextView{row.space},
+                                     padded_decimal(row.entry), padded_decimal(row.end),
+                                     SqliteTextView{row.entity_id}, SqliteTextView{row.event_id},
+                                     SqliteTextView{row.sequence_key});
+            detail::append_sqlite_parameters(prototypes, SqliteTextView{project_->value()}, SqliteTextView{row.entity_id},
+                                     SqliteTextView{row.signature_id}, SqliteTextView{row.event_id},
+                                     SqliteTextView{row.sequence_key});
             for (const auto& range : row.ranges)
-                ranges.insert(ranges.end(), {project_->value(), range.space, range.start, range.end,
-                                             sqlite_integer_or_text(std::to_string(range.ordinal)), range.entity_id,
-                                             range.event_id, range.sequence_key});
+                detail::append_sqlite_parameters(ranges, SqliteTextView{project_->value()}, SqliteTextView{range.space},
+                                         SqliteTextView{range.start}, SqliteTextView{range.end},
+                                         sqlite_integer_or_text(range.ordinal), SqliteTextView{range.entity_id},
+                                         SqliteTextView{range.event_id}, SqliteTextView{range.sequence_key});
         }
         if (const auto written = execute_rows(
                 "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) VALUES ",
@@ -3648,15 +4332,367 @@ private:
     }
 
     /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
+    /// Applies homogeneous symbol batches with set-oriented current-row and revision-index writes.
+    /// @param events Ordered symbol events already written to canonical event history in this transaction.
+    /// @return Success after current symbols and their query pointers are replaced atomically.
+    [[nodiscard]] core::Result<void> persist_symbol_projection_batch(
+        std::span<const detail::DecodedProjectionEvent> events) {
+        struct SymbolRow final {
+            std::string id;
+            std::string address_space;
+            std::string address;
+            std::string name;
+            std::string name_space;
+            std::string priority;
+            std::string kind;
+            std::string source;
+            std::string global_search_text;
+            std::string event_id;
+            std::string sequence_key;
+            std::string created_key;
+        };
+        if (events.empty())
+            return {};
+        std::vector<SymbolRow> rows;
+        rows.reserve(events.size());
+        std::unordered_map<std::string, std::size_t> row_by_identity;
+        row_by_identity.reserve(events.size());
+        for (const auto& decoded_event : events) {
+            const auto* event = decoded_event.envelope;
+            if (event == nullptr || event->event_type != "SymbolStateChanged" ||
+                event->schema_version != core::events::symbol_event_schema_version || event->aggregate_kind != "symbol")
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol projection batch contains a non-symbol event"));
+            const auto& fields = decoded_event.fields;
+            if (!core::events::has_supported_symbol_event_fields_v3(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol event schema or field set is unsupported"));
+            const auto field = [&fields](std::string_view key) -> std::string_view {
+                const auto found = fields.find(std::string{key});
+                return found == fields.end() ? std::string_view{} : found->second;
+            };
+            SymbolRow row;
+            row.id = field("id");
+            row.address_space = field("address_space");
+            row.address = field("address");
+            row.name = field("name");
+            row.name_space = field("namespace");
+            row.priority = field("priority");
+            row.kind = field("kind");
+            row.source = field("source");
+            row.event_id = event->event_id.value();
+            row.sequence_key = padded_decimal(event->global_sequence);
+            row.created_key = padded_decimal(event->created_at);
+            if (row.id.empty() || row.id != event->aggregate_id || row.name.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Symbol projection batch contains an invalid identity or name"));
+            std::uint64_t numeric_address{};
+            if (!row.address.empty()) {
+                const auto [end, error] =
+                    std::from_chars(row.address.data(), row.address.data() + row.address.size(), numeric_address);
+                if (error != std::errc{} || end != row.address.data() + row.address.size())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Symbol address cannot be indexed for Global Search"));
+            }
+            row.global_search_text = row.id + " " + row.name;
+            if (!row.address.empty())
+                row.global_search_text += " " + row.address + " " + std::format("0x{:X}", numeric_address);
+            const auto [found, inserted] = row_by_identity.emplace(row.id, rows.size());
+            if (inserted)
+                rows.push_back(std::move(row));
+            else
+                rows[found->second] = std::move(row); // The last event in sequence owns the current symbol row.
+        }
+
+        const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
+        const auto execute_rows = [&](std::string_view prefix, std::string_view suffix, std::size_t column_count,
+                                      const std::vector<SqliteParameter>& parameters) -> core::Result<void> {
+            if (column_count == 0U || parameters.size() % column_count != 0U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Symbol batch has an invalid SQL row shape"));
+            const auto total_rows = parameters.size() / column_count;
+            const auto rows_per_statement = std::max<std::size_t>(1U, std::min<std::size_t>(1024U,
+                                                                                             variable_limit / column_count));
+            for (std::size_t first_row{}; first_row < total_rows;) {
+                const auto row_count = std::min(rows_per_statement, total_rows - first_row);
+                std::string sql{prefix};
+                sql.reserve(prefix.size() + row_count * (column_count * 2U + 3U) + suffix.size());
+                for (std::size_t row{}; row < row_count; ++row) {
+                    if (row != 0U)
+                        sql.push_back(',');
+                    sql.push_back('(');
+                    for (std::size_t column{}; column < column_count; ++column) {
+                        if (column != 0U)
+                            sql.push_back(',');
+                        sql.push_back('?');
+                    }
+                    sql.push_back(')');
+                }
+                sql.append(suffix);
+                const auto first_parameter = first_row * column_count;
+                const auto parameter_count = row_count * column_count;
+                if (const auto written = connection_->execute_cached(
+                        sql, std::span<const SqliteParameter>{parameters}.subspan(first_parameter, parameter_count));
+                    !written)
+                    return std::unexpected(written.error());
+                first_row += row_count;
+            }
+            return {};
+        };
+
+        std::vector<SqliteParameter> symbol_rows;
+        std::vector<SqliteParameter> current_event_rows;
+        symbol_rows.reserve(rows.size() * 9U);
+        current_event_rows.reserve(rows.size() * 6U);
+        for (const auto& row : rows) {
+            detail::append_sqlite_parameters(symbol_rows, SqliteTextView{row.id}, SqliteTextView{row.address_space},
+                                     sqlite_integer_or_text(row.address), SqliteTextView{row.name},
+                                     SqliteTextView{row.name_space}, sqlite_integer_or_text(row.priority),
+                                     SqliteTextView{row.kind}, SqliteTextView{row.source},
+                                     SqliteTextView{row.global_search_text});
+            detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()},
+                                     SqliteTextView{"symbol"}, SqliteTextView{row.id},
+                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key},
+                                     SqliteTextView{row.created_key});
+        }
+        const auto symbol_rows_per_statement = std::max<std::size_t>(1U, std::min<std::size_t>(
+            1024U, variable_limit / 9U));
+        for (std::size_t first{}; first < rows.size();) {
+            const auto count = std::min(symbol_rows_per_statement, rows.size() - first);
+            std::string sql{
+                "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
+                "VALUES "};
+            sql.reserve(sql.size() + count * 24U + 230U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?)");
+            }
+            sql.append(
+                " ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,name=excluded.name,"
+                "namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,source=excluded.source,"
+                "global_search_text=excluded.global_search_text;");
+            const auto written = connection_->execute_cached(
+                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 9U, count * 9U));
+            if (!written)
+                return std::unexpected(written.error());
+            first += count;
+        }
+        return execute_rows(
+            "INSERT INTO current_entity_events(project_id,aggregate_kind,entity_id,event_id,sequence_key,created_key) VALUES ",
+            " ON CONFLICT(project_id,aggregate_kind,entity_id) DO UPDATE SET event_id=excluded.event_id,"
+            "sequence_key=excluded.sequence_key,created_key=excluded.created_key;",
+            6U, current_event_rows);
+    }
+
+    /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
+    /// Applies typed-data rows, current-event pointers, and string-search postings with bounded set-oriented writes.
+    /// @param events Ordered typed-data events already written to canonical event history in this transaction.
+    /// @return Success after typed data and its query indexes are replaced atomically.
+    [[nodiscard]] core::Result<void> persist_data_object_projection_batch(
+        std::span<const detail::DecodedProjectionEvent> events) {
+        struct DataObjectRow final {
+            std::string id;
+            std::string space;
+            std::string start;
+            std::string start_key;
+            std::string end;
+            std::string end_key;
+            std::string type_state;
+            std::string type;
+            std::string display;
+            std::string value_state;
+            std::string value;
+            std::string read_only;
+            std::string aligned;
+            std::string string_value;
+            std::string selection;
+            std::string provenance;
+            std::string event_id;
+            std::string sequence_key;
+            std::string created_key;
+        };
+        if (events.empty())
+            return {};
+        std::vector<DataObjectRow> rows;
+        rows.reserve(events.size());
+        std::unordered_map<std::string, std::size_t> row_by_identity;
+        row_by_identity.reserve(events.size());
+        for (const auto& decoded_event : events) {
+            const auto* event = decoded_event.envelope;
+            if (event == nullptr || event->event_type != "DataObjectStateChanged" ||
+                event->schema_version != core::events::data_object_event_schema_version ||
+                event->aggregate_kind != "data_object")
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Typed-data projection batch contains a non-data event"));
+            const auto& fields = decoded_event.fields;
+            if (!core::events::has_supported_data_object_event_fields_v1(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Typed-data event schema or field set is unsupported"));
+            const auto field = [&fields](std::string_view key) -> std::string_view {
+                const auto found = fields.find(std::string{key});
+                return found == fields.end() ? std::string_view{} : found->second;
+            };
+            const auto parse_address = [](std::string_view value) -> std::optional<std::uint64_t> {
+                std::uint64_t address{};
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), address);
+                if (value.empty() || error != std::errc{} || end != value.data() + value.size())
+                    return std::nullopt;
+                return address;
+            };
+            DataObjectRow row;
+            row.id = field("id");
+            row.space = field("start_space");
+            row.start = field("start");
+            row.end = field("end");
+            const auto start = parse_address(row.start);
+            const auto end = parse_address(row.end);
+            if (row.id.empty() || row.id != event->aggregate_id || row.space.empty() || !start || !end ||
+                *start > *end || field("end_space") != row.space)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Typed-data projection batch contains an invalid range"));
+            row.start_key = padded_decimal(*start);
+            row.end_key = padded_decimal(*end);
+            row.type_state = field("type_state");
+            row.type = field("type");
+            row.display = field("display");
+            row.value_state = field("value_state");
+            row.value = field("value");
+            row.read_only = field("read_only");
+            row.aligned = field("aligned");
+            row.string_value = field("string_value");
+            row.selection = field("selection");
+            row.provenance = field("provenance");
+            row.event_id = event->event_id.value();
+            row.sequence_key = padded_decimal(event->global_sequence);
+            row.created_key = padded_decimal(event->created_at);
+            const auto [found, inserted] = row_by_identity.emplace(row.id, rows.size());
+            if (inserted)
+                rows.push_back(std::move(row));
+            else
+                rows[found->second] = std::move(row); // Latest event in the transaction owns the current interpretation.
+        }
+
+        const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
+        const auto ids_per_statement = std::max<std::size_t>(1U, std::min<std::size_t>(512U, variable_limit - 1U));
+        std::vector<std::string> ids;
+        ids.reserve(rows.size());
+        for (const auto& row : rows)
+            ids.push_back(row.id);
+        const auto make_placeholders = [](std::size_t count) {
+            std::string placeholders;
+            placeholders.reserve(count * 2U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    placeholders.push_back(',');
+                placeholders.push_back('?');
+            }
+            return placeholders;
+        };
+        const auto execute_id_batches = [&](std::string_view prefix, std::string_view suffix) -> core::Result<void> {
+            for (std::size_t first{}; first < ids.size();) {
+                const auto count = std::min(ids_per_statement, ids.size() - first);
+                std::string sql{prefix};
+                sql += make_placeholders(count);
+                sql.append(suffix);
+                const std::vector<std::string> values(
+                    ids.begin() + static_cast<std::ptrdiff_t>(first),
+                    ids.begin() + static_cast<std::ptrdiff_t>(first + count));
+                if (const auto written = connection_->execute_cached(sql, values); !written)
+                    return std::unexpected(written.error());
+                first += count;
+            }
+            return {};
+        };
+        if (const auto removed = execute_id_batches(
+                "DELETE FROM data_object_string_search_fts WHERE rowid IN (SELECT rowid FROM data_objects WHERE entity_id IN (",
+                ") AND string_value=1 AND (display<>'' OR value<>''));");
+            !removed)
+            return removed;
+
+        std::vector<SqliteParameter> data_rows;
+        std::vector<SqliteParameter> current_event_rows;
+        data_rows.reserve(rows.size() * 16U);
+        current_event_rows.reserve(rows.size() * 6U);
+        for (const auto& row : rows) {
+            detail::append_sqlite_parameters(data_rows, SqliteTextView{row.id}, SqliteTextView{row.space},
+                                     sqlite_integer_or_text(row.start), SqliteTextView{row.start_key},
+                                     sqlite_integer_or_text(row.end), SqliteTextView{row.end_key},
+                                     sqlite_integer_or_text(row.type_state), SqliteTextView{row.type},
+                                     SqliteTextView{row.display}, sqlite_integer_or_text(row.value_state),
+                                     SqliteTextView{row.value}, sqlite_integer_or_text(row.read_only),
+                                     sqlite_integer_or_text(row.aligned), sqlite_integer_or_text(row.string_value),
+                                     sqlite_integer_or_text(row.selection), SqliteTextView{row.provenance});
+            detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()},
+                                     SqliteTextView{"data_object"}, SqliteTextView{row.id},
+                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key},
+                                     SqliteTextView{row.created_key});
+        }
+        const auto upsert_rows = [&](std::string_view prefix, std::string_view suffix, std::size_t column_count,
+                                     const std::vector<SqliteParameter>& values) -> core::Result<void> {
+            const auto total_rows = values.size() / column_count;
+            const auto rows_per_statement = std::max<std::size_t>(1U, std::min<std::size_t>(512U,
+                                                                                             variable_limit / column_count));
+            for (std::size_t first{}; first < total_rows;) {
+                const auto count = std::min(rows_per_statement, total_rows - first);
+                std::string sql{prefix};
+                sql.reserve(prefix.size() + count * (column_count * 2U + 3U) + suffix.size());
+                for (std::size_t row{}; row < count; ++row) {
+                    if (row != 0U)
+                        sql.push_back(',');
+                    sql.push_back('(');
+                    for (std::size_t column{}; column < column_count; ++column) {
+                        if (column != 0U)
+                            sql.push_back(',');
+                        sql.push_back('?');
+                    }
+                    sql.push_back(')');
+                }
+                sql.append(suffix);
+                const auto first_parameter = first * column_count;
+                const auto parameter_count = count * column_count;
+                if (const auto written = connection_->execute_cached(
+                        sql, std::span<const SqliteParameter>{values}.subspan(first_parameter, parameter_count));
+                    !written)
+                    return std::unexpected(written.error());
+                first += count;
+            }
+            return {};
+        };
+        if (const auto inserted = upsert_rows(
+                "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
+                "display,value_state,value,read_only,aligned,string_value,selection,provenance) VALUES ",
+                " ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,start_address=excluded.start_address,"
+                "start_key=excluded.start_key,end_address=excluded.end_address,end_key=excluded.end_key,"
+                "type_state=excluded.type_state,type=excluded.type,display=excluded.display,value_state=excluded.value_state,"
+                "value=excluded.value,read_only=excluded.read_only,aligned=excluded.aligned,"
+                "string_value=excluded.string_value,selection=excluded.selection,provenance=excluded.provenance;",
+                16U, data_rows);
+            !inserted)
+            return inserted;
+        if (const auto indexed = execute_id_batches(
+                "INSERT INTO data_object_string_search_fts(rowid,display,value) SELECT rowid,display,value FROM data_objects "
+                "WHERE entity_id IN (",
+                ") AND string_value=1 AND (display<>'' OR value<>'');");
+            !indexed)
+            return indexed;
+        return upsert_rows(
+            "INSERT INTO current_entity_events(project_id,aggregate_kind,entity_id,event_id,sequence_key,created_key) VALUES ",
+            " ON CONFLICT(project_id,aggregate_kind,entity_id) DO UPDATE SET event_id=excluded.event_id,"
+            "sequence_key=excluded.sequence_key,created_key=excluded.created_key;",
+            6U, current_event_rows);
+    }
+
+    /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
     /// Replaces type rows and search documents with bounded set-oriented SQLite writes.
     /// @param events Ordered complete type events already written to the canonical event history.
     /// @param search_document_count Receives the number of current type and field search documents inserted.
     /// @return Success after the latest type state and its Global Search documents are committed.
     [[nodiscard]] core::Result<void> persist_type_projection_batch(
-        std::span<const core::events::EventEnvelope* const> events, std::uint64_t& search_document_count) {
+        std::span<const detail::DecodedProjectionEvent> events, std::uint64_t& search_document_count) {
         struct TypeRow final {
             std::string id;
-            const core::events::EventEnvelope* latest_event{};
+            const detail::DecodedProjectionEvent* latest_event{};
         };
         if (events.empty())
             return {};
@@ -3665,12 +4701,13 @@ private:
         types.reserve(events.size());
         std::unordered_map<std::string, std::size_t> type_by_id;
         type_by_id.reserve(events.size());
-        for (const auto* event : events) {
+        for (const auto& decoded_event : events) {
+            const auto* event = decoded_event.envelope;
             if (event == nullptr || event->event_type != "TypeStateChanged" ||
                 event->schema_version != core::events::type_event_schema_version || event->aggregate_kind != "type")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type projection batch contains a non-type event"));
-            const auto fields = core::events::decode_fields(event->payload);
+            const auto& fields = decoded_event.fields;
             if (!core::events::has_supported_type_event_fields_v2(fields))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
@@ -3680,9 +4717,9 @@ private:
                     core::DiagnosticCode::event_corrupt, "Type projection batch has an invalid entity identity"));
             const auto [found, inserted] = type_by_id.emplace(id->second, types.size());
             if (inserted)
-                types.push_back(TypeRow{id->second, event});
+                types.push_back(TypeRow{id->second, &decoded_event});
             else
-                types[found->second].latest_event = event;
+                types[found->second].latest_event = &decoded_event;
         }
 
         const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
@@ -3762,7 +4799,8 @@ private:
         type_rows.reserve(types.size() * 6U);
         current_event_rows.reserve(types.size() * 6U);
         for (const auto& type : types) {
-            const auto fields = core::events::decode_fields(type.latest_event->payload);
+            const auto& event = *type.latest_event->envelope;
+            const auto& fields = type.latest_event->fields;
             std::uint64_t size{};
             const auto& size_text = fields.at("size");
             const auto [size_end, size_error] = std::from_chars(
@@ -3770,12 +4808,12 @@ private:
             if (size_text.empty() || size_error != std::errc{} || size_end != size_text.data() + size_text.size())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type event contains an invalid size"));
-            type_rows.insert(type_rows.end(), {
-                type.id, fields.at("name"), fields.at("kind"), sqlite_integer_or_text(size_text), std::string{},
-                sqlite_integer_or_text(std::to_string(type.latest_event->global_sequence))});
-            current_event_rows.insert(current_event_rows.end(), {
-                project_->value(), std::string{"type"}, type.id, type.latest_event->event_id.value(),
-                padded_decimal(type.latest_event->global_sequence), padded_decimal(type.latest_event->created_at)});
+            detail::append_sqlite_parameters(type_rows, SqliteTextView{type.id}, SqliteTextView{fields.at("name")},
+                                     SqliteTextView{fields.at("kind")}, sqlite_integer_or_text(size), std::string{},
+                                     sqlite_integer_or_text(event.global_sequence));
+            detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()}, SqliteTextView{"type"},
+                                     SqliteTextView{type.id}, SqliteTextView{event.event_id.value()},
+                                     padded_decimal(event.global_sequence), padded_decimal(event.created_at));
         }
         if (const auto written = execute_rows(
                 "INSERT INTO data_types(entity_id,name,kind,size,payload,revision) VALUES ",
@@ -3838,17 +4876,18 @@ private:
                                          std::string_view parent_name, std::string_view source_path,
                                          std::string_view field_type_id, const std::string& search_text)
             -> core::Result<void> {
-            documents.insert(documents.end(), {
-                project_->value(), std::string{type_id}, std::string{result_id}, event.event_id.value(),
-                std::string{category}, std::string{name}, std::string{name_space}, std::string{parent_name},
-                std::string{source_path}, std::string{field_type_id}, search_text});
+            detail::append_sqlite_parameters(documents, SqliteTextView{project_->value()}, SqliteTextView{type_id},
+                                     SqliteTextView{result_id}, SqliteTextView{event.event_id.value()},
+                                     SqliteTextView{category}, SqliteTextView{name}, SqliteTextView{name_space},
+                                     SqliteTextView{parent_name}, SqliteTextView{source_path},
+                                     SqliteTextView{field_type_id}, search_text);
             if (documents.size() / document_columns >= documents_per_statement)
                 return flush_documents();
             return {};
         };
         for (const auto& type : types) {
-            const auto& event = *type.latest_event;
-            const auto fields = core::events::decode_fields(event.payload);
+            const auto& event = *type.latest_event->envelope;
+            const auto& fields = type.latest_event->fields;
             const auto& type_name = fields.at("name");
             const auto& type_namespace = fields.at("namespace");
             const auto& type_path = fields.at("path");
@@ -3920,10 +4959,10 @@ private:
     /// @param member_count Receives the number of type memberships projected by this batch.
     /// @return Success after the latest membership for each file is stored, or a validation/SQLite error.
     [[nodiscard]] core::Result<void> persist_type_file_membership_batch(
-        std::span<const core::events::EventEnvelope* const> events, std::uint64_t& member_count) {
+        std::span<const detail::DecodedProjectionEvent> events, std::uint64_t& member_count) {
         struct FileBinding final {
             std::string id;
-            const core::events::EventEnvelope* latest_event{};
+            const detail::DecodedProjectionEvent* latest_event{};
         };
         if (events.empty())
             return {};
@@ -3932,11 +4971,12 @@ private:
         files.reserve(events.size());
         std::unordered_map<std::string, std::size_t> file_by_id;
         file_by_id.reserve(events.size());
-        for (const auto* event : events) {
+        for (const auto& decoded_event : events) {
+            const auto* event = decoded_event.envelope;
             if (event == nullptr || event->event_type != "TypeFileStateChanged" || event->aggregate_kind != "type_file")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Type-file membership batch contains a non-file event"));
-            const auto fields = core::events::decode_fields(event->payload);
+            const auto& fields = decoded_event.fields;
             const auto id = fields.find("id");
             const auto count_field = fields.find("type_count");
             std::uint64_t parsed_count{};
@@ -3952,9 +4992,9 @@ private:
                     core::DiagnosticCode::event_corrupt, "Type-file membership batch contains invalid identity or count"));
             const auto [found, inserted] = file_by_id.emplace(id->second, files.size());
             if (inserted)
-                files.push_back(FileBinding{id->second, event});
+                files.push_back(FileBinding{id->second, &decoded_event});
             else
-                files[found->second].latest_event = event;
+                files[found->second].latest_event = &decoded_event;
         }
 
         const auto variable_limit = std::max<std::size_t>(1U, connection_->variable_limit());
@@ -3998,8 +5038,7 @@ private:
         };
 
         for (const auto& file : files) {
-            const auto& event = *file.latest_event;
-            const auto fields = core::events::decode_fields(event.payload);
+            const auto& fields = file.latest_event->fields;
             const auto count_field = fields.find("type_count");
             if (count_field == fields.end())
                 return std::unexpected(core::Error::make(
@@ -4016,8 +5055,8 @@ private:
                 if (member == fields.end() || member->second.empty())
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::event_corrupt, "Type-file event is missing a member identity"));
-                member_rows.insert(member_rows.end(), {project_->value(), file.id,
-                                                       sqlite_integer_or_text(std::to_string(ordinal)), member->second});
+                detail::append_sqlite_parameters(member_rows, SqliteTextView{project_->value()}, SqliteTextView{file.id},
+                                         sqlite_integer_or_text(ordinal), SqliteTextView{member->second});
                 ++member_count;
                 if (member_rows.size() / 4U >= rows_per_statement) {
                     if (const auto flushed = flush_member_rows(); !flushed)
@@ -4034,22 +5073,43 @@ private:
                                  std::vector<std::string>& pending_event_history_fts_ids,
                                  std::vector<std::string>& pending_symbol_fts_ids,
                                  bool defer_function_projection = false,
-                                 bool defer_type_file_membership = false,
-                                 bool defer_type_projection = false,
-                                 bool skip_type_history_lookup = false) {
+                                  bool defer_type_file_membership = false,
+                                  bool defer_type_projection = false,
+                                  bool defer_symbol_projection = false,
+                                   bool defer_data_object_projection = false,
+                                  DeferredEventHistoryWrites* deferred_event_history = nullptr,
+                                  bool skip_type_history_lookup = false,
+                                   const std::map<std::string, std::string>* decoded_fields = nullptr,
+                                   detail::PreparedEventHistory* prepared_history = nullptr) {
         // Preserve the reducer's first write error until the batch owner can roll back its complete transaction.
         const auto fail = [](const core::Error& error) -> core::Result<void> {
             return std::unexpected(error);
         };
-        const std::vector<SqliteParameter> event_values{event.event_id.value(),
-                                                        sqlite_integer_or_text(std::to_string(event.global_sequence)),
-                                                        event.event_type};
-        if (const auto inserted = connection_->execute_cached(
-                "INSERT OR IGNORE INTO applied_events(event_id,sequence,event_type) VALUES(?,?,?);", event_values);
-            !inserted)
-            return fail(inserted.error());
+        if (deferred_event_history) {
+            detail::append_sqlite_parameters(deferred_event_history->applied_rows,
+                                     SqliteTextView{event.event_id.value()},
+                                     sqlite_integer_or_text(event.global_sequence),
+                                     SqliteTextView{event.event_type});
+        } else {
+            std::vector<SqliteParameter> event_values;
+            event_values.reserve(3U);
+            detail::append_sqlite_parameters(event_values, SqliteTextView{event.event_id.value()},
+                                     sqlite_integer_or_text(event.global_sequence), SqliteTextView{event.event_type});
+            if (const auto inserted = connection_->execute_cached(
+                    "INSERT OR IGNORE INTO applied_events(event_id,sequence,event_type) VALUES(?,?,?);", event_values);
+                !inserted)
+                return fail(inserted.error());
+        }
 
-        auto fields = history_fields(event.event_type, event.schema_version, event.payload);
+        std::map<std::string, std::string> owned_decoded_fields;
+        const auto* event_fields = decoded_fields;
+        if (event_fields == nullptr && is_field_payload_event(event.event_type)) {
+            owned_decoded_fields = core::events::decode_fields(event.payload);
+            event_fields = &owned_decoded_fields;
+        }
+        std::vector<core::events::EventHistoryField> fields;
+        if (prepared_history == nullptr)
+            fields = history_fields(event.event_type, event.schema_version, event.payload, event_fields);
         std::vector<core::events::EventHistoryField> previous_type_fields;
         bool previous_type_was_removed = false;
         if (event.event_type == "TypeStateChanged" && !skip_type_history_lookup) {
@@ -4064,42 +5124,90 @@ private:
         }
         // Event decoders supply optional fields as absent strings; each reducer validates required numbers separately.
         const auto field = [&](std::string_view name) -> std::string {
+            if (event_fields != nullptr) {
+                const auto iterator = event_fields->find(std::string{name});
+                return iterator == event_fields->end() ? std::string{} : iterator->second;
+            }
             const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
             return iterator == fields.end() ? std::string{} : iterator->value;
         };
         const auto event_id = event.event_id.value();
-        const auto sequence_key = padded_decimal(event.global_sequence);
-        const auto created_key = padded_decimal(event.created_at);
-        const auto idempotency_key = event.idempotency_key;
-        const auto searchable_text = history_search_text(event, fields);
-        const auto [title, summary] = history_presentation(event, fields);
-        const auto description = history_description(event, fields, previous_type_fields, previous_type_was_removed);
-        const auto operation_id = field("operation_id");
-        const std::vector<std::string> history_values{
-            project_->value(), event_id, sequence_key, created_key, event.aggregate_kind, event.aggregate_id,
-            event.event_type, std::to_string(event.schema_version), event.correlation.value(),
-            event.causation ? event.causation->value() : std::string{}, event.source_service, idempotency_key,
-            std::to_string(event.payload_length), std::to_string(event.checksum), searchable_text, title, summary,
-            description, operation_id};
-        if (const auto indexed = connection_->execute_cached(
-                "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,"
-                "aggregate_id,event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,"
-                "payload_length,checksum,search_text,title,summary,description,operation_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,event_id) DO UPDATE SET "
-                "search_text=excluded.search_text,title=excluded.title,summary=excluded.summary,"
-                "description=excluded.description,operation_id=excluded.operation_id;",
-                history_values);
-            !indexed)
-            return fail(indexed.error());
-        const std::vector<std::string> search_key_values{project_->value(), event_id};
-        // The mirror table owns the unique event key, so INSERT OR IGNORE replaces an existence SELECT while keeping
-        // the FTS row and its key in the same caller-owned transaction.
-        const auto keyed = connection_->execute_cached(
-            "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
-        if (!keyed)
-            return fail(keyed.error());
-        if (*keyed > 0)
-            pending_event_history_fts_ids.push_back(event_id);
+        auto sequence_key = padded_decimal(event.global_sequence);
+        auto created_key = padded_decimal(event.created_at);
+        std::string searchable_text;
+        std::string title;
+        std::string summary;
+        std::string description;
+        if (prepared_history != nullptr) {
+            searchable_text = std::move(prepared_history->search_text);
+            title = std::move(prepared_history->title);
+            summary = std::move(prepared_history->summary);
+            description = std::move(prepared_history->description);
+        } else {
+            searchable_text = history_search_text(event, fields);
+            auto presentation = history_presentation(event, fields);
+            title = std::move(presentation.first);
+            summary = std::move(presentation.second);
+            description = history_description(event, fields, previous_type_fields, previous_type_was_removed);
+        }
+        auto operation_id = field("operation_id");
+        if (deferred_event_history) {
+            detail::append_sqlite_parameters(deferred_event_history->history_rows,
+                                     SqliteTextView{project_->value()}, SqliteTextView{event.event_id.value()},
+                                     std::move(sequence_key), std::move(created_key),
+                                     SqliteTextView{event.aggregate_kind}, SqliteTextView{event.aggregate_id},
+                                     SqliteTextView{event.event_type},
+                                     sqlite_integer_or_text(static_cast<std::uint64_t>(event.schema_version)),
+                                     SqliteTextView{event.correlation.value()},
+                                     SqliteTextView{event.causation ? std::string_view{event.causation->value()}
+                                                                   : std::string_view{}},
+                                     SqliteTextView{event.source_service}, SqliteTextView{event.idempotency_key},
+                                     sqlite_integer_or_text(event.payload_length),
+                                     sqlite_integer_or_text(event.checksum), std::move(searchable_text),
+                                     std::move(title), std::move(summary), std::move(description),
+                                     std::move(operation_id));
+            deferred_event_history->event_ids.push_back(event_id);
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            deferred_event_history->payload_bytes =
+                event.payload_length > maximum - deferred_event_history->payload_bytes
+                    ? maximum
+                    : deferred_event_history->payload_bytes + event.payload_length;
+        } else {
+            std::vector<SqliteParameter> history_values;
+            history_values.reserve(19U);
+            detail::append_sqlite_parameters(history_values, SqliteTextView{project_->value()}, SqliteTextView{event_id},
+                                     SqliteTextView{sequence_key}, SqliteTextView{created_key},
+                                     SqliteTextView{event.aggregate_kind}, SqliteTextView{event.aggregate_id},
+                                     SqliteTextView{event.event_type},
+                                     sqlite_integer_or_text(static_cast<std::uint64_t>(event.schema_version)),
+                                     SqliteTextView{event.correlation.value()},
+                                     SqliteTextView{event.causation ? std::string_view{event.causation->value()}
+                                                                   : std::string_view{}},
+                                     SqliteTextView{event.source_service}, SqliteTextView{event.idempotency_key},
+                                     sqlite_integer_or_text(event.payload_length),
+                                     sqlite_integer_or_text(event.checksum), std::move(searchable_text),
+                                     std::move(title), std::move(summary), std::move(description),
+                                     SqliteTextView{operation_id});
+            if (const auto indexed = connection_->execute_cached(
+                    "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,"
+                    "aggregate_id,event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,"
+                    "payload_length,checksum,search_text,title,summary,description,operation_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,event_id) DO UPDATE SET "
+                    "search_text=excluded.search_text,title=excluded.title,summary=excluded.summary,"
+                    "description=excluded.description,operation_id=excluded.operation_id;",
+                    history_values);
+                !indexed)
+                return fail(indexed.error());
+            const std::vector<std::string> search_key_values{project_->value(), event_id};
+            // The mirror table owns the unique event key, so INSERT OR IGNORE replaces an existence SELECT while keeping
+            // the FTS row and its key in the same caller-owned transaction.
+            const auto keyed = connection_->execute_cached(
+                "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
+            if (!keyed)
+                return fail(keyed.error());
+            if (*keyed > 0)
+                pending_event_history_fts_ids.push_back(event_id);
+        }
         // Validate decimal fields before typed binding so malformed history cannot silently become SQLite text.
         const auto number = [&](std::string_view name) -> core::Result<std::string> {
             const auto value = field(name);
@@ -4217,80 +5325,84 @@ private:
                     values);
             }
         } else if (event.event_type == "SymbolStateChanged") {
-            const auto address = field("address");
             const auto entity_id = field("id");
-            const auto name = field("name");
-            // The UI searches globals by the exact hexadecimal address spelling returned by address_string().
-            std::string global_search_text = entity_id + " " + name;
-            if (!address.empty()) {
-                std::uint64_t numeric_address{};
-                const auto [end, error] =
-                    std::from_chars(address.data(), address.data() + address.size(), numeric_address);
-                if (error != std::errc{} || end != address.data() + address.size())
-                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                  "Symbol address cannot be indexed for Global Search"));
-                global_search_text += " " + address + " " + std::format("0x{:X}", numeric_address);
+            if (!defer_symbol_projection) {
+                const auto address = field("address");
+                const auto name = field("name");
+                // The UI searches globals by the exact hexadecimal address spelling returned by address_string().
+                std::string global_search_text = entity_id + " " + name;
+                if (!address.empty()) {
+                    std::uint64_t numeric_address{};
+                    const auto [end, error] =
+                        std::from_chars(address.data(), address.data() + address.size(), numeric_address);
+                    if (error != std::errc{} || end != address.data() + address.size())
+                        return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                      "Symbol address cannot be indexed for Global Search"));
+                    global_search_text += " " + address + " " + std::format("0x{:X}", numeric_address);
+                }
+                const std::vector<SqliteParameter> values{entity_id,
+                                                           field("address_space"),
+                                                           sqlite_integer_or_text(address),
+                                                           name,
+                                                           field("namespace"),
+                                                           sqlite_integer_or_text(field("priority")),
+                                                           field("kind"),
+                                                           field("source"),
+                                                           global_search_text};
+                entity_result = execute_entity(
+                    "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
+                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?) "
+                    "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
+                    "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
+                    "source=excluded.source,global_search_text=excluded.global_search_text;",
+                    values);
             }
-            const std::vector<SqliteParameter> values{entity_id,
-                                                       field("address_space"),
-                                                       sqlite_integer_or_text(address),
-                                                       name,
-                                                       field("namespace"),
-                                                       sqlite_integer_or_text(field("priority")),
-                                                       field("kind"),
-                                                       field("source"),
-                                                       global_search_text};
-            entity_result = execute_entity(
-                "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
-                "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?) "
-                "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
-                "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
-                "source=excluded.source,global_search_text=excluded.global_search_text;",
-                values);
             if (entity_result)
                 pending_symbol_fts_ids.push_back(entity_id);
         } else if (event.event_type == "DataObjectStateChanged") {
-            const auto start = number("start");
-            const auto end = number("end");
-            if (!start || !end)
-                return fail(!start ? start.error() : end.error());
-            const auto start_value = parse_decimal(*start);
-            const auto end_value = parse_decimal(*end);
-            if (!start_value || !end_value)
-                return fail(!start_value ? start_value.error() : end_value.error());
-            if (*start_value > *end_value || field("start_space") != field("end_space"))
-                return fail(core::Error::make(core::DiagnosticCode::event_corrupt, "Typed-data range is invalid"));
-            const std::vector<SqliteParameter> values{
-                field("id"), field("start_space"), field("start"), padded_decimal(*start_value), field("end"),
-                padded_decimal(*end_value), sqlite_integer_or_text(field("type_state")), field("type"), field("display"),
-                sqlite_integer_or_text(field("value_state")), field("value"),
-                sqlite_integer_or_text(field("read_only")), sqlite_integer_or_text(field("aligned")),
-                sqlite_integer_or_text(field("string_value")), sqlite_integer_or_text(field("selection")),
-                field("provenance")};
-            const std::vector<SqliteParameter> identity_values{field("id")};
-            // Remove old postings only for rows that had an FTS entry; FTS5 reads external content to tokenize deletes.
-            entity_result = execute_entity(
-                "DELETE FROM data_object_string_search_fts WHERE rowid="
-                "(SELECT rowid FROM data_objects WHERE entity_id=? AND string_value=1 "
-                "AND (display<>'' OR value<>''));",
-                identity_values);
-            if (entity_result)
+            if (!defer_data_object_projection) {
+                const auto start = number("start");
+                const auto end = number("end");
+                if (!start || !end)
+                    return fail(!start ? start.error() : end.error());
+                const auto start_value = parse_decimal(*start);
+                const auto end_value = parse_decimal(*end);
+                if (!start_value || !end_value)
+                    return fail(!start_value ? start_value.error() : end_value.error());
+                if (*start_value > *end_value || field("start_space") != field("end_space"))
+                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt, "Typed-data range is invalid"));
+                const std::vector<SqliteParameter> values{
+                    field("id"), field("start_space"), field("start"), padded_decimal(*start_value), field("end"),
+                    padded_decimal(*end_value), sqlite_integer_or_text(field("type_state")), field("type"), field("display"),
+                    sqlite_integer_or_text(field("value_state")), field("value"),
+                    sqlite_integer_or_text(field("read_only")), sqlite_integer_or_text(field("aligned")),
+                    sqlite_integer_or_text(field("string_value")), sqlite_integer_or_text(field("selection")),
+                    field("provenance")};
+                const std::vector<SqliteParameter> identity_values{field("id")};
+                // Remove old postings only for rows that had an FTS entry; FTS5 reads external content to tokenize deletes.
                 entity_result = execute_entity(
-                    "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
-                    "display,value_state,value,read_only,aligned,string_value,selection,provenance) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
-                    "space=excluded.space,start_address=excluded.start_address,start_key=excluded.start_key,"
-                    "end_address=excluded.end_address,end_key=excluded.end_key,type_state=excluded.type_state,"
-                    "type=excluded.type,display=excluded.display,value_state=excluded.value_state,value=excluded.value,"
-                    "read_only=excluded.read_only,aligned=excluded.aligned,string_value=excluded.string_value,"
-                    "selection=excluded.selection,provenance=excluded.provenance;",
-                    values);
-            if (entity_result)
-                entity_result = execute_entity(
-                    "INSERT INTO data_object_string_search_fts(rowid,display,value) "
-                    "SELECT rowid,display,value FROM data_objects WHERE entity_id=? AND string_value=1 "
-                    "AND (display<>'' OR value<>'');",
+                    "DELETE FROM data_object_string_search_fts WHERE rowid="
+                    "(SELECT rowid FROM data_objects WHERE entity_id=? AND string_value=1 "
+                    "AND (display<>'' OR value<>''));",
                     identity_values);
+                if (entity_result)
+                    entity_result = execute_entity(
+                        "INSERT INTO data_objects(entity_id,space,start_address,start_key,end_address,end_key,type_state,type,"
+                        "display,value_state,value,read_only,aligned,string_value,selection,provenance) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET "
+                        "space=excluded.space,start_address=excluded.start_address,start_key=excluded.start_key,"
+                        "end_address=excluded.end_address,end_key=excluded.end_key,type_state=excluded.type_state,"
+                        "type=excluded.type,display=excluded.display,value_state=excluded.value_state,value=excluded.value,"
+                        "read_only=excluded.read_only,aligned=excluded.aligned,string_value=excluded.string_value,"
+                        "selection=excluded.selection,provenance=excluded.provenance;",
+                        values);
+                if (entity_result)
+                    entity_result = execute_entity(
+                        "INSERT INTO data_object_string_search_fts(rowid,display,value) "
+                        "SELECT rowid,display,value FROM data_objects WHERE entity_id=? AND string_value=1 "
+                        "AND (display<>'' OR value<>'');",
+                        identity_values);
+            }
         } else if (event.event_type == "DataObjectRemoved") {
             const std::vector<SqliteParameter> values{field("id")};
             entity_result = execute_entity(
@@ -4349,23 +5461,31 @@ private:
         if (!entity_result)
             return fail(entity_result.error());
         if ((defer_function_projection && event.event_type == "FunctionStateChanged") ||
-            (defer_type_projection && event.event_type == "TypeStateChanged"))
+            (defer_type_projection && event.event_type == "TypeStateChanged") ||
+            (defer_symbol_projection && event.event_type == "SymbolStateChanged") ||
+            (defer_data_object_projection && event.event_type == "DataObjectStateChanged"))
             return {};
-        if (const auto indexed = update_current_query_indices(event, defer_type_file_membership); !indexed)
+        if (const auto indexed = update_current_query_indices(event, defer_type_file_membership, event_fields);
+            !indexed)
             return fail(indexed.error());
-
         return {};
     }
 
     /// Advances the small address/entity indexes used by revision-pinned typed query pages.
     /// @param event Current-state event whose reducer already updated its SQLite materialization in this transaction.
     /// @return Success after the exact event pointer is indexed, or a validation/SQLite diagnostic.
-    [[nodiscard]] core::Result<void> update_current_query_indices(const core::events::EventEnvelope& event,
-                                                                  bool defer_type_file_membership = false) {
+    [[nodiscard]] core::Result<void> update_current_query_indices(
+        const core::events::EventEnvelope& event, bool defer_type_file_membership = false,
+        const std::map<std::string, std::string>* decoded_event_fields = nullptr) {
         // Older history may contain this completion envelope; current migrations publish normal entity events/chunks.
         if (event.event_type == "ProjectMigrationImported")
             return {};
-        const auto fields = core::events::decode_fields(event.payload);
+        std::map<std::string, std::string> owned_fields;
+        if (decoded_event_fields == nullptr) {
+            owned_fields = core::events::decode_fields(event.payload);
+            decoded_event_fields = &owned_fields;
+        }
+        const auto& fields = *decoded_event_fields;
         const auto field = [&fields](std::string_view name) -> std::string {
             const auto found = fields.find(std::string{name});
             return found == fields.end() ? std::string{} : found->second;
@@ -5399,11 +6519,23 @@ private:
     /// @param payload Complete or explicitly bounded payload bytes selected for the inspector.
     /// @return Stable readable and technical fields; unsupported schemas retain their raw bytes separately.
     [[nodiscard]] static std::vector<core::events::EventHistoryField>
-    history_fields(std::string_view event_type, std::uint32_t schema_version, std::string_view payload) {
+    history_fields(std::string_view event_type, std::uint32_t schema_version, std::string_view payload,
+                   const std::map<std::string, std::string>* decoded_fields = nullptr) {
         using core::events::EventHistoryField;
         std::vector<EventHistoryField> fields;
+        std::map<std::string, std::string> owned_decoded_fields;
+        bool decoded_fields_loaded{};
+        const auto decoded_values = [&]() -> const std::map<std::string, std::string>& {
+            if (decoded_fields != nullptr)
+                return *decoded_fields;
+            if (!decoded_fields_loaded) {
+                owned_decoded_fields = core::events::decode_fields(payload);
+                decoded_fields_loaded = true;
+            }
+            return owned_decoded_fields;
+        };
         if (event_type == core::events::analyzer_reference_set_state_changed_event_type) {
-            const auto decoded = core::events::decode_fields(payload);
+            const auto& decoded = decoded_values();
             const auto append = [&](std::string key, std::string_view source_key) {
                 const auto found = decoded.find(std::string{source_key});
                 if (found != decoded.end() && found->second.size() <= 4096U)
@@ -5446,7 +6578,7 @@ private:
         }
         if (event_type == core::events::analyzer_reference_set_part_event_type ||
             event_type == core::events::analyzer_reference_set_manifest_event_type) {
-            const auto decoded = core::events::decode_fields(payload);
+            const auto& decoded = decoded_values();
             const auto append = [&](std::string key, std::string_view source_key) {
                 const auto found = decoded.find(std::string{source_key});
                 if (found != decoded.end() && found->second.size() <= 4096U)
@@ -5463,7 +6595,7 @@ private:
             return fields;
         }
         if (is_field_payload_event(event_type)) {
-            const auto decoded = core::events::decode_fields(payload);
+            const auto& decoded = decoded_values();
             fields.reserve(decoded.size());
             for (const auto& [key, value] : decoded)
                 fields.push_back(EventHistoryField{key, value});

@@ -365,6 +365,7 @@ public:
         JsonValue::Array removed_files;
         std::set<std::string> active_type_paths;
         std::size_t type_count{};
+        bool type_output_paths_unique{true};
         std::int64_t type_render_elapsed_us{};
         std::int64_t type_write_elapsed_us{};
         std::int64_t type_content_bytes{};
@@ -372,49 +373,136 @@ public:
         const auto type_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "type_files";
         for (const auto& file : context.type_files) {
-            const auto& binding = file.binding;
             type_count += file.types.size();
+            if (!file.types.empty() && !active_type_paths.insert(file.binding.relative_path).second)
+                type_output_paths_unique = false;
+        }
+        std::size_t type_render_worker_count{};
+        std::int64_t type_render_wall_elapsed_us{};
+        for (const auto& file : context.type_files) {
             if (file.types.empty()) {
-                if (GeneratedSourceRepository::remove_generated_file(root / binding.relative_path))
-                    removed_files.emplace_back(binding.relative_path);
+                if (GeneratedSourceRepository::remove_generated_file(root / file.binding.relative_path))
+                    removed_files.emplace_back(file.binding.relative_path);
                 continue;
-            }
-            active_type_paths.insert(binding.relative_path);
-            const auto source_path = root / binding.relative_path;
-            if (!context.type_files_are_current) {
-                // Separate deterministic C++ rendering from filesystem publication so one slow boundary cannot hide
-                // the actual source-tree bottleneck inside the aggregate type stage.
-                const auto render_started_at = std::chrono::steady_clock::now();
-                const auto source_text = context.render_type_file(file.types, binding.relative_path);
-                type_render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                                              std::chrono::steady_clock::now() - render_started_at)
-                                              .count();
-                type_content_bytes += static_cast<std::int64_t>(source_text.size());
-                const auto write_started_at = std::chrono::steady_clock::now();
-                GeneratedSourceRepository::write_generated(source_path, source_text, error);
-                type_write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                                             std::chrono::steady_clock::now() - write_started_at)
-                                             .count();
-                ++type_write_file_count;
             }
             JsonValue::Array type_ids;
             for (const auto& type : file.types)
                 type_ids.emplace_back(type.id);
-            files.push_back(object({{"relativePath", binding.relative_path},
+            const auto source_path = root / file.binding.relative_path;
+            files.push_back(object({{"relativePath", file.binding.relative_path},
                                     {"absolutePath", source_path.generic_string()},
                                     {"kind", "type-header"},
                                     {"materialized", true},
-                                    {"entityId", binding.id},
-                                    {"entityName", std::filesystem::path(binding.relative_path).stem().string()},
-                                    {"fileId", binding.id},
+                                    {"entityId", file.binding.id},
+                                    {"entityName", std::filesystem::path(file.binding.relative_path).stem().string()},
+                                    {"fileId", file.binding.id},
                                     {"typeIds", std::move(type_ids)},
                                     {"language", "cpp"}}));
+        }
+
+        if (!context.type_files_are_current) {
+            // Each bound header is independent. Render and publish a small, bounded number concurrently; each worker
+            // releases its one header buffer immediately after writing so the working set does not grow with the
+            // total type catalog.
+            constexpr std::size_t type_render_worker_limit{4U};
+            constexpr std::size_t parallel_type_render_minimum_files{8U};
+            std::size_t nonempty_file_count{};
+            for (const auto& file : context.type_files)
+                nonempty_file_count += file.types.empty() ? 0U : 1U;
+            const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            type_render_worker_count = nonempty_file_count == 0U
+                                           ? 0U
+                                           : !type_output_paths_unique ||
+                                                     nonempty_file_count < parallel_type_render_minimum_files
+                                                 ? 1U
+                                                 : std::min(type_render_worker_limit,
+                                                            std::max<std::size_t>(1U, hardware_worker_count));
+            struct TypeRenderWorkerMetrics final {
+                std::int64_t render_elapsed_us{};
+                std::int64_t write_elapsed_us{};
+                std::int64_t content_bytes{};
+                std::int64_t completed_file_count{};
+                std::exception_ptr error;
+            };
+            std::vector<TypeRenderWorkerMetrics> worker_metrics(type_render_worker_count);
+            std::atomic_size_t next_file{};
+            const auto render_and_publish = [&](std::size_t worker_index) {
+                auto& metrics = worker_metrics[worker_index];
+                while (true) {
+                    const auto index = next_file.fetch_add(1U, std::memory_order_relaxed);
+                    if (index >= context.type_files.size())
+                        return;
+                    const auto& file = context.type_files[index];
+                    if (file.types.empty())
+                        continue;
+                    try {
+                        const auto render_started_at = std::chrono::steady_clock::now();
+                        auto source_text = context.render_type_file(file.types, file.binding.relative_path);
+                        metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                                         std::chrono::steady_clock::now() - render_started_at)
+                                                         .count();
+                        metrics.content_bytes += static_cast<std::int64_t>(source_text.size());
+                        const auto write_started_at = std::chrono::steady_clock::now();
+                        std::error_code write_error;
+                        GeneratedSourceRepository::write_generated(root / file.binding.relative_path, source_text,
+                                                                   write_error);
+                        if (write_error)
+                            throw std::system_error(write_error, "Unable to publish generated Ghidra type header");
+                        metrics.write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                                        std::chrono::steady_clock::now() - write_started_at)
+                                                        .count();
+                        ++metrics.completed_file_count;
+                    } catch (...) {
+                        if (!metrics.error)
+                            metrics.error = std::current_exception();
+                        return;
+                    }
+                }
+            };
+            const auto render_wall_started_at = std::chrono::steady_clock::now();
+            if (type_render_worker_count <= 1U) {
+                if (type_render_worker_count == 1U)
+                    render_and_publish(0U);
+            } else {
+                std::vector<std::jthread> workers;
+                workers.reserve(type_render_worker_count);
+                try {
+                    for (std::size_t worker_index{}; worker_index < type_render_worker_count; ++worker_index)
+                        workers.emplace_back(render_and_publish, worker_index);
+                } catch (const std::system_error&) {
+                    // Threads already started can consume the full atomic worklist; fall back inline only if none
+                    // could be created so a constrained host still completes the same deterministic work.
+                    if (workers.empty()) {
+                        type_render_worker_count = 1U;
+                        worker_metrics.resize(1U);
+                        render_and_publish(0U);
+                    } else {
+                        type_render_worker_count = workers.size();
+                    }
+                }
+                for (auto& worker : workers)
+                    if (worker.joinable())
+                        worker.join();
+            }
+            type_render_wall_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - render_wall_started_at)
+                                              .count();
+            for (const auto& metrics : worker_metrics) {
+                if (metrics.error)
+                    std::rethrow_exception(metrics.error);
+                type_render_elapsed_us += metrics.render_elapsed_us;
+                type_write_elapsed_us += metrics.write_elapsed_us;
+                type_content_bytes += metrics.content_bytes;
+                type_write_file_count += metrics.completed_file_count;
+            }
         }
 
         constexpr std::array<std::string_view, 1> type_extensions{".h"};
         append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                           root, root / "types", type_extensions, active_type_paths, true));
         span.attribute("recode.source_tree.type_count", static_cast<std::int64_t>(type_count));
+        span.attribute("recode.source_tree.type_render_worker_count", static_cast<std::int64_t>(type_render_worker_count));
+        span.attribute("recode.source_tree.type_render_wall_elapsed_us", type_render_wall_elapsed_us);
         const auto type_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                std::chrono::steady_clock::now() - type_stage_started_at)
                                                .count();
@@ -566,6 +654,10 @@ public:
                                   telemetry::Field{"recode.source.tree.type_write_elapsed_us", type_write_elapsed_us},
                                   telemetry::Field{"recode.source.tree.type_content_bytes", type_content_bytes},
                                   telemetry::Field{"recode.source.tree.type_write_file_count", type_write_file_count},
+                                  telemetry::Field{"recode.source.tree.type_render_worker_count",
+                                                   static_cast<std::int64_t>(type_render_worker_count)},
+                                  telemetry::Field{"recode.source.tree.type_render_wall_elapsed_us",
+                                                   type_render_wall_elapsed_us},
                                   telemetry::Field{"recode.source.tree.global_stage_elapsed_us", global_stage_elapsed_us},
                                   telemetry::Field{"recode.source.tree.function_stage_elapsed_us",
                                                    function_stage_elapsed_us},

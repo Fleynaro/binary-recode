@@ -1879,7 +1879,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionTreatsUnaddressedSymbolsAsNullAd
 
 /// Verifies bounded set-oriented FTS updates preserve every event row and the latest current-symbol name.
 TEST(RuntimeInfrastructureTest, SqliteProjectionBatchesSearchIndexUpdates) {
-    constexpr std::size_t event_count{405U};
+    constexpr std::size_t event_count{4105U};
     const auto directory = temporary_project_path("sqlite-batched-search-indexes");
     const core::ProjectId project{"sqlite-batched-search-indexes-project"};
     const core::CorrelationId correlation{"sqlite-batched-search-indexes-correlation"};
@@ -1909,9 +1909,26 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchesSearchIndexUpdates) {
     const auto history_search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2;");
     ASSERT_TRUE(history_search_rows);
     EXPECT_EQ(*history_search_rows, event_count);
+    const auto applied_event_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM applied_events;");
+    ASSERT_TRUE(applied_event_rows);
+    EXPECT_EQ(*applied_event_rows, event_count);
+    const auto event_history_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history;");
+    ASSERT_TRUE(event_history_rows);
+    EXPECT_EQ(*event_history_rows, event_count);
+    const auto event_search_keys = (*connection)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2_keys;");
+    ASSERT_TRUE(event_search_keys);
+    EXPECT_EQ(*event_search_keys, event_count);
     const auto current_symbol_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbol_search_fts;");
     ASSERT_TRUE(current_symbol_rows);
     EXPECT_EQ(*current_symbol_rows, event_count - 1U);
+    const std::array<std::string, 2> current_symbol_key{project.value(), "batch-symbol-renamed"};
+    const auto current_symbol_event = (*connection)->query_text_rows(
+        "SELECT event_id FROM current_entity_events WHERE project_id=? AND aggregate_kind='symbol' AND entity_id=?;",
+        current_symbol_key);
+    ASSERT_TRUE(current_symbol_event);
+    ASSERT_EQ(current_symbol_event->size(), 1U);
+    ASSERT_EQ(current_symbol_event->front().size(), 1U);
+    EXPECT_EQ(current_symbol_event->front().front(), events[400U].event_id.value());
     const std::array<std::string, 1> old_name{"legacy_marker"};
     const auto stale_name_rows = (*connection)->scalar_u64(
         "SELECT COUNT(*) FROM symbol_search_fts WHERE name=?;", old_name);

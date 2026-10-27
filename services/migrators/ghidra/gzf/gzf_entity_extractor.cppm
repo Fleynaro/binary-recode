@@ -1249,6 +1249,25 @@ public:
             return table->name == "Data" ? 0U : table->name == "Symbols" ? 2U : 1U;
         };
         std::ranges::stable_sort(extraction_tables, {}, extraction_rank);
+        std::unique_ptr<SourceRecordTransformWorkers<Json>> data_type_workers;
+        std::atomic<const GzfTableDescriptor*> active_data_type_table{};
+        bool data_type_worker_setup_attempted{};
+        std::size_t data_type_worker_count{};
+        std::uint64_t data_type_parallel_rows{};
+        std::uint64_t data_type_parallel_batch_count{};
+        std::uint64_t data_type_parallel_peak_batch_bytes{};
+        std::uint64_t data_type_parallel_transform_wall_ms{};
+        std::uint64_t data_type_parallel_ordered_materialization_ms{};
+        const auto transform_data_type = [&](const GzfDatabaseRecord& row,
+                                             SourceRecordIndex& worker_index) -> core::Result<Json> {
+            const auto* table = active_data_type_table.load(std::memory_order_acquire);
+            if (table == nullptr)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "The GZF datatype worker has no active source table"));
+            return build_record_payload(*table, row, *address_decoder, worker_index, instruction_decoder,
+                                        builtin_type_widths, instruction_prototypes, &data_type_lookup);
+        };
         for (const auto* table_pointer : extraction_tables) {
             const auto& table = *table_pointer;
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
@@ -1864,9 +1883,11 @@ public:
                                                 "project"};
                 raw_record_span.attribute("recode.migration.source_table", table.name);
                 raw_record_span.attribute("recode.migration.entity_kind", row_kind);
+                const auto requested_decode_workers = recommended_raw_record_worker_count(table.record_count);
                 std::uint64_t rows_completed{};
-                const auto scanned = GzfDatabaseReader::for_each_table_record(
-                    database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                const auto scanned = GzfDatabaseReader::for_each_table_record_parallel(
+                    database_path, table, requested_decode_workers,
+                    [&](GzfDatabaseRecord row) -> core::Result<void> {
                         auto payload_json = serialize_raw_record_payload(table, row);
                         const auto saved = emit(MigrationEntity{row_kind, source_id(table.name, row.key),
                                                                 std::move(payload_json)},
@@ -1901,13 +1922,30 @@ public:
                 table_progress.finish(rows_completed);
                 raw_record_span.attribute("recode.migration.source_rows_completed",
                                           static_cast<std::int64_t>(rows_completed));
+                raw_record_span.attribute("recode.migration.raw_record_decode_worker_count",
+                                          static_cast<std::int64_t>(scanned->worker_count));
+                raw_record_span.attribute("recode.migration.raw_record_decode_duration_ms",
+                                          scanned->decode_duration_ms);
+                raw_record_span.attribute("recode.migration.raw_record_peak_batch_accounted_bytes",
+                                          static_cast<std::int64_t>(std::min<std::size_t>(
+                                              scanned->peak_batch_accounted_bytes,
+                                              static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
                 raw_record_span.result("completed");
                 telemetry::log_required(
                     telemetry::Severity::info, "project", "GZF raw-record import completed",
                     std::array{telemetry::Field{"recode.migration.source_table", table.name},
                                telemetry::Field{"recode.migration.entity_kind", row_kind},
                                telemetry::Field{"recode.migration.source_rows_completed",
-                                                static_cast<std::int64_t>(rows_completed)}});
+                                                static_cast<std::int64_t>(rows_completed)},
+                               telemetry::Field{"recode.migration.raw_record_decode_worker_count",
+                                                static_cast<std::int64_t>(scanned->worker_count)},
+                               telemetry::Field{"recode.migration.raw_record_decode_duration_ms",
+                                                scanned->decode_duration_ms},
+                               telemetry::Field{"recode.migration.raw_record_peak_batch_accounted_bytes",
+                                                static_cast<std::int64_t>(std::min<std::size_t>(
+                                                    scanned->peak_batch_accounted_bytes,
+                                                    static_cast<std::size_t>(
+                                                        std::numeric_limits<std::int64_t>::max())))}});
                 continue;
             }
 
@@ -2020,6 +2058,131 @@ public:
                         "Unexpected row decoding error: " + std::string{error.what()}, table.name, row.key));
                 }
             };
+
+            const auto row_family = entity_kind(table.name);
+            if (row_family == "data_type" && table.record_count >= 512U) {
+                if (!data_type_worker_setup_attempted) {
+                    data_type_worker_setup_attempted = true;
+                    const auto requested_workers = recommended_data_type_worker_count(table.record_count);
+                    if (requested_workers >= 2U) {
+                        std::vector<SourceRecordIndex> readers;
+                        readers.reserve(requested_workers);
+                        for (std::size_t index{}; index < requested_workers; ++index) {
+                            auto reader = source_index.create_reader();
+                            if (!reader) {
+                                telemetry::log_required(
+                                    telemetry::Severity::warning, "project",
+                                    "GZF parallel datatype import unavailable; using serial source joins",
+                                    std::array{telemetry::Field{"recode.migration.worker_readers_created",
+                                                                static_cast<std::int64_t>(readers.size())},
+                                               telemetry::Field{"recode.migration.worker_reader_failure",
+                                                                reader.error().message}});
+                                readers.clear();
+                                break;
+                            }
+                            readers.push_back(std::move(*reader));
+                        }
+                        if (readers.size() >= 2U) {
+                            data_type_workers = std::make_unique<SourceRecordTransformWorkers<Json>>(
+                                std::move(readers), transform_data_type);
+                            data_type_worker_count = data_type_workers->worker_count();
+                            if (data_type_worker_count < 2U)
+                                data_type_workers.reset();
+                        }
+                    }
+                }
+
+                if (data_type_workers) {
+                    telemetry::Span data_type_span{"migration.ghidra.gzf.data_type_import",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "project"};
+                    data_type_span.attribute("recode.migration.source_table", table.name);
+                    data_type_span.attribute("recode.migration.data_type_worker_count",
+                                             static_cast<std::int64_t>(data_type_worker_count));
+                    active_data_type_table.store(&table, std::memory_order_release);
+                    constexpr std::size_t data_type_batch_row_limit{512U};
+                    constexpr std::size_t data_type_batch_source_byte_limit{2U * 1024U * 1024U};
+                    std::vector<GzfDatabaseRecord> batch;
+                    batch.reserve(data_type_batch_row_limit);
+                    std::size_t batch_source_bytes{};
+                    std::uint64_t table_transform_wall_ms{};
+                    std::uint64_t table_ordered_materialization_ms{};
+                    const auto flush_batch = [&]() -> core::Result<void> {
+                        if (batch.empty())
+                            return {};
+                        const auto transform_started = std::chrono::steady_clock::now();
+                        auto payloads = data_type_workers->transform_batch(batch);
+                        table_transform_wall_ms += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - transform_started)
+                                .count());
+                        if (!payloads)
+                            return std::unexpected(payloads.error());
+                        const auto ordered_started = std::chrono::steady_clock::now();
+                        for (std::size_t index{}; index < batch.size(); ++index) {
+                            auto row_payload = std::move((*payloads)[index]);
+                            const auto processed = process_row(batch[index], &row_payload);
+                            if (!processed)
+                                return processed;
+                        }
+                        table_ordered_materialization_ms += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - ordered_started)
+                                .count());
+                        ++data_type_parallel_batch_count;
+                        data_type_parallel_rows += batch.size();
+                        data_type_parallel_peak_batch_bytes = std::max(
+                            data_type_parallel_peak_batch_bytes, static_cast<std::uint64_t>(batch_source_bytes));
+                        batch.clear();
+                        batch_source_bytes = 0U;
+                        return {};
+                    };
+                    const auto scanned = source_index.for_each_record(
+                        table.name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                            const auto row_bytes = row.key.size() + row.fields_json.size();
+                            if (!batch.empty() &&
+                                (batch.size() >= data_type_batch_row_limit ||
+                                 row_bytes > data_type_batch_source_byte_limit -
+                                                 std::min(batch_source_bytes, data_type_batch_source_byte_limit))) {
+                                const auto flushed = flush_batch();
+                                if (!flushed)
+                                    return flushed;
+                            }
+                            batch.push_back(row);
+                            batch_source_bytes += row_bytes;
+                            return batch.size() >= data_type_batch_row_limit ||
+                                           batch_source_bytes >= data_type_batch_source_byte_limit
+                                       ? flush_batch()
+                                       : core::Result<void>{};
+                        });
+                    if (!scanned) {
+                        data_type_span.fail(scanned.error(), "scan_datatype_rows");
+                        extraction_span.fail(scanned.error(), "scan_datatype_rows");
+                        return std::unexpected(scanned.error());
+                    }
+                    const auto flushed = flush_batch();
+                    if (!flushed) {
+                        data_type_span.fail(flushed.error(), "transform_datatype_rows");
+                        extraction_span.fail(flushed.error(), "transform_datatype_rows");
+                        return std::unexpected(flushed.error());
+                    }
+                    table_progress.finish(table_rows_scanned);
+                    data_type_parallel_transform_wall_ms += table_transform_wall_ms;
+                    data_type_parallel_ordered_materialization_ms += table_ordered_materialization_ms;
+                    data_type_span.attribute("recode.migration.data_type_rows_completed",
+                                             static_cast<std::int64_t>(table_rows_scanned));
+                    data_type_span.attribute("recode.migration.data_type_transform_wall_ms",
+                                             static_cast<std::int64_t>(table_transform_wall_ms));
+                    data_type_span.attribute("recode.migration.data_type_ordered_materialization_ms",
+                                             static_cast<std::int64_t>(table_ordered_materialization_ms));
+                    data_type_span.attribute("recode.migration.data_type_batch_row_limit",
+                                             static_cast<std::int64_t>(data_type_batch_row_limit));
+                    data_type_span.attribute("recode.migration.data_type_batch_source_byte_limit",
+                                             static_cast<std::int64_t>(data_type_batch_source_byte_limit));
+                    data_type_span.result("parallel_completed");
+                    continue;
+                }
+            }
 
             if (table.name == "Data") {
                 const auto requested_workers = recommended_data_worker_count(table.record_count);
@@ -2246,6 +2409,34 @@ public:
                                   bounded_cache_count(memory_range_cache_stats.instruction_window_misses));
         extraction_span.attribute("recode.migration.instruction_memory_window_peak_bytes",
                                   bounded_cache_count(memory_range_cache_stats.instruction_window_peak_bytes));
+        extraction_span.attribute("recode.migration.data_type_worker_count",
+                                  static_cast<std::int64_t>(data_type_worker_count));
+        extraction_span.attribute("recode.migration.data_type_parallel_rows",
+                                  bounded_cache_count(data_type_parallel_rows));
+        extraction_span.attribute("recode.migration.data_type_parallel_batch_count",
+                                  bounded_cache_count(data_type_parallel_batch_count));
+        extraction_span.attribute("recode.migration.data_type_parallel_peak_batch_source_bytes",
+                                  bounded_cache_count(data_type_parallel_peak_batch_bytes));
+        extraction_span.attribute("recode.migration.data_type_parallel_transform_wall_ms",
+                                  bounded_cache_count(data_type_parallel_transform_wall_ms));
+        extraction_span.attribute("recode.migration.data_type_parallel_ordered_materialization_ms",
+                                  bounded_cache_count(data_type_parallel_ordered_materialization_ms));
+        if (data_type_parallel_rows > 0U) {
+            telemetry::log_required(
+                telemetry::Severity::info, "project", "GZF datatype row transforms completed",
+                std::array{telemetry::Field{"recode.migration.data_type_worker_count",
+                                            static_cast<std::int64_t>(data_type_worker_count)},
+                           telemetry::Field{"recode.migration.data_type_parallel_rows",
+                                            bounded_cache_count(data_type_parallel_rows)},
+                           telemetry::Field{"recode.migration.data_type_parallel_batch_count",
+                                            bounded_cache_count(data_type_parallel_batch_count)},
+                           telemetry::Field{"recode.migration.data_type_parallel_peak_batch_source_bytes",
+                                            bounded_cache_count(data_type_parallel_peak_batch_bytes)},
+                           telemetry::Field{"recode.migration.data_type_parallel_transform_wall_ms",
+                                            bounded_cache_count(data_type_parallel_transform_wall_ms)},
+                           telemetry::Field{"recode.migration.data_type_parallel_ordered_materialization_ms",
+                                            bounded_cache_count(data_type_parallel_ordered_materialization_ms)}});
+        }
         telemetry::log_required(
             telemetry::Severity::info, "project", "GZF memory-range cache completed",
             std::array{telemetry::Field{"recode.migration.memory_range_cache_hits",
@@ -7860,6 +8051,32 @@ private:
     [[nodiscard]] static std::size_t recommended_data_worker_count(std::uint64_t data_row_count) {
         constexpr std::uint64_t parallel_threshold{2'048U};
         if (data_row_count < parallel_threshold)
+            return 1U;
+        const auto available_threads = std::thread::hardware_concurrency();
+        if (available_threads <= 2U)
+            return 1U;
+        return std::min(maximum_source_transform_workers, static_cast<std::size_t>(available_threads - 1U));
+    }
+
+    /// Parallelizes expensive datatype graph joins only for source tables large enough to amortize worker setup.
+    /// @param type_row_count Number of rows in the current datatype manager table.
+    /// @return Up to eight bounded readers for tables with at least 512 rows, or one for smaller/limited hosts.
+    [[nodiscard]] static std::size_t recommended_data_type_worker_count(std::uint64_t type_row_count) {
+        constexpr std::uint64_t parallel_threshold{512U};
+        if (type_row_count < parallel_threshold)
+            return 1U;
+        const auto available_threads = std::thread::hardware_concurrency();
+        if (available_threads <= 2U)
+            return 1U;
+        return std::min(maximum_source_transform_workers, static_cast<std::size_t>(available_threads - 1U));
+    }
+
+    /// Parallelizes opaque GZF row decoding only when a table can amortize worker and bounded-batch setup.
+    /// @param source_row_count Number of rows in a generic database-record or reference-storage table.
+    /// @return Up to eight decoders for tables with at least 2,048 rows, or one for small/limited hosts.
+    [[nodiscard]] static std::size_t recommended_raw_record_worker_count(std::uint64_t source_row_count) {
+        constexpr std::uint64_t parallel_threshold{2'048U};
+        if (source_row_count < parallel_threshold)
             return 1U;
         const auto available_threads = std::thread::hardware_concurrency();
         if (available_threads <= 2U)

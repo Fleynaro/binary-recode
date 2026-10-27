@@ -669,6 +669,27 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         return entries != log.fields.end() && std::get_if<std::int64_t>(&entries->value) != nullptr &&
                *std::get_if<std::int64_t>(&entries->value) >= 4'837;
     }));
+    const auto data_type_transform_log = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF datatype row transforms completed";
+    });
+    const bool expects_parallel_data_type_transform = std::thread::hardware_concurrency() > 2U;
+    EXPECT_EQ(data_type_transform_log != migration_logs.logs().end(), expects_parallel_data_type_transform);
+    if (expects_parallel_data_type_transform && data_type_transform_log != migration_logs.logs().end()) {
+        const auto metric = [&](std::string_view key) -> std::optional<std::int64_t> {
+            const auto field = std::ranges::find(data_type_transform_log->fields, key, &telemetry::Field::key);
+            if (field == data_type_transform_log->fields.end())
+                return std::nullopt;
+            const auto* value = std::get_if<std::int64_t>(&field->value);
+            return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+        };
+        EXPECT_GE(metric("recode.migration.data_type_worker_count").value_or(0), 2);
+        EXPECT_LE(metric("recode.migration.data_type_worker_count").value_or(0), 8);
+        EXPECT_GT(metric("recode.migration.data_type_parallel_rows").value_or(0), 0);
+        EXPECT_GT(metric("recode.migration.data_type_parallel_batch_count").value_or(0), 0);
+        EXPECT_LE(metric("recode.migration.data_type_parallel_peak_batch_source_bytes").value_or(0),
+                  2 * 1024 * 1024);
+        EXPECT_GE(metric("recode.migration.data_type_parallel_transform_wall_ms").value_or(-1), 0);
+    }
     // Most saved Data rows are not strings; their repeated negative type answers must also avoid repeated SQL probes.
     EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
         if (log.message != "GZF string-type resolver cache completed")
@@ -833,6 +854,27 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                    *std::get_if<std::int64_t>(&rows->value) >= 256;
         });
     EXPECT_TRUE(raw_auxiliary_record_import_completed);
+    const auto raw_parallel_decode_log = std::ranges::find_if(
+        migration_logs.logs(), [](const auto& log) {
+            if (log.message != "GZF raw-record import completed")
+                return false;
+            const auto workers = std::ranges::find(
+                log.fields, "recode.migration.raw_record_decode_worker_count", &telemetry::Field::key);
+            const auto rows = std::ranges::find(
+                log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+            const auto peak_bytes = std::ranges::find(
+                log.fields, "recode.migration.raw_record_peak_batch_accounted_bytes", &telemetry::Field::key);
+            return workers != log.fields.end() && rows != log.fields.end() && peak_bytes != log.fields.end() &&
+                   std::get_if<std::int64_t>(&workers->value) != nullptr &&
+                   *std::get_if<std::int64_t>(&workers->value) >= 2 &&
+                   *std::get_if<std::int64_t>(&workers->value) <= 8 &&
+                   std::get_if<std::int64_t>(&rows->value) != nullptr &&
+                   *std::get_if<std::int64_t>(&rows->value) >= 2'048 &&
+                   std::get_if<std::int64_t>(&peak_bytes->value) != nullptr &&
+                   *std::get_if<std::int64_t>(&peak_bytes->value) > 0 &&
+                   *std::get_if<std::int64_t>(&peak_bytes->value) <= 16 * 1024 * 1024;
+        });
+    EXPECT_NE(raw_parallel_decode_log, migration_logs.logs().end());
 
     // Compare embedded source provenance with the archive rows so direct JSON-byte reuse cannot omit or rewrite fields.
     const auto function_table = std::ranges::find_if(*source_catalog, [](const auto& table) {

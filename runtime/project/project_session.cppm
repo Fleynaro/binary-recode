@@ -575,6 +575,332 @@ struct MigrationEntityView final {
     return reference;
 }
 
+/// Holds one normalized snapshot record after its JSON has been parsed and its typed value promoted.
+using PromotedMigrationEntity =
+    std::variant<std::monostate, core::Instruction, core::FunctionSnapshot, core::Symbol,
+                 core::DataTypeDescriptor, core::DataTypeFileBinding, std::optional<core::DataObject>, core::Reference>;
+
+struct PreparedMigrationEntity final {
+    /// Source family is retained so the ordered importer can preserve reference and instruction grouping.
+    std::string kind;
+    /// Canonical value created by the parallel normalization stage, or monostate for unsupported metadata records.
+    PromotedMigrationEntity value;
+    /// Exact schema or conversion failure discovered before the importer mutates project state.
+    std::optional<core::Error> error;
+    /// Stable stage label retained for failure telemetry.
+    std::string failure_stage;
+    /// Complete-snapshot marker records delimit the file but do not produce project entities.
+    bool complete_record{};
+};
+
+/// Parses and promotes one independent migration record without touching ordered project state.
+/// @param line Complete NDJSON record borrowed from the bounded caller-owned work batch.
+/// @param format_id Provider identity used when validating normalized function prototypes.
+/// @return A promoted canonical value, an intentionally unsupported value, or a stage-tagged validation error.
+[[nodiscard]] PreparedMigrationEntity prepare_migration_entity(std::string_view line, std::string_view format_id) {
+    PreparedMigrationEntity prepared;
+    nlohmann::json record;
+    try {
+        record = nlohmann::json::parse(line);
+    } catch (const nlohmann::json::exception&) {
+        prepared.error = core::Error::make(
+            core::DiagnosticCode::event_corrupt, "The normalized migration snapshot contains malformed JSON");
+        prepared.failure_stage = "parse_snapshot_record";
+        return prepared;
+    }
+    if (!record.is_object() || !record.contains("record") || !record["record"].is_string()) {
+        prepared.error = core::Error::make(
+            core::DiagnosticCode::event_corrupt, "The normalized migration snapshot record envelope is invalid");
+        prepared.failure_stage = "validate_snapshot_record";
+        return prepared;
+    }
+    if (record["record"] == "complete") {
+        prepared.complete_record = true;
+        return prepared;
+    }
+    if (record["record"] != "entity" || !record.contains("kind") || !record["kind"].is_string() ||
+        !record.contains("source_id") || !record["source_id"].is_string() ||
+        !record.contains("payload") || !record["payload"].is_object()) {
+        prepared.error = core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A normalized migration entity has an invalid envelope");
+        prepared.failure_stage = "validate_entity_record";
+        return prepared;
+    }
+
+    const auto& kind = record["kind"].get_ref<const std::string&>();
+    const MigrationEntityView entity{kind, record["source_id"].get_ref<const std::string&>(), record["payload"]};
+    prepared.kind = kind;
+    const auto fail = [&](const core::Error& error, std::string stage) {
+        prepared.error = error;
+        prepared.failure_stage = std::move(stage);
+        return std::move(prepared);
+    };
+    if (kind == "instruction") {
+        auto promoted = promote_migration_instruction(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_instruction");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "function") {
+        auto promoted = promote_migration_function(entity, format_id);
+        if (!promoted)
+            return fail(promoted.error(), "decode_function");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "symbol") {
+        auto promoted = promote_migration_symbol(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_symbol");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "data_type") {
+        auto promoted = promote_migration_data_type(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_data_type");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "data_type_file") {
+        auto promoted = promote_migration_data_type_file(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_data_type_file");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "string") {
+        auto promoted = promote_migration_string(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_string");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "reference") {
+        auto promoted = promote_migration_reference(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_reference");
+        prepared.value = std::move(*promoted);
+    }
+    return prepared;
+}
+
+struct MigrationNormalizationWorkerBatch final {
+    /// Typed records remain ordered within this worker's contiguous snapshot range.
+    std::vector<PreparedMigrationEntity> records;
+    /// First malformed or unsupported typed record stops this worker's range.
+    std::optional<core::Error> error;
+    /// Stage label associated with the first error in this range.
+    std::string failure_stage;
+    /// Work duration for aggregate worker utilization telemetry.
+    std::uint64_t worker_duration_ms{};
+    /// NDJSON bytes assigned to this worker in the current bounded batch.
+    std::uint64_t input_bytes{};
+};
+
+/// Runs bounded migration record normalization on a small private worker set, independent of project locks and queues.
+class MigrationNormalizationPool final {
+public:
+    /// Starts the fixed worker set used for the lifetime of one migration import.
+    /// @param worker_count Maximum concurrent normalizers retained by this one import.
+    /// @param project_id Project identity attached to worker spans.
+    explicit MigrationNormalizationPool(std::size_t worker_count, std::string project_id)
+        : worker_count_(std::max<std::size_t>(1U, worker_count)), project_id_(std::move(project_id)),
+          results_(worker_count_) {
+        workers_.reserve(worker_count_);
+        try {
+            for (std::size_t index{}; index < worker_count_; ++index)
+                workers_.emplace_back([this, index] { worker_loop(index); });
+        } catch (...) {
+            {
+                std::scoped_lock lock{mutex_};
+                stopping_ = true;
+            }
+            ready_.notify_all();
+            workers_.clear();
+            throw;
+        }
+    }
+
+    /// Stops the private workers after releasing any thread waiting for a new bounded batch.
+    ~MigrationNormalizationPool() {
+        {
+            std::scoped_lock lock{mutex_};
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        workers_.clear();
+    }
+
+    /// Divides one bounded line batch into stable contiguous ranges and waits for each typed conversion to finish.
+    /// @param lines Caller-owned strings that remain unchanged until every worker returns.
+    /// @param line_count Number of initialized lines at the start of `lines`.
+    /// @param format_id Provider identity used by normalized function validation.
+    /// @param batch_index One-based batch index used for correlated worker traces.
+    /// @param context Migration RPC context inherited by all bounded worker spans.
+    /// @return Worker results in source order, or a shutdown diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>>>
+    normalize(const std::vector<std::string>& lines, std::size_t line_count, std::string format_id,
+              std::uint64_t batch_index, recode::observability::telemetry::ContextSnapshot context) {
+        const auto active_worker_count = std::min(worker_count_, line_count);
+        if (active_worker_count == 0U)
+            return std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>>{};
+        {
+            std::scoped_lock lock{mutex_};
+            if (stopping_ || pending_workers_ != 0U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "The migration normalization workers are not ready for another batch"));
+            try {
+                // Clear the prior generation before allocating this generation's result slots. Resetting after
+                // allocation leaves every active worker with a null result and can crash during promotion.
+                for (auto& result : results_)
+                    result.reset();
+                for (std::size_t index{}; index < active_worker_count; ++index)
+                    results_[index] = std::make_shared<MigrationNormalizationWorkerBatch>();
+            } catch (const std::exception& error) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Migration normalization could not allocate its bounded worker batches", error.what()));
+            }
+            lines_ = &lines;
+            line_count_ = line_count;
+            format_id_ = std::move(format_id);
+            batch_index_ = batch_index;
+            context_ = std::move(context);
+            active_worker_count_ = active_worker_count;
+            pending_workers_ = active_worker_count;
+            ++generation_;
+        }
+        ready_.notify_all();
+        {
+            std::unique_lock lock{mutex_};
+            finished_.wait(lock, [&] { return stopping_ || pending_workers_ == 0U; });
+            if (stopping_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable, "Migration normalization stopped before batch completion"));
+            lines_ = nullptr;
+            std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>> completed;
+            completed.reserve(active_worker_count_);
+            for (std::size_t index{}; index < active_worker_count_; ++index)
+                completed.push_back(std::move(results_[index]));
+            return completed;
+        }
+    }
+
+    /// Returns the fixed number of dedicated workers available to one migration.
+    [[nodiscard]] std::size_t worker_count() const noexcept {
+        return worker_count_;
+    }
+
+private:
+    /// Waits for each generation, promotes its disjoint record range, and publishes the result to the batch caller.
+    void worker_loop(std::size_t worker_index) {
+        std::uint64_t observed_generation{};
+        while (true) {
+            const std::vector<std::string>* lines{};
+            std::size_t first{};
+            std::size_t last{};
+            std::string_view format_id;
+            std::uint64_t batch_index{};
+            recode::observability::telemetry::ContextSnapshot context;
+            {
+                std::unique_lock lock{mutex_};
+                ready_.wait(lock, [&] { return stopping_ || generation_ != observed_generation; });
+                if (stopping_)
+                    return;
+                observed_generation = generation_;
+                if (worker_index >= active_worker_count_)
+                    continue;
+                lines = lines_;
+                first = line_count_ * worker_index / active_worker_count_;
+                last = line_count_ * (worker_index + 1U) / active_worker_count_;
+                format_id = format_id_;
+                batch_index = batch_index_;
+                context = context_;
+            }
+
+            std::shared_ptr<MigrationNormalizationWorkerBatch> result;
+            {
+                std::scoped_lock lock{mutex_};
+                result = results_[worker_index];
+            }
+            recode::observability::telemetry::ContextScope active_context{std::move(context)};
+            recode::observability::telemetry::Span span{
+                "project.migration.normalize_worker", recode::observability::telemetry::current_operation_id(),
+                recode::observability::telemetry::SpanKind::internal, "project"};
+            span.attribute("recode.project.id", project_id_);
+            span.attribute("recode.migration.batch.index", static_cast<std::int64_t>(batch_index));
+            span.attribute("recode.migration.worker.index", static_cast<std::int64_t>(worker_index));
+            span.attribute("recode.migration.worker.input_records", static_cast<std::int64_t>(last - first));
+            const auto started = std::chrono::steady_clock::now();
+            try {
+                result->records.reserve(last - first);
+                for (std::size_t index = first; index < last; ++index) {
+                    result->input_bytes += static_cast<std::uint64_t>((*lines)[index].size()) + 1U;
+                    auto prepared = prepare_migration_entity((*lines)[index], format_id);
+                    if (prepared.error) {
+                        result->error = std::move(prepared.error);
+                        result->failure_stage = std::move(prepared.failure_stage);
+                        break;
+                    }
+                    result->records.push_back(std::move(prepared));
+                }
+            } catch (const std::exception& error) {
+                result->error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "A migration normalization worker could not prepare its record range", error.what());
+                result->failure_stage = "normalize_worker_exception";
+            } catch (...) {
+                result->error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "A migration normalization worker failed with an unknown exception");
+                result->failure_stage = "normalize_worker_exception";
+            }
+            result->worker_duration_ms = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                    .count());
+            span.attribute("recode.migration.worker.output_records", static_cast<std::int64_t>(result->records.size()));
+            span.attribute("recode.migration.worker.input_bytes", static_cast<std::int64_t>(result->input_bytes));
+            span.attribute("recode.migration.worker.duration_ms",
+                           static_cast<std::int64_t>(result->worker_duration_ms));
+            if (result->error)
+                span.fail(*result->error, result->failure_stage);
+            else
+                span.result("normalized");
+            {
+                std::scoped_lock lock{mutex_};
+                results_[worker_index] = std::move(result);
+                --pending_workers_;
+                if (pending_workers_ == 0U)
+                    finished_.notify_one();
+            }
+        }
+    }
+
+    /// Fixed worker count configured once for this import.
+    const std::size_t worker_count_;
+    /// Project identity included in worker spans without retaining the session itself.
+    const std::string project_id_;
+    /// Guards generation state and the current borrowed batch.
+    std::mutex mutex_;
+    /// Wakes workers when a new bounded batch is published or shutdown begins.
+    std::condition_variable ready_;
+    /// Wakes the importer after every worker in the current batch has completed.
+    std::condition_variable finished_;
+    /// Private worker threads that are destroyed with the import operation.
+    std::vector<std::jthread> workers_;
+    /// True after the importer begins pool shutdown.
+    bool stopping_{};
+    /// Monotonically increasing batch generation observed by every worker.
+    std::uint64_t generation_{};
+    /// Borrowed line batch, valid only while `pending_workers_` is nonzero.
+    const std::vector<std::string>* lines_{};
+    /// Number of initialized source lines in the borrowed batch.
+    std::size_t line_count_{};
+    /// Active worker count for the current batch; remaining private workers skip that generation.
+    std::size_t active_worker_count_{};
+    /// Number of current worker ranges that have not yet published their result.
+    std::size_t pending_workers_{};
+    /// Source provider identity copied once per batch.
+    std::string format_id_;
+    /// Current batch index included in worker spans.
+    std::uint64_t batch_index_{};
+    /// Telemetry context captured from the migration batch span.
+    recode::observability::telemetry::ContextSnapshot context_;
+    /// One result slot per fixed worker avoids allocations while publishing worker completion.
+    std::vector<std::shared_ptr<MigrationNormalizationWorkerBatch>> results_;
+};
+
 /// Version of the dependency evidence extracted from each completed function snapshot.
 inline constexpr std::uint32_t dependency_extractor_version{2U};
 
@@ -1711,16 +2037,19 @@ public:
                 core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
                 "Verify temporary-file access and retry the migration."));
         const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
-        // Larger event batches reduce log and projection transaction commits while the byte cap keeps temporary
-        // migration state bounded independently of the number or size of imported entities.
-        constexpr std::size_t maximum_event_batch_count{1024U};
-        constexpr std::size_t maximum_event_batch_payload_bytes{4U * 1024U * 1024U};
+        // Migration is a single explicit bulk operation, so one bounded atomic batch avoids repeated event-log flushes
+        // and SQLite transactions. The payload cap stays below the event store's 64 MiB input limit.
+        constexpr std::size_t maximum_event_batch_count{16'384U};
+        constexpr std::size_t maximum_event_batch_payload_bytes{32U * 1024U * 1024U};
         std::vector<core::events::EventDraft> event_batch;
         event_batch.reserve(maximum_event_batch_count);
         std::size_t event_batch_payload_bytes{};
+        std::size_t queued_events_since_progress{};
         std::uint64_t materialized_entity_count{};
         std::uint64_t unsupported_entity_count{};
         std::uint64_t instruction_count{};
+        std::uint64_t committed_event_batch_count{};
+        std::uint64_t maximum_committed_event_batch_payload_bytes{};
         std::uint64_t extraction_work{};
         for (const auto& entity : extraction_entities)
             extraction_work = entity.total > std::numeric_limits<std::uint64_t>::max() - extraction_work
@@ -1783,11 +2112,16 @@ public:
             if (event_batch.empty() && !has_pending_entity_counts)
                 return {};
             if (!event_batch.empty()) {
+                ++committed_event_batch_count;
+                maximum_committed_event_batch_payload_bytes =
+                    std::max(maximum_committed_event_batch_payload_bytes,
+                             static_cast<std::uint64_t>(event_batch_payload_bytes));
                 const auto appended = commit(event_batch, std::nullopt);
                 if (!appended)
                     return std::unexpected(appended.error());
                 event_batch.clear();
                 event_batch_payload_bytes = 0U;
+                queued_events_since_progress = 0U;
             }
             for (std::size_t index{}; index < pending_projection_counts.size(); ++index) {
                 auto& entity = projection_entities[index];
@@ -1818,6 +2152,36 @@ public:
             }
             return {};
         };
+        const auto report_staged_projection_progress = [&] {
+            if (!report)
+                return;
+            // Show visible per-family progress while the one atomic transaction is being prepared. Keep complete flags
+            // tied to committed counts so the UI does not claim persistence before the event log and SQLite commit.
+            auto staged_entities = projection_entities;
+            std::uint64_t completed_projection_work{};
+            for (std::size_t index{}; index < staged_entities.size(); ++index) {
+                const auto remaining = staged_entities[index].total > staged_entities[index].completed
+                                           ? staged_entities[index].total - staged_entities[index].completed
+                                           : 0U;
+                staged_entities[index].completed += std::min(remaining, pending_projection_counts[index]);
+                completed_projection_work = staged_entities[index].completed >
+                                                    std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                                ? std::numeric_limits<std::uint64_t>::max()
+                                                : completed_projection_work + staged_entities[index].completed;
+            }
+            const auto completed_work = extraction_work >
+                                                std::numeric_limits<std::uint64_t>::max() - completed_projection_work
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : extraction_work + completed_projection_work;
+            report(core::contracts::MigrationProgressSnapshot{
+                .phase = "projection",
+                .message = "Preparing the bounded event batch for its atomic log and SQLite commit",
+                .active_kind = {},
+                .completed_work = std::min(completed_work, total_work),
+                .total_work = total_work,
+                .entities = extraction_entities,
+                .projection_entities = staged_entities});
+        };
         const auto queue_event = [&](core::events::EventDraft event, std::string_view entity_kind = {},
                                      std::uint64_t entity_count = 0U) -> core::Result<void> {
             if (!event_batch.empty() &&
@@ -1837,6 +2201,10 @@ public:
                                         ? std::numeric_limits<std::uint64_t>::max()
                                         : pending_count + entity_count;
                 }
+            }
+            if (++queued_events_since_progress >= 1024U) {
+                report_staged_projection_progress();
+                queued_events_since_progress = 0U;
             }
             if (event_batch.size() >= maximum_event_batch_count ||
                 event_batch_payload_bytes >= maximum_event_batch_payload_bytes)
@@ -1902,146 +2270,235 @@ public:
 
         telemetry::Span materialize_span{"project.migration.canonical_entities", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "project"};
-        std::string line;
-        while (std::getline(snapshot, line)) {
-            nlohmann::json record;
-            try {
-                record = nlohmann::json::parse(line);
-            } catch (const nlohmann::json::exception&) {
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "The normalized migration snapshot contains malformed JSON");
-                materialize_span.fail(error, "parse_snapshot_record");
-                return std::unexpected(error);
+        constexpr std::size_t normalization_batch_record_limit{8192U};
+        constexpr std::size_t normalization_batch_payload_limit{16U * 1024U * 1024U};
+        constexpr std::size_t normalization_worker_limit{16U};
+        const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
+        const auto normalization_worker_count = std::min(
+            normalization_worker_limit, std::max<std::size_t>(1U, hardware_worker_count));
+        std::unique_ptr<project_session_detail::MigrationNormalizationPool> normalization_pool;
+        if (normalization_worker_count > 1U)
+            normalization_pool = std::make_unique<project_session_detail::MigrationNormalizationPool>(
+                normalization_worker_count, config_.id.value());
+        std::vector<std::string> snapshot_lines(normalization_batch_record_limit);
+        std::uint64_t snapshot_read_ms{};
+        std::uint64_t normalization_wall_ms{};
+        std::uint64_t normalization_worker_ms{};
+        std::uint64_t ordered_materialization_ms{};
+        std::uint64_t normalized_record_count{};
+        std::uint64_t normalized_snapshot_bytes{};
+        std::uint64_t normalization_batch_count{};
+        std::uint64_t normalization_maximum_batch_bytes{};
+        std::uint64_t normalization_maximum_batch_records{};
+        while (true) {
+            const auto read_started = std::chrono::steady_clock::now();
+            std::size_t line_count{};
+            std::uint64_t batch_bytes{};
+            while (line_count < normalization_batch_record_limit) {
+                if (!std::getline(snapshot, snapshot_lines[line_count]))
+                    break;
+                const auto line_bytes = static_cast<std::uint64_t>(snapshot_lines[line_count].size()) + 1U;
+                batch_bytes = line_bytes > std::numeric_limits<std::uint64_t>::max() - batch_bytes
+                                  ? std::numeric_limits<std::uint64_t>::max()
+                                  : batch_bytes + line_bytes;
+                ++line_count;
+                if (batch_bytes >= normalization_batch_payload_limit)
+                    break;
             }
-            if (!record.is_object() || !record.contains("record") || !record["record"].is_string()) {
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "The normalized migration snapshot record envelope is invalid");
-                materialize_span.fail(error, "validate_snapshot_record");
-                return std::unexpected(error);
-            }
-            if (record["record"] == "complete")
-                continue;
-            if (record["record"] != "entity" || !record.contains("kind") || !record["kind"].is_string() ||
-                !record.contains("source_id") || !record["source_id"].is_string() ||
-                !record.contains("payload") || !record["payload"].is_object()) {
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A normalized migration entity has an invalid envelope");
-                materialize_span.fail(error, "validate_entity_record");
-                return std::unexpected(error);
-            }
-            const project_session_detail::MigrationEntityView entity{
-                record["kind"].get_ref<const std::string&>(),
-                record["source_id"].get_ref<const std::string&>(), record["payload"]};
-            core::Result<void> promoted;
-            bool string_materialized{};
-            if (entity.kind == "instruction") {
-                auto instruction = project_session_detail::promote_migration_instruction(entity);
-                if (!instruction) {
-                    materialize_span.fail(instruction.error(), "decode_instruction");
-                    return std::unexpected(instruction.error());
+            snapshot_read_ms += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                               std::chrono::steady_clock::now() - read_started)
+                                                               .count());
+            if (line_count == 0U)
+                break;
+            ++normalization_batch_count;
+            normalized_snapshot_bytes = batch_bytes > std::numeric_limits<std::uint64_t>::max() - normalized_snapshot_bytes
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : normalized_snapshot_bytes + batch_bytes;
+            normalization_maximum_batch_bytes = std::max(normalization_maximum_batch_bytes, batch_bytes);
+            normalization_maximum_batch_records = std::max(
+                normalization_maximum_batch_records, static_cast<std::uint64_t>(line_count));
+
+            telemetry::Span batch_span{"project.migration.normalize_batch", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "project"};
+            batch_span.attribute("recode.migration.batch.index", static_cast<std::int64_t>(normalization_batch_count));
+            batch_span.attribute("recode.migration.batch.input_records", static_cast<std::int64_t>(line_count));
+            batch_span.attribute("recode.migration.batch.input_bytes", static_cast<std::int64_t>(batch_bytes));
+            batch_span.attribute("recode.migration.normalization.worker_count",
+                                 static_cast<std::int64_t>(normalization_worker_count));
+
+            const auto normalization_started = std::chrono::steady_clock::now();
+            auto normalized = [&]() -> core::Result<
+                std::vector<std::shared_ptr<project_session_detail::MigrationNormalizationWorkerBatch>>> {
+                if (normalization_pool)
+                    return normalization_pool->normalize(snapshot_lines, line_count, format_id,
+                                                         normalization_batch_count,
+                                                         telemetry::capture_context());
+                auto batch = std::make_shared<project_session_detail::MigrationNormalizationWorkerBatch>();
+                try {
+                    batch->records.reserve(line_count);
+                    const auto started = std::chrono::steady_clock::now();
+                    for (std::size_t index{}; index < line_count; ++index) {
+                        batch->input_bytes += static_cast<std::uint64_t>(snapshot_lines[index].size()) + 1U;
+                        auto prepared = project_session_detail::prepare_migration_entity(snapshot_lines[index], format_id);
+                        if (prepared.error) {
+                            batch->error = std::move(prepared.error);
+                            batch->failure_stage = std::move(prepared.failure_stage);
+                            break;
+                        }
+                        batch->records.push_back(std::move(prepared));
+                    }
+                    batch->worker_duration_ms = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                            .count());
+                } catch (const std::exception& error) {
+                    batch->error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The migration importer could not prepare a bounded snapshot batch", error.what());
+                    batch->failure_stage = "normalize_inline_exception";
+                } catch (...) {
+                    batch->error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "The migration importer failed to normalize a snapshot batch");
+                    batch->failure_stage = "normalize_inline_exception";
                 }
-                if (previous_instruction_address && instruction->key.address <= *previous_instruction_address) {
-                    const auto error = core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "Migrated instructions are not ordered by address for bounded chunk publication");
-                    materialize_span.fail(error, "validate_instruction_order");
-                    return std::unexpected(error);
+                return std::vector<std::shared_ptr<project_session_detail::MigrationNormalizationWorkerBatch>>{
+                    std::move(batch)};
+            }();
+            const auto batch_normalization_wall_ms = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - normalization_started)
+                    .count());
+            normalization_wall_ms = batch_normalization_wall_ms >
+                                            std::numeric_limits<std::uint64_t>::max() - normalization_wall_ms
+                                        ? std::numeric_limits<std::uint64_t>::max()
+                                        : normalization_wall_ms + batch_normalization_wall_ms;
+            if (!normalized) {
+                batch_span.fail(normalized.error(), "normalize_worker_exception");
+                materialize_span.fail(normalized.error(), "normalize_worker_exception");
+                return std::unexpected(normalized.error());
+            }
+            auto normalized_batches = std::move(*normalized);
+            std::uint64_t batch_worker_work_ms{};
+            for (const auto& batch : normalized_batches) {
+                batch_worker_work_ms = batch->worker_duration_ms >
+                                               std::numeric_limits<std::uint64_t>::max() - batch_worker_work_ms
+                                           ? std::numeric_limits<std::uint64_t>::max()
+                                           : batch_worker_work_ms + batch->worker_duration_ms;
+                if (batch->error) {
+                    batch_span.fail(*batch->error, batch->failure_stage);
+                    materialize_span.fail(*batch->error, batch->failure_stage);
+                    return std::unexpected(*batch->error);
                 }
-                const auto scope_start = instruction->key.address.offset -
-                                         instruction->key.address.offset % listing::instruction_chunk_scope_size;
-                if (active_instruction_scope &&
-                    (*active_instruction_scope != scope_start ||
-                     instruction_scope.front().key.address.space != instruction->key.address.space)) {
-                    if (const auto flushed = flush_instruction_scope(); !flushed) {
-                        materialize_span.fail(flushed.error(), "publish_instruction_chunk");
-                        return std::unexpected(flushed.error());
+            }
+            normalization_worker_ms = batch_worker_work_ms >
+                                              std::numeric_limits<std::uint64_t>::max() - normalization_worker_ms
+                                          ? std::numeric_limits<std::uint64_t>::max()
+                                          : normalization_worker_ms + batch_worker_work_ms;
+            batch_span.attribute("recode.migration.batch.worker_wall_ms",
+                                 static_cast<std::int64_t>(batch_normalization_wall_ms));
+            batch_span.attribute("recode.migration.batch.worker_work_ms",
+                                 static_cast<std::int64_t>(batch_worker_work_ms));
+            batch_span.result("normalized");
+
+            const auto ordered_started = std::chrono::steady_clock::now();
+            for (auto& normalized_batch : normalized_batches) {
+                for (auto& entity : normalized_batch->records) {
+                    if (entity.complete_record)
+                        continue;
+                    core::Result<void> promoted;
+                    bool string_materialized{};
+                    if (entity.kind == "instruction") {
+                        auto instruction = std::move(std::get<core::Instruction>(entity.value));
+                        if (previous_instruction_address && instruction.key.address <= *previous_instruction_address) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Migrated instructions are not ordered by address for bounded chunk publication");
+                            materialize_span.fail(error, "validate_instruction_order");
+                            return std::unexpected(error);
+                        }
+                        const auto scope_start = instruction.key.address.offset -
+                                                 instruction.key.address.offset %
+                                                     listing::instruction_chunk_scope_size;
+                        if (active_instruction_scope &&
+                            (*active_instruction_scope != scope_start ||
+                             instruction_scope.front().key.address.space != instruction.key.address.space)) {
+                            if (const auto flushed = flush_instruction_scope(); !flushed) {
+                                materialize_span.fail(flushed.error(), "publish_instruction_chunk");
+                                return std::unexpected(flushed.error());
+                            }
+                        }
+                        if (!active_instruction_scope)
+                            active_instruction_scope = scope_start;
+                        instruction_scope.push_back(std::move(instruction));
+                        previous_instruction_address = instruction_scope.back().key.address;
+                        ++instruction_count;
+                        if (instruction_scope.size() == listing::instruction_chunk_maximum_record_count) {
+                            if (const auto flushed = flush_instruction_scope(); !flushed) {
+                                materialize_span.fail(flushed.error(), "publish_full_instruction_chunk");
+                                return std::unexpected(flushed.error());
+                            }
+                        }
+                    } else if (entity.kind == "function") {
+                        auto& function = std::get<core::FunctionSnapshot>(entity.value);
+                        promoted = queue_event(core::events::function_state_changed(config_.id, function, correlation),
+                                               entity.kind, 1U);
+                    } else if (entity.kind == "symbol") {
+                        auto& symbol = std::get<core::Symbol>(entity.value);
+                        promoted = queue_event(core::events::symbol_state_changed(config_.id, symbol, correlation),
+                                               entity.kind, 1U);
+                    } else if (entity.kind == "data_type") {
+                        auto& type = std::get<core::DataTypeDescriptor>(entity.value);
+                        promoted = queue_event(core::events::type_state_changed(config_.id, type, correlation),
+                                               entity.kind, 1U);
+                    } else if (entity.kind == "data_type_file") {
+                        auto& file = std::get<core::DataTypeFileBinding>(entity.value);
+                        promoted = queue_event(core::events::type_file_state_changed(config_.id, file, correlation),
+                                               entity.kind, 1U);
+                    } else if (entity.kind == "string") {
+                        auto& string = std::get<std::optional<core::DataObject>>(entity.value);
+                        if (string.has_value()) {
+                            promoted = queue_event(core::events::data_object_state_changed(
+                                config_.id, *string, correlation, "project-migrator.ghidra-gzf"), entity.kind, 1U);
+                            string_materialized = true;
+                        } else {
+                            ++unsupported_entity_count;
+                        }
+                    } else if (entity.kind == "reference") {
+                        reference_part.push_back(std::move(std::get<core::Reference>(entity.value)));
+                        ++imported_reference_count;
+                        if (reference_part.size() == reference_part_row_limit)
+                            promoted = flush_reference_part();
+                    } else {
+                        // Families without a canonical ReCode event are not copied into a parallel migration-only table.
+                        ++unsupported_entity_count;
+                    }
+                    if (!promoted) {
+                        materialize_span.fail(promoted.error(), "commit_entity_batch");
+                        return std::unexpected(promoted.error());
+                    }
+                    if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
+                        entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
+                        entity.kind == "reference")
+                        ++materialized_entity_count;
+                    if (entity.kind != "instruction" && entity.kind != "reference" &&
+                        entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
+                        entity.kind != "data_type_file" && !string_materialized) {
+                        const auto family = projection_entity_indices.find(entity.kind);
+                        if (family != projection_entity_indices.end())
+                            ++pending_projection_counts[family->second];
                     }
                 }
-                if (!active_instruction_scope)
-                    active_instruction_scope = scope_start;
-                instruction_scope.push_back(std::move(*instruction));
-                previous_instruction_address = instruction_scope.back().key.address;
-                ++instruction_count;
-                if (instruction_scope.size() == listing::instruction_chunk_maximum_record_count) {
-                    if (const auto flushed = flush_instruction_scope(); !flushed) {
-                        materialize_span.fail(flushed.error(), "publish_full_instruction_chunk");
-                        return std::unexpected(flushed.error());
-                    }
-                }
-            } else if (entity.kind == "function") {
-                auto function = project_session_detail::promote_migration_function(entity, format_id);
-                if (!function) {
-                    materialize_span.fail(function.error(), "decode_function");
-                    return std::unexpected(function.error());
-                }
-                promoted = queue_event(core::events::function_state_changed(config_.id, *function, correlation),
-                                       entity.kind, 1U);
-            } else if (entity.kind == "symbol") {
-                auto symbol = project_session_detail::promote_migration_symbol(entity);
-                if (!symbol) {
-                    materialize_span.fail(symbol.error(), "decode_symbol");
-                    return std::unexpected(symbol.error());
-                }
-                promoted = queue_event(core::events::symbol_state_changed(config_.id, *symbol, correlation),
-                                       entity.kind, 1U);
-            } else if (entity.kind == "data_type") {
-                auto type = project_session_detail::promote_migration_data_type(entity);
-                if (!type) {
-                    materialize_span.fail(type.error(), "decode_data_type");
-                    return std::unexpected(type.error());
-                }
-                promoted = queue_event(core::events::type_state_changed(config_.id, *type, correlation),
-                                       entity.kind, 1U);
-            } else if (entity.kind == "data_type_file") {
-                auto file = project_session_detail::promote_migration_data_type_file(entity);
-                if (!file) {
-                    materialize_span.fail(file.error(), "decode_data_type_file");
-                    return std::unexpected(file.error());
-                }
-                promoted = queue_event(core::events::type_file_state_changed(config_.id, *file, correlation),
-                                       entity.kind, 1U);
-            } else if (entity.kind == "string") {
-                auto string = project_session_detail::promote_migration_string(entity);
-                if (!string) {
-                    materialize_span.fail(string.error(), "decode_string");
-                    return std::unexpected(string.error());
-                }
-                if (string->has_value()) {
-                    promoted = queue_event(core::events::data_object_state_changed(
-                        config_.id, **string, correlation, "project-migrator.ghidra-gzf"), entity.kind, 1U);
-                    string_materialized = true;
-                } else {
-                    ++unsupported_entity_count;
-                }
-            } else if (entity.kind == "reference") {
-                auto reference = project_session_detail::promote_migration_reference(entity);
-                if (!reference) {
-                    materialize_span.fail(reference.error(), "decode_reference");
-                    return std::unexpected(reference.error());
-                }
-                reference_part.push_back(std::move(*reference));
-                ++imported_reference_count;
-                if (reference_part.size() == reference_part_row_limit) {
-                    promoted = flush_reference_part();
-                }
-            } else {
-                // Families without a canonical ReCode event are not copied into a parallel migration-only table.
-                ++unsupported_entity_count;
             }
-            if (!promoted) {
-                materialize_span.fail(promoted.error(), "commit_entity_batch");
-                return std::unexpected(promoted.error());
-            }
-            if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
-                entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
-                entity.kind == "reference")
-                ++materialized_entity_count;
-            if (entity.kind != "instruction" && entity.kind != "reference" &&
-                entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
-                entity.kind != "data_type_file" && !string_materialized) {
-                const auto family = projection_entity_indices.find(entity.kind);
-                if (family != projection_entity_indices.end())
-                    ++pending_projection_counts[family->second];
+            ordered_materialization_ms += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - ordered_started)
+                    .count());
+            normalized_record_count += line_count;
+            for (std::size_t index{}; index < line_count; ++index) {
+                if (snapshot_lines[index].capacity() > 64U * 1024U * 1024U)
+                    std::string{}.swap(snapshot_lines[index]);
+                else
+                    snapshot_lines[index].clear();
             }
         }
         if (snapshot.bad()) {
@@ -2050,6 +2507,26 @@ public:
             materialize_span.fail(error, "read_snapshot");
             return std::unexpected(error);
         }
+        materialize_span.attribute("recode.migration.normalization.worker_count",
+                                   static_cast<std::int64_t>(normalization_worker_count));
+        materialize_span.attribute("recode.migration.normalization.batch_count",
+                                   static_cast<std::int64_t>(normalization_batch_count));
+        materialize_span.attribute("recode.migration.normalization.record_count",
+                                   static_cast<std::int64_t>(normalized_record_count));
+        materialize_span.attribute("recode.migration.normalization.input_bytes",
+                                   static_cast<std::int64_t>(normalized_snapshot_bytes));
+        materialize_span.attribute("recode.migration.normalization.batch_max_records",
+                                   static_cast<std::int64_t>(normalization_maximum_batch_records));
+        materialize_span.attribute("recode.migration.normalization.batch_max_bytes",
+                                   static_cast<std::int64_t>(normalization_maximum_batch_bytes));
+        materialize_span.attribute("recode.migration.normalization.read_ms",
+                                   static_cast<std::int64_t>(snapshot_read_ms));
+        materialize_span.attribute("recode.migration.normalization.parallel_wall_ms",
+                                   static_cast<std::int64_t>(normalization_wall_ms));
+        materialize_span.attribute("recode.migration.normalization.worker_work_ms",
+                                   static_cast<std::int64_t>(normalization_worker_ms));
+        materialize_span.attribute("recode.migration.normalization.ordered_materialization_ms",
+                                   static_cast<std::int64_t>(ordered_materialization_ms));
         if (const auto flushed = flush_instruction_scope(); !flushed) {
             materialize_span.fail(flushed.error(), "publish_final_instruction_chunk");
             return std::unexpected(flushed.error());
@@ -2089,6 +2566,10 @@ public:
                                    static_cast<std::int64_t>(instruction_count));
         materialize_span.attribute("recode.migration.reference_count",
                                    static_cast<std::int64_t>(imported_reference_count));
+        materialize_span.attribute("recode.migration.event_batch_count",
+                                   static_cast<std::int64_t>(committed_event_batch_count));
+        materialize_span.attribute("recode.migration.maximum_event_batch_payload_bytes",
+                                   static_cast<std::int64_t>(maximum_committed_event_batch_payload_bytes));
         materialize_span.result("canonical_event_import_completed");
         std::error_code error;
         const auto snapshot_bytes = std::filesystem::file_size(snapshot_path, error);
