@@ -116,7 +116,9 @@ documentation-only oracles and are never passed to the analyzer.
   object/support memberships, decoded-batch rebasing, budget and cancellation atomicity, all seven mapped layout
   segments, exact payload bytes, bounded telemetry, and copy-on-write detachment. `CfgEdgeIdentityTextPagesSurviveEvictionAndCanBeDisabled`
   forces 16-byte identity-text pages through a one-page cache, retains a view across eviction, verifies exact stable and
-  canonical strings, exercises copy-on-write, and checks the independent mapped-storage opt-out. The mega interprocedural snapshot
+  canonical strings, exercises copy-on-write, and checks the independent mapped-storage opt-out. `SemanticTagTextPagesSurviveEvictionAndCanBeDisabled`
+  verifies interned tag text survives eviction through view-owned storage, exercises copy-on-write, and checks the mapped
+  opt-out and semantic-family telemetry. The mega interprocedural snapshot
   fixture compares the complete owning observed-shape row before and after reload. The arithmetic-domain snapshot test
   also verifies that repeated tag labels survive encode/decode as two differently scoped assignments while remaining
   represented by one interned dictionary entry. The module-relocation identity test compares every edge field across

@@ -109,8 +109,8 @@ export struct SemanticQueryIndexSpillOptions final {
     bool page_back_function_manifests{true};
     /// Enables bounded page backing for source-image region, relocation, module-coverage rows, and text arenas.
     bool page_back_program_data_manifest{true};
-    /// Enables bounded page backing for semantic tag assignments and interned-name descriptors; tag text remains
-    /// in the ordinary mapping so assignment views keep stable labels.
+    /// Enables bounded page backing for semantic tag assignments, interned-name descriptors, and label text.
+    /// Page-backed views copy the selected label so cache eviction cannot invalidate it.
     bool page_back_semantic_tag_assignments{true};
     /// Enables bounded page backing for observed-layout shape headers.
     bool page_back_observed_layout_shape_rows{true};
@@ -1128,7 +1128,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 3U> abstract_region_page_file_offsets{};
     std::array<std::size_t, 4U> global_storage_identity_page_file_offsets{};
     std::array<std::size_t, 2U> cfg_edge_identity_page_file_offsets{};
-    std::array<std::size_t, 2U> semantic_tag_assignment_page_file_offsets{};
+    std::array<std::size_t, 3U> semantic_tag_assignment_page_file_offsets{};
     std::array<std::size_t, 7U> observed_layout_shape_page_file_offsets{};
     std::array<std::size_t, 5U> object_group_page_file_offsets{};
     std::array<std::size_t, 3U> virtual_table_metadata_page_file_offsets{};
@@ -1603,8 +1603,12 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool tag_name_rows_use_page_file = tag_assignments &&
         !tag_assignments->name_segment().empty() && options.page_back_semantic_tag_assignments &&
         !tag_assignments->name_segment().is_paged_backed();
+    const bool tag_text_use_page_file = tag_assignments &&
+        !tag_assignments->text_segment().empty() && options.page_back_semantic_tag_assignments &&
+        !tag_assignments->text_segment().is_paged_backed();
     const bool tag_assignments_need_backing = tag_assignments &&
-        (!tag_assignments->is_backed() || tag_assignment_rows_use_page_file || tag_name_rows_use_page_file);
+        (!tag_assignments->is_backed() || tag_assignment_rows_use_page_file || tag_name_rows_use_page_file ||
+         tag_text_use_page_file);
     const bool observed_layout_shape_rows_use_page_file = observed_layout_shapes &&
         !observed_layout_shapes->row_segment().empty() && options.page_back_observed_layout_shape_rows &&
         !observed_layout_shapes->row_segment().is_paged_backed();
@@ -1788,7 +1792,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                              semantic_tag_assignment_page_file_offsets[1U]);
         else if (!tag_assignments->name_segment().is_backed())
             include_table(69U, tag_assignments->name_segment());
-        if (!tag_assignments->text_segment().is_backed())
+        if (tag_text_use_page_file)
+            include_page_backed_fact_metrics(tag_assignments->text_segment(),
+                                             semantic_tag_assignment_page_file_offsets[2U]);
+        else if (!tag_assignments->text_segment().is_backed())
             include_table(70U, tag_assignments->text_segment());
     }
     if (observed_layout_shapes_need_backing) {
@@ -2412,7 +2419,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!tag_assignments_need_backing || tag_name_rows_use_page_file ||
          tag_assignments->name_segment().is_backed() ||
          copy_table(69U, tag_assignments->name_segment())) &&
-        (!tag_assignments_need_backing || tag_assignments->text_segment().is_backed() ||
+        (!tag_assignments_need_backing || tag_text_use_page_file || tag_assignments->text_segment().is_backed() ||
          copy_table(70U, tag_assignments->text_segment())) &&
         (!observed_layout_shapes_need_backing || observed_layout_shape_rows_use_page_file ||
          observed_layout_shapes->row_segment().is_backed() ||
@@ -2545,6 +2552,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<char>> paged_cfg_edge_identity_text_view;
     std::optional<SemanticPagedRowView<SemanticTagAssignmentRow>> paged_tag_assignment_rows_view;
     std::optional<SemanticPagedRowView<SemanticTagNameRow>> paged_tag_name_rows_view;
+    std::optional<SemanticPagedRowView<char>> paged_tag_text_view;
     std::optional<SemanticPagedRowView<SemanticObservedLayoutShapeRow>> paged_observed_layout_shape_rows_view;
     std::optional<SemanticPagedRowView<SemanticObservedLayoutFieldRow>> paged_observed_layout_shape_fields_view;
     std::optional<SemanticPagedRowView<std::uint32_t>> paged_observed_layout_shape_objects_view;
@@ -2982,6 +2990,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                           "copy_semantic_tag_name_rows");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_semantic_tag_name_row_page_copy");
+        }
+        if (tag_text_use_page_file) {
+            auto copied = copy_paged_fact(tag_assignments->text_segment(),
+                                          semantic_tag_assignment_page_file_offsets[2U],
+                                          "copy_semantic_tag_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_semantic_tag_text_page_copy");
         }
         if (observed_layout_shape_rows_use_page_file) {
             auto copied = copy_paged_fact(observed_layout_shapes->row_segment(),
@@ -3513,6 +3528,13 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!rows_view)
                 return fail(rows_view.error(), "semantic_tag_name_row_page_view_create");
             paged_tag_name_rows_view = std::move(*rows_view);
+        }
+        if (tag_text_use_page_file) {
+            auto text_view = SemanticPagedRowView<char>::create(
+                page_store, semantic_tag_assignment_page_file_offsets[2U], tag_assignments->text_segment().size());
+            if (!text_view)
+                return fail(text_view.error(), "semantic_tag_text_page_view_create");
+            paged_tag_text_view = std::move(*text_view);
         }
         if (observed_layout_shape_rows_use_page_file) {
             auto rows_view = SemanticPagedRowView<SemanticObservedLayoutShapeRow>::create(
@@ -4089,8 +4111,15 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             return fail(Error::make(DiagnosticCode::resource_unavailable,
                                     "Semantic tag-name row page view could not be attached"),
                         "semantic_tag_name_row_page_view_missing");
-        if (!tag_assignments->text_segment().is_backed())
-            bind_table(70U, tag_assignments->text_segment());
+        if (tag_text_use_page_file && paged_tag_text_view)
+            tag_assignments->text_segment().attach_paged_backing(std::move(*paged_tag_text_view));
+        else if (!tag_text_use_page_file) {
+            if (!tag_assignments->text_segment().is_backed())
+                bind_table(70U, tag_assignments->text_segment());
+        } else
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Semantic tag text page view could not be attached"),
+                        "semantic_tag_text_page_view_missing");
     }
     if (observed_layout_shapes_need_backing) {
         if (observed_layout_shape_rows_use_page_file && paged_observed_layout_shape_rows_view)
@@ -4435,6 +4464,16 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const auto semantic_tag_page_row_bytes = semantic_tag_rows_page_backed
         ? tag_assignments->row_segment().backed_bytes() + tag_assignments->name_segment().backed_bytes()
         : 0U;
+    const bool semantic_tag_text_page_backed = tag_assignments &&
+        !tag_assignments->text_segment().empty() && tag_assignments->text_segment().is_paged_backed();
+    const auto semantic_tag_text_page_bytes = semantic_tag_text_page_backed
+        ? tag_assignments->text_segment().backed_bytes() : 0U;
+    const bool semantic_tag_family_page_backed = tag_assignments &&
+        (tag_assignments->row_segment().empty() || tag_assignments->row_segment().is_paged_backed()) &&
+        (tag_assignments->name_segment().empty() || tag_assignments->name_segment().is_paged_backed()) &&
+        (tag_assignments->text_segment().empty() || tag_assignments->text_segment().is_paged_backed()) &&
+        (!tag_assignments->row_segment().empty() || !tag_assignments->name_segment().empty() ||
+         !tag_assignments->text_segment().empty());
     const bool global_storage_rows_page_backed = global_storage_identities &&
         (global_storage_identities->row_segment().empty() ||
          global_storage_identities->row_segment().is_paged_backed()) &&
@@ -4545,7 +4584,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     append_page_backed_family("abstract_regions", abstract_region_rows_page_backed);
     append_page_backed_family("global_storage_identities", global_storage_rows_page_backed);
     append_page_backed_family("cfg_edge_identities", cfg_edge_identity_rows_page_backed);
-    append_page_backed_family("semantic_tags", semantic_tag_rows_page_backed);
+    append_page_backed_family("semantic_tags", semantic_tag_family_page_backed);
     append_page_backed_family("observed_layout_shape_rows", observed_layout_shape_rows_page_backed);
     append_page_backed_family("observed_layout_shape_payloads", observed_layout_shape_payloads_page_backed);
     append_page_backed_family("object_group_rows", object_group_rows_page_backed);
@@ -4613,7 +4652,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                       abstract_region_rows_page_backed ||
                                                       global_storage_rows_page_backed ||
                                                       cfg_edge_identity_rows_page_backed ||
-                                                      semantic_tag_rows_page_backed ||
+                                                      semantic_tag_family_page_backed ||
                                                       observed_layout_shape_rows_page_backed ||
                                                       object_group_rows_page_backed ||
                                                       virtual_table_metadata_rows_page_backed ||
@@ -4673,6 +4712,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                semantic_tag_rows_page_backed},
                               telemetry::Field{"page_backed_semantic_tag_row_bytes",
                                                detail::telemetry_count(semantic_tag_page_row_bytes)},
+                              telemetry::Field{"page_backed_semantic_tag_text",
+                                               semantic_tag_text_page_backed},
+                              telemetry::Field{"page_backed_semantic_tag_text_bytes",
+                                               detail::telemetry_count(semantic_tag_text_page_bytes)},
                               telemetry::Field{"page_backed_observed_layout_shape_rows",
                                                observed_layout_shape_rows_page_backed},
                               telemetry::Field{"page_backed_observed_layout_shape_row_bytes",

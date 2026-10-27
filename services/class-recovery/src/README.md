@@ -564,9 +564,10 @@ not themselves the semantic evidence or the authority for a recovered type.
   row and text eviction and checks membership, exact range values, retained-view validity, telemetry, opt-out storage,
   and file cleanup.
   `SemanticAbstractRegionTable` pages fixed region rows, interned address-space descriptors, and identity text;
-  returned views own only selected strings across cache eviction. `SemanticCfgEdgeIdentityTable` pages fixed edge rows, and
-  `SemanticTagAssignmentTable` pages assignments plus interned-name descriptors; canonical edge and tag text stays
-  mapped for stable views. `SemanticGlobalStorageIdentityTable` also pages fixed range rows, interned address-space and
+  returned views own only selected strings across cache eviction. `SemanticCfgEdgeIdentityTable` pages fixed edge rows
+  and stable/canonical identity text, with page-backed views owning only selected strings. `SemanticTagAssignmentTable`
+  pages assignment rows, interned-name descriptors, and canonical tag text; page-backed views own the selected label.
+  `SemanticGlobalStorageIdentityTable` also pages fixed range rows, interned address-space and
   module descriptors, the complete stable-anchor/collision-preimage/label text arena, and flat operation-access
   handles. Returned views copy only one identity's selected strings and access handles, so later page eviction cannot
   invalidate them. Copy-out reads and copy-on-write preserve the existing owning snapshot values. These four families
@@ -590,7 +591,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   stable anchors and canonical edge descriptors sharing a text arena. Stable-reference lookup uses checked row reads;
   snapshot encoding keeps the existing portable `cfg_edge_identities` representation. `SemanticTagAssignmentTable`
   stores domain/context/strength assignment rows plus a generation-local interned tag-name dictionary and UTF-8 arena;
-  checked row and descriptor reads preserve the established portable `tag_assignments` representation.
+  all three segments use bounded page backing by default, page-backed views own only their selected labels, and checked
+  reads preserve the established portable `tag_assignments` representation.
   `SemanticObservedLayoutShapeTable` compacts deduplicated shape headers, physical/packed slot rows, object/support
   memberships, bit mappings, affine strides, and value-kind summaries into fixed rows and flat segments. Its internal
   identity/query/codec paths read lazy, page-safe non-owning views. The fixed headers and all six flat numeric payload

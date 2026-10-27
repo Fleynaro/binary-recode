@@ -2872,7 +2872,13 @@ struct SemanticTagNameRow final {
 };
 static_assert(std::is_trivially_copyable_v<SemanticTagNameRow>);
 
-/// Non-owning view over one semantic tag assignment and its interned label.
+/// Owns one semantic-tag label copied from the evictable text page cache.
+struct SemanticTagAssignmentTextPayload final {
+    /// Selected interned UTF-8 label.
+    std::string tag;
+};
+
+/// View over one semantic tag assignment and its interned label.
 struct SemanticTagAssignmentView final {
     /// Canonical client-defined tag, such as Ammo or Entity.
     std::string_view tag;
@@ -2882,6 +2888,8 @@ struct SemanticTagAssignmentView final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Strength controls whether uncertain assignment evidence may be propagated.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Owns the label if it was copied from an evictable page; empty for resident or contiguous-backed text.
+    std::shared_ptr<const SemanticTagAssignmentTextPayload> text_page_copy;
 
     /// Materializes the owning assignment at API and snapshot compatibility boundaries.
     /// @return Independent string storage and unchanged numeric scope/strength fields.
@@ -2953,10 +2961,18 @@ public:
         const auto& name = *name_result;
         if (name.text_offset > text_.size() || name.text_size > text_.size() - name.text_offset)
             throw std::logic_error{"Semantic tag name points outside its shared text arena"};
-        const auto tag = name.text_size == 0U
-                             ? std::string_view{}
-                             : std::string_view{text_.data() + name.text_offset, name.text_size};
-        return SemanticTagAssignmentView{tag, row.semantic_domain, row.context_id, row.strength};
+        std::string_view tag;
+        std::shared_ptr<const SemanticTagAssignmentTextPayload> text_page_copy;
+        if (text_.is_paged_backed()) {
+            auto copied_text = std::make_shared<SemanticTagAssignmentTextPayload>();
+            copied_text->tag = copy_text_range(name.text_offset, name.text_size);
+            tag = copied_text->tag;
+            text_page_copy = std::move(copied_text);
+        } else {
+            tag = text_range(name.text_offset, name.text_size);
+        }
+        return SemanticTagAssignmentView{tag, row.semantic_domain, row.context_id, row.strength,
+                                        std::move(text_page_copy)};
     }
 
     /// Materializes an owning assignment for long-lived callers.
@@ -3045,6 +3061,53 @@ public:
     [[nodiscard]] const SemanticRowTable<char>& text_segment() const noexcept { return text_; }
 
 private:
+    /// Returns a checked interned-name view while its backing arena is contiguous.
+    /// @param offset First byte in the shared text arena.
+    /// @param size Number of bytes in the selected UTF-8 label.
+    /// @return Non-owning label view.
+    /// @errors Throws std::logic_error when the range is malformed or the arena is page-backed.
+    [[nodiscard]] std::string_view text_range(std::uint32_t offset, std::uint32_t size) const {
+        if (offset > text_.size() || size > text_.size() - offset)
+            throw std::logic_error{"Semantic tag text range exceeds its shared arena"};
+        if (text_.is_paged_backed())
+            throw std::logic_error{"Semantic tag page-backed text requires an owning range copy"};
+        return size == 0U ? std::string_view{} : std::string_view{text_.data() + offset, size};
+    }
+
+    /// Copies one interned label without retaining an evictable cache page.
+    /// @param offset First byte in the shared text arena.
+    /// @param size Number of bytes in the selected UTF-8 label.
+    /// @return Independently owned label bytes.
+    /// @errors Throws std::logic_error or std::runtime_error when the range is malformed or unavailable.
+    [[nodiscard]] std::string copy_text_range(std::uint32_t offset, std::uint32_t size) const {
+        if (offset > text_.size() || size > text_.size() - offset)
+            throw std::logic_error{"Semantic tag text range exceeds its shared arena"};
+        const auto selected = text_.read_range(offset, size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed semantic tag label could not be read: " +
+                                     selected.error().message};
+        return {selected->begin(), selected->end()};
+    }
+
+    /// Compares one interned label without allocating when the text arena is contiguous.
+    /// @param name Interned-name descriptor selected from the directory.
+    /// @param candidate Client-defined label being interned.
+    /// @return True when the stored bytes exactly match the candidate.
+    /// @errors Throws std::logic_error or std::runtime_error for malformed or unavailable text ranges.
+    [[nodiscard]] bool tag_name_matches(const SemanticTagNameRow& name, std::string_view candidate) const {
+        if (name.text_offset > text_.size() || name.text_size > text_.size() - name.text_offset)
+            throw std::logic_error{"Semantic tag dictionary points outside its shared text arena"};
+        if (name.text_size != candidate.size())
+            return false;
+        if (!text_.is_paged_backed())
+            return text_range(name.text_offset, name.text_size) == candidate;
+        const auto selected = text_.read_range(name.text_offset, name.text_size);
+        if (!selected)
+            throw std::runtime_error{"A page-backed semantic tag name could not be compared: " +
+                                     selected.error().message};
+        return selected->size() == candidate.size() && std::ranges::equal(*selected, candidate);
+    }
+
     /// Checks that a host offset or text length fits the mapped 32-bit row format.
     /// @param count Host byte count.
     /// @return Compact coordinate.
@@ -3066,12 +3129,7 @@ private:
                 throw std::runtime_error{"A page-backed semantic tag-name row could not be read: " +
                                          name_result.error().message};
             const auto& name = *name_result;
-            if (name.text_offset > text_.size() || name.text_size > text_.size() - name.text_offset)
-                throw std::logic_error{"Semantic tag dictionary points outside its shared text arena"};
-            const auto stored = name.text_size == 0U
-                                    ? std::string_view{}
-                                    : std::string_view{text_.data() + name.text_offset, name.text_size};
-            if (stored == tag)
+            if (tag_name_matches(name, tag))
                 return index;
         }
         const auto offset = checked_count(text_.size());

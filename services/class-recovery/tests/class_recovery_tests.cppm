@@ -10724,7 +10724,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactR
         EXPECT_TRUE(tag_assignments.name_segment().is_backed());
         EXPECT_TRUE(tag_assignments.name_segment().is_paged_backed());
         EXPECT_TRUE(tag_assignments.text_segment().is_backed());
-        EXPECT_FALSE(tag_assignments.text_segment().is_paged_backed());
+        EXPECT_TRUE(tag_assignments.text_segment().is_paged_backed());
+        const auto retained_tag_view = tag_assignments.view(0U);
+        ASSERT_TRUE(retained_tag_view.text_page_copy);
+        EXPECT_EQ(retained_tag_view.tag, first_tag.tag);
         EXPECT_EQ(tag_assignments.row_segment().backed_bytes(), 3U * sizeof(SemanticTagAssignmentRow));
         EXPECT_EQ(tag_assignments.name_segment().backed_bytes(), 2U * sizeof(SemanticTagNameRow));
         EXPECT_EQ(tag_assignments.text_segment().backed_bytes(), expected_tag_text_bytes);
@@ -11165,6 +11168,109 @@ TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgeIdentityTextPagesSurviveEvictionAn
                        std::get<std::string>(field.value).find("cfg_edge_identities") != std::string::npos;
             });
     }), 1) << "The page-backed spill run reports CFG-edge identity storage in the aggregate family summary.";
+}
+
+/// Verifies semantic-tag label text survives bounded-page eviction and the independent family opt-out.
+/// @return No value; returned views retain exact interned labels across eviction and copy-on-write.
+TEST(ClassRecoveryQueryIndexSpillTest, SemanticTagTextPagesSurviveEvictionAndCanBeDisabled) {
+    telemetry::SpanCaptureScope spans;
+    const auto verify_policy = [&](bool page_tag_text) {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticTagAssignmentTable assignments;
+
+        const SemanticTagAssignment first{
+            "ClientTagFirst-" + std::string(48U, 'a'), 3U, 5U, SemanticEvidenceStrength::must};
+        const SemanticTagAssignment second{
+            "ClientTagSecond-" + std::string(56U, 'b'), 7U, 11U, SemanticEvidenceStrength::may};
+        auto repeated = first;
+        repeated.context_id = 19U;
+        assignments.push_back(first);
+        assignments.push_back(second);
+        assignments.push_back(repeated);
+        ASSERT_EQ(assignments.name_segment().size(), 2U)
+            << "Repeated client labels remain interned once even when their assignments differ by context.";
+        const auto expected_text_bytes = first.tag.size() + second.tag.size();
+        const auto expected_payload_bytes = 3U * sizeof(SemanticTagAssignmentRow) +
+            2U * sizeof(SemanticTagNameRow) + expected_text_bytes;
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.page_size_bytes = 16U;
+        options.maximum_page_cache_bytes = 16U;
+        options.page_back_semantic_tag_assignments = page_tag_text;
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &assignments);
+
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_GT(*spilled, 0U);
+        ASSERT_TRUE(assignments.is_backed());
+        EXPECT_EQ(assignments.row_segment().is_paged_backed(), page_tag_text);
+        EXPECT_EQ(assignments.name_segment().is_paged_backed(), page_tag_text);
+        EXPECT_EQ(assignments.text_segment().is_paged_backed(), page_tag_text);
+        EXPECT_EQ(assignments.text_segment().backed_bytes(), expected_text_bytes);
+        EXPECT_EQ(assignments.backed_bytes(), expected_payload_bytes);
+        EXPECT_EQ(assignments.payload_bytes(), expected_payload_bytes);
+        EXPECT_EQ(assignments.resident_capacity_bytes(), 0U);
+
+        const auto retained_view = assignments.view(0U);
+        EXPECT_EQ(static_cast<bool>(retained_view.text_page_copy), page_tag_text);
+        EXPECT_EQ(retained_view.tag, first.tag);
+        EXPECT_EQ(assignments.get(1U), second);
+        EXPECT_EQ(assignments.get(2U), repeated);
+        EXPECT_EQ(retained_view.tag, first.tag)
+            << "Reading other assignments may evict the first label's pages, but the view owns its selected label.";
+
+        if (page_tag_text) {
+            const auto statistics = assignments.text_segment().page_store_statistics();
+            ASSERT_TRUE(statistics.has_value());
+            EXPECT_EQ(statistics->page_size_bytes, 16U);
+            EXPECT_EQ(statistics->maximum_resident_pages, 1U);
+            EXPECT_LE(statistics->resident_pages, 1U);
+            EXPECT_GT(statistics->page_evictions, 0U);
+        }
+
+        auto detached = assignments;
+        auto appended = second;
+        appended.tag += "-copy";
+        appended.semantic_domain = 31U;
+        detached.push_back(appended);
+        EXPECT_FALSE(detached.is_backed());
+        EXPECT_TRUE(assignments.is_backed());
+        EXPECT_EQ(detached.get(0U), first);
+        EXPECT_EQ(detached.get(1U), second);
+        EXPECT_EQ(detached.get(2U), repeated);
+        EXPECT_EQ(detached.get(3U), appended);
+        EXPECT_EQ(assignments.size(), 3U);
+        EXPECT_EQ(assignments.get(1U), second);
+    };
+
+    verify_policy(true);
+    verify_policy(false);
+    const auto captured_spans = spans.spans();
+    EXPECT_EQ(std::ranges::count_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_additional_fact_families" &&
+                       std::holds_alternative<std::string>(field.value) &&
+                       std::get<std::string>(field.value).find("semantic_tags") != std::string::npos;
+            });
+    }), 1) << "The page-backed spill run reports semantic-tag storage in the aggregate family summary.";
 }
 
 /// Verifies abstract-region identity text can remain mapped through its family opt-out.

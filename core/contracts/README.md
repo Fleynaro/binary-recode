@@ -75,11 +75,11 @@ interned label descriptors, the complete identity text arena, and access-operati
 cache. A page-backed view copies only its selected strings and access handles into view-owned storage so evicted pages
 cannot invalidate returned string views or spans.
 `SemanticCfgEdgeIdentityTable` stores function/local-edge keys and stability in fixed rows, with stable anchors and
-collision-verification descriptors in shared text; fixed identity rows use bounded page backing while stable references
-read from the mapped text arena, and snapshots retain the same owning fact shape. `SemanticTagAssignmentTable` stores
-domain, context, and evidence-strength assignments in fixed rows, pages assignment rows plus interned-name descriptors,
-and keeps tag UTF-8 bytes in a stable mapped arena. The assignment ordinal and portable snapshot representation remain
-unchanged.
+collision-verification descriptors in shared text; both rows and identity text use bounded page backing, and a
+page-backed view owns its selected strings across eviction. `SemanticTagAssignmentTable` stores
+domain, context, and evidence-strength assignments in fixed rows, and pages assignment rows, interned-name
+descriptors, and tag UTF-8 text by default. A page-backed `SemanticTagAssignmentView` owns its selected label so it
+remains valid after cache eviction; the assignment ordinal and portable snapshot representation remain unchanged.
 
 ## Trace-Derived Function Snapshot Contract
 
@@ -92,4 +92,4 @@ SemanticIndirectCallTargetFactTable in [class_recovery.cppm](class_recovery.cppm
 
 `ClassRecoveryBuildPolicy` also exposes `maximum_estimated_graph_projection_bytes` for a pre-copy handoff guard. Its nonzero value is persisted in `SemanticBuildPolicyManifest` and participates in the v2 policy digest; zero disables this individual cap and uses the v1-compatible digest, which is also how older manifests without the field are represented. The estimate includes fixed rows, nested-vector elements, and copied string contents, but excludes allocator slack, shared typed-guard payloads, and total process residency.
 
-`SemanticCfgEdgeIdentityTable` stores durable edge identities in fixed rows plus a stable/canonical text arena. Its rows and identity text use bounded page backing by default; a page-backed `SemanticCfgEdgeIdentityView` owns only its selected strings, so those views survive eviction without pinning frames. `SemanticTagAssignmentTable` pages assignment rows plus interned-name descriptors while tag text stays in its stable mapped arena. Both tables retain copy-on-write and snapshot behavior.
+`SemanticCfgEdgeIdentityTable` stores durable edge identities in fixed rows plus a stable/canonical text arena. Its rows and identity text use bounded page backing by default; a page-backed `SemanticCfgEdgeIdentityView` owns only its selected strings, so those views survive eviction without pinning frames. `SemanticTagAssignmentTable` pages assignment rows, interned-name descriptors, and canonical tag text by default; a page-backed `SemanticTagAssignmentView` owns its selected label across eviction. Both tables retain copy-on-write and snapshot behavior.
