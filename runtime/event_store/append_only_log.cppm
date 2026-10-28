@@ -411,6 +411,7 @@ public:
                 return fail_append("measure_log_size",
                                    core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to determine the event-log append position"));
+            const auto pre_append_fingerprint = current_file_fingerprint();
             const auto batch_encoding_started = std::chrono::steady_clock::now();
             const auto batch_payload = encode_batch(result.batch.events, new_event_result_indices);
             span.attribute("recode.event_store.append.batch_encoding_ms",
@@ -524,6 +525,12 @@ public:
                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now() - frame_write_started)
                                                          .count()));
+            const auto expected_file_size = static_cast<std::uint64_t>(original_size) + frame_header_size_ +
+                                            static_cast<std::uint64_t>(batch_payload->size());
+            const bool checksum_cache_preserved =
+                pre_append_fingerprint && pre_append_fingerprint->size == original_size &&
+                preserve_frame_checksum_cache_after_append(*pre_append_fingerprint, expected_file_size);
+            span.attribute("recode.event_store.append.frame_checksum_cache_preserved", checksum_cache_preserved);
             // A post-flush callback models an acknowledgement lost after the complete frame crossed the stream
             // boundary. Preserve its committed identities and report pending publication; rolling it back could
             // destroy history that a retry or recovery reader is already entitled to observe.
@@ -677,18 +684,35 @@ public:
         telemetry::Span span{"event_store.read_event", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.project.id", project.value());
-        std::scoped_lock lock(mutex_);
+        const auto lock_wait_started = std::chrono::steady_clock::now();
+        std::shared_lock lock(mutex_);
+        span.attribute("recode.event_store.read.lock_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - lock_wait_started)
+                           .count());
         const auto location = event_id_index_.find(event_id.value());
         if (location == event_id_index_.end()) {
             span.result("not_found");
             return std::optional<core::events::EventEnvelope>{};
         }
-        auto event = read_indexed_event(location->second, true);
+        const auto frame = find_frame(location->second.frame_offset);
+        if (frame == frames_.end()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "An event identity points to a missing event-log frame");
+            span.fail(error, "resolve_event_frame");
+            return std::unexpected(error);
+        }
+        const auto fingerprint = current_file_fingerprint();
+        const bool checksum_cache_hit = fingerprint &&
+                                        is_frame_checksum_cached(location->second.frame_offset, *fingerprint);
+        auto event = read_indexed_event(location->second, !checksum_cache_hit);
         if (!event) {
             span.attribute("recode.error.code", core::diagnostic_code_name(event.error().code));
             span.fail("The selected event could not be read from authoritative history");
             return std::unexpected(event.error());
         }
+        if (!checksum_cache_hit && fingerprint)
+            cache_verified_frame(location->second.frame_offset, *fingerprint);
         if (event->event_id != event_id) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::event_corrupt,
@@ -703,6 +727,9 @@ public:
         }
         span.attribute("recode.event.sequence", static_cast<std::int64_t>(event->global_sequence));
         span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event->payload_length));
+        span.attribute("recode.event_store.read.frame_checksum_cache_hit", checksum_cache_hit);
+        span.attribute("recode.event_store.read.frame_checksum_bytes",
+                       checksum_cache_hit ? 0 : static_cast<std::int64_t>(frame->payload_size));
         span.result("loaded_verified_event");
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
@@ -728,7 +755,12 @@ public:
             return std::vector<core::events::EventEnvelope>{};
         }
 
-        std::scoped_lock lock(mutex_);
+        const auto lock_wait_started = std::chrono::steady_clock::now();
+        std::shared_lock lock(mutex_);
+        span.attribute("recode.event_store.read.lock_wait_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - lock_wait_started)
+                           .count());
         std::ifstream input(path_, std::ios::binary);
         if (!input) {
             const auto error = core::Error::make(core::DiagnosticCode::io_failure,
@@ -741,6 +773,9 @@ public:
         // still checking each event identity and project independently before exposing its decoded payload.
         std::unordered_set<std::uint64_t> verified_frames;
         verified_frames.reserve(event_ids.size());
+        const auto fingerprint = current_file_fingerprint();
+        std::size_t checksum_cache_hit_count{};
+        std::uint64_t checksum_bytes{};
         std::vector<core::events::EventEnvelope> result;
         result.reserve(event_ids.size());
         std::uint64_t hydrated_payload_bytes{};
@@ -763,9 +798,17 @@ public:
                 return std::unexpected(error);
             }
             if (verified_frames.insert(frame->frame_offset).second) {
-                if (const auto checked = verify_frame_checksum(input, *frame); !checked) {
-                    span.fail(checked.error(), "verify_event_frame");
-                    return std::unexpected(checked.error());
+                const bool cache_hit = fingerprint && is_frame_checksum_cached(frame->frame_offset, *fingerprint);
+                if (cache_hit) {
+                    ++checksum_cache_hit_count;
+                } else {
+                    if (const auto checked = verify_frame_checksum(input, *frame); !checked) {
+                        span.fail(checked.error(), "verify_event_frame");
+                        return std::unexpected(checked.error());
+                    }
+                    checksum_bytes += frame->payload_size;
+                    if (fingerprint)
+                        cache_verified_frame(frame->frame_offset, *fingerprint);
                 }
             }
             auto event = read_indexed_event(input, location->second, false);
@@ -785,6 +828,10 @@ public:
             result.push_back(std::move(*event));
         }
         span.attribute("recode.event_store.read.unique_frame_count", static_cast<std::int64_t>(verified_frames.size()));
+        span.attribute("recode.event_store.read.frame_checksum_cache_hit_count",
+                       static_cast<std::int64_t>(checksum_cache_hit_count));
+        span.attribute("recode.event_store.read.frame_checksum_bytes",
+                       static_cast<std::int64_t>(checksum_bytes));
         span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(hydrated_payload_bytes));
         span.result("loaded_verified_batch");
         return result;
@@ -916,7 +963,7 @@ public:
     /// Returns the last event sequence for a project.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<core::Revision> last_revision(const core::ProjectId& project) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         const auto revision = last_revision_by_project_.find(project.value());
         return core::Revision{revision == last_revision_by_project_.end() ? 0U : revision->second};
     }
@@ -928,7 +975,7 @@ public:
     /// sequence, or an integrity/I/O diagnostic.
     [[nodiscard]] core::Result<std::optional<core::contracts::EventHistoryPosition>>
     history_position(const core::ProjectId& project, core::Revision revision) const override {
-        std::scoped_lock lock(mutex_);
+        std::shared_lock lock(mutex_);
         if (revision.value == 0U)
             return core::contracts::EventHistoryPosition{project, revision, std::nullopt, empty_prefix_identity()};
         const auto frame = std::ranges::lower_bound(frames_, revision.value, std::ranges::less{},
@@ -970,7 +1017,7 @@ public:
     [[nodiscard]] core::Result<void> flush() override {
         telemetry::Span span{"event_store.flush", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_store"};
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         std::ofstream output(path_, std::ios::binary | std::ios::app);
         if (!output) {
             const auto error = core::Error::make(core::DiagnosticCode::io_failure, "Unable to flush events.log");
@@ -992,7 +1039,7 @@ public:
 
     /// Marks the store closed; later appends fail through the normal error result.
     void close() noexcept override {
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (closed_)
             return;
         closed_ = true;
@@ -1040,12 +1087,105 @@ private:
         std::string history_prefix_identity;
     };
 
+    /// Stable filesystem metadata used to invalidate the bounded cache when the append-only log changes externally.
+    struct EventFileFingerprint final {
+        /// Physical log byte length; ordinary appends must invalidate the prior fingerprint.
+        std::uintmax_t size{};
+        /// Filesystem modification time; same-size external edits must invalidate verified frame checksums.
+        std::filesystem::file_time_type last_modified{};
+
+        friend bool operator==(const EventFileFingerprint&, const EventFileFingerprint&) = default;
+    };
+
     /// Maps a hash bucket to event-file locations; full project/key strings remain the equality authority.
     using IdempotencyIndex = std::unordered_multimap<std::size_t, EventLocation>;
     /// Maps stable committed identities to current local offsets, rebuilt from the log after reopen or merge.
     using EventIdIndex = std::unordered_map<std::string, EventLocation>;
     /// Tracks event ordinals while one bounded caller batch is being classified.
     using StagedIdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+
+    /// Returns the indexed frame that contains one selected event offset.
+    /// @param frame_offset Exact byte offset stored in the identity index.
+    /// @return Matching frame or frames_.end() if the index is stale.
+    [[nodiscard]] std::vector<FrameLocation>::const_iterator find_frame(std::uint64_t frame_offset) const {
+        const auto frame = std::ranges::lower_bound(frames_, frame_offset, std::ranges::less{},
+                                                    &FrameLocation::frame_offset);
+        return frame != frames_.end() && frame->frame_offset == frame_offset ? frame : frames_.end();
+    }
+
+    /// Reads the small file metadata tuple needed to scope cached frame checksums to the current log contents.
+    /// @return Current log size and modification time, or no value when metadata lookup fails (callers then verify).
+    [[nodiscard]] std::optional<EventFileFingerprint> current_file_fingerprint() const noexcept {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path_, error);
+        if (error)
+            return std::nullopt;
+        const auto modified = std::filesystem::last_write_time(path_, error);
+        if (error)
+            return std::nullopt;
+        return EventFileFingerprint{size, modified};
+    }
+
+    /// Checks whether an immutable frame was verified for the same physical log fingerprint.
+    /// @param frame_offset Verified frame's byte offset.
+    /// @param fingerprint Current log metadata captured by the caller.
+    /// @return True when a bounded cached verification applies to these exact log metadata.
+    [[nodiscard]] bool is_frame_checksum_cached(std::uint64_t frame_offset,
+                                                const EventFileFingerprint& fingerprint) const {
+        std::lock_guard lock{frame_checksum_cache_mutex_};
+        synchronize_frame_checksum_cache_locked(fingerprint);
+        return verified_frame_offsets_.contains(frame_offset);
+    }
+
+    /// Retains a successful frame verification in a fixed-size FIFO cache.
+    /// @param frame_offset Verified frame's byte offset.
+    /// @param fingerprint Current log metadata captured by the caller.
+    void cache_verified_frame(std::uint64_t frame_offset, const EventFileFingerprint& fingerprint) const {
+        std::lock_guard lock{frame_checksum_cache_mutex_};
+        synchronize_frame_checksum_cache_locked(fingerprint);
+        if (verified_frame_offsets_.contains(frame_offset))
+            return;
+        while (verified_frame_offsets_.size() >= verified_frame_cache_capacity_) {
+            verified_frame_offsets_.erase(verified_frame_fifo_.front());
+            verified_frame_fifo_.pop_front();
+        }
+        verified_frame_offsets_.insert(frame_offset);
+        verified_frame_fifo_.push_back(frame_offset);
+    }
+
+    /// Advances the cache fingerprint across an append performed by this store without discarding immutable frames.
+    /// @param before Fingerprint observed before this instance appended the new frame.
+    /// @param expected_size Exact resulting file length calculated from the committed frame header and payload.
+    /// @return Whether at least one cached verification was preserved for the completed append.
+    [[nodiscard]] bool preserve_frame_checksum_cache_after_append(const EventFileFingerprint& before,
+                                                                   std::uint64_t expected_size) const {
+        {
+            std::lock_guard lock{frame_checksum_cache_mutex_};
+            if (!frame_checksum_cache_fingerprint_ || *frame_checksum_cache_fingerprint_ != before ||
+                verified_frame_offsets_.empty())
+                return false;
+        }
+        const auto after = current_file_fingerprint();
+        if (!after || after->size != expected_size)
+            return false;
+        std::lock_guard lock{frame_checksum_cache_mutex_};
+        if (!frame_checksum_cache_fingerprint_ || *frame_checksum_cache_fingerprint_ != before)
+            return false;
+        // This object's exclusive writer lock guarantees the only known content change was an append. All old
+        // frames remain byte-identical, so preserve their checksums while advancing the log fingerprint.
+        frame_checksum_cache_fingerprint_ = *after;
+        return true;
+    }
+
+    /// Invalidates all cached frame checksums when the underlying log's size or modification time changes.
+    /// @param fingerprint Current filesystem metadata.
+    void synchronize_frame_checksum_cache_locked(const EventFileFingerprint& fingerprint) const {
+        if (frame_checksum_cache_fingerprint_ && *frame_checksum_cache_fingerprint_ == fingerprint)
+            return;
+        verified_frame_offsets_.clear();
+        verified_frame_fifo_.clear();
+        frame_checksum_cache_fingerprint_ = fingerprint;
+    }
 
     /// Returns a domain-separated identity for an empty event history.
     /// @return Stable SHA-256 prefix identity used before the first committed event.
@@ -1991,8 +2131,15 @@ private:
     EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing_;
     /// Whether the initial frame scan also reads every referenced blob; point reads always verify independently.
     bool verify_retained_payloads_on_open_{true};
-    /// Mutex that protects the associated mutable state from concurrent access.
-    mutable std::mutex mutex_;
+    /// Writer lock; immutable identity/frame indexes permit concurrent readers.
+    mutable std::shared_mutex mutex_;
+    /// Separate mutex protects the small frame-checksum cache shared by event readers.
+    mutable std::mutex frame_checksum_cache_mutex_;
+    /// At most 256 verified frame offsets are retained; memory stays constant as history grows.
+    static constexpr std::size_t verified_frame_cache_capacity_{256U};
+    mutable std::optional<EventFileFingerprint> frame_checksum_cache_fingerprint_;
+    mutable std::unordered_set<std::uint64_t> verified_frame_offsets_;
+    mutable std::deque<std::uint64_t> verified_frame_fifo_;
     /// Rolling SHA-256 identity for the complete committed event-log prefix after the last indexed frame.
     std::string history_prefix_identity_{empty_prefix_identity()};
     /// Compact physical-frame metadata used to seek history without retaining decoded envelopes.

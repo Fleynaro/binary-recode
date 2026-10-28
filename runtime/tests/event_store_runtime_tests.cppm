@@ -280,7 +280,113 @@ TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentit
         bytes.close();
         ASSERT_TRUE(bytes);
     }
+    // Force a distinct filesystem fingerprint even on filesystems with coarse timestamp granularity.
+    std::error_code timestamp_error;
+    const auto modified_at = std::filesystem::last_write_time(after_path, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    std::filesystem::last_write_time(after_path, modified_at + std::chrono::seconds{2}, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
     const auto corrupted = (*reopened)->read_event(project, selected_id);
+    ASSERT_FALSE(corrupted);
+    EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies repeated point reads reuse a bounded frame checksum while external file changes invalidate it.
+TEST(RuntimeInfrastructureTest, EventLogCachesVerifiedFramesAndInvalidatesOnExternalChange) {
+    const auto directory = temporary_project_path("event-frame-checksum-cache");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"event-frame-cache-project"};
+    const core::CorrelationId correlation{"event-frame-cache-correlation"};
+    const auto opened = event_store::AppendOnlyLog::open(path);
+    ASSERT_TRUE(opened);
+
+    std::vector<core::events::EventDraft> drafts;
+    for (std::size_t index{}; index < 3U; ++index) {
+        drafts.emplace_back(project, "history", "cache-entity-" + std::to_string(index), "HistoryRecordChanged", 1U,
+                            correlation, std::nullopt, "runtime-test", "cache-key-" + std::to_string(index),
+                            "value=" + std::to_string(index) + ";");
+    }
+    const auto appended = (*opened)->append(project, drafts);
+    ASSERT_TRUE(appended);
+    const auto first_id = appended->batch.events[0U].event_id;
+    const auto second_id = appended->batch.events[1U].event_id;
+
+    const auto captured_cache_hit = [&](const core::EventId& event_id) -> std::optional<bool> {
+        std::vector<telemetry::CapturedSpanRecord> captured;
+        {
+            telemetry::SpanCaptureScope spans{"event_store.read_event"};
+            const auto result = (*opened)->read_event(project, event_id);
+            EXPECT_TRUE(result);
+            if (!result || !*result)
+                return std::nullopt;
+            captured = spans.spans();
+        }
+        if (captured.size() != 1U) {
+            ADD_FAILURE() << "Expected one captured event read span, got " << captured.size();
+            return std::nullopt;
+        }
+        const auto attribute = std::ranges::find_if(captured.front().attributes, [](const auto& value) {
+            return value.key == "recode.event_store.read.frame_checksum_cache_hit";
+        });
+        if (attribute == captured.front().attributes.end()) {
+            ADD_FAILURE() << "The event read span did not capture the frame checksum cache attribute";
+            return std::nullopt;
+        }
+        if (!std::holds_alternative<bool>(attribute->value)) {
+            ADD_FAILURE() << "Expected boolean cache attribute, got variant index " << attribute->value.index();
+            return std::nullopt;
+        }
+        return std::get<bool>(attribute->value);
+    };
+
+    ASSERT_EQ(captured_cache_hit(first_id), std::optional<bool>{false});
+    ASSERT_EQ(captured_cache_hit(second_id), std::optional<bool>{true});
+
+    core::events::EventDraft appended_draft(project, "history", "cache-entity-after-append",
+                                            "HistoryRecordChanged", 1U, correlation, std::nullopt,
+                                            "runtime-test", "cache-key-after-append", "value=after-append;");
+    const auto appended_after_cache = (*opened)->append(project, std::span{&appended_draft, 1U});
+    ASSERT_TRUE(appended_after_cache);
+    const auto appended_event_id = appended_after_cache->batch.events.front().event_id;
+    // This store knows the write was append-only, so earlier immutable frames remain verified across its own append.
+    ASSERT_EQ(captured_cache_hit(first_id), std::optional<bool>{true});
+
+    std::vector<std::future<bool>> readers;
+    readers.reserve(8U);
+    for (std::size_t worker{}; worker < 8U; ++worker) {
+        const auto event_id = appended->batch.events[worker % appended->batch.events.size()].event_id;
+        readers.push_back(std::async(std::launch::async, [store = *opened, project, event_id] {
+            const auto result = store->read_event(project, event_id);
+            return result && *result && (**result).event_id == event_id;
+        }));
+    }
+    for (auto& reader : readers)
+        EXPECT_TRUE(reader.get());
+
+    {
+        std::fstream bytes(path, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(bytes);
+        bytes.seekg(-1, std::ios::end);
+        char last_byte{};
+        bytes.get(last_byte);
+        ASSERT_TRUE(bytes);
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last_byte ^ 0x01));
+        bytes.close();
+        ASSERT_TRUE(bytes);
+    }
+    std::error_code timestamp_error;
+    const auto modified_at = std::filesystem::last_write_time(path, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    std::filesystem::last_write_time(path, modified_at + std::chrono::seconds{2}, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+
+    // The final byte belongs to the newly appended frame, so its payload checksum must be rechecked after the
+    // filesystem fingerprint changes even though an older frame was already in the cache.
+    const auto corrupted = (*opened)->read_event(project, appended_event_id);
     ASSERT_FALSE(corrupted);
     EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
 
