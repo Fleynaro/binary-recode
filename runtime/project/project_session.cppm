@@ -1271,7 +1271,8 @@ namespace listing = recode::runtime::storage::listing;
 /// Publishes one queued function's generated source while the task remains running.
 /// The callback must return only after both the `.cpp` and `.h` paths have been published to disk or an error is known.
 using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
-    const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&)>;
+    const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&,
+    const core::Decompilation*)>;
 
 /// Invalidates process-local generated source for one bounded page of affected functions before their tasks run.
 using GeneratedSourceFunctionInvalidator = std::function<void(std::span<const std::string>)>;
@@ -3544,7 +3545,8 @@ private:
             }
         }
 
-        const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact)
+        const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact,
+                                                     const core::Decompilation* native_decompilation)
             -> core::Result<task_queue::TaskHandlerResult> {
             if (stop.stop_requested())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -3559,7 +3561,7 @@ private:
                     core::DiagnosticCode::resource_unavailable,
                     "Generated-source task publisher is not registered for this project",
                     "Open the project through the backend source service before dispatching source-output tasks."));
-            const auto output = publisher(selected->value(), artifact);
+            const auto output = publisher(selected->value(), artifact, native_decompilation);
             if (!output)
                 return std::unexpected(output.error());
             if (stop.stop_requested())
@@ -3595,7 +3597,7 @@ private:
                     span.result("superseded");
                     return task_queue::TaskHandlerResult{"superseded", true};
                 }
-                auto published = publish_source_and_complete(existing->value());
+                auto published = publish_source_and_complete(existing->value(), nullptr);
                 // An older durable envelope may not contain enough builder provenance to create editor files. In
                 // that case this same leased task upgrades the artifact with a fresh native result before retrying.
                 if (published || published.error().code != core::DiagnosticCode::unsupported)
@@ -3666,7 +3668,7 @@ private:
                 span.result("superseded");
                 return task_queue::TaskHandlerResult{"superseded", true};
             }
-            auto published = publish_source_and_complete(snapshot->artifact);
+            auto published = publish_source_and_complete(snapshot->artifact, std::addressof(*native_result));
             if (!published)
                 return std::unexpected(published.error());
             if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)

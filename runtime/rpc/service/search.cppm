@@ -241,21 +241,12 @@ public:
         };
         std::map<std::string, std::vector<SearchCandidate>> pages;
         std::map<std::string, std::int64_t> category_counts;
-        // Timestamp lookups otherwise open one SQLite read snapshot per matching entity. Pin one revision for the
-        // complete search so ranking and type enumeration share a single transaction and do not serialize thousands
-        // of tiny connection/snapshot setups through the RPC dispatcher.
+        // Pin one revision for the complete search so ranking, entity pages, and derived-global timestamps share one
+        // stable projection view.
         const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
-        std::unordered_map<std::string, std::uint64_t> modified_at_by_entity;
-        const auto entity_last_modified = [&query_view, &modified_at_by_entity](std::string_view id) {
-            if (!query_view)
-                return std::uint64_t{};
-            // Fields share their owning type's timestamp; memoizing it keeps empty-query counts from issuing one SQL
-            // history lookup per field while preserving the same stable ordering value for every field result.
-            const auto [timestamp, inserted] = modified_at_by_entity.try_emplace(std::string{id}, 0U);
-            if (inserted)
-                timestamp->second = query_view->last_modified_at(id).value_or(0);
-            return timestamp->second;
-        };
+        std::size_t generated_global_cache_scan_count{};
+        std::size_t generated_global_cache_match_count{};
+        std::size_t generated_global_timestamp_batch_count{};
         const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
                                     bool record_category_count = true) {
             const auto& kind = result.at("kind").string();
@@ -371,31 +362,6 @@ public:
         } else if (filter == "all" || filter == "functions") {
             throw RpcError{-32001, "Global function search requires a pinned SQLite project query"};
         }
-        if (filter == "all" || filter == "globals") {
-            const auto generated_globals = context_.generated_global_symbols();
-            if (generated_globals) {
-                // A retained handle keeps the global-symbol map and its budget lease alive through response assembly.
-                for (const auto& [id, global] : *generated_globals) {
-                    const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
-                    const auto address_text = context_.address_string(address);
-                    const auto key = global_location_key(global.space, global.address);
-                    if (!query_matches(global.name + " " + id + " " + address_text))
-                        continue;
-                    if (!indexed_global_locations.insert(key).second)
-                        continue;
-                    add_result(object({{"id", id},
-                                       {"kind", "globals"},
-                                       {"entityKind", "globals"},
-                                       {"dependencyEntityId", "global." + global.space + "." + address_text},
-                                       {"name", global.name},
-                                       {"detail", "global variable at " + address_text},
-                                       {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", context_.image_id},
-                                                              {"address", address_text}})}}), {}, {}, false);
-                }
-            }
-        }
         if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
             core::contracts::ProjectModelSymbolTextSearchRequest request;
             request.query = query;
@@ -452,6 +418,79 @@ public:
             }
         } else if (filter == "all" || filter == "functions" || filter == "globals") {
             throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
+        }
+        if ((filter == "all" || filter == "globals") && (page_category.empty() || page_category == "globals") &&
+            !lowered_query.empty()) {
+            // Empty-query pages already come from the indexed canonical symbol tables. Walking the derived artifact
+            // cache there would duplicate those rows and used to issue one event-history query per cached global.
+            // Text searches retain artifact-only aliases, but resolve timestamps in bounded set-oriented batches.
+            const auto generated_globals = context_.generated_global_symbols();
+            if (generated_globals) {
+                using GeneratedGlobal = recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+                constexpr auto timestamp_batch_limit =
+                    core::contracts::maximum_entity_last_modified_batch_size;
+                std::vector<const GeneratedGlobal*> pending_globals;
+                pending_globals.reserve(timestamp_batch_limit);
+                const auto flush_generated_globals = [&] {
+                    if (pending_globals.empty())
+                        return;
+                    std::vector<std::string> entity_ids;
+                    entity_ids.reserve(pending_globals.size());
+                    for (const auto* global : pending_globals)
+                        entity_ids.push_back(global->id);
+
+                    std::vector<std::uint64_t> timestamps(pending_globals.size(), 0U);
+                    ++generated_global_timestamp_batch_count;
+                    const auto selected_timestamps = query_view->last_modified_at_batch(entity_ids, "symbol");
+                    if (selected_timestamps) {
+                        timestamps = std::move(*selected_timestamps);
+                    } else {
+                        // Derived globals remain searchable even if optional history timestamps are unavailable.
+                        telemetry::log(telemetry::Severity::warning, "search",
+                                       "Generated global timestamps could not be loaded as a batch",
+                                       std::array{telemetry::Field{"recode.error.category",
+                                                                   std::string{"generated_global_timestamps"}},
+                                                  telemetry::Field{"recode.search.generated_global.batch_size",
+                                                                   static_cast<std::int64_t>(pending_globals.size())}});
+                    }
+
+                    for (std::size_t index{}; index < pending_globals.size(); ++index) {
+                        const auto& global = *pending_globals[index];
+                        const auto address_text = context_.address_string(
+                            core::Address{core::AddressSpaceId{global.space}, global.address});
+                        add_result(object({{"id", global.id},
+                                           {"kind", "globals"},
+                                           {"entityKind", "globals"},
+                                           {"dependencyEntityId", "global." + global.space + "." + address_text},
+                                           {"name", global.name},
+                                           {"detail", "global variable at " + address_text},
+                                           {"lastModified", static_cast<std::int64_t>(timestamps[index])},
+                                           {"navigation", object({{"kind", "listing"},
+                                                                  {"imageId", context_.image_id},
+                                                                  {"address", address_text}})}}), {}, {}, false);
+                    }
+                    pending_globals.clear();
+                };
+
+                // The retained snapshot is admitted through the shared runtime cache budget, and additional
+                // discoveries come only from the repository's 128-artifact/64-MiB LRU. Keep each timestamp request
+                // under the query contract's 500-identity cap while reusing the pinned SQLite snapshot.
+                for (const auto& [id, global] : *generated_globals) {
+                    ++generated_global_cache_scan_count;
+                    const auto address_text = context_.address_string(
+                        core::Address{core::AddressSpaceId{global.space}, global.address});
+                    if (!query_matches(global.name + " " + id + " " + address_text))
+                        continue;
+                    const auto key = global_location_key(global.space, global.address);
+                    if (!indexed_global_locations.insert(key).second)
+                        continue;
+                    ++generated_global_cache_match_count;
+                    pending_globals.push_back(&global);
+                    if (pending_globals.size() == timestamp_batch_limit)
+                        flush_generated_globals();
+                }
+                flush_generated_globals();
+            }
         }
         if (filter == "all" || filter == "bookmarks") {
                 for (const auto& bookmark : context_.bookmarks) {
@@ -717,6 +756,12 @@ public:
             span.attribute("recode.search.category." + category + ".matched_count", count);
         span.attribute("recode.search.watchpoint_source_available", !missing_source);
         span.attribute("recode.search.scan_complete", !missing_source);
+        span.attribute("recode.search.generated_global_cache.scan_count",
+                       static_cast<std::int64_t>(generated_global_cache_scan_count));
+        span.attribute("recode.search.generated_global_cache.match_count",
+                       static_cast<std::int64_t>(generated_global_cache_match_count));
+        span.attribute("recode.search.generated_global_cache.timestamp_batch_count",
+                       static_cast<std::int64_t>(generated_global_timestamp_batch_count));
         if (missing_source)
             span.result("missing_source");
         return object({{"requestId", request_id},

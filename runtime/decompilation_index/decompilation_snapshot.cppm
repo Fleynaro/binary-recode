@@ -374,24 +374,6 @@ namespace core = recode::core;
     return masked;
 }
 
-/// Removes only typedef wrappers and rejects cycles rather than imposing a field-depth cutoff.
-/// @param type_id Current canonical type identity to resolve.
-/// @param types Type descriptors cached for this one extraction pass.
-/// @return Concrete non-typedef descriptor, or null for a missing/cyclic type chain.
-[[nodiscard]] const core::DataTypeDescriptor* unwrap_typedef(
-    std::string_view type_id, const std::map<std::string, const core::DataTypeDescriptor*, std::less<>>& types) {
-    std::set<std::string, std::less<>> visited;
-    while (!type_id.empty() && visited.insert(std::string(type_id)).second) {
-        const auto found = types.find(type_id);
-        if (found == types.end())
-            return nullptr;
-        if (found->second->kind != core::DataTypeKind::typedef_type)
-            return found->second;
-        type_id = found->second->element_type;
-    }
-    return nullptr;
-}
-
 /// Canonicalizes a constant decimal or hexadecimal array index and bounds dynamic text retained for diagnostics.
 /// @param expression Source expression between matching array brackets.
 /// @return Canonical decimal constant, or a bounded expression identity for a dynamic index.
@@ -509,6 +491,56 @@ public:
         for (const auto& type : types)
             if (!type.id.empty())
                 types_by_identity.emplace(type.id, &type);
+        const auto type_lookup = [&types_by_identity](std::string_view id)
+            -> std::optional<core::DataTypeDescriptor> {
+            const auto found = types_by_identity.find(id);
+            return found == types_by_identity.end() ? std::nullopt
+                                                     : std::optional<core::DataTypeDescriptor>{*found->second};
+        };
+        return extract_source_field_paths_with_lookup(function_identity, generated_source, type_lookup, variables);
+    }
+
+    /// Resolves field paths through a caller-provided point lookup and retains only types encountered by this source.
+    /// @param function_identity Stable owner identity used to create deterministic per-source access sites.
+    /// @param generated_source Native C body whose non-code text is ignored by the scanner.
+    /// @param type_lookup Indexed resolver for one canonical type identity.
+    /// @param variables Stable names and type roots for parameters and locals in the same result.
+    /// @return Resolved field paths with a bounded per-function type cache; unresolved syntax remains partial.
+    template <typename TypeLookup>
+    [[nodiscard]] static core::Result<ExtractedFieldDependencies> extract_source_field_paths_with_lookup(
+        std::string_view function_identity, std::string_view generated_source, TypeLookup&& type_lookup,
+        std::span<const DependencyVariableType> variables) {
+        if (function_identity.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Field dependency extraction requires a function identity"));
+        std::map<std::string, core::DataTypeDescriptor, std::less<>> types_by_identity;
+        std::set<std::string, std::less<>> missing_types;
+        const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            if (id.empty())
+                return nullptr;
+            if (const auto found = types_by_identity.find(id); found != types_by_identity.end())
+                return std::addressof(found->second);
+            if (missing_types.contains(id))
+                return nullptr;
+            auto resolved = type_lookup(id);
+            if (!resolved || resolved->id != id) {
+                missing_types.emplace(id);
+                return nullptr;
+            }
+            const auto [found, inserted] = types_by_identity.emplace(resolved->id, std::move(*resolved));
+            static_cast<void>(inserted);
+            return std::addressof(found->second);
+        };
+        const auto unwrap_typedef = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+            std::set<std::string, std::less<>> visited;
+            while (!type_id.empty() && visited.insert(std::string{type_id}).second) {
+                const auto* type = find_type(type_id);
+                if (type == nullptr || type->kind != core::DataTypeKind::typedef_type)
+                    return type;
+                type_id = type->element_type;
+            }
+            return nullptr;
+        };
         std::map<std::string, const DependencyVariableType*, std::less<>> variables_by_name;
         std::set<std::string, std::less<>> ambiguous_variable_names;
         for (const auto& variable : variables)
@@ -576,7 +608,7 @@ public:
                         break;
                     const auto expression = std::string_view{source}.substr(open + 1U, cursor - open - 1U);
                     ++cursor;
-                    const auto* concrete = decompilation_snapshot_detail::unwrap_typedef(current_type, types_by_identity);
+                    const auto* concrete = unwrap_typedef(current_type);
                     if (concrete == nullptr ||
                         (concrete->kind != core::DataTypeKind::array && concrete->kind != core::DataTypeKind::pointer))
                         break;
@@ -594,14 +626,14 @@ public:
                     std::set<std::string, std::less<>> visited;
                     const core::DataTypeDescriptor* pointer_type{};
                     while (!current_type.empty() && visited.insert(current_type).second) {
-                        const auto found = types_by_identity.find(current_type);
-                        if (found == types_by_identity.end())
+                        const auto* found = find_type(current_type);
+                        if (found == nullptr)
                             break;
-                        if (found->second->kind == core::DataTypeKind::typedef_type) {
-                            current_type = found->second->element_type;
+                        if (found->kind == core::DataTypeKind::typedef_type) {
+                            current_type = found->element_type;
                             continue;
                         }
-                        pointer_type = found->second;
+                        pointer_type = found;
                         break;
                     }
                     if (pointer_type == nullptr || pointer_type->kind != core::DataTypeKind::pointer)
@@ -623,7 +655,7 @@ public:
                 while (cursor < source.size() && decompilation_snapshot_detail::identifier_part(source[cursor]))
                     ++cursor;
                 const auto field_name = std::string_view{source}.substr(field_start, cursor - field_start);
-                const auto* aggregate = decompilation_snapshot_detail::unwrap_typedef(current_type, types_by_identity);
+                const auto* aggregate = unwrap_typedef(current_type);
                 if (aggregate == nullptr ||
                     (aggregate->kind != core::DataTypeKind::structure &&
                      aggregate->kind != core::DataTypeKind::union_type))
@@ -729,52 +761,155 @@ public:
             if (!variable.name.empty() && variable.type_state == core::FactState::present)
                 variable_types.push_back({variable.id.value(), variable.name, variable.type.value()});
 
-        const auto types = query.data_types();
         FunctionDependencySnapshot dependencies{function_identity, fingerprint, decompilation.read_revision.value,
                                                  DependencyCoverage::partial, {}};
         dependencies.dependencies.push_back(FunctionDependency{
             {DependencyEntityKind::function, function_identity, {}}, "function_body", std::nullopt});
         bool extraction_complete = true;
+        telemetry::Span type_scope_span{"decompilation_index.snapshot.type_scope", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "decompilation_index"};
+        std::map<std::string, core::DataTypeDescriptor, std::less<>> function_types_by_id;
+        std::set<std::string, std::less<>> missing_function_type_ids;
+        const auto find_function_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+            if (type_id.empty())
+                return nullptr;
+            if (const auto found = function_types_by_id.find(type_id); found != function_types_by_id.end())
+                return std::addressof(found->second);
+            if (missing_function_type_ids.contains(type_id))
+                return nullptr;
+            auto descriptor = query.data_type(type_id);
+            if (!descriptor || descriptor->id != type_id) {
+                missing_function_type_ids.emplace(type_id);
+                return nullptr;
+            }
+            const auto [found, inserted] = function_types_by_id.emplace(descriptor->id, std::move(*descriptor));
+            static_cast<void>(inserted);
+            return std::addressof(found->second);
+        };
         std::set<std::string, std::less<>> resolvable_memory_sites;
-        const auto instructions = query.instructions_in(function.body);
-        for (const auto& instruction : instructions) {
-            const auto references = query.references_from_checked(instruction.key.address);
-            if (!references) {
-                // A storage failure prevents claiming a complete reference-derived global/access inventory.
-                extraction_complete = false;
-                continue;
-            }
-            for (const auto& reference : *references) {
-                const auto kind = core::effective_reference_kind(reference);
-                const bool data_reference = kind == core::ReferenceKind::data || kind == core::ReferenceKind::read ||
-                                            kind == core::ReferenceKind::write ||
-                                            kind == core::ReferenceKind::read_write ||
-                                            kind == core::ReferenceKind::read_indirect ||
-                                            kind == core::ReferenceKind::write_indirect ||
-                                            kind == core::ReferenceKind::read_write_indirect ||
-                                            kind == core::ReferenceKind::data_indirect;
-                if (!data_reference)
-                    continue;
-                const auto site_identity = function_identity + ":reference:" +
-                                           core::format_address(instruction.key.address);
-                DependencyAccessSite site{site_identity, {}, {}, {}, 0U};
-                if (reference.target_entity) {
-                    const auto entity_id = reference.target_entity->value();
-                    resolvable_memory_sites.insert(core::format_address(instruction.key.address));
-                    dependencies.dependencies.push_back(FunctionDependency{
-                        {DependencyEntityKind::global_symbol, entity_id, {}}, "memory_reference", site});
-                    if (const auto symbol = query.symbol_by_identity(entity_id);
-                        symbol && symbol->data_type && !symbol->name.empty())
-                        variable_types.push_back(
-                            {symbol->id.value(), symbol->name, symbol->data_type->value()});
-                    continue;
+        // The provider already captured these exact revision-pinned instruction records for native decompilation.
+        // Reuse them instead of rereading and deserializing the same function-body chunks from the object store.
+        const auto queried_instructions = decompilation.raw_instructions.empty()
+                                              ? query.instructions_in(function.body)
+                                              : std::vector<core::Instruction>{};
+        const auto instructions = decompilation.raw_instructions.empty()
+                                     ? std::span<const core::Instruction>{queried_instructions}
+                                     : std::span<const core::Instruction>{decompilation.raw_instructions};
+        constexpr std::size_t reference_batch_size{1024U};
+        constexpr std::size_t reference_page_size{64U};
+        std::size_t reference_batch_queries{};
+        std::size_t reference_fallback_queries{};
+        std::size_t reference_symbol_lookup_count{};
+        std::size_t reference_rows{};
+        std::map<std::string, std::optional<core::Symbol>, std::less<>> reference_symbols_by_identity;
+        const auto add_reference_dependency = [&](core::Address instruction_address,
+                                                  const core::Reference& reference) {
+            const auto kind = core::effective_reference_kind(reference);
+            const bool data_reference = kind == core::ReferenceKind::data || kind == core::ReferenceKind::read ||
+                                        kind == core::ReferenceKind::write ||
+                                        kind == core::ReferenceKind::read_write ||
+                                        kind == core::ReferenceKind::read_indirect ||
+                                        kind == core::ReferenceKind::write_indirect ||
+                                        kind == core::ReferenceKind::read_write_indirect ||
+                                        kind == core::ReferenceKind::data_indirect;
+            if (!data_reference)
+                return;
+            const auto address_identity = core::format_address(instruction_address);
+            const auto site_identity = function_identity + ":reference:" + address_identity;
+            DependencyAccessSite site{site_identity, {}, {}, {}, 0U};
+            if (reference.target_entity) {
+                const auto entity_id = reference.target_entity->value();
+                resolvable_memory_sites.insert(address_identity);
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::global_symbol, entity_id, {}}, "memory_reference", site});
+                auto symbol = reference_symbols_by_identity.find(entity_id);
+                bool resolved_symbol{};
+                if (symbol == reference_symbols_by_identity.end()) {
+                    ++reference_symbol_lookup_count;
+                    symbol = reference_symbols_by_identity
+                                 .emplace(entity_id, query.symbol_by_identity(entity_id))
+                                 .first;
+                    resolved_symbol = true;
                 }
-                if (reference.target) {
-                    const auto address_identity = core::format_address(*reference.target);
-                    dependencies.dependencies.push_back(FunctionDependency{
-                        {DependencyEntityKind::memory_region, address_identity, {}}, "memory_reference", site});
+                if (resolved_symbol && symbol->second && symbol->second->data_type && !symbol->second->name.empty())
+                    variable_types.push_back(
+                        {symbol->second->id.value(), symbol->second->name, symbol->second->data_type->value()});
+                return;
+            }
+            if (reference.target)
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::memory_region, core::format_address(*reference.target), {}},
+                    "memory_reference", site});
+        };
+        {
+            telemetry::Span references_span{"decompilation_index.snapshot.references",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                            "decompilation_index"};
+            for (std::size_t batch_start{}; batch_start < instructions.size();
+                 batch_start += reference_batch_size) {
+                const auto batch_count = std::min(reference_batch_size, instructions.size() - batch_start);
+                std::vector<core::Address> addresses;
+                addresses.reserve(batch_count);
+                for (std::size_t index{}; index < batch_count; ++index)
+                    addresses.push_back(instructions[batch_start + index].key.address);
+
+                std::size_t offset{};
+                bool use_fallback{};
+                for (;;) {
+                    ++reference_batch_queries;
+                    const auto pages = query.references_from_pages(addresses, offset, reference_page_size);
+                    if (!pages || pages->size() != addresses.size()) {
+                        // If a later page fails, earlier rows are already represented in the dependency set. Mark
+                        // coverage incomplete instead of rereading all rows and creating duplicate edges.
+                        if (offset == 0U)
+                            use_fallback = true;
+                        else
+                            extraction_complete = false;
+                        break;
+                    }
+                    std::size_t maximum_total{};
+                    for (std::size_t index{}; index < pages->size(); ++index) {
+                        const auto& page = (*pages)[index];
+                        maximum_total = std::max(maximum_total, page.total_count);
+                        reference_rows += page.references.size();
+                        for (const auto& reference : page.references)
+                            add_reference_dependency(addresses[index], reference);
+                    }
+                    if (offset + reference_page_size >= maximum_total) break;
+                    offset += reference_page_size;
+                }
+
+                if (use_fallback) {
+                    // Preserve complete dependency coverage for a query adapter without working batch support.
+                    // The indexed batched path is the normal production route; this fallback matches old semantics.
+                    references_span.attribute("recode.decompilation_index.references_batch_fallback", true);
+                    for (const auto address : addresses) {
+                        ++reference_fallback_queries;
+                        const auto references = query.references_from_checked(address);
+                        if (!references) {
+                            // A storage failure prevents claiming a complete reference-derived global/access inventory.
+                            extraction_complete = false;
+                            continue;
+                        }
+                        reference_rows += references->size();
+                        for (const auto& reference : *references)
+                            add_reference_dependency(address, reference);
+                    }
                 }
             }
+            references_span.attribute("recode.decompilation_index.references_instruction_count",
+                                      static_cast<std::int64_t>(instructions.size()));
+            references_span.attribute("recode.decompilation_index.references_batch_query_count",
+                                      static_cast<std::int64_t>(reference_batch_queries));
+            references_span.attribute("recode.decompilation_index.references_fallback_query_count",
+                                      static_cast<std::int64_t>(reference_fallback_queries));
+            references_span.attribute("recode.decompilation_index.references_symbol_lookup_count",
+                                      static_cast<std::int64_t>(reference_symbol_lookup_count));
+            references_span.attribute("recode.decompilation_index.references_row_count",
+                                      static_cast<std::int64_t>(reference_rows));
+            references_span.attribute("recode.decompilation_index.instructions_reused_from_decompiler",
+                                      !decompilation.raw_instructions.empty());
+            references_span.result("function_references_indexed");
         }
 
         // Native HighSymbols preserve address-backed globals even when the imported reference projection has no
@@ -796,8 +931,13 @@ public:
                 {DependencyEntityKind::global_symbol, global_identity, {}}, "high_symbol_global", site});
         }
 
-        const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths(
-            function_identity, decompilation.c_source, types, variable_types);
+        const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths_with_lookup(
+            function_identity, decompilation.c_source,
+            [&find_function_type](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+                const auto* type = find_function_type(type_id);
+                return type == nullptr ? std::nullopt : std::optional<core::DataTypeDescriptor>{*type};
+            },
+            variable_types);
         if (!field_facts)
             return std::unexpected(field_facts.error());
         extraction_complete = extraction_complete && field_facts->coverage == DependencyCoverage::complete;
@@ -811,10 +951,10 @@ public:
             while (!current_type_id.empty() && visited.insert(current_type_id).second) {
                 dependencies.dependencies.push_back(FunctionDependency{
                     {DependencyEntityKind::data_type, current_type_id, {}}, relation, std::nullopt});
-                const auto current = std::ranges::find(types, current_type_id, &core::DataTypeDescriptor::id);
                 // Only derived wrappers expose another direct type identity; traversing a structure's fields here
                 // would turn a type-use query into a whole-graph dependency walk.
-                if (current == types.end() ||
+                const auto* current = find_function_type(current_type_id);
+                if (current == nullptr ||
                     (current->kind != core::DataTypeKind::pointer && current->kind != core::DataTypeKind::array &&
                      current->kind != core::DataTypeKind::typedef_type))
                     break;
@@ -847,11 +987,44 @@ public:
         // attributing a literal or local identifier to an arbitrary enum member.
         const auto masked_source = decompilation_snapshot_detail::mask_comments_and_literals(decompilation.c_source);
         std::map<std::string, std::vector<std::string>, std::less<>> enum_values_by_name;
-        for (const auto& type : types)
-            if (type.kind == core::DataTypeKind::enumeration)
-                for (const auto& value : type.enum_values)
-                    if (!value.id.empty() && !value.name.empty())
-                        enum_values_by_name[value.name].push_back(value.id);
+        core::contracts::ProjectModelTypeTextSearchRequest enum_request{
+            .query = {}, .filter = "types", .category_filter = "enum", .page_category = "enum", .limit = 512U};
+        std::size_t enum_count{};
+        std::size_t enum_rows_loaded{};
+        for (;;) {
+            const auto enum_page = query.project_model_type_text_search_page(enum_request);
+            if (!enum_page) {
+                if (enum_page.error().code == core::DiagnosticCode::unsupported) {
+                    // Providers without the indexed type-search contract cannot establish enum dependencies without a
+                    // project-wide catalog scan. Keep the reverse index explicitly partial instead of blocking work.
+                    extraction_complete = false;
+                    type_scope_span.attribute("recode.decompilation.snapshot.enum_index_available", false);
+                    break;
+                }
+                type_scope_span.fail(enum_page.error(), "load_indexed_enum_types");
+                return std::unexpected(enum_page.error());
+            }
+            if (const auto count = enum_page->category_counts.find("enum"); count != enum_page->category_counts.end())
+                enum_count = count->second;
+            for (const auto& type : enum_page->types)
+                if (type.kind == core::DataTypeKind::enumeration)
+                    for (const auto& value : type.enum_values)
+                        if (!value.id.empty() && !value.name.empty())
+                            enum_values_by_name[value.name].push_back(value.id);
+            enum_rows_loaded += enum_page->matches.size();
+            if (enum_rows_loaded >= enum_count || enum_page->matches.empty())
+                break;
+            const auto& last = enum_page->matches.back();
+            enum_request.cursor_last_modified_at = last.last_modified_at;
+            enum_request.cursor_entity_id = last.entity_id;
+        }
+        type_scope_span.attribute("recode.decompilation.snapshot.function_type_count",
+                                  static_cast<std::int64_t>(function_types_by_id.size()));
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_type_count",
+                                  static_cast<std::int64_t>(enum_rows_loaded));
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_value_name_count",
+                                  static_cast<std::int64_t>(enum_values_by_name.size()));
+        type_scope_span.result("function_scoped_type_dependencies_loaded");
         for (std::size_t offset = 0; offset < masked_source.size();) {
             if (!decompilation_snapshot_detail::identifier_start(masked_source[offset])) {
                 ++offset;

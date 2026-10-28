@@ -134,6 +134,22 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     ASSERT_NE(project_context_result, project_context_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&project_context_result->value), nullptr);
     EXPECT_EQ(*std::get_if<std::string>(&project_context_result->value), "providers_ready");
+    const auto type_page_scan_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        if (span.name != "storage.sqlite_entity_query.page")
+            return false;
+        const auto enumeration = std::ranges::find(span.attributes, "recode.project.model_enumeration.kind",
+                                                   &telemetry::Field::key);
+        const auto* kind = enumeration == span.attributes.end() ? nullptr
+                                                                 : std::get_if<std::int64_t>(&enumeration->value);
+        return kind != nullptr && *kind ==
+                                     static_cast<std::int64_t>(
+                                         core::contracts::ProjectModelEnumerationKind::data_types);
+    });
+    EXPECT_EQ(type_page_scan_count, 0U);
+    const auto maximum_type_size_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.maximum_data_type_size";
+    });
+    EXPECT_EQ(maximum_type_size_count, 1U);
     EXPECT_EQ(spans.truncated_span_count(), 0U);
 }
 

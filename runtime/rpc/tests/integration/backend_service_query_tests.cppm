@@ -638,6 +638,67 @@ TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExt
     EXPECT_EQ(info.at("lastAddress").string(), highest_segment->second.second);
 }
 
+/// Verifies expanded unknown bytes are generated only for the requested Listing page, not the entire address scope.
+TEST_F(BackendServiceIntegrationTest, ListingExpandedUnknownBytesStayCompressedUntilPageEmission) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto info = service().handle("listing/info", object({{"imageId", image}}));
+    const auto rdata = std::ranges::find_if(info.at("segments").array(), [](const auto& segment) {
+        return segment.at("segmentName").string() == ".rdata";
+    });
+    ASSERT_NE(rdata, info.at("segments").array().end());
+    const auto segment_start = rdata->at("position").integer();
+    const auto segment_end = rdata->at("segmentEndPosition").integer();
+    ASSERT_GT(segment_end, segment_start + 128);
+    const auto requested_start = segment_start + (segment_end - segment_start) / 2;
+
+    recode::observability::telemetry::SpanCaptureScope captured_scope;
+    const auto page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", requested_start}, {"count", std::int64_t{64}}}));
+    ASSERT_EQ(page.at("startPosition").integer(), requested_start);
+    ASSERT_EQ(page.at("entries").array().size(), 64U);
+    for (std::size_t index{}; index < page.at("entries").array().size(); ++index)
+        EXPECT_EQ(page.at("entries").array()[index].at("position").integer(),
+                  requested_start + static_cast<std::int64_t>(index));
+
+    // Re-reading the same viewport must reuse its revision-pinned semantic scope rows rather than repeat all
+    // instruction/event hydration while the user scrolls within one 16 KiB Listing window.
+    const auto repeated_page = service().handle(
+        "listing/range", object({{"imageId", image}, {"startPosition", requested_start}, {"count", std::int64_t{64}}}));
+    EXPECT_EQ(repeated_page.at("entries").stringify(), page.at("entries").stringify());
+
+    const auto materialized_scope = std::ranges::find_if(captured_scope.spans(), [](const auto& span) {
+        return span.name == "projection.listing.view_scope_rows";
+    });
+    ASSERT_NE(materialized_scope, captured_scope.spans().end());
+    const auto semantic_rows = std::ranges::find_if(materialized_scope->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.listing.scope.semantic_row_count";
+    });
+    const auto expanded_rows = std::ranges::find_if(materialized_scope->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.listing.scope.expanded_row_count";
+    });
+    ASSERT_NE(semantic_rows, materialized_scope->attributes.end());
+    ASSERT_NE(expanded_rows, materialized_scope->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(semantic_rows->value));
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(expanded_rows->value));
+    EXPECT_GT(std::get<std::int64_t>(expanded_rows->value), std::get<std::int64_t>(semantic_rows->value))
+        << "the .rdata scope should contain compacted unknown-byte gaps";
+    EXPECT_EQ(std::ranges::count_if(captured_scope.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.view_scope_rows";
+              }),
+              1U)
+        << "the repeated viewport rebuilt semantic rows instead of using the bounded scope cache";
+    EXPECT_GE(std::ranges::count_if(captured_scope.spans(), [](const auto& span) {
+                  if (span.name != "projection.listing.view_scope_cache")
+                      return false;
+                  return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                      return attribute.key == "recode.listing.scope.cache_hit" &&
+                             std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+                  });
+              }),
+              1U);
+}
+
 /// Verifies rendering one bounded Listing page reuses its pinned SQLite query for function data-type names.
 TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTypeNames) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -645,9 +706,8 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     const auto image = image_id();
     const auto functions = service().handle("workspace/load", object({})).at("functions").array();
     ASSERT_FALSE(functions.empty());
-    const auto function_address = functions.front().at("entry").string();
     const auto resolved = service().handle(
-        "listing/resolvePosition", object({{"imageId", image}, {"address", function_address}}));
+        "listing/resolvePosition", object({{"imageId", image}, {"address", functions.front().at("entry").string()}}));
     const auto function_position = static_cast<std::size_t>(resolved.at("position").integer());
     const auto page_start = function_position == 0U ? 0U : function_position - 1U;
 
@@ -673,6 +733,19 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     // snapshot. This catches accidental per-instruction/per-function snapshot work in a bounded Listing page.
     EXPECT_LE(projection_snapshot_count, 1U)
         << "Listing hydrated rows through " << projection_snapshot_count << " additional model snapshots";
+    std::map<std::string, std::size_t, std::less<>> type_event_reads;
+    for (const auto& span : captured_spans.spans()) {
+        if (span.name != "event_store.read_event")
+            continue;
+        const auto sequence = std::ranges::find_if(span.attributes, [](const auto& attribute) {
+            return attribute.key == "recode.event.sequence";
+        });
+        if (sequence != span.attributes.end() && std::holds_alternative<std::int64_t>(sequence->value))
+            ++type_event_reads[std::to_string(std::get<std::int64_t>(sequence->value))];
+    }
+    for (const auto& [sequence, reads] : type_event_reads)
+        EXPECT_LE(reads, 2U) << "Listing repeatedly loaded type event sequence " << sequence
+                             << " for a shared signature type";
 }
 
 /// Verifies a user-assigned structure is durable and expands into addressable, byte-backed Listing fields.
@@ -839,6 +912,19 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteract
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto position = service().handle(
         "listing/resolvePosition", object({{"imageId", image_id()}, {"address", function.at("entry").string()}}));
+    const auto compact_listing = service().handle(
+        "listing/range", object({{"imageId", image_id()},
+                                  {"startPosition", position.at("position").integer()},
+                                  {"count", std::int64_t{1}}}));
+    ASSERT_EQ(compact_listing.at("entries").array().size(), 1U);
+    ASSERT_EQ(compact_listing.at("entries").array().front().at("kind").string(), "instruction");
+    EXPECT_TRUE(compact_listing.at("entries").array().front().at("pcode").array().empty())
+        << "the default Listing settings hide detailed P-code, so the RPC should not construct it";
+
+    auto pcode_settings = service().handle("listing/settings/get", object({}));
+    ASSERT_TRUE(pcode_settings.is_object());
+    pcode_settings.object().insert_or_assign("showPCode", true);
+    static_cast<void>(service().handle("listing/settings/set", pcode_settings));
     const auto listing = service().handle("listing/range", object({{"imageId", image_id()},
                                                                    {"startPosition", position.at("position").integer()},
                                                                    {"count", std::int64_t{1}}}));

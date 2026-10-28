@@ -96,6 +96,14 @@ struct ListingRpcContext final {
         mixed_listing_positions;
     /// Callback that returns PE region bounds and their exact unified Listing positions.
     std::function<core::Result<std::vector<core::contracts::ListingViewSegment>>(bool)> mixed_listing_segments;
+    /// Callback that reads only destination-bearing control-flow references for edge rendering.
+    std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                 std::size_t)>
+        control_flow_reference_pages_to;
+    /// Callback that reads only destination-bearing control-flow references for edge rendering.
+    std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                 std::size_t)>
+        control_flow_reference_pages_from;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
@@ -164,7 +172,11 @@ struct ListingRpcContext final {
         std::function<core::Result<core::contracts::ListingViewPage>(std::size_t, std::size_t, bool)> mixed_page = {},
         std::function<core::Result<std::vector<std::optional<std::size_t>>>(std::span<const core::Address>, bool)>
             mixed_positions = {},
-        std::function<core::Result<std::vector<core::contracts::ListingViewSegment>>(bool)> mixed_segments = {})
+        std::function<core::Result<std::vector<core::contracts::ListingViewSegment>>(bool)> mixed_segments = {},
+        std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                     std::size_t)> flow_target_reference_pages = {},
+        std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                     std::size_t)> flow_source_reference_pages = {})
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
           listing_rows(active_rows), unknown_spans(active_unknown_spans),
@@ -184,6 +196,8 @@ struct ListingRpcContext final {
           function_owners_batch(std::move(owner_batch)),
           mixed_listing_count(std::move(mixed_count)), mixed_listing_page(std::move(mixed_page)),
           mixed_listing_positions(std::move(mixed_positions)), mixed_listing_segments(std::move(mixed_segments)),
+          control_flow_reference_pages_to(std::move(flow_target_reference_pages)),
+          control_flow_reference_pages_from(std::move(flow_source_reference_pages)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
 };
 
@@ -620,19 +634,21 @@ public:
         return JsonValue{std::move(fields)};
     }
 
+    struct IncomingXrefs final {
+        JsonValue::Array references;
+        std::size_t total_count{};
+        bool total_count_is_exact{true};
+    };
+
     /// Builds a bounded incoming XREF list from a preloaded range page or one indexed SQLite lookup.
     /// @param target Exact address rendered by the current Listing row.
     /// @param target_id Stable identity of the destination Listing entry.
     /// @param prefetched Address-to-page map prepared once for the complete Listing range, if available.
-    /// @return At most eight typed XREF DTOs and the total matching reference count.
+    /// @return At most eight typed XREF DTOs and an exact count or bounded-preview lower bound.
     /// @throws RpcError If the reference query fails or an indexed row violates the destination invariant.
-    [[nodiscard]] std::pair<JsonValue::Array, std::size_t> incoming_xrefs(const core::Address& target,
-                                                                          std::string_view target_id,
-                                                                          const std::map<core::Address,
-                                                                                         core::ReferencePage>* prefetched =
-                                                                              nullptr,
-                                                                          const std::map<core::Address, std::string>* source_ids =
-                                                                              nullptr) const {
+    [[nodiscard]] IncomingXrefs incoming_xrefs(const core::Address& target, std::string_view target_id,
+                                                const std::map<core::Address, core::ReferencePage>* prefetched = nullptr,
+                                                const std::map<core::Address, std::string>* source_ids = nullptr) const {
         constexpr std::size_t visible_reference_limit{8U};
         std::optional<core::ReferencePage> queried_page;
         const core::ReferencePage* page{};
@@ -652,7 +668,7 @@ public:
         xrefs.reserve(page->references.size());
         for (const auto& reference : page->references)
             xrefs.push_back(xref_value(reference, target_id, source_ids));
-        return {std::move(xrefs), page->total_count};
+        return IncomingXrefs{std::move(xrefs), page->total_count, page->total_count_is_exact};
     }
 
     /// Converts one indexed listing row into the complete frontend entry DTO.
@@ -695,10 +711,10 @@ public:
                 throw RpcError{-32001, "Listing function header is out of range"};
             const auto& function = context_.functions[row.function_index];
             auto function_value = context_.listing_function(function).object();
-            auto [xrefs, xref_count] =
-                incoming_xrefs(function.key.entry, "header." + function.key.entity.value(), prefetched);
-            function_value["xrefs"] = std::move(xrefs);
-            function_value["xrefCount"] = static_cast<std::int64_t>(xref_count);
+            auto incoming = incoming_xrefs(function.key.entry, "header." + function.key.entity.value(), prefetched);
+            function_value["xrefs"] = std::move(incoming.references);
+            function_value["xrefCount"] = static_cast<std::int64_t>(incoming.total_count);
+            function_value["xrefCountIsLowerBound"] = !incoming.total_count_is_exact;
             return object({{"id", "header." + function.key.entity.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(function.key.entry)},
@@ -715,7 +731,7 @@ public:
                 throw RpcError{-32001, "Listing data row is out of range"};
             const auto& symbol = context_.symbols[row.symbol_index];
             const auto entry_id = "data." + symbol.id.value();
-            auto [xrefs, xref_count] = incoming_xrefs(*symbol.address, entry_id, prefetched);
+            auto incoming = incoming_xrefs(*symbol.address, entry_id, prefetched);
             std::string bytes;
             if (context_.read_primary_image) {
                 const auto raw = context_.read_primary_image(*symbol.address, 1U);
@@ -765,9 +781,10 @@ public:
                            {"byteLength", std::int64_t{1}},
                            {"bytes", std::move(bytes)},
                            {"region", region},
-                           {"xrefs", std::move(xrefs)},
-                           {"xrefCount", static_cast<std::int64_t>(xref_count)},
-                           {"xrefsTruncated", xref_count > 8U},
+                           {"xrefs", std::move(incoming.references)},
+                           {"xrefCount", static_cast<std::int64_t>(incoming.total_count)},
+                           {"xrefCountIsLowerBound", !incoming.total_count_is_exact},
+                           {"xrefsTruncated", !incoming.total_count_is_exact || incoming.total_count > 8U},
                            {"kind", "data"},
                            {"dataTypeId", type_id},
                            {"dataTypeName", type_name},
@@ -803,10 +820,11 @@ public:
         result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
         result.emplace("region", "CODE");
         const auto entry_id = "entry." + context_.address_string(instruction.key.address);
-        auto [xrefs, xref_count] = incoming_xrefs(instruction.key.address, entry_id, prefetched);
-        result.emplace("xrefs", std::move(xrefs));
-        result.emplace("xrefCount", static_cast<std::int64_t>(xref_count));
-        result.emplace("xrefsTruncated", xref_count > 8U);
+        auto incoming = incoming_xrefs(instruction.key.address, entry_id, prefetched);
+        result.emplace("xrefs", std::move(incoming.references));
+        result.emplace("xrefCount", static_cast<std::int64_t>(incoming.total_count));
+        result.emplace("xrefCountIsLowerBound", !incoming.total_count_is_exact);
+        result.emplace("xrefsTruncated", !incoming.total_count_is_exact || incoming.total_count > 8U);
         result.emplace("kind", "instruction");
         result.emplace("functionId", owner ? owner->key.entity.value() : "");
         result.emplace("registers", JsonValue::Array{});
@@ -1046,11 +1064,13 @@ public:
                     if (!function)
                         throw RpcError{-32001, "Unified Listing function header has no function payload"};
                     auto value = context_.listing_function(*function).object();
-                    auto [xrefs, xref_count] = incoming_xrefs(function->key.entry,
-                                                              "header." + function->key.entity.value(), &prefetched,
-                                                              &source_ids);
-                    value.insert_or_assign("xrefs", std::move(xrefs));
-                    value.insert_or_assign("xrefCount", static_cast<std::int64_t>(xref_count));
+                    auto incoming = incoming_xrefs(function->key.entry,
+                                                   "header." + function->key.entity.value(), &prefetched, &source_ids);
+                    value.insert_or_assign("xrefs", std::move(incoming.references));
+                    value.insert_or_assign("xrefCount", static_cast<std::int64_t>(incoming.total_count));
+                    value.insert_or_assign("xrefCountIsLowerBound", !incoming.total_count_is_exact);
+                    value.insert_or_assign("xrefsTruncated",
+                                           !incoming.total_count_is_exact || incoming.total_count > 8U);
                     entry = object({{"id", "header." + function->key.entity.value()},
                                     {"position", static_cast<std::int64_t>(position)},
                                     {"address", address_text},
@@ -1068,7 +1088,7 @@ public:
                     if (!symbol)
                         throw RpcError{-32001, "Unified Listing data row has no symbol payload"};
                     const auto entry_id = "data." + symbol->id.value();
-                    auto [xrefs, xref_count] = incoming_xrefs(row.address, entry_id, &prefetched, &source_ids);
+                    auto incoming = incoming_xrefs(row.address, entry_id, &prefetched, &source_ids);
                     std::string bytes;
                     if (context_.read_primary_image) {
                         const auto raw = context_.read_primary_image(row.address, 1U);
@@ -1105,9 +1125,10 @@ public:
                                     {"byteLength", std::int64_t{1}},
                                     {"bytes", std::move(bytes)},
                                     {"region", display_region},
-                                    {"xrefs", std::move(xrefs)},
-                                    {"xrefCount", static_cast<std::int64_t>(xref_count)},
-                                    {"xrefsTruncated", xref_count > 8U},
+                                    {"xrefs", std::move(incoming.references)},
+                                    {"xrefCount", static_cast<std::int64_t>(incoming.total_count)},
+                                    {"xrefCountIsLowerBound", !incoming.total_count_is_exact},
+                                    {"xrefsTruncated", !incoming.total_count_is_exact || incoming.total_count > 8U},
                                     {"kind", "data"},
                                     {"dataTypeId", type_id},
                                     {"dataTypeName", type_name},
@@ -1141,11 +1162,13 @@ public:
                         value.erase("xrefCount");
                         value.erase("xrefsTruncated");
                     } else {
-                        auto [xrefs, xref_count] = incoming_xrefs(row.address, "entry." + address_text, &prefetched,
-                                                                  &source_ids);
-                        value.insert_or_assign("xrefs", std::move(xrefs));
-                        value.insert_or_assign("xrefCount", static_cast<std::int64_t>(xref_count));
-                        value.insert_or_assign("xrefsTruncated", xref_count > 8U);
+                        auto incoming = incoming_xrefs(row.address, "entry." + address_text, &prefetched,
+                                                       &source_ids);
+                        value.insert_or_assign("xrefs", std::move(incoming.references));
+                        value.insert_or_assign("xrefCount", static_cast<std::int64_t>(incoming.total_count));
+                        value.insert_or_assign("xrefCountIsLowerBound", !incoming.total_count_is_exact);
+                        value.insert_or_assign("xrefsTruncated",
+                                               !incoming.total_count_is_exact || incoming.total_count > 8U);
                     }
                     if (record->instruction.flow.target) {
                         value.insert_or_assign("branchTarget",
@@ -1846,6 +1869,10 @@ public:
         telemetry::Span span{"rpc.listing.edges", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
         context_.validate_image(params);
+        span.attribute("recode.listing.edge.reference_query_mode",
+                       context_.control_flow_reference_pages_to && context_.control_flow_reference_pages_from
+                           ? "sqlite_control_flow_index"
+                           : "general_reference_fallback");
         const auto* start = params.find("startPosition");
         const auto* end = params.find("endPosition");
         if (start == nullptr || end == nullptr || !start->is_number() || !end->is_number())
@@ -1876,10 +1903,19 @@ public:
             std::set<core::Address> target_addresses;
             std::map<core::Address, std::string> visible_ids;
             std::map<core::Address, std::string> visible_mnemonics;
-            for (const auto& row : page->rows) {
+            std::map<core::Address, std::size_t> visible_positions;
+            std::optional<core::Address> first_visible_address;
+            std::optional<core::Address> last_visible_address;
+            for (std::size_t row_index{}; row_index < page->rows.size(); ++row_index) {
+                const auto& row = page->rows[row_index];
                 visible_ids.try_emplace(row.address, mixed_listing_entry_id(row));
-                if (row.kind != Kind::segment_header && row.kind != Kind::unknown_bytes)
+                if (row.kind != Kind::segment_header && row.kind != Kind::unknown_bytes) {
+                    visible_positions.try_emplace(row.address, range_start + row_index);
+                    if (!first_visible_address)
+                        first_visible_address = row.address;
+                    last_visible_address = row.address;
                     target_addresses.insert(row.address);
+                }
                 if (row.kind == Kind::instruction) {
                     source_addresses.insert(row.address);
                     if (const auto* record = std::get_if<core::contracts::ListingQueryRecord>(&row.payload))
@@ -1895,20 +1931,27 @@ public:
             constexpr std::size_t candidate_limit{513U};
             std::size_t scanned{};
             std::optional<core::Error> reference_error;
-            const auto collect = [&](const auto& address_set, const auto& query_pages) {
+            std::string reference_failure_stage;
+            const auto fail_reference_query = [&](std::string_view stage, core::Error error) {
+                reference_failure_stage = stage;
+                reference_error = std::move(error);
+            };
+            const auto collect = [&](const auto& address_set, const auto& query_pages, std::string_view direction) {
                 std::vector<core::Address> active(address_set.begin(), address_set.end());
                 std::size_t offset{};
                 while (!active.empty() && scanned < reference_scan_budget && candidates.size() < candidate_limit) {
                     const auto limit = std::min(page_size, reference_scan_budget - scanned);
                     const auto selected = query_pages(active, offset, limit);
                     if (!selected) {
-                        reference_error = selected.error();
+                        fail_reference_query(direction == "source" ? "source_page_query" : "target_page_query",
+                                             selected.error());
                         return;
                     }
                     if (selected->size() != active.size()) {
-                        reference_error = core::Error::make(
-                            core::DiagnosticCode::projection_failure,
-                            "SQLite Listing edge batch returned an inconsistent address count");
+                        fail_reference_query(
+                            direction == "source" ? "source_page_shape" : "target_page_shape",
+                            core::Error::make(core::DiagnosticCode::projection_failure,
+                                              "SQLite Listing edge batch returned an inconsistent address count"));
                         return;
                     }
                     std::vector<core::Address> next;
@@ -1916,9 +1959,10 @@ public:
                         const auto& reference_page = (*selected)[index];
                         if (reference_page.offset != offset ||
                             (reference_page.total_count > offset && reference_page.references.empty())) {
-                            reference_error = core::Error::make(
-                                core::DiagnosticCode::projection_failure,
-                                "SQLite Listing edge batch returned an incomplete reference page");
+                            fail_reference_query(
+                                direction == "source" ? "source_page_contents" : "target_page_contents",
+                                core::Error::make(core::DiagnosticCode::projection_failure,
+                                                  "SQLite Listing edge batch returned an incomplete reference page"));
                             return;
                         }
                         for (const auto& reference : reference_page.references) {
@@ -1941,9 +1985,15 @@ public:
                     active = std::move(next);
                 }
             };
-            collect(source_addresses, context_.reference_pages_from);
+            const auto& source_reference_query = context_.control_flow_reference_pages_from
+                                                     ? context_.control_flow_reference_pages_from
+                                                     : context_.reference_pages_from;
+            const auto& target_reference_query = context_.control_flow_reference_pages_to
+                                                     ? context_.control_flow_reference_pages_to
+                                                     : context_.reference_pages_to;
+            collect(source_addresses, source_reference_query, "source");
             if (!reference_error && scanned < reference_scan_budget && candidates.size() < candidate_limit)
-                collect(target_addresses, context_.reference_pages_to);
+                collect(target_addresses, target_reference_query, "target");
 
             std::set<core::Address> endpoint_set;
             for (const auto& reference : candidates) {
@@ -1953,19 +2003,45 @@ public:
             }
             std::vector<core::Address> endpoints(endpoint_set.begin(), endpoint_set.end());
             std::map<core::Address, std::size_t> positions_by_address;
-            if (!reference_error && context_.mixed_listing_positions) {
-                for (std::size_t offset{}; offset < endpoints.size(); offset += 512U) {
-                    const auto batch = std::span<const core::Address>{endpoints}.subspan(
-                        offset, std::min<std::size_t>(512U, endpoints.size() - offset));
+            std::set<core::Address> unresolved_visible_endpoints;
+            const auto address_less = [](const core::Address& left, const core::Address& right) {
+                if (left.space.name() != right.space.name())
+                    return left.space.name() < right.space.name();
+                return left.offset < right.offset;
+            };
+            for (const auto& address : endpoints) {
+                if (const auto visible = visible_positions.find(address); visible != visible_positions.end()) {
+                    positions_by_address.emplace(address, visible->second);
+                    continue;
+                }
+                if (first_visible_address && address_less(address, *first_visible_address)) {
+                    if (range_start > 0U)
+                        positions_by_address.emplace(address, range_start - 1U);
+                    continue;
+                }
+                if (last_visible_address && address_less(*last_visible_address, address)) {
+                    if (range_end < total)
+                        positions_by_address.emplace(address, range_end);
+                    continue;
+                }
+                unresolved_visible_endpoints.insert(address);
+            }
+            if (!reference_error && context_.mixed_listing_positions && !unresolved_visible_endpoints.empty()) {
+                std::vector<core::Address> unresolved(unresolved_visible_endpoints.begin(),
+                                                     unresolved_visible_endpoints.end());
+                for (std::size_t offset{}; offset < unresolved.size(); offset += 512U) {
+                    const auto batch = std::span<const core::Address>{unresolved}.subspan(
+                        offset, std::min<std::size_t>(512U, unresolved.size() - offset));
                     const auto positions = context_.mixed_listing_positions(batch, show_unknown_bytes());
                     if (!positions) {
-                        reference_error = positions.error();
+                        fail_reference_query("mixed_listing_position_query", positions.error());
                         break;
                     }
                     if (positions->size() != batch.size()) {
-                        reference_error = core::Error::make(
-                            core::DiagnosticCode::projection_failure,
-                            "Unified Listing edge position batch returned an inconsistent address count");
+                        fail_reference_query(
+                            "mixed_listing_position_shape",
+                            core::Error::make(core::DiagnosticCode::projection_failure,
+                                              "Unified Listing edge position batch returned an inconsistent address count"));
                         break;
                     }
                     for (std::size_t index{}; index < positions->size(); ++index)
@@ -1973,9 +2049,17 @@ public:
                             positions_by_address.insert_or_assign(batch[index], *(*positions)[index]);
                 }
             }
+            span.attribute("recode.listing.edge.endpoint_count", static_cast<std::int64_t>(endpoints.size()));
+            span.attribute("recode.listing.edge.endpoint_position_lookup_count",
+                           static_cast<std::int64_t>(unresolved_visible_endpoints.size()));
+            span.attribute("recode.listing.edge.endpoint_position_mode", "visible_rows_and_viewport_boundary");
             if (reference_error) {
                 span.attribute("recode.listing.edge.reference_batch_status", "unavailable");
                 span.attribute("recode.error.code", std::string{core::diagnostic_code_name(reference_error->code)});
+                span.attribute("recode.listing.edge.failure_stage", reference_failure_stage);
+                span.attribute("recode.listing.edge.failure_message", reference_error->message.substr(0U, 256U));
+                span.attribute("recode.listing.edge.visible_row_count", static_cast<std::int64_t>(page->rows.size()));
+                span.attribute("recode.listing.edge.candidate_count", static_cast<std::int64_t>(candidates.size()));
                 span.result("references_unavailable");
                 return object({{"imageId", context_.image_id}, {"edges", JsonValue::Array{}},
                                {"version", static_cast<std::int64_t>(context_.listing_version)}});
@@ -2174,9 +2258,15 @@ public:
                 active_addresses = std::move(next_addresses);
             }
         };
-        collect_indexed(source_addresses, context_.reference_pages_from, "source");
+        const auto& source_reference_query = context_.control_flow_reference_pages_from
+                                                 ? context_.control_flow_reference_pages_from
+                                                 : context_.reference_pages_from;
+        const auto& target_reference_query = context_.control_flow_reference_pages_to
+                                                 ? context_.control_flow_reference_pages_to
+                                                 : context_.reference_pages_to;
+        collect_indexed(source_addresses, source_reference_query, "source");
         if (!reference_error && scanned_reference_count < reference_scan_budget && edges.size() < candidate_limit)
-            collect_indexed(target_addresses, context_.reference_pages_to, "target");
+            collect_indexed(target_addresses, target_reference_query, "target");
         if (reference_error) {
             // Flow lines are an optional overlay; discard partial results so an unavailable reference snapshot is
             // never presented as a complete edge window or surfaced as a failed listing operation.

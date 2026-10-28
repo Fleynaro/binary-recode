@@ -187,6 +187,159 @@ public:
         return result;
     }
 
+    /// Reads one classification-indexed symbol page without hydrating unrelated project symbols.
+    /// @param kind Project symbol kind to match.
+    /// @param source Project symbol source to match.
+    /// @param offset Zero-based stable-identity offset.
+    /// @param limit Maximum rows returned, capped by the common query page size.
+    /// @return Exact matching total and verified symbol events for the requested page.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    symbol_classification_page(core::SymbolKind kind, core::SymbolSource source, std::size_t offset,
+                               std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbol_classification_page",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project.symbol.kind", std::string{core::events::symbol_kind_key(kind)});
+        span.attribute("recode.project.symbol.source", std::string{core::events::symbol_source_key(source)});
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || !event_store_ || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol classification page is outside its supported bounds");
+            span.fail(error, "validate_classification_page");
+            return std::unexpected(error);
+        }
+
+        const std::vector<std::string> filter_values{
+            project_.value(), std::string{core::events::symbol_kind_key(kind)},
+            std::string{core::events::symbol_source_key(source)}};
+        const auto count = connection_->scalar_u64(
+            "SELECT COUNT(*) FROM symbols AS s INDEXED BY symbols_by_classification "
+            "JOIN current_entity_events AS current ON current.project_id=? AND "
+            "current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+            "WHERE s.kind=? AND s.source=?;",
+            filter_values);
+        if (!count) {
+            span.fail(count.error(), "count_classification_rows");
+            return std::unexpected(count.error());
+        }
+        if (*count > std::numeric_limits<std::size_t>::max()) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Symbol classification count exceeds the host size range");
+            span.fail(error, "validate_classification_count");
+            return std::unexpected(error);
+        }
+        const auto total = static_cast<std::size_t>(*count);
+        if (offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol classification offset exceeds its pinned row count");
+            span.fail(error, "validate_classification_offset");
+            return std::unexpected(error);
+        }
+        std::string sql{
+            "SELECT current.event_id,s.entity_id FROM symbols AS s INDEXED BY symbols_by_classification "
+            "JOIN current_entity_events AS current ON current.project_id=? AND "
+            "current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+            "WHERE s.kind=? AND s.source=? ORDER BY s.entity_id LIMIT ? OFFSET ?;"};
+        auto page_values = filter_values;
+        page_values.push_back(std::to_string(limit));
+        page_values.push_back(std::to_string(offset));
+        const auto rows = connection_->query_text_rows_without_span(sql, page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_classification_rows");
+            return std::unexpected(rows.error());
+        }
+        const auto expected = std::min(limit, total - offset);
+        if (rows->size() != expected) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Symbol classification page is incomplete for its pinned count");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_classification_coverage");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "symbol", "SymbolStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_classification_events");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result("indexed_symbol_classification_page_loaded");
+        return SqliteEntityEventPage{contracts::ProjectModelEnumerationKind::symbols, offset, total,
+                                     std::move(*events)};
+    }
+
+    /// Reads symbols overlapping a bounded address-range set through the composite address index.
+    /// @param ranges At most the shared per-statement range count in one address space per individual range.
+    /// @return Verified current symbol events deduplicated by stable entity identity.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    symbols_of_kind_in_address_ranges(core::SymbolKind kind, std::span<const core::AddressRange> ranges) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbols_in_address_ranges",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project.symbol.kind", std::string{core::events::symbol_kind_key(kind)});
+        span.attribute("recode.project.symbol.range_count", static_cast<std::int64_t>(ranges.size()));
+        constexpr std::size_t maximum_results{16'384U};
+        if (!connection_ || !event_store_ || ranges.empty() ||
+            ranges.size() > contracts::maximum_project_model_symbol_address_ranges ||
+            std::ranges::any_of(ranges, [](const core::AddressRange& range) {
+                return range.start.space.empty() || range.start.space != range.end.space ||
+                       range.start.offset > range.end.offset;
+            })) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol address-range query is outside its supported bounds");
+            span.fail(error, "validate_symbol_ranges");
+            return std::unexpected(error);
+        }
+
+        std::string sql{"WITH requested(ordinal,space,start_address,end_address) AS MATERIALIZED (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(ranges.size() * 3U + 2U);
+        for (std::size_t index{}; index < ranges.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql += '(' + std::to_string(index) + ",?,?,?)";
+            parameters.push_back(ranges[index].start.space.name());
+            parameters.push_back(std::to_string(ranges[index].start.offset));
+            parameters.push_back(std::to_string(ranges[index].end.offset));
+        }
+        sql += ") SELECT current.event_id,s.entity_id FROM requested "
+               "JOIN symbols AS s INDEXED BY symbols_by_address ON s.space=requested.space "
+               "AND s.address BETWEEN requested.start_address AND requested.end_address "
+               "AND s.kind=? "
+               "JOIN current_entity_events AS current ON current.project_id=? AND "
+               "current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+               "GROUP BY current.event_id,s.entity_id ORDER BY MIN(s.space),MIN(s.address),s.entity_id LIMIT ?;";
+        parameters.push_back(std::string{core::events::symbol_kind_key(kind)});
+        parameters.push_back(project_.value());
+        parameters.push_back(std::to_string(maximum_results + 1U));
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_address_symbols");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > maximum_results) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One function references more than 16,384 distinct project symbols; split the requested metadata ranges");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(maximum_results));
+            span.fail(error, "validate_address_symbol_bound");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "symbol", "SymbolStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_address_symbols");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_address_symbols" : "indexed_address_symbols_loaded");
+        return events;
+    }
+
     /// Returns one address-ordered page of direct instruction events, function entries, or address-backed symbols.
     /// @param request Bounded row family, inclusive address interval, offset, and limit.
     /// @return Exact total and verified current events for the selected page.
@@ -1577,6 +1730,183 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Reads only scalar sizes for selected current type IDs, avoiding one authoritative event read per global.
+    /// @param type_ids Distinct or repeated canonical type identities used by the current query.
+    /// @return Existing sizes in first-input order, or an argument, integrity, or SQLite diagnostic.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelDataTypeSize>>
+    data_type_sizes(std::span<const std::string> type_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_type_sizes", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.type_size.input_count", static_cast<std::int64_t>(type_ids.size()));
+        if (!connection_ || type_ids.size() > contracts::maximum_project_model_type_size_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Data-type size lookup exceeds its supported bounds");
+            span.fail(error, "validate_type_size_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::string> unique_type_ids;
+        unique_type_ids.reserve(type_ids.size());
+        std::unordered_set<std::string> seen_type_ids;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || type_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type size lookup contains an invalid type identity");
+                span.fail(error, "validate_type_size_identity");
+                return std::unexpected(error);
+            }
+            if (seen_type_ids.emplace(type_id).second)
+                unique_type_ids.push_back(type_id);
+        }
+        std::vector<contracts::ProjectModelDataTypeSize> result;
+        result.reserve(unique_type_ids.size());
+        if (unique_type_ids.empty()) {
+            span.attribute("recode.storage.sqlite.type_size.result_count", std::int64_t{0});
+            span.result("no_type_sizes_requested");
+            return result;
+        }
+
+        // Keep each requested-ID CTE below SQLite's older 999-variable limit and avoid loading full type payloads.
+        constexpr std::size_t parameter_chunk_size{400U};
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_type_ids.size(); offset += parameter_chunk_size) {
+            const auto count = std::min(parameter_chunk_size, unique_type_ids.size() - offset);
+            std::string sql{"WITH requested(ordinal,type_id) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql += ',';
+                sql += '(' + std::to_string(index) + ",?)";
+                parameters.push_back(unique_type_ids[offset + index]);
+            }
+            sql += ") SELECT requested.type_id,CAST(data_types.size AS TEXT) FROM requested "
+                   "JOIN data_types ON data_types.entity_id=requested.type_id "
+                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='type' "
+                   "AND current.entity_id=data_types.entity_id ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "read_type_sizes");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Data-type size index returned a malformed row");
+                    span.fail(error, "validate_type_size_row");
+                    return std::unexpected(error);
+                }
+                std::uint64_t size{};
+                const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), size);
+                if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Data-type size index contains an invalid size");
+                    span.fail(error, "parse_type_size");
+                    return std::unexpected(error);
+                }
+                result.push_back({row[0], size});
+            }
+        }
+        span.attribute("recode.storage.sqlite.type_size.query_count", static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.type_size.result_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_type_sizes_loaded");
+        return result;
+    }
+
+    /// Resolves one current type through the exact-name index without scanning the type catalog.
+    /// @param name_space Exact namespace, empty for project-global types.
+    /// @param name Exact unqualified type name.
+    /// @return The first stable-ID match, no value when absent, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    data_type_by_name(std::string_view name_space, std::string_view name) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_type_by_name", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        if (!connection_ || !event_store_ || name.empty() || name.size() > 4096U || name_space.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Exact data-type name lookup is outside its supported bounds");
+            span.fail(error, "validate_type_name");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT d.event_id,d.type_id FROM data_type_search_documents d "
+            "JOIN current_entity_events current ON current.project_id=d.project_id "
+            "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+            "WHERE d.project_id=? AND d.category<>'field' AND d.namespace=? AND d.name=? "
+            "ORDER BY d.type_id LIMIT 1;",
+            std::array<std::string, 3>{project_.value(), std::string{name_space}, std::string{name}});
+        if (!rows) {
+            span.fail(rows.error(), "select_type_by_name");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("type_name_not_found");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0].empty() ||
+            rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Exact type-name index returned an invalid row");
+            span.fail(error, "validate_type_name_row");
+            return std::unexpected(error);
+        }
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "type", "TypeStateChanged");
+        if (!event) {
+            span.fail(event.error(), "read_type_by_name");
+            return std::unexpected(event.error());
+        }
+        span.result("indexed_type_name_loaded");
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Reads the largest projected data-type size from its covering SQLite index.
+    /// @return Maximum declared size or one when the type catalog is empty.
+    [[nodiscard]] core::Result<std::uint64_t> maximum_data_type_size() const {
+        telemetry::Span span{"storage.sqlite_entity_query.maximum_data_type_size", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        if (!connection_) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Maximum type-size lookup requires a pinned SQLite reader");
+            span.fail(error, "validate_provider");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT size FROM data_types INDEXED BY data_types_by_size ORDER BY size DESC LIMIT 1;", {});
+        if (!rows) {
+            span.fail(rows.error(), "read_maximum_type_size");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("empty_type_catalog");
+            return std::uint64_t{1U};
+        }
+        if (rows->size() != 1U || rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Maximum type-size query returned an invalid row");
+            span.fail(error, "validate_maximum_type_size");
+            return std::unexpected(error);
+        }
+        std::uint64_t value{};
+        const auto& text = rows->front().front();
+        const auto [end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (parse_error != std::errc{} || end != text.data() + text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Maximum type-size query returned malformed numeric data");
+            span.fail(error, "parse_maximum_type_size");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.storage.sqlite.type.maximum_size", static_cast<std::int64_t>(value));
+        span.result("indexed_maximum_type_size_loaded");
+        return value;
+    }
+
     /// Resolves selected data-object roots at exact Listing addresses through the range index.
     /// @param addresses Distinct canonical addresses from a single image and address-space page.
     /// @return Unique verified current root events, or an argument, SQLite, or history diagnostic.
@@ -1837,16 +2167,22 @@ public:
                 parameters.push_back(addresses[offset + index].space.name());
                 parameters.push_back(padded_decimal(addresses[offset + index].offset));
             }
-            sql += "), ranked AS (SELECT requested.ordinal,range.event_id,range.entity_id,"
-                   "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY entry.entry_key,range.entity_id) "
-                   "AS selected_row FROM requested CROSS JOIN function_current_by_range AS range "
+            sql += "), bounds AS MATERIALIZED (SELECT space,MIN(address_key) AS min_key,"
+                   "MAX(address_key) AS max_key FROM requested GROUP BY space), "
+                   "candidates AS MATERIALIZED (SELECT range.space,range.start_key,range.end_key,range.event_id,"
+                   "range.entity_id,entry.entry_key FROM bounds CROSS JOIN function_current_by_range AS range "
                    "INDEXED BY function_current_by_range_address JOIN function_current_by_entry AS entry "
+                   "INDEXED BY function_current_by_entry_entity "
                    "ON entry.project_id=range.project_id AND entry.entity_id=range.entity_id "
                    "JOIN current_entity_events AS current ON current.project_id=range.project_id "
                    "AND current.aggregate_kind='function' AND current.entity_id=range.entity_id "
-                   "AND current.event_id=range.event_id WHERE range.project_id=? "
-                   "AND range.space=requested.space AND range.start_key<=requested.address_key "
-                   "AND range.end_key>=requested.address_key) "
+                   "AND current.event_id=range.event_id WHERE range.project_id=? AND range.space=bounds.space "
+                   "AND range.start_key<=bounds.max_key AND range.end_key>=bounds.min_key), "
+                   "ranked AS (SELECT requested.ordinal,candidates.event_id,candidates.entity_id,"
+                   "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY candidates.entry_key,"
+                   "candidates.entity_id) AS selected_row FROM requested JOIN candidates "
+                   "ON candidates.space=requested.space AND candidates.start_key<=requested.address_key "
+                   "AND candidates.end_key>=requested.address_key) "
                    "SELECT ordinal,event_id,entity_id FROM ranked WHERE selected_row=1 ORDER BY ordinal;";
             parameters.push_back(project_.value());
             const auto rows = connection_->query_text_rows_without_span(sql, parameters);

@@ -292,6 +292,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
                          object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}}));
     // This persisted marker maps into later debuggee launches, so scope its cleanup to prevent order-dependent stops.
     ListingBreakpointCleanup breakpoint_cleanup{service(), listing_entry_id, listing_address};
+    telemetry::SpanCaptureScope captured_empty_search;
     const auto defaults =
         service().handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}));
     EXPECT_EQ(defaults.at("requestId").string(), "rpc-empty");
@@ -319,6 +320,23 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_TRUE(result_kinds.contains("fields"));
     EXPECT_TRUE(result_kinds.contains("bookmarks"));
     EXPECT_TRUE(result_kinds.contains("breakpoints"));
+    const auto empty_search_span = std::ranges::find(
+        captured_empty_search.spans(), "rpc.search.global", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(empty_search_span, captured_empty_search.spans().end());
+    const auto empty_search_cache_scans = std::ranges::find_if(
+        empty_search_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.search.generated_global_cache.scan_count";
+        });
+    ASSERT_NE(empty_search_cache_scans, empty_search_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(empty_search_cache_scans->value));
+    EXPECT_EQ(std::get<std::int64_t>(empty_search_cache_scans->value), 0);
+    const auto empty_search_timestamp_batches = std::ranges::find_if(
+        empty_search_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.search.generated_global_cache.timestamp_batch_count";
+        });
+    ASSERT_NE(empty_search_timestamp_batches, empty_search_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(empty_search_timestamp_batches->value));
+    EXPECT_EQ(std::get<std::int64_t>(empty_search_timestamp_batches->value), 0);
     EXPECT_EQ(default_results.front().at("id").string(), breakpoint.at("id").string());
     for (std::size_t index = 1; index < default_results.size(); ++index)
         EXPECT_GE(default_results[index - 1].at("lastModified").integer(),

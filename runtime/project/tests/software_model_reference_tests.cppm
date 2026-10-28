@@ -239,6 +239,64 @@ TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProj
     ASSERT_TRUE(second_page);
     ASSERT_EQ(second_page->total_count, 1U);
     EXPECT_EQ(second_page->references.front().kind, core::ReferenceKind::unconditional_call);
+
+    const std::array source_batch{first_source, second_source};
+    const auto source_pages = live_query->pages_from(source_batch, 0U, 8U);
+    ASSERT_TRUE(source_pages);
+    ASSERT_EQ(source_pages->size(), source_batch.size());
+    EXPECT_EQ((*source_pages)[0U].total_count, 1U);
+    EXPECT_EQ((*source_pages)[0U].references.front().kind, core::ReferenceKind::unconditional_jump);
+    EXPECT_EQ((*source_pages)[1U].total_count, 1U);
+    EXPECT_EQ((*source_pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
+}
+
+/// Verifies incoming Listing previews return exact bucket counts and the first eight references in stable event order.
+TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnExactCountsAndStableTopEight) {
+    const auto project = core::ProjectId{"target-reference-preview-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto target = core::Address{ram, 0x9000U};
+    const auto second_target = core::Address{ram, 0x9100U};
+    const auto directory = reference_test_directory("target-preview");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+
+    for (std::uint64_t index{}; index < 10U; ++index) {
+        const auto source = core::Address{ram, 0x8000U + index * 0x10U};
+        const auto event = commit_envelope(
+            core::events::listing_state_changed(
+                project, make_listing(source, core::FlowKind::branch, target, false, 2U),
+                core::CorrelationId{"target-reference-preview-" + std::to_string(index)}),
+            index + 1U);
+        ASSERT_TRUE(persist_and_apply(*projection_store, projection, event));
+    }
+    const auto second_target_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(core::Address{ram, 0x8200U}, core::FlowKind::call, second_target, false, 5U),
+            core::CorrelationId{"target-reference-preview-second-target"}),
+        11U);
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, second_target_event));
+
+    const auto query = projection_store->reference_query();
+    ASSERT_NE(query, nullptr);
+    const std::array targets{target, second_target, target};
+    const auto pages = query->pages_to(targets, 0U, 8U);
+    ASSERT_TRUE(pages);
+    ASSERT_EQ(pages->size(), targets.size());
+    EXPECT_EQ((*pages)[0U].total_count, 10U);
+    EXPECT_EQ((*pages)[0U].references.size(), 8U);
+    EXPECT_EQ((*pages)[1U].total_count, 1U);
+    EXPECT_EQ((*pages)[1U].references.size(), 1U);
+    EXPECT_EQ((*pages)[2U].total_count, 10U);
+    EXPECT_EQ((*pages)[2U].references.size(), 8U);
+
+    const auto all_references = projection.references_to(target);
+    ASSERT_EQ(all_references.size(), 10U);
+    for (std::size_t index{}; index < 8U; ++index) {
+        EXPECT_EQ((*pages)[0U].references[index].id, all_references[index].id);
+        EXPECT_EQ((*pages)[2U].references[index].id, all_references[index].id);
+    }
+    EXPECT_EQ((*pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
 }
 
 /// Verifies schema-one analyzer reference history is rejected instead of being upcast into the active typed model.

@@ -21,6 +21,9 @@ export namespace recode::core::contracts {
 /// Maximum number of distinct type identities accepted by one generated-file dependency lookup.
 inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4096U};
 
+/// Maximum number of distinct type identities accepted by one compact type-size lookup.
+inline constexpr std::size_t maximum_project_model_type_size_lookup_count{4096U};
+
 /// Maximum number of function identities a caller may resolve in one bounded metadata request.
 inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U};
 
@@ -38,6 +41,17 @@ struct FunctionIdentityMetadata final {
     std::string name;
     /// Function entry used by Listing navigation.
     Address entry;
+};
+
+/// Carries the scalar type-size fact needed to size a bounded set of project globals without hydrating full types.
+struct ProjectModelDataTypeSize final {
+    /// Stable canonical type identity selected by the query.
+    std::string type_id;
+    /// Declared byte size in the current pinned projection.
+    std::uint64_t size{};
+
+    /// Supports deterministic value comparisons in provider tests and query adapters.
+    friend bool operator==(const ProjectModelDataTypeSize&, const ProjectModelDataTypeSize&) = default;
 };
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
@@ -96,6 +110,9 @@ struct ProjectModelEnumeration final {
 // Large model hydration is paged through SQLite and immutable objects. A 512-row page cuts query and
 // event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
+
+/// Maximum independent symbol address ranges joined into one decompiler metadata query.
+inline constexpr std::size_t maximum_project_model_symbol_address_ranges{128U};
 
 /// Maximum row count a whole-collection currentness fingerprint may normalize.
 inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
@@ -1488,6 +1505,36 @@ public:
                         "Implement stable provider-backed paging before using whole-collection currentness."));
     }
 
+    /// Returns one indexed page from a symbol classification without enumerating unrelated symbol rows.
+    /// @param kind Current projected symbol kind to match.
+    /// @param source Current projected symbol provenance to match.
+    /// @param offset Stable entity-identity offset within that classification.
+    /// @param limit Maximum rows returned, capped by the common project-model page size.
+    /// @return The exact classification count and one bounded symbol page, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelEnumerationPage>
+    project_symbol_classification_page(SymbolKind kind, SymbolSource source, std::size_t offset,
+                                       std::size_t limit) const {
+        static_cast<void>(kind);
+        static_cast<void>(source);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot page symbols by their indexed classification"));
+    }
+
+    /// Resolves symbols that overlap a bounded set of address ranges with one set-oriented provider query.
+    /// @param ranges Inclusive single-address-space ranges, capped per SQL statement by the shared 128-range limit.
+    /// @return Current matching symbols only; providers must use address indexes and bound the returned set.
+    [[nodiscard]] virtual Result<std::vector<Symbol>>
+    symbols_of_kind_in_address_ranges(SymbolKind kind, std::span<const AddressRange> ranges) const {
+        static_cast<void>(kind);
+        static_cast<void>(ranges);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve symbols in bounded address ranges"));
+    }
+
     /// Returns direct instruction events, function entries, or symbols from one bounded address interval.
     /// @param request Exact row family, inclusive address interval, offset, and page limit.
     /// @return A typed, address-ordered page with an exact total, or an unsupported/storage diagnostic.
@@ -1929,6 +1976,26 @@ public:
     [[nodiscard]] virtual Result<std::vector<ReferencePage>>
     references_from_pages(std::span<const Address> addresses, std::size_t offset, std::size_t limit) const = 0;
 
+    /// Reads only references that have a control-flow destination for a batch of target addresses.
+    /// This bounded query supports Listing arrows and must exclude data references before ranking/counting rows.
+    /// @param addresses Target addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every target.
+    /// @param limit Maximum references copied for each target, capped at 64.
+    /// @return Aligned control-flow pages with exact per-target totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    control_flow_references_to_pages(std::span<const Address> addresses, std::size_t offset,
+                                     std::size_t limit) const = 0;
+
+    /// Reads only references that have a control-flow destination for a batch of source addresses.
+    /// This bounded query supports Listing arrows and must exclude data references before ranking/counting rows.
+    /// @param addresses Source addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every source.
+    /// @param limit Maximum references copied for each source, capped at 64.
+    /// @return Aligned control-flow pages with exact per-source totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    control_flow_references_from_pages(std::span<const Address> addresses, std::size_t offset,
+                                       std::size_t limit) const = 0;
+
     /// Reads every source reference with storage failures exposed to the caller.
     /// @param address Exact source address whose complete outgoing set is requested.
     /// @return Owned rows in deterministic event order, or the underlying storage or row-decoding error.
@@ -1965,6 +2032,38 @@ public:
     /// Returns one canonical data type by stable identity, if it exists.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] virtual std::optional<DataTypeDescriptor> data_type(std::string_view id) const = 0;
+
+    /// Reads declared sizes for a bounded set of current canonical type identities.
+    /// @param type_ids Distinct or repeated type IDs whose scalar sizes are needed by an interactive provider.
+    /// @return Existing type sizes in input order, omitting identities that are not present.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelDataTypeSize>>
+    data_type_sizes_checked(std::span<const std::string> type_ids) const {
+        static_cast<void>(type_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a bounded batch of data-type sizes"));
+    }
+
+    /// Returns one type whose exact canonical name and namespace match the supplied source spelling.
+    /// @param name_space Exact namespace, empty for a project-global type.
+    /// @param name Exact unqualified type name.
+    /// @return The matching descriptor, or no value when the name is absent or ambiguous to the provider.
+    [[nodiscard]] virtual Result<std::optional<DataTypeDescriptor>>
+    data_type_by_name(std::string_view name_space, std::string_view name) const {
+        static_cast<void>(name_space);
+        static_cast<void>(name);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a data type by exact canonical name"));
+    }
+
+    /// Returns the largest current declared type size through a provider-side aggregate/index query.
+    /// @return Maximum type size, or one when the catalog is empty.
+    [[nodiscard]] virtual Result<std::uint64_t> maximum_data_type_size_checked() const {
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read the indexed maximum data type size"));
+    }
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;

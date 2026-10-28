@@ -533,6 +533,7 @@ public:
             "fts5(display,value,content='data_objects',content_rowid='rowid',tokenize='trigram');"
             "CREATE TABLE IF NOT EXISTS data_types(entity_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, "
             "size INTEGER NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS data_types_by_size ON data_types(size DESC);"
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
@@ -541,6 +542,8 @@ public:
             "namespace TEXT NOT NULL,parent_name TEXT NOT NULL,type_path TEXT NOT NULL,field_type_id TEXT NOT NULL,"
             "search_text TEXT NOT NULL,PRIMARY KEY(project_id,result_id));"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_type ON data_type_search_documents(project_id,type_id);"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_name ON "
+            "data_type_search_documents(project_id,namespace,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON data_type_search_documents(project_id,category);"
             "CREATE VIRTUAL TABLE IF NOT EXISTS data_type_search_fts USING fts5(search_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
@@ -2216,6 +2219,8 @@ private:
                 "DROP INDEX IF EXISTS event_history_target_recent;"
                 "DROP INDEX IF EXISTS event_history_operation_recent;"
                 "DROP INDEX IF EXISTS references_projection_target_key;"
+                "DROP INDEX IF EXISTS references_projection_source_flow_key;"
+                "DROP INDEX IF EXISTS references_projection_target_flow_key;"
                 "DROP INDEX IF EXISTS functions_by_name;"
                 "DROP INDEX IF EXISTS functions_by_space_entry;"
                 "DROP INDEX IF EXISTS symbols_by_classification;"
@@ -2265,7 +2270,7 @@ private:
                 span.fail(begun.error(), "begin_secondary_index_rebuild");
                 return std::unexpected(begun.error());
             }
-            const auto restored = connection_->execute(
+            auto restored_indexes = std::string{
                 "CREATE INDEX IF NOT EXISTS event_history_recent ON event_history(project_id,sequence_key DESC);"
                 "CREATE INDEX IF NOT EXISTS event_history_kind_recent ON event_history(project_id,event_type,sequence_key DESC);"
                 "CREATE INDEX IF NOT EXISTS event_history_source_recent ON event_history(project_id,source_service,sequence_key DESC);"
@@ -2286,7 +2291,9 @@ private:
                 "WHERE string_value=1;"
                 "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON "
-                "data_type_search_documents(project_id,category);");
+                "data_type_search_documents(project_id,category);"};
+            restored_indexes += control_flow_reference_index_statements();
+            const auto restored = connection_->execute(restored_indexes);
             if (!restored) {
                 static_cast<void>(connection_->execute("ROLLBACK;"));
                 span.fail(restored.error(), "create_secondary_indexes");

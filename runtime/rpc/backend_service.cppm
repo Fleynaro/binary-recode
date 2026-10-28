@@ -1371,7 +1371,7 @@ private:
         bool recovery_failed = false;
         if (!signature) {
             try {
-                signature = source_rpc_.recoverable_function_signature(function, project_query);
+                signature = source_rpc_.recoverable_function_signature(function, project_query, false);
             } catch (const std::exception&) {
                 // Keep metadata usable when native decompilation fails without fabricating an editable ABI.
                 recovery_failed = true;
@@ -1486,21 +1486,48 @@ private:
              {"thisCall", signature.this_call}});
     }
 
+    /// Bounds repeated source spelling lookups to one Listing RPC request.
+    /// The cache retains at most 1,024 identities and an estimated 256 KiB including node overhead; each request
+    /// owns its instance, so entries cannot accumulate across viewports or revisions.
+    struct ListingTypeSpellingCache {
+        static constexpr std::size_t maximum_entries{1'024U};
+        static constexpr std::size_t maximum_estimated_bytes{256U * 1024U};
+        std::unordered_map<std::string, std::string> spellings;
+        std::size_t estimated_bytes{};
+    };
+
     /// Produces a stable declaration string for listing metadata from the canonical signature.
     /// @param name Name to resolve, look up, or assign.
     /// @param signature Function signature to assign or inspect.
     /// @param project_query Optional caller query reused while resolving type spellings.
     [[nodiscard]] std::string function_signature_text(std::string_view name,
                                                       const core::FunctionSignature& signature,
-                                                      std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
-        std::string text = source_rpc_.source_type_spelling_for_id(signature.return_type.value(), project_query) +
-                           " " + std::string{name} + "(";
+                                                      std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+                                                      ListingTypeSpellingCache* type_spelling_cache = nullptr) const {
+        const auto type_spelling = [&](std::string_view type_id) {
+            if (type_spelling_cache == nullptr)
+                return source_rpc_.source_type_spelling_for_id(type_id, project_query);
+            if (const auto cached = type_spelling_cache->spellings.find(std::string{type_id});
+                cached != type_spelling_cache->spellings.end())
+                return cached->second;
+            auto spelling = source_rpc_.source_type_spelling_for_id(type_id, project_query);
+            const auto estimated_entry_bytes = sizeof(std::pair<std::string, std::string>) + 64U + type_id.size() +
+                                               spelling.size();
+            if (type_spelling_cache->spellings.size() < ListingTypeSpellingCache::maximum_entries &&
+                estimated_entry_bytes <= ListingTypeSpellingCache::maximum_estimated_bytes -
+                                              std::min(type_spelling_cache->estimated_bytes,
+                                                       ListingTypeSpellingCache::maximum_estimated_bytes)) {
+                type_spelling_cache->spellings.emplace(std::string{type_id}, spelling);
+                type_spelling_cache->estimated_bytes += estimated_entry_bytes;
+            }
+            return spelling;
+        };
+        std::string text = type_spelling(signature.return_type.value()) + " " + std::string{name} + "(";
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             if (index != 0)
                 text += ", ";
             const auto& parameter = signature.parameters[index];
-            text += source_rpc_.source_type_spelling_for_id(parameter.type.value(), project_query) + " " +
-                    parameter.name;
+            text += type_spelling(parameter.type.value()) + " " + parameter.name;
         }
         if (signature.variadic) {
             if (!signature.parameters.empty())
@@ -1710,8 +1737,8 @@ private:
     /// @return The listing wire value, including current P-code and any direct flow target.
     [[nodiscard]] JsonValue instruction_value(const core::Instruction& instruction,
                                               const core::FunctionSnapshot* owner = nullptr,
-                                              bool bypass_pcode_cache = false) const {
-        auto pcode = instruction_pcode(instruction, bypass_pcode_cache);
+                                              bool bypass_pcode_cache = false, bool include_pcode = true) const {
+        auto pcode = include_pcode ? instruction_pcode(instruction, bypass_pcode_cache) : JsonValue::Array{};
         const core::BasicBlock* owning_block = nullptr;
         if (owner != nullptr)
             for (const auto& block : owner->blocks) {
@@ -1747,6 +1774,7 @@ private:
     [[nodiscard]] JsonValue listing_function(
         const core::FunctionSnapshot& function,
         std::unordered_map<std::string, std::string>& type_name_cache,
+        ListingTypeSpellingCache& type_spelling_cache,
         std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         std::string return_type{"unknown"};
         if (function.signature) {
@@ -1761,7 +1789,8 @@ private:
             {"functionId", function.key.entity.value()},
             {"name", function.name},
             {"signature",
-             function.signature ? function_signature_text(function.name, *function.signature, project_query)
+             function.signature ? function_signature_text(function.name, *function.signature, project_query,
+                                                          &type_spelling_cache)
                                 : function.name},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
             {"returnType", std::move(return_type)},
@@ -2248,8 +2277,8 @@ private:
             refresh_model();
         // Durable decompilation must publish both function files and shared headers before a task completes.
         project_state_.facade->set_generated_source_task_publisher(
-            [this](const auto& function, const auto& artifact) {
-                return source_rpc_.publish_queued_function_source(function, artifact);
+            [this](const auto& function, const auto& artifact, const auto* native_decompilation) {
+                return source_rpc_.publish_queued_function_source(function, artifact, native_decompilation);
             });
         project_state_.facade->set_generated_source_function_invalidator(
             [this](std::span<const std::string> function_ids) {
@@ -3504,6 +3533,7 @@ private:
         if (!project_query && query_state_.project_query)
             project_query = query_state_.project_query->pinned_snapshot();
         std::unordered_map<std::string, std::string> type_name_cache;
+        ListingTypeSpellingCache type_spelling_cache;
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
             query_state_.listing_rows, query_state_.listing_unknown_spans,
@@ -3513,12 +3543,15 @@ private:
             [this](const JsonValue& params) { source_rpc_.validate_image(params); },
             [](std::string_view value) { return parse_address(value); },
             [](const core::Address& value) { return address_string(value); },
-            [this, project_query, type_name_cache = std::move(type_name_cache)](
+            [this, project_query, type_name_cache = std::move(type_name_cache),
+             type_spelling_cache = std::move(type_spelling_cache)](
                 const core::FunctionSnapshot& function) mutable {
-                return listing_function(function, type_name_cache, project_query);
+                return listing_function(function, type_name_cache, type_spelling_cache, project_query);
             },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
-                return instruction_value(instruction, owner);
+                const auto* show_pcode = listing_state_.settings.find("showPCode");
+                const bool include_pcode = show_pcode != nullptr && show_pcode->is_boolean() && show_pcode->boolean();
+                return instruction_value(instruction, owner, false, include_pcode);
             },
             [project_query](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
                    std::stop_token cancellation) {
@@ -3612,6 +3645,18 @@ private:
                         std::unexpected(core::Error::make(
                             core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
                 return project_query->listing_view_segments(expand_unknown_bytes);
+            },
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project control-flow reference query is unavailable"))};
+                return project_query->control_flow_references_to_pages(addresses, offset, limit);
+            },
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project control-flow reference query is unavailable"))};
+                return project_query->control_flow_references_from_pages(addresses, offset, limit);
             }}};
     }
 

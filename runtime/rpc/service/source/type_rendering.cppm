@@ -184,8 +184,22 @@ public:
     /// @return The base spelling and wrapper suffixes used by generated declarations.
     template <typename Resolver>
     [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver) {
+        std::map<std::string, std::string, std::less<>> resolved_spellings;
+        return source_spelling(id, resolver, resolved_spellings);
+    }
+
+    /// Resolves a type spelling while reusing wrapper results across a batch of related type identities.
+    /// @param id Stable type identity to resolve.
+    /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
+    /// @param resolved_spellings Batch-local memo, keyed by the canonical stable type identity.
+    /// @return The base spelling and wrapper suffixes used by generated declarations.
+    template <typename Resolver, typename SpellingCache>
+    [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
+                                                      SpellingCache& resolved_spellings) {
         std::set<std::string> active;
         const auto spelling = [&](const auto& self, std::string_view current_id) -> std::string {
+            if (const auto cached = resolved_spellings.find(current_id); cached != resolved_spellings.end())
+                return cached->second;
             const auto type = resolver(current_id);
             if (!type)
                 return std::string{current_id};
@@ -194,7 +208,7 @@ public:
             std::string result;
             if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
                 *type->source_archive == "ghidra.gzf") {
-                const auto target = resolver(type->element_type);
+                auto target = resolver(type->element_type);
                 if (target && target->kind == core::DataTypeKind::function_definition &&
                     target->source_archive && *target->source_archive == "ghidra.gzf")
                     result = source_declaration(current_id, {}, resolver);
@@ -211,6 +225,7 @@ public:
             else
                 result = qualified_name(*type);
             active.erase(type->id);
+            resolved_spellings.try_emplace(type->id, result);
             return result;
         };
         return spelling(spelling, id);

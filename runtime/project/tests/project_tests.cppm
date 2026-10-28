@@ -752,7 +752,8 @@ TEST(ProjectRuntimeTest, BackfillCapsAutomaticFunctionAdmission) {
     ASSERT_GT(local_function_count, 1U);
 
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
-    session->set_generated_source_task_publisher([](const auto&, const auto&) { return core::Result<void>{}; });
+    session->set_generated_source_task_publisher(
+        [](const auto&, const auto&, const auto*) { return core::Result<void>{}; });
     const auto enabled = session->enable_decompilation_processing();
     ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
 
@@ -824,6 +825,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     std::atomic_bool project_headers_published{};
     std::atomic_bool function_published_before_headers{};
     std::atomic_bool function_published_before_initial_backfill{};
+    std::atomic_bool publisher_received_raw_decompilation{};
     std::atomic_uint32_t function_publication_count{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
@@ -831,9 +833,11 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
         project_headers_published.store(true, std::memory_order_release);
         return core::Result<void>{};
     });
-    session->set_generated_source_task_publisher([&](const auto&, const auto&) {
+    session->set_generated_source_task_publisher([&](const auto&, const auto&, const auto* decompilation) {
         if (!project_headers_published.load(std::memory_order_acquire))
             function_published_before_headers.store(true, std::memory_order_release);
+        if (decompilation != nullptr && !decompilation->raw_instructions.empty())
+            publisher_received_raw_decompilation.store(true, std::memory_order_release);
         const auto progress = session_observer->runtime_dependency_backfill_progress();
         if (!progress || !progress->has_value() || !progress->value().enumeration_complete)
             function_published_before_initial_backfill.store(true, std::memory_order_release);
@@ -872,6 +876,8 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     EXPECT_GT(function_publication_count.load(std::memory_order_acquire), 0U)
         << "The stable initial scan must eventually release a decompilation worker";
+    EXPECT_TRUE(publisher_received_raw_decompilation.load(std::memory_order_acquire))
+        << "New source publication must reuse the task's revision-pinned decoded instructions";
     EXPECT_FALSE(function_published_before_initial_backfill.load(std::memory_order_acquire));
 
     session->close();

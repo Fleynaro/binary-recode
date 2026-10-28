@@ -12,6 +12,8 @@ export namespace recode::runtime::storage {
 enum class CacheCategory : std::size_t {
     /// Immutable instruction chunk groups and digest-verified plaintext retained by listing/decompiler readers.
     listing_chunks,
+    /// Revision-pinned semantic Listing scopes reused while the user scrolls within an address window.
+    listing_view_rows,
     /// Decoded listing instructions and backend instruction P-code responses retained in memory.
     decoded_instructions,
     /// Generated function source, high-Pcode DTOs, CFG DTOs, and navigation mappings.
@@ -243,6 +245,7 @@ CacheBudgetLimits::CacheBudgetLimits()
       total_mapped_bytes(512ULL * 1024ULL * 1024ULL), interactive_reserve_bytes(64ULL * 1024ULL * 1024ULL),
       bounded_transient_reserve_bytes(32ULL * 1024ULL * 1024ULL),
       category_limits{{{256ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
+                       {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},

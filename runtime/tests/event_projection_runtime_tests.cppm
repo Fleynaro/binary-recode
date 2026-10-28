@@ -21,6 +21,7 @@ import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.sqlite_entity_query;
 import recode.runtime.storage.sqlite_listing_query;
 import recode.runtime.storage.reference_projection;
+import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.format_versions;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.listing.instruction_chunk;
@@ -85,16 +86,21 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
         "ram", "000000000000000029313", "ram", "000000000000000029314",
         "address-ordered-entity-indexes-project"};
     const auto containment_batch_plan = (*connection)->query_text_rows(
-        "EXPLAIN QUERY PLAN WITH requested(ordinal,space,address_key) AS (VALUES (0,?,?),(1,?,?)), ranked AS "
-        "(SELECT requested.ordinal,range.event_id,range.entity_id,ROW_NUMBER() OVER(PARTITION BY "
-        "requested.ordinal ORDER BY entry.entry_key,range.entity_id) AS selected_row FROM requested CROSS JOIN "
-        "function_current_by_range AS range INDEXED BY function_current_by_range_address JOIN "
-        "function_current_by_entry AS entry ON entry.project_id=range.project_id AND entry.entity_id=range.entity_id "
-        "JOIN current_entity_events AS current ON current.project_id=range.project_id AND "
-        "current.aggregate_kind='function' AND current.entity_id=range.entity_id AND current.event_id=range.event_id "
-        "WHERE range.project_id=? AND range.space=requested.space AND range.start_key<=requested.address_key AND "
-        "range.end_key>=requested.address_key) SELECT ordinal,event_id,entity_id FROM ranked WHERE selected_row=1 "
-        "ORDER BY ordinal;",
+        "EXPLAIN QUERY PLAN WITH requested(ordinal,space,address_key) AS (VALUES (0,?,?),(1,?,?)), "
+        "bounds AS MATERIALIZED (SELECT space,MIN(address_key) AS min_key,MAX(address_key) AS max_key FROM "
+        "requested GROUP BY space), candidates AS MATERIALIZED (SELECT range.space,range.start_key,range.end_key,"
+        "range.event_id,range.entity_id,entry.entry_key FROM bounds CROSS JOIN function_current_by_range AS range "
+        "INDEXED BY function_current_by_range_address JOIN function_current_by_entry AS entry "
+        "INDEXED BY function_current_by_entry_entity ON entry.project_id=range.project_id AND "
+        "entry.entity_id=range.entity_id JOIN current_entity_events AS current ON current.project_id=range.project_id "
+        "AND current.aggregate_kind='function' AND current.entity_id=range.entity_id AND "
+        "current.event_id=range.event_id WHERE range.project_id=? AND range.space=bounds.space AND "
+        "range.start_key<=bounds.max_key AND range.end_key>=bounds.min_key), ranked AS (SELECT requested.ordinal,"
+        "candidates.event_id,candidates.entity_id,ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY "
+        "candidates.entry_key,candidates.entity_id) AS selected_row FROM requested JOIN candidates ON "
+        "candidates.space=requested.space AND candidates.start_key<=requested.address_key AND "
+        "candidates.end_key>=requested.address_key) SELECT ordinal,event_id,entity_id FROM ranked "
+        "WHERE selected_row=1 ORDER BY ordinal;",
         containment_batch_parameters);
     ASSERT_TRUE(containment_batch_plan);
     ASSERT_FALSE(containment_batch_plan->empty());
@@ -102,7 +108,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
         return !row.empty() && row.back().find("function_current_by_range_address") != std::string::npos;
     }));
     EXPECT_TRUE(std::ranges::any_of(*containment_batch_plan, [](const auto& row) {
-        return !row.empty() && row.back().find("function_current_by_entry") != std::string::npos;
+        return !row.empty() && row.back().find("function_current_by_entry_entity") != std::string::npos;
     }));
 
     const std::vector<std::string> symbol_parameters{"address-ordered-entity-indexes-project", "ram", "4096",
@@ -116,6 +122,38 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
     ASSERT_FALSE(symbol_plan->empty());
     EXPECT_TRUE(std::ranges::any_of(*symbol_plan, [](const auto& row) {
         return !row.empty() && row.back().find("symbols_by_address") != std::string::npos;
+    }));
+    const std::vector<std::string> symbol_range_parameters{
+        "ram", "4096", "8192", "data", "address-ordered-entity-indexes-project", "16385"};
+    const auto symbol_range_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH requested(ordinal,space,start_address,end_address) AS MATERIALIZED "
+        "(VALUES (0,?,?,?)) SELECT current.event_id,s.entity_id FROM requested "
+        "JOIN symbols AS s INDEXED BY symbols_by_address ON s.space=requested.space AND "
+        "s.address BETWEEN requested.start_address AND requested.end_address AND s.kind=? "
+        "JOIN current_entity_events AS current ON current.project_id=? AND current.aggregate_kind='symbol' AND "
+        "current.entity_id=s.entity_id GROUP BY current.event_id,s.entity_id "
+        "ORDER BY MIN(s.space),MIN(s.address),s.entity_id LIMIT ?;",
+        symbol_range_parameters);
+    ASSERT_TRUE(symbol_range_plan);
+    ASSERT_FALSE(symbol_range_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*symbol_range_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("symbols_by_address") != std::string::npos;
+    }));
+    const std::vector<std::string> symbol_classification_parameters{
+        "external", "import", "address-ordered-entity-indexes-project"};
+    const std::vector<std::string> symbol_classification_plan_parameters{
+        symbol_classification_parameters[2], symbol_classification_parameters[0],
+        symbol_classification_parameters[1]};
+    const auto symbol_classification_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT current.event_id,s.entity_id FROM symbols AS s "
+        "INDEXED BY symbols_by_classification JOIN current_entity_events AS current ON "
+        "current.project_id=? AND current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+        "WHERE s.kind=? AND s.source=? ORDER BY s.entity_id LIMIT 512 OFFSET 0;",
+        symbol_classification_plan_parameters);
+    ASSERT_TRUE(symbol_classification_plan);
+    ASSERT_FALSE(symbol_classification_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*symbol_classification_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("symbols_by_classification") != std::string::npos;
     }));
     const std::vector<std::string> symbol_cursor_parameters{"address-ordered-entity-indexes-project", "ram", "4096",
                                                             "", "65"};
@@ -382,6 +420,129 @@ TEST(RuntimeInfrastructureTest, ListingFlowReferenceBatchUsesSqliteVariableLimit
     EXPECT_EQ(*matching_targets, 1U);
 }
 
+/// Verifies a Listing preview stops after eight rows plus one truncation probe instead of counting a hot bucket.
+TEST(RuntimeInfrastructureTest, ListingXrefPreviewStopsAfterTruncationProbe) {
+    const auto directory = temporary_project_path("listing-xref-preview-truncation-probe");
+    const auto database_path = directory / "projection.sqlite";
+    const auto connection_result = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection_result) << (connection_result ? "" : connection_result.error().message);
+    auto& connection = **connection_result;
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(connection));
+    ASSERT_TRUE(connection.execute("BEGIN;"));
+
+    constexpr std::uint64_t source_base{0x140001000ULL};
+    constexpr std::uint64_t high_fan_in_target{0x140100000ULL};
+    constexpr std::uint64_t low_fan_in_target{0x140100100ULL};
+    std::vector<storage::ListingFlowReferenceInput> references;
+    references.reserve(15U);
+    for (std::size_t index{}; index < 10U; ++index)
+        references.push_back(storage::ListingFlowReferenceInput{
+            .source_space = "ram",
+            .source_address = source_base + static_cast<std::uint64_t>(index) * 2U,
+            .flow_kind = core::FlowKind::branch,
+            .target = core::Address{core::AddressSpaceId{"ram"}, high_fan_in_target}});
+    for (std::size_t index{}; index < 5U; ++index)
+        references.push_back(storage::ListingFlowReferenceInput{
+            .source_space = "ram",
+            .source_address = source_base + 0x100U + static_cast<std::uint64_t>(index) * 2U,
+            .flow_kind = core::FlowKind::branch,
+            .target = core::Address{core::AddressSpaceId{"ram"}, low_fan_in_target}});
+    const auto persisted = storage::persist_listing_flow_reference_batch(connection, references, "fixture", 7U);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_TRUE(connection.execute("COMMIT;"));
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader) << (reader ? "" : reader.error().message);
+    storage::SqliteReferenceQuery reference_query{*reader};
+    const std::array targets{core::Address{core::AddressSpaceId{"ram"}, high_fan_in_target},
+                             core::Address{core::AddressSpaceId{"ram"}, low_fan_in_target}};
+    const auto pages = reference_query.pages_to(targets, 0U, 8U);
+    ASSERT_TRUE(pages) << (pages ? "" : pages.error().message);
+    ASSERT_EQ(pages->size(), 2U);
+
+    EXPECT_EQ((*pages)[0U].references.size(), 8U);
+    EXPECT_EQ((*pages)[0U].total_count, 8U);
+    EXPECT_FALSE((*pages)[0U].total_count_is_exact);
+    EXPECT_EQ((*pages)[1U].references.size(), 5U);
+    EXPECT_EQ((*pages)[1U].total_count, 5U);
+    EXPECT_TRUE((*pages)[1U].total_count_is_exact);
+}
+
+/// Verifies edge queries filter high-fan-in data references in SQLite before ranking control-flow rows.
+TEST(RuntimeInfrastructureTest, SqliteControlFlowReferencePagesExcludeDataRowsBeforeRanking) {
+    const auto directory = temporary_project_path("listing-control-flow-reference-filter");
+    const auto database_path = directory / "projection.sqlite";
+    const auto connection_result = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection_result) << (connection_result ? "" : connection_result.error().message);
+    auto& connection = **connection_result;
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(connection));
+    ASSERT_TRUE(connection.execute("BEGIN; INSERT INTO reference_address_spaces(space_id,name) VALUES(1,'ram');"));
+
+    constexpr std::size_t data_reference_count{1024U};
+    constexpr std::uint64_t source_address{0x140001000ULL};
+    constexpr std::uint64_t target_address{0x140100000ULL};
+    constexpr std::string_view source_key{"0000000140001000"};
+    constexpr std::string_view target_key{"0000000140100000"};
+    std::string insert{
+        "INSERT INTO references_projection(set_id,entity_id,source_space_id,source_address,source_address_key,"
+        "target_space_id,target_address,target_address_key,kind,origin,order_sequence,order_index) VALUES"};
+    for (std::size_t index{}; index < data_reference_count; ++index) {
+        if (index != 0U)
+            insert.push_back(',');
+        insert += "('', 'data-" + std::to_string(index) + "',1,'" + std::to_string(source_address) + "',X'" +
+                  std::string{source_key} + "',1,'" + std::to_string(target_address) + "',X'" +
+                  std::string{target_key} + "','7','analysis'," + std::to_string(index) + ",0)";
+    }
+    insert += ",('', 'flow-call',1,'" + std::to_string(source_address) + "',X'" + std::string{source_key} +
+              "',1,'" + std::to_string(target_address) + "',X'" + std::string{target_key} + "','4','analysis'," +
+              std::to_string(data_reference_count) + ",0);";
+    ASSERT_TRUE(connection.execute(insert));
+    ASSERT_TRUE(connection.execute("COMMIT;"));
+
+    const auto flow_kind_predicate = storage::control_flow_reference_kind_values_sql();
+    const auto target_plan = connection.query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM references_projection INDEXED BY "
+        "references_projection_target_flow_key WHERE target_space_id=1 AND "
+        "target_address_key=X'0000000140100000' AND target_address_key<>X'' AND kind IN (" +
+        flow_kind_predicate + ") ORDER BY order_sequence,order_index,entity_id LIMIT 64;");
+    ASSERT_TRUE(target_plan) << (target_plan ? "" : target_plan.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*target_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("references_projection_target_flow_key") != std::string::npos;
+    }));
+    const auto source_plan = connection.query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT entity_id FROM references_projection INDEXED BY "
+        "references_projection_source_flow_key WHERE source_space_id=1 AND "
+        "source_address_key=X'0000000140001000' AND target_address_key<>X'' AND kind IN (" +
+        flow_kind_predicate + ") ORDER BY order_sequence,order_index,entity_id LIMIT 64;");
+    ASSERT_TRUE(source_plan) << (source_plan ? "" : source_plan.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*source_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("references_projection_source_flow_key") != std::string::npos;
+    }));
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader) << (reader ? "" : reader.error().message);
+    storage::SqliteReferenceQuery reference_query{*reader};
+    const std::array targets{core::Address{core::AddressSpaceId{"ram"}, target_address}};
+    const std::array sources{core::Address{core::AddressSpaceId{"ram"}, source_address}};
+    const auto all_references = reference_query.pages_to(targets, 0U, 64U);
+    ASSERT_TRUE(all_references) << (all_references ? "" : all_references.error().message);
+    ASSERT_EQ(all_references->size(), 1U);
+    EXPECT_EQ(all_references->front().total_count, data_reference_count + 1U);
+
+    const auto incoming_flow = reference_query.flow_pages_to(targets, 0U, 64U);
+    ASSERT_TRUE(incoming_flow) << (incoming_flow ? "" : incoming_flow.error().message);
+    ASSERT_EQ(incoming_flow->size(), 1U);
+    ASSERT_EQ(incoming_flow->front().references.size(), 1U);
+    EXPECT_EQ(incoming_flow->front().total_count, 1U);
+    EXPECT_EQ(incoming_flow->front().references.front().kind, core::ReferenceKind::unconditional_call);
+
+    const auto outgoing_flow = reference_query.flow_pages_from(sources, 0U, 64U);
+    ASSERT_TRUE(outgoing_flow) << (outgoing_flow ? "" : outgoing_flow.error().message);
+    ASSERT_EQ(outgoing_flow->size(), 1U);
+    ASSERT_EQ(outgoing_flow->front().references.size(), 1U);
+    EXPECT_EQ(outgoing_flow->front().total_count, 1U);
+}
+
 TEST(RuntimeInfrastructureTest, SqliteListingRankBackfillRebuildsExactCountsBeforePublishingReady) {
     const auto directory = temporary_project_path("listing-rank-compatibility-backfill");
     const auto database_path = directory / "projection.sqlite";
@@ -470,6 +631,22 @@ TEST(RuntimeInfrastructureTest, SqliteListingRankBackfillRebuildsExactCountsBefo
     ASSERT_EQ(far_prefix->size(), 1U);
     ASSERT_TRUE(far_prefix->front());
     EXPECT_EQ(far_prefix->front()->prefix_rows, 12'289U);
+
+    // Batch ordinals are bound as TEXT by query_text_rows; keep the SQL ordering numeric once there are more than
+    // ten requested scopes so targets 10+ cannot sort before target 2 and break the address-to-position mapping.
+    constexpr auto listing_scope_size = storage::listing::instruction_chunk_scope_size;
+    std::vector<storage::ListingScopeAddress> prefix_batch;
+    prefix_batch.reserve(12U);
+    for (std::size_t index{}; index < 11U; ++index)
+        prefix_batch.push_back(storage::ListingScopeAddress{"ram", 0x200000000ULL + index * listing_scope_size});
+    prefix_batch.push_back(far_scope_address.front());
+    const auto ordered_prefixes = listing.view_scope_prefixes(prefix_batch, true);
+    ASSERT_TRUE(ordered_prefixes) << ordered_prefixes.error().message;
+    ASSERT_EQ(ordered_prefixes->size(), prefix_batch.size());
+    for (std::size_t index{}; index < prefix_batch.size() - 1U; ++index)
+        EXPECT_FALSE((*ordered_prefixes)[index]);
+    ASSERT_TRUE(ordered_prefixes->back());
+    EXPECT_EQ(ordered_prefixes->back()->prefix_rows, 12'289U);
 }
 
 /// Forces a projection insert to fail after earlier cached writes and verifies SQLite rolls the whole batch back.
@@ -2665,9 +2842,19 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                           ? "shared-name"
                           : "indexed-name-" + std::to_string(index);
         symbol.namespace_name = index == 3U ? "different" : index == 1U || index == 2U ? "shared" : "indexed";
+        if (index == 0U) {
+            symbol.kind = core::SymbolKind::external;
+            symbol.source = core::SymbolSource::import;
+            symbol.address = core::Address{core::AddressSpaceId{"ram"}, 0x7000U};
+        } else if (index == 4U) {
+            symbol.kind = core::SymbolKind::data;
+            symbol.name = "indexed-data-symbol";
+            symbol.address = core::Address{core::AddressSpaceId{"ram"}, 0x7300U};
+        }
         if (index == 1U || index == 2U)
             symbol.address = core::Address{core::AddressSpaceId{"register"}, 0x222U};
-        symbol.source = core::SymbolSource::analysis;
+        if (index != 0U)
+            symbol.source = core::SymbolSource::analysis;
         initial_events.push_back(core::events::symbol_state_changed(project, symbol, correlation));
     }
 
@@ -2821,6 +3008,31 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     EXPECT_EQ(modified_timestamps[3], modified_timestamps[0]);
     EXPECT_EQ(timestamp_batch_span_count, 1U);
     EXPECT_EQ(timestamp_snapshot_span_count, 0U);
+    const std::array type_size_id_batch{std::string{"indexed-type"}, std::string{"missing-type"},
+                                        std::string{"indexed-type-removed"}, std::string{"indexed-type"}};
+    std::vector<core::contracts::ProjectModelDataTypeSize> type_sizes;
+    std::size_t type_size_batch_span_count{};
+    std::size_t individual_type_event_read_count{};
+    {
+        // Access-scoped global resolution needs only scalar extents; the batch query must avoid one type event read
+        // per referenced symbol while retaining the exact declared sizes and omitting absent IDs.
+        telemetry::SpanCaptureScope captured_spans;
+        const auto sizes = pinned->data_type_sizes_checked(type_size_id_batch);
+        ASSERT_TRUE(sizes) << (sizes ? "" : sizes.error().message);
+        type_sizes = *sizes;
+        type_size_batch_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.data_type_sizes";
+        });
+        individual_type_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(type_sizes.size(), 2U);
+    EXPECT_EQ(type_sizes[0], (core::contracts::ProjectModelDataTypeSize{"indexed-type", 8U}));
+    EXPECT_EQ(type_sizes[1], (core::contracts::ProjectModelDataTypeSize{"indexed-type-removed", 4U}));
+    EXPECT_EQ(type_size_batch_span_count, 1U);
+    EXPECT_EQ(individual_type_event_read_count, 0U);
     const core::contracts::ProjectModelEnumeration symbol_enumeration{
         core::contracts::ProjectModelEnumerationKind::symbols};
     std::size_t indexed_page_span_count{};
@@ -2854,6 +3066,25 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).size(), 1U);
     EXPECT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).front().id,
               core::EntityId{"indexed-symbol-1"});
+    const auto imported_symbol_page = pinned->project_symbol_classification_page(
+        core::SymbolKind::external, core::SymbolSource::import, 0U, 8U);
+    ASSERT_TRUE(imported_symbol_page)
+        << (imported_symbol_page ? "" : imported_symbol_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+        *imported_symbol_page, core::contracts::ProjectModelEnumerationKind::symbols, 0U, 8U));
+    ASSERT_EQ(imported_symbol_page->total_count, 1U);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(imported_symbol_page->rows).size(), 1U);
+    EXPECT_EQ(std::get<std::vector<core::Symbol>>(imported_symbol_page->rows).front().id,
+              core::EntityId{"indexed-symbol-0"});
+    const std::array data_symbol_ranges{core::AddressRange{
+        core::Address{core::AddressSpaceId{"ram"}, 0x7300U},
+        core::Address{core::AddressSpaceId{"ram"}, 0x7300U}}};
+    const auto access_scoped_symbols = pinned->symbols_of_kind_in_address_ranges(
+        core::SymbolKind::data, data_symbol_ranges);
+    ASSERT_TRUE(access_scoped_symbols)
+        << (access_scoped_symbols ? "" : access_scoped_symbols.error().message);
+    ASSERT_EQ(access_scoped_symbols->size(), 1U);
+    EXPECT_EQ(access_scoped_symbols->front().name, "indexed-data-symbol");
     const auto sqlite = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
     ASSERT_TRUE(sqlite) << (sqlite ? "" : sqlite.error().message);
     const auto instruction_cursor_plan = (*sqlite)->query_text_rows(

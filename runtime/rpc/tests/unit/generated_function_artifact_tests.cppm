@@ -30,7 +30,9 @@ namespace {
 /// @return Generated source after the production text builder reconciles its declaration.
 [[nodiscard]] source::GeneratedFunctionArtifact build_named_function_artifact(
     const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
-    std::span<const core::DataTypeDescriptor> data_types = {}, const JsonValue* durable_envelope = nullptr) {
+    std::span<const core::DataTypeDescriptor> data_types = {}, const JsonValue* durable_envelope = nullptr,
+    std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -71,6 +73,8 @@ namespace {
         .data_types = data_types,
         .data_objects = data_objects,
         .symbols = symbols,
+        .find_data_object = std::move(find_data_object),
+        .find_named_global_symbol = std::move(find_named_global_symbol),
         .variable_renames = variable_renames,
         .global_renames = global_renames,
         .function_renames = function_renames,
@@ -136,6 +140,40 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
               std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Ensures function-scoped global lookup callbacks provide names without a project-wide symbol snapshot.
+TEST(RuntimeRpcGeneratedFunctionArtifact, UsesFunctionScopedGlobalSymbolLookup) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function-scoped-global"}, core::Address{ram, 0x140001000U}};
+    function.name = "function_scoped_global";
+
+    core::Symbol global_symbol;
+    global_symbol.id = core::EntityId{"global.counter"};
+    global_symbol.name = "global_counter";
+    global_symbol.kind = core::SymbolKind::data;
+    global_symbol.address = core::Address{ram, global_address};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "int FUN_140001000(void) { return DAT_140001100; }\n";
+    core::DecompilationVarnodeProvenance global_varnode;
+    global_varnode.create_index = 1U;
+    global_varnode.space = "ram";
+    global_varnode.offset = global_address;
+    global_varnode.size = 4U;
+    global_varnode.high_variable_name = "DAT_140001100";
+    decompilation.varnode_provenance.push_back(global_varnode);
+
+    const auto find_global = [&global_symbol](std::string_view space, std::uint64_t offset) {
+        return space == "ram" && offset == global_address ? std::addressof(global_symbol) : nullptr;
+    };
+    const auto artifact = build_named_function_artifact(function, decompilation, {}, nullptr, {}, find_global);
+
+    ASSERT_EQ(artifact.high_pcode_values.size(), 1U);
+    EXPECT_EQ(artifact.high_pcode_values.front().at("symbolName").string(), "global_counter");
 }
 
 /// Ensures a direct member use receives a stable field mapping even when native decompiler markup omits field nodes.

@@ -319,6 +319,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_data_type;
     /// Optional interval lookup for typed global references; empty callers scan the borrowed symbol span.
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
+    /// Optional function-scoped lookup for a typed-data object beginning at an exact address.
+    std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object;
+    /// Optional function-scoped lookup for a named data/label symbol at an exact address.
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -525,7 +529,6 @@ public:
                     consider_storage(candidate_id, candidate);
             return ambiguous_storage_match ? nullptr : storage_match;
         };
-        const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
         std::map<std::string, std::string> committed_name_corrections;
@@ -571,9 +574,9 @@ public:
                 const auto global_offset = data_symbol && data_symbol->address
                                                ? data_symbol->address->offset
                                                : varnode.offset;
-                const auto* named_global_symbol = global ? named_global_symbol_for(
-                                                               context.symbols, varnode.space, global_offset)
-                                                         : nullptr;
+                const auto* named_global_symbol = global
+                                                      ? named_global_symbol_for(context, varnode.space, global_offset)
+                                                      : nullptr;
                 std::optional<std::size_t> parameter_ordinal;
                 if (!global && artifact.signature) {
                     for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
@@ -657,10 +660,8 @@ public:
 
                 std::string type_id;
                 if (global) {
-                    const core::Address address{core::AddressSpaceId{varnode.space}, varnode.offset};
-                    const auto data_object = std::ranges::find_if(
-                        data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
-                    if (data_object != data_objects.end())
+                    const auto* data_object = data_object_for(context, varnode.space, varnode.offset);
+                    if (data_object != nullptr)
                         type_id = data_object->type.value();
                     else if (data_symbol != nullptr && data_symbol->data_type)
                         type_id = data_symbol->data_type->value();
@@ -1036,8 +1037,7 @@ public:
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
-            const auto* named_global_symbol = named_global_symbol_for(
-                context.symbols, varnode->space, global_offset);
+            const auto* named_global_symbol = named_global_symbol_for(context, varnode->space, global_offset);
             const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
             const auto name = rename != context.global_renames.end()
@@ -1046,11 +1046,9 @@ public:
                                   : named_global_symbol != nullptr ? named_global_symbol->name
                                                                    : varnode->high_variable_name;
             std::string type_id;
-            const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
-            const auto data_object = std::ranges::find_if(
-                data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
-            if (data_object != data_objects.end())
+            const auto* data_object = data_object_for(context, varnode->space, varnode->offset);
+            if (data_object != nullptr)
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
@@ -1764,7 +1762,7 @@ public:
                                            ? data_symbol->address->offset
                                            : varnode->offset;
             const auto* named_global_symbol = global ? named_global_symbol_for(
-                                                           context.symbols, varnode->space, global_offset)
+                                                           context, varnode->space, global_offset)
                                                      : nullptr;
             std::string symbol_id;
             if (global) {
@@ -1952,6 +1950,25 @@ private:
                 selected = &symbol;
         }
         return selected;
+    }
+
+    /// Uses the function-scoped symbol lookup when available while preserving span-only utility callers.
+    [[nodiscard]] static const core::Symbol* named_global_symbol_for(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_named_global_symbol)
+            return context.find_named_global_symbol(space, offset);
+        return named_global_symbol_for(context.symbols, space, offset);
+    }
+
+    /// Resolves an exact typed-data root through the bounded callback or the legacy borrowed span.
+    [[nodiscard]] static const core::DataObject* data_object_for(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_data_object)
+            return context.find_data_object(space, offset);
+        const auto object = std::ranges::find_if(context.data_objects, [&](const auto& candidate) {
+            return candidate.range.start.space.name() == space && candidate.range.start.offset == offset;
+        });
+        return object == context.data_objects.end() ? nullptr : std::addressof(*object);
     }
 
     /// Resolves an interior global reference to the most specific imported data object that contains it.

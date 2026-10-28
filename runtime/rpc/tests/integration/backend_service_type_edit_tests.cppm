@@ -275,6 +275,16 @@ TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerPara
         if (inspected_candidates == maximum_inspected_candidates)
             break;
         ++inspected_candidates;
+        if (inspected_candidates == 1U) {
+            // A listing selection asks for function metadata before the user explicitly requests decompilation.
+            // That bounded read must not trigger the project-wide type-spelling snapshot on an unsigned function.
+            telemetry::SpanCaptureScope captured_spans;
+            static_cast<void>(service().handle("function/get", object({{"functionId", function.at("id").string()}})));
+            EXPECT_EQ(std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+                          return span.name == "source.project_metadata.snapshot";
+                      }),
+                      0U);
+        }
         const auto decompiled = decompiler_get_when_ready(service(), function.at("id").string());
         const auto source = decompiled.at("source").string();
         const auto body_start = source.find('{');

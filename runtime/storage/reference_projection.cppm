@@ -12,6 +12,34 @@ export namespace recode::runtime::storage {
 
 namespace core = recode::core;
 
+/// Returns numeric kind literals for every reference kind that can produce a Listing call/jump edge.
+/// @return A comma-separated SQL-safe list derived from the canonical core reference predicates.
+[[nodiscard]] std::string control_flow_reference_kind_values_sql() {
+    std::string values;
+    for (std::uint64_t value{}; value <= std::to_underlying(core::ReferenceKind::data_indirect); ++value) {
+        const auto kind = static_cast<core::ReferenceKind>(value);
+        if (!core::is_jump_reference(kind) && !core::is_call_reference(kind))
+            continue;
+        if (!values.empty())
+            values.push_back(',');
+        values += "'" + std::to_string(value) + "'";
+    }
+    return values;
+}
+
+/// Builds source and target partial indexes that retain only destination-bearing call and jump references.
+/// @return SQLite DDL statements shared by initial schema setup and migration index restoration.
+[[nodiscard]] std::string control_flow_reference_index_statements() {
+    const auto kinds = control_flow_reference_kind_values_sql();
+    return "CREATE INDEX IF NOT EXISTS references_projection_source_flow_key ON "
+           "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id) "
+           "WHERE target_address_key<>X'' AND kind IN (" +
+           kinds + ");CREATE INDEX IF NOT EXISTS references_projection_target_flow_key ON "
+           "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id) "
+           "WHERE target_address_key<>X'' AND kind IN (" +
+           kinds + ");";
+}
+
 /// Creates the active reference projection tables and indexes in a newly initialized disposable database.
 /// @param connection Open SQLite connection for the project's replaceable projection database.
 /// @return Success after every active table and index exists, or the first SQLite diagnostic.
@@ -46,15 +74,17 @@ namespace core = recode::core;
 
     // SQLite is only a cache of the active event history, so this schema is created after any unsupported database
     // version has been discarded instead of translating columns or rows from an earlier project format.
-    return connection.execute(
+    auto indexes = std::string{
         "CREATE UNIQUE INDEX IF NOT EXISTS references_projection_identity ON references_projection(set_id,entity_id);"
         "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope,set_id);"
         "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
         "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id,kind);"
         "CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
-        "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);"
-        "CREATE INDEX IF NOT EXISTS reference_set_parts_owner ON "
-        "reference_set_parts(producer_id,resource_scope,set_id,part_index);");
+        "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);"};
+    indexes += control_flow_reference_index_statements();
+    indexes += "CREATE INDEX IF NOT EXISTS reference_set_parts_owner ON "
+               "reference_set_parts(producer_id,resource_scope,set_id,part_index);";
+    return connection.execute(indexes);
 }
 
 /// Packs one unsigned address into a fixed-width big-endian key for compact SQLite equality and ordering indexes.

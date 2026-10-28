@@ -113,6 +113,15 @@ struct ListingScopeAddress final {
     std::uint64_t scope_start{};
 };
 
+/// Minimal canonical address facts used to calculate exact Listing segment positions without hydrating event payloads.
+struct ListingScopeAddressRow final {
+    enum class Kind : std::uint8_t { instruction, function_entry, symbol };
+    Kind kind{Kind::instruction};
+    std::uint64_t address{};
+    std::uint64_t byte_length{};
+    bool imported_external{};
+};
+
 /// Reads chunk-backed listing candidates through a project checkpoint-pinned SQLite transaction.
 /// It keeps a byte-bounded least-recently-used cache of aligned scope groups; positional page callers receive at most
 /// 512 decoded rows, while compatibility materialization visits each active scope once and releases it before moving on.
@@ -340,7 +349,7 @@ public:
                "COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN c.expanded_rows ELSE c.compact_rows END) "
                "FROM listing_scope_row_counts c WHERE c.project_id=p.project_id AND c.space=t.space "
                "AND c.scope_start_key>=printf('%020d',t.block_index*16777216) AND c.scope_start_key<t.scope_start_key),0) "
-               "AS TEXT) FROM target_rows t CROSS JOIN params p ORDER BY t.target_index;";
+               "AS TEXT) FROM target_rows t CROSS JOIN params p ORDER BY CAST(t.target_index AS INTEGER);";
         const auto rows = connection_->query_text_rows(sql, values);
         if (!rows)
             return std::unexpected(rows.error());
@@ -366,6 +375,89 @@ public:
                                                     *compact_rows, *prefix};
         }
         return prefixes;
+    }
+
+    /// Reads only indexed address columns for one direct-entity scope; no events or decoded entities are loaded.
+    [[nodiscard]] core::Result<std::vector<ListingScopeAddressRow>>
+    view_scope_address_rows(std::string_view address_space, std::uint64_t scope_start,
+                            std::uint64_t scope_end, bool include_instruction_rows = true) const {
+        telemetry::Span span{"storage.sqlite_listing_query.scope_address_rows", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.listing.scope_start", static_cast<std::int64_t>(scope_start));
+        const auto start_key = sqlite_listing_query_detail::address_sort_key(scope_start);
+        const auto end_key = sqlite_listing_query_detail::address_sort_key(scope_end);
+        std::vector<ListingScopeAddressRow> result;
+        const auto append_rows = [&](const core::Result<std::vector<std::vector<std::string>>>& rows,
+                                     ListingScopeAddressRow::Kind kind,
+                                     bool has_length, bool has_import_flag) -> core::Result<void> {
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                const auto expected_columns = std::size_t{1U} + (has_length ? 1U : 0U) +
+                                              (has_import_flag ? 1U : 0U);
+                if (row.size() != expected_columns)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "SQLite Listing scope address query returned a malformed row"));
+                const auto address = sqlite_listing_query_detail::parse_unsigned(row[0], "Listing row address");
+                if (!address)
+                    return std::unexpected(address.error());
+                ListingScopeAddressRow item{kind, *address, 0U, false};
+                if (has_length) {
+                    const auto length = sqlite_listing_query_detail::parse_unsigned(row[1], "Listing instruction length");
+                    if (!length)
+                        return std::unexpected(length.error());
+                    item.byte_length = *length;
+                }
+                if (has_import_flag)
+                    item.imported_external = row[1] == "1";
+                result.push_back(item);
+            }
+            return {};
+        };
+
+        std::scoped_lock lock(cache_mutex_);
+        if (!connection_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "SQLite Listing query has no active connection"));
+        const std::vector<std::string> address_parameters{
+            project_.value(), std::string{address_space}, start_key, end_key};
+        if (include_instruction_rows) {
+            const auto instructions = connection_->query_text_rows(
+                "SELECT c.address_key,CAST(i.length AS TEXT) FROM instruction_current_by_address c "
+                "JOIN instructions i ON i.entity_id=c.entity_id WHERE c.project_id=? AND c.space=? "
+                "AND c.address_key BETWEEN ? AND ? ORDER BY c.address_key;",
+                address_parameters);
+            if (const auto appended = append_rows(instructions, ListingScopeAddressRow::Kind::instruction, true, false);
+                !appended)
+                return std::unexpected(appended.error());
+        }
+        const auto functions = connection_->query_text_rows(
+            "SELECT c.entry_key FROM function_current_by_entry c WHERE c.project_id=? AND c.space=? "
+            "AND c.entry_key BETWEEN ? AND ? ORDER BY c.entry_key;",
+            address_parameters);
+        if (const auto appended = append_rows(functions, ListingScopeAddressRow::Kind::function_entry, false, false);
+            !appended)
+            return std::unexpected(appended.error());
+        const std::vector<std::string> symbol_parameters{
+            project_.value(), std::string{address_space}, std::to_string(scope_start), std::to_string(scope_end)};
+        const auto symbols = connection_->query_text_rows(
+            "SELECT CAST(s.address AS TEXT),CASE WHEN s.kind='external' AND s.source='import' THEN '1' ELSE '0' END "
+            "FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
+            "AND c.entity_id=s.entity_id WHERE s.space=? AND s.address IS NOT NULL AND s.address BETWEEN ? AND ? "
+            "ORDER BY s.address,s.entity_id;",
+            symbol_parameters);
+        if (const auto appended = append_rows(symbols, ListingScopeAddressRow::Kind::symbol, false, true);
+            !appended)
+            return std::unexpected(appended.error());
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.kind, left.imported_external) <
+                   std::tie(right.address, right.kind, right.imported_external);
+        });
+        span.attribute("recode.listing.scope_address_row_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_address_facts_loaded");
+        return result;
     }
 
     /// Reads one stored scope's row-family counters for diagnosing a mismatch against its bounded rendered rows.

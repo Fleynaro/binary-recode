@@ -68,6 +68,37 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
 }
 
+/// Verifies a batch spelling cache resolves shared GZF wrapper targets only once.
+TEST(RuntimeRpcTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace("scalar", core::DataTypeDescriptor{.id = "scalar", .name = "int4",
+                                                      .kind = core::DataTypeKind::signed_integer,
+                                                      .source_archive = "ghidra.gzf"});
+    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer", .name = "int4_pointer",
+                                                       .kind = core::DataTypeKind::pointer,
+                                                       .element_type = "scalar",
+                                                       .source_archive = "ghidra.gzf"});
+    types.emplace("array", core::DataTypeDescriptor{.id = "array", .name = "int4_array",
+                                                     .kind = core::DataTypeKind::array,
+                                                     .element_type = "scalar", .element_count = 8U,
+                                                     .source_archive = "ghidra.gzf"});
+    std::map<std::string, std::size_t, std::less<>> resolution_counts;
+    const auto resolve = [&types, &resolution_counts](std::string_view id)
+        -> std::optional<core::DataTypeDescriptor> {
+        ++resolution_counts[std::string{id}];
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional{found->second};
+    };
+    std::map<std::string, std::string, std::less<>> spellings;
+
+    EXPECT_EQ(source::TypeRendering::source_spelling("pointer", resolve, spellings), "int4*");
+    const auto scalar_resolutions_after_pointer = resolution_counts.at("scalar");
+    EXPECT_EQ(source::TypeRendering::source_spelling("array", resolve, spellings), "int4[8]");
+    EXPECT_EQ(resolution_counts.at("scalar"), scalar_resolutions_after_pointer);
+    EXPECT_EQ(scalar_resolutions_after_pointer, 2U);
+    EXPECT_EQ(spellings.size(), 3U);
+}
+
 /// Verifies preserved GZF built-in spellings remain valid C types even when their archived descriptor kind is unknown.
 TEST(RuntimeRpcTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

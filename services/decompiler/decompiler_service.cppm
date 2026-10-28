@@ -1549,10 +1549,197 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     });
 }
 
-/// Owns one revision's type descriptors and direct lookup indexes shared by project decompilers.
+/// Resolves only the canonical type descriptors referenced by active decompilation requests.
 struct ProjectTypeSnapshot final {
-    std::map<std::string, core::DataTypeDescriptor> by_id;
-    std::map<std::string, std::string> id_by_name;
+    /// Small seed map retained for focused provider tests and explicitly supplied descriptors.
+    mutable std::map<std::string, core::DataTypeDescriptor> by_id;
+    /// Exact names already associated with a stable identity, including provider test seeds.
+    mutable std::map<std::string, std::string> id_by_name;
+    /// Scalar sizes hydrated in batches for access-scoped project globals.
+    mutable std::map<std::string, std::uint64_t> size_by_id;
+    /// Revision-pinned SQLite query used to hydrate one descriptor on demand.
+    std::shared_ptr<const core::contracts::IProjectQuery> query;
+    /// Guards the bounded descriptor/name caches shared by concurrent queue workers.
+    mutable std::mutex cache_mutex;
+    /// IDs known to be absent, capped separately so misses cannot grow with arbitrary native spellings.
+    mutable std::set<std::string> missing_ids;
+    /// Exact names known to be absent, capped separately from successful type descriptors.
+    mutable std::set<std::string> missing_names;
+    /// Estimated retained descriptor bytes, bounded below eight mebibytes per project revision.
+    mutable std::size_t cached_descriptor_bytes{};
+    /// Largest declared type extent used to bound indexed predecessor-symbol queries.
+    std::uint64_t maximum_type_size{1U};
+
+    /// Resolves one canonical descriptor by stable identity, retaining only a small shared working set.
+    /// @param id Stable canonical type ID.
+    /// @return A descriptor copy, or no value if the query has no such type.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> type_by_id(std::string_view id) const {
+        if (id.empty())
+            return std::nullopt;
+        const std::string key{id};
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (const auto found = by_id.find(key); found != by_id.end())
+                return found->second;
+            if (missing_ids.contains(key))
+                return std::nullopt;
+        }
+        if (!query)
+            return std::nullopt;
+        auto loaded = query->data_type(id);
+        if (!loaded) {
+            std::scoped_lock lock{cache_mutex};
+            if (missing_ids.size() < 4096U)
+                missing_ids.emplace(key);
+            return std::nullopt;
+        }
+        remember(*loaded);
+        return loaded;
+    }
+
+    /// Resolves bounded scalar type sizes in set-oriented batches and reuses the revision-local size cache.
+    /// @param type_ids Type identities referenced by the current access-scoped project symbols.
+    /// @return Existing sizes by canonical type identity; full type events are not loaded by this path.
+    [[nodiscard]] std::map<std::string, std::uint64_t, std::less<>>
+    type_sizes_by_ids(std::span<const std::string> type_ids) const {
+        std::vector<std::string> unique_missing;
+        std::set<std::string, std::less<>> seen;
+        std::map<std::string, std::uint64_t, std::less<>> result;
+        {
+            std::scoped_lock lock{cache_mutex};
+            for (const auto& type_id : type_ids) {
+                if (type_id.empty() || !seen.emplace(type_id).second)
+                    continue;
+                if (const auto descriptor = by_id.find(type_id); descriptor != by_id.end()) {
+                    result.emplace(type_id, descriptor->second.size);
+                } else if (const auto size = size_by_id.find(type_id); size != size_by_id.end()) {
+                    result.emplace(type_id, size->second);
+                } else {
+                    unique_missing.push_back(type_id);
+                }
+            }
+        }
+        if (unique_missing.empty())
+            return result;
+
+        constexpr std::size_t batch_size{400U};
+        for (std::size_t offset{}; offset < unique_missing.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, unique_missing.size() - offset);
+            const auto batch = std::span<const std::string>{unique_missing}.subspan(offset, count);
+            std::map<std::string, std::uint64_t, std::less<>> loaded_sizes;
+            if (query) {
+                auto loaded = query->data_type_sizes_checked(batch);
+                if (loaded) {
+                    for (const auto& type_size : *loaded)
+                        loaded_sizes.insert_or_assign(type_size.type_id, type_size.size);
+                } else if (loaded.error().code == core::DiagnosticCode::unsupported) {
+                    // Preserve compatibility with non-SQLite adapters while the production projection uses one batch.
+                    for (const auto& type_id : batch)
+                        if (const auto descriptor = type_by_id(type_id))
+                            loaded_sizes.insert_or_assign(type_id, descriptor->size);
+                } else {
+                    throw std::runtime_error("Unable to batch-resolve project data-type sizes: " +
+                                             loaded.error().message);
+                }
+            } else {
+                for (const auto& type_id : batch)
+                    if (const auto descriptor = type_by_id(type_id))
+                        loaded_sizes.insert_or_assign(type_id, descriptor->size);
+            }
+            {
+                std::scoped_lock lock{cache_mutex};
+                constexpr std::size_t maximum_cached_sizes{4096U};
+                for (const auto& [type_id, size] : loaded_sizes) {
+                    result.insert_or_assign(type_id, size);
+                    if (size_by_id.size() < maximum_cached_sizes || size_by_id.contains(type_id))
+                        size_by_id.insert_or_assign(type_id, size);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Resolves an exact C++-style name, falling back to the indexed namespace/name query.
+    /// @param source_name Unqualified type name or `namespace::type` spelling.
+    /// @return The matching descriptor, or no value when no exact type exists.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> type_by_name(std::string_view source_name) const {
+        if (source_name.empty())
+            return std::nullopt;
+        const std::string key{source_name};
+        std::optional<std::string> cached_id;
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (const auto found = id_by_name.find(key); found != id_by_name.end())
+                cached_id = found->second;
+            if (missing_names.contains(key))
+                return std::nullopt;
+        }
+        if (cached_id)
+            return type_by_id(*cached_id);
+        if (!query)
+            return std::nullopt;
+        const auto separator = source_name.rfind("::");
+        const auto name_space = separator == std::string_view::npos ? std::string_view{} : source_name.substr(0, separator);
+        const auto name = separator == std::string_view::npos ? source_name : source_name.substr(separator + 2U);
+        if (name.empty())
+            return std::nullopt;
+        auto loaded = query->data_type_by_name(name_space, name);
+        if (!loaded)
+            throw std::runtime_error("Unable to resolve a canonical data type by exact name: " +
+                                     loaded.error().message);
+        if (!*loaded) {
+            std::scoped_lock lock{cache_mutex};
+            if (missing_names.size() < 4096U)
+                missing_names.emplace(key);
+            return std::nullopt;
+        }
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (id_by_name.size() < 4096U)
+                id_by_name.try_emplace(key, (**loaded).id);
+        }
+        remember(**loaded);
+        return std::move(**loaded);
+    }
+
+private:
+    /// Estimates the owned strings and child rows retained for one decoded type descriptor.
+    [[nodiscard]] static std::size_t estimate_bytes(const core::DataTypeDescriptor& type) {
+        std::size_t bytes = sizeof(type) + type.id.size() + type.path.size() + type.name.size() +
+                            type.namespace_name.size() + type.element_type.size() + type.declaration.size() +
+                            type.comment.size() + (type.source_archive ? type.source_archive->size() : 0U) +
+                            type.file_id.size();
+        for (const auto& field : type.fields)
+            bytes += sizeof(field) + field.id.size() + field.name.size() + field.type_id.size() + field.comment.size();
+        for (const auto& value : type.enum_values)
+            bytes += sizeof(value) + value.id.size() + value.name.size() + value.comment.size();
+        if (type.function_signature) {
+            const auto& signature = *type.function_signature;
+            bytes += sizeof(signature) + signature.return_type.size() + signature.calling_convention.size() +
+                     signature.return_storage.size();
+            for (const auto& parameter : signature.parameters)
+                bytes += sizeof(parameter) + parameter.id.size() + parameter.name.size() + parameter.type_id.size() +
+                         parameter.storage.size() + parameter.comment.size();
+        }
+        return bytes;
+    }
+
+    /// Adds a descriptor only when it fits the fixed project-revision cache budget.
+    void remember(const core::DataTypeDescriptor& type) const {
+        constexpr std::size_t maximum_cached_bytes{8U * 1024U * 1024U};
+        constexpr std::size_t maximum_cached_types{4096U};
+        const auto bytes = estimate_bytes(type);
+        if (bytes > maximum_cached_bytes)
+            return;
+        std::scoped_lock lock{cache_mutex};
+        if (by_id.contains(type.id) || by_id.size() >= maximum_cached_types ||
+            bytes > maximum_cached_bytes - cached_descriptor_bytes)
+            return;
+        by_id.emplace(type.id, type);
+        if (size_by_id.size() < maximum_cached_types || size_by_id.contains(type.id))
+            size_by_id.insert_or_assign(type.id, type.size);
+        cached_descriptor_bytes += bytes;
+    }
 };
 
 /// Retains the compact project symbol view needed by native decompilation for one project revision.
@@ -1573,8 +1760,8 @@ struct ProjectSymbolCatalogSnapshot final {
     std::vector<std::size_t> named_function_symbol_indices_by_address;
     /// Exact Windows CFG dispatcher entries from function symbols.
     std::set<std::uint64_t> guard_dispatch_function_entries;
-    /// Full project symbol count retained for aggregate telemetry.
-    std::uint64_t project_symbol_count{};
+    /// Number of external import symbols selected through the classification index.
+    std::uint64_t import_catalog_symbol_count{};
     /// Import-provenance symbols in the full project symbol catalog.
     std::uint64_t import_source_symbol_count{};
     /// External-kind symbols in the full project symbol catalog.
@@ -1605,6 +1792,14 @@ struct ProjectSymbolCatalogAccess final {
     std::span<const core::Symbol> symbols, const ProjectTypeSnapshot& data_types,
     std::span<const core::DataObject> data_objects,
     const core::AddressSpaceId& address_space) {
+    std::vector<std::string> referenced_type_ids;
+    referenced_type_ids.reserve(symbols.size());
+    for (const auto& symbol : symbols)
+        if (symbol.kind == core::SymbolKind::data && symbol.address && symbol.address->space == address_space &&
+            symbol.data_type)
+            referenced_type_ids.push_back(symbol.data_type->value());
+    const auto type_sizes = data_types.type_sizes_by_ids(referenced_type_ids);
+
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
     std::map<core::Address, const core::DataObject*> data_objects_by_start;
     for (const auto& data_object : data_objects)
@@ -1628,9 +1823,9 @@ struct ProjectSymbolCatalogAccess final {
         // A typed PDB symbol carries its whole declared extent, allowing the native symbol table to map array slots.
         if (symbol.data_type) {
             description.type_name = symbol.data_type->value();
-            const auto type = data_types.by_id.find(symbol.data_type->value());
-            if (type != data_types.by_id.end())
-                description.size = type->second.size;
+            if (const auto type_size = type_sizes.find(symbol.data_type->value()); type_size != type_sizes.end())
+                description.size = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    type_size->second, std::numeric_limits<std::uint32_t>::max()));
         }
         // Legacy project symbol events may omit type identity; reuse only an exact data object in that case.
         const auto data_object = data_objects_by_start.find(*symbol.address);
@@ -1696,8 +1891,10 @@ public:
                                   std::shared_ptr<ContractPcodeProvider> pcode,
                                   core::AddressSpaceId address_space, core::FunctionSnapshot root,
                                   std::string& exception_stage,
-                                  std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {})
+                                   std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {},
+                                   std::shared_ptr<const ProjectTypeSnapshot> data_types = {})
         : address_space_(std::move(address_space)),
+          query_(query), data_types_(std::move(data_types)),
           instruction_cache_(instruction_cache ? std::move(instruction_cache)
                                                : std::make_shared<QueryInstructionSnapshotCache>(query)) {
         if (!query || !project_catalog)
@@ -1707,7 +1904,7 @@ public:
         const auto& project_symbols = project_catalog->symbols;
         guard_dispatch_function_entries_ = project_catalog->guard_dispatch_function_entries;
         project_catalog_ = project_catalog;
-        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.project_symbol_count = project_catalog->import_catalog_symbol_count;
         evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
         evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
         evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
@@ -1874,7 +2071,7 @@ public:
             indirect_calls_.push_back(std::move(*target));
         }
         // The candidate scanners count only their relevant catalog view; keep the original project-wide evidence.
-        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.project_symbol_count = project_catalog->import_catalog_symbol_count;
         evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
         evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
         evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
@@ -1886,9 +2083,9 @@ public:
     /// @return A named project function/global or verified import, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
-        const auto target = target_at(address);
-        if (target)
-            return function_symbol(*target);
+        const auto imported_target = target_at(address);
+        if (imported_target)
+            return function_symbol(*imported_target);
         const auto call = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& candidate) {
             return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
         });
@@ -1906,32 +2103,68 @@ public:
                              });
         if (direct_callee != direct_callee_symbols_.end() && direct_callee->address == address)
             return *direct_callee;
-        if (!project_catalog_)
-            return std::nullopt;
-        const auto& function_indices = project_catalog_->named_function_symbol_indices_by_address;
-        const auto& project_symbols = project_catalog_->symbols;
-        const auto project_function = std::lower_bound(
-            function_indices.begin(), function_indices.end(), address,
-            [&](std::size_t symbol_index, std::uint64_t requested_address) {
-                return project_symbols[symbol_index].address->offset < requested_address;
-            });
-        if (project_function != function_indices.end()) {
-            const core::Symbol& symbol = project_symbols[*project_function];
-            if (symbol.address->offset == address)
-                return recode::decompiler::SymbolDescription{.address = address,
-                                                              .name = symbol.name,
-                                                              .namespace_name = symbol.namespace_name,
-                                                              .kind = recode::decompiler::SymbolKind::function,
-                                                              .space = address_space_.name()};
+        if (project_catalog_) {
+            const auto& function_indices = project_catalog_->named_function_symbol_indices_by_address;
+            const auto& project_symbols = project_catalog_->symbols;
+            const auto project_function = std::lower_bound(
+                function_indices.begin(), function_indices.end(), address,
+                [&](std::size_t symbol_index, std::uint64_t requested_address) {
+                    return project_symbols[symbol_index].address->offset < requested_address;
+                });
+            if (project_function != function_indices.end()) {
+                const core::Symbol& symbol = project_symbols[*project_function];
+                if (symbol.address->offset == address)
+                    return recode::decompiler::SymbolDescription{.address = address,
+                                                                  .name = symbol.name,
+                                                                  .namespace_name = symbol.namespace_name,
+                                                                  .kind = recode::decompiler::SymbolKind::function,
+                                                                  .space = address_space_.name()};
+            }
+            const auto& named_data_symbols = project_catalog_->named_data_symbols;
+            const auto data_symbol = std::lower_bound(named_data_symbols.begin(), named_data_symbols.end(), address,
+                                                      [](const auto& candidate, std::uint64_t requested_address) {
+                                                          return candidate.address < requested_address;
+                                                      });
+            if (data_symbol != named_data_symbols.end() && data_symbol->address == address)
+                return *data_symbol;
         }
-        const auto& named_data_symbols = project_catalog_->named_data_symbols;
-        const auto data_symbol = std::lower_bound(named_data_symbols.begin(), named_data_symbols.end(), address,
-                                                  [](const auto& candidate, std::uint64_t requested_address) {
-                                                      return candidate.address < requested_address;
-                                                  });
-        return data_symbol == named_data_symbols.end() || data_symbol->address != address
-                   ? std::nullopt
-                   : std::optional{*data_symbol};
+        const auto scoped_data = std::ranges::find_if(scoped_data_symbols_, [&](const auto& candidate) {
+            return candidate.address == address && candidate.space == address_space_.name();
+        });
+        if (scoped_data != scoped_data_symbols_.end())
+            return *scoped_data;
+        if (!query_)
+            return std::nullopt;
+        if (const auto cached = exact_symbol_cache_.find(address); cached != exact_symbol_cache_.end())
+            return cached->second;
+
+        const core::Address target{address_space_, address};
+        if (auto function = project_function_identity_symbol_description(query_->function_at(target), target)) {
+            exact_symbol_cache_.emplace(address, function);
+            return function;
+        }
+        const std::array<core::AddressRange, 1U> exact_range{core::AddressRange{target, target}};
+        const auto symbols = query_->symbols_of_kind_in_address_ranges(core::SymbolKind::data, exact_range);
+        if (!symbols)
+            throw_listing_query_error("Unable to resolve an exact project data symbol", symbols.error());
+        std::vector<core::DataObject> data_objects;
+        const std::array<core::Address, 1U> exact_address{target};
+        const auto objects = query_->data_objects_starting_at(exact_address);
+        if (!objects)
+            throw_listing_query_error("Unable to resolve an exact project data-object extent", objects.error());
+        data_objects = *objects;
+        static const ProjectTypeSnapshot empty_types;
+        const auto& types = data_types_ ? *data_types_ : empty_types;
+        auto descriptions = project_data_symbol_descriptions(
+            *symbols, types, data_objects, address_space_);
+        const auto selected = std::ranges::find_if(descriptions, [&](const auto& candidate) {
+            return candidate.address == address && candidate.space == address_space_.name();
+        });
+        std::optional<recode::decompiler::SymbolDescription> result;
+        if (selected != descriptions.end())
+            result = *selected;
+        exact_symbol_cache_.emplace(address, result);
+        return result;
     }
 
     /// Returns names for project data, direct callees, and verified import targets.
@@ -1952,6 +2185,10 @@ public:
     /// @return Relevant data symbols and all direct/imported function symbols in stable address order.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription>
     symbols_for_data_accesses(std::span<const recode::decompiler::DataAccessDescription> accesses) const override {
+        telemetry::Span span{"decompiler.provider.symbols.data_access_scope", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        span.attribute("recode.decompiler.provider.symbols.access_count",
+                       static_cast<std::int64_t>(accesses.size()));
         using Access = recode::decompiler::DataAccessDescription;
         std::vector<Access> sorted_accesses;
         sorted_accesses.reserve(accesses.size());
@@ -1985,54 +2222,131 @@ public:
         static const std::vector<std::uint64_t> empty_prefix;
         const auto& data_symbols = project_catalog_ ? project_catalog_->named_data_symbols : empty_symbols;
         const auto& prefix_max_end = project_catalog_ ? project_catalog_->named_data_symbol_prefix_max_end : empty_prefix;
-        std::vector<std::size_t> matching_data_indices;
-        for (const Access& access : normalized_accesses) {
-            if (data_symbols.empty())
-                break;
-            const auto first_candidate = prefix_max_end.size() == data_symbols.size()
-                                             ? static_cast<std::size_t>(std::distance(
-                                                   prefix_max_end.begin(),
-                                                   std::lower_bound(prefix_max_end.begin(), prefix_max_end.end(),
-                                                                    access.first)))
-                                             : 0U;
-            for (std::size_t index = first_candidate; index < data_symbols.size(); ++index) {
-                const auto& symbol = data_symbols[index];
-                if (symbol.address > access.last)
-                    break;
+        std::vector<recode::decompiler::SymbolDescription> matching_data_symbols;
+        if (!data_symbols.empty()) {
+            std::vector<std::size_t> matching_data_indices;
+            for (const Access& access : normalized_accesses) {
+                const auto first_candidate = prefix_max_end.size() == data_symbols.size()
+                                                 ? static_cast<std::size_t>(std::distance(
+                                                       prefix_max_end.begin(),
+                                                       std::lower_bound(prefix_max_end.begin(), prefix_max_end.end(),
+                                                                        access.first)))
+                                                 : 0U;
+                for (std::size_t index = first_candidate; index < data_symbols.size(); ++index) {
+                    const auto& symbol = data_symbols[index];
+                    if (symbol.address > access.last)
+                        break;
+                    const bool matching_space = access.address_space_unresolved
+                                                    ? symbol.space == address_space_.name()
+                                                    : symbol.space == access.space;
+                    if (!matching_space)
+                        continue;
+                    const std::uint64_t extent =
+                        symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+                    const std::uint64_t symbol_last = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                          ? std::numeric_limits<std::uint64_t>::max()
+                                                          : symbol.address + extent;
+                    if (symbol_last >= access.first)
+                        matching_data_indices.push_back(index);
+                }
+            }
+            std::ranges::sort(matching_data_indices);
+            matching_data_indices.erase(std::unique(matching_data_indices.begin(), matching_data_indices.end()),
+                                        matching_data_indices.end());
+            matching_data_symbols.reserve(matching_data_indices.size());
+            for (const std::size_t index : matching_data_indices)
+                matching_data_symbols.push_back(data_symbols[index]);
+        } else if (query_ && data_types_ && !normalized_accesses.empty()) {
+            const std::uint64_t lookback = data_types_->maximum_type_size > 0U
+                                               ? data_types_->maximum_type_size - 1U
+                                               : 0U;
+            std::vector<core::AddressRange> ranges;
+            ranges.reserve(normalized_accesses.size());
+            for (const Access& access : normalized_accesses) {
                 const bool matching_space = access.address_space_unresolved
-                                                ? symbol.space == address_space_.name()
-                                                : symbol.space == access.space;
+                                                ? true
+                                                : access.space == address_space_.name();
                 if (!matching_space)
                     continue;
-                const std::uint64_t extent =
-                    symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
-                const std::uint64_t symbol_last = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
-                                                      ? std::numeric_limits<std::uint64_t>::max()
-                                                      : symbol.address + extent;
-                if (symbol_last >= access.first)
-                    matching_data_indices.push_back(index);
+                const auto first = access.first > lookback ? access.first - lookback : 0U;
+                if (!ranges.empty() && ranges.back().start.space == address_space_ &&
+                    (ranges.back().end.offset == std::numeric_limits<std::uint64_t>::max() ||
+                     first <= ranges.back().end.offset + 1U)) {
+                    ranges.back().end.offset = std::max(ranges.back().end.offset, access.last);
+                } else {
+                    ranges.push_back(core::AddressRange{core::Address{address_space_, first},
+                                                        core::Address{address_space_, access.last}});
+                }
+            }
+            span.attribute("recode.decompiler.provider.symbols.range_count",
+                           static_cast<std::int64_t>(ranges.size()));
+            span.attribute("recode.decompiler.provider.symbols.lookback_bytes",
+                           static_cast<std::int64_t>(lookback));
+            if (!ranges.empty()) {
+                const auto selected_symbols = query_->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+                if (!selected_symbols)
+                    throw_listing_query_error("Unable to query access-scoped global symbols", selected_symbols.error());
+
+                std::vector<core::Address> untyped_symbol_addresses;
+                untyped_symbol_addresses.reserve(selected_symbols->size());
+                for (const auto& symbol : *selected_symbols)
+                    if (symbol.kind == core::SymbolKind::data && !symbol.data_type && symbol.address)
+                        untyped_symbol_addresses.push_back(*symbol.address);
+                std::ranges::sort(untyped_symbol_addresses);
+                untyped_symbol_addresses.erase(
+                    std::unique(untyped_symbol_addresses.begin(), untyped_symbol_addresses.end()),
+                    untyped_symbol_addresses.end());
+
+                std::vector<core::DataObject> exact_data_objects;
+                constexpr std::size_t data_object_page_size{512U};
+                for (std::size_t offset{}; offset < untyped_symbol_addresses.size(); offset += data_object_page_size) {
+                    const auto count = std::min(data_object_page_size, untyped_symbol_addresses.size() - offset);
+                    const auto selected_objects = query_->data_objects_starting_at(
+                        std::span<const core::Address>{untyped_symbol_addresses}.subspan(offset, count));
+                    if (!selected_objects)
+                        throw_listing_query_error("Unable to query exact data-object extents", selected_objects.error());
+                    exact_data_objects.insert(exact_data_objects.end(), selected_objects->begin(), selected_objects->end());
+                }
+                static const ProjectTypeSnapshot empty_types;
+                const auto& types = data_types_ ? *data_types_ : empty_types;
+                auto projected_symbols = project_data_symbol_descriptions(
+                    *selected_symbols, types, exact_data_objects, address_space_);
+                matching_data_symbols.reserve(projected_symbols.size());
+                for (auto& symbol : projected_symbols) {
+                    const auto symbol_extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+                    const auto symbol_last = symbol_extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                 ? std::numeric_limits<std::uint64_t>::max()
+                                                 : symbol.address + symbol_extent;
+                    const bool overlaps = std::ranges::any_of(normalized_accesses, [&](const Access& access) {
+                        const bool same_space = access.address_space_unresolved || access.space == symbol.space;
+                        return same_space && symbol.address <= access.last && symbol_last >= access.first;
+                    });
+                    if (overlaps)
+                        matching_data_symbols.push_back(std::move(symbol));
+                }
             }
         }
-        std::ranges::sort(matching_data_indices);
-        matching_data_indices.erase(std::unique(matching_data_indices.begin(), matching_data_indices.end()),
-                                    matching_data_indices.end());
-
+        scoped_data_symbols_ = matching_data_symbols;
         std::vector<recode::decompiler::SymbolDescription> result;
-        result.reserve(matching_data_indices.size() + direct_callee_symbols_.size() + targets_.size() +
+        result.reserve(matching_data_symbols.size() + direct_callee_symbols_.size() + targets_.size() +
                        indirect_calls_.size() + branch_calls_.size());
-        for (const std::size_t index : matching_data_indices)
-            result.push_back(data_symbols[index]);
+        result.insert(result.end(), matching_data_symbols.begin(), matching_data_symbols.end());
         append_function_symbols(result);
         std::ranges::sort(result, [](const auto& left, const auto& right) {
             return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
         });
+        span.attribute("recode.decompiler.provider.symbols.returned_data_count",
+                       static_cast<std::int64_t>(matching_data_symbols.size()));
+        span.attribute("recode.decompiler.provider.symbols.returned_function_count",
+                       static_cast<std::int64_t>(result.size() - matching_data_symbols.size()));
+        span.result("access_scoped_symbols_loaded");
         return result;
     }
 
     /// Returns how many semantic globals are retained by the shared project revision catalog.
     /// @return Number of named data symbols available to access-scoped lookup.
     [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
-        return project_catalog_ ? project_catalog_->named_data_symbols.size() : 0U;
+        return scoped_data_symbols_.size();
     }
 
     /// Returns how many distinct named direct callees were captured from the root body.
@@ -2169,6 +2483,10 @@ private:
 
     /// Address space shared by the function entry and matching import table slots.
     core::AddressSpaceId address_space_;
+    /// Revision-pinned query used for bounded per-function symbol lookups.
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Shared project type facts used to compute extents for only the selected global symbols.
+    std::shared_ptr<const ProjectTypeSnapshot> data_types_;
     /// Verified call-site/slot mappings, immutable for the native decompilation request.
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
@@ -2181,6 +2499,10 @@ private:
     std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache_;
     /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
     std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
+    /// Data symbols selected for this function's observed accesses and retained for exact later lookups.
+    mutable std::vector<recode::decompiler::SymbolDescription> scoped_data_symbols_;
+    /// One-request exact positive/negative symbol lookups for native providers not covered by the access batch.
+    mutable std::unordered_map<std::uint64_t, std::optional<recode::decompiler::SymbolDescription>> exact_symbol_cache_;
     /// Pins the shared global symbol index for the same SQLite revision used by the rest of this request.
     std::shared_ptr<const ProjectSymbolCatalogSnapshot> project_catalog_;
     /// Exact CFG dispatcher identities derived from the same pinned project symbol query, avoiding another full copy.
@@ -2199,16 +2521,12 @@ public:
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
         if (!types_)
             return std::nullopt;
-        auto found = types_->by_id.find(std::string{name});
-        if (found == types_->by_id.end()) {
-            const auto named_id = types_->id_by_name.find(std::string{name});
-            if (named_id == types_->id_by_name.end())
-                return std::nullopt;
-            found = types_->by_id.find(named_id->second);
-        }
-        if (found == types_->by_id.end())
+        auto found = types_->type_by_id(name);
+        if (!found)
+            found = types_->type_by_name(name);
+        if (!found)
             return std::nullopt;
-        return describe(found->second);
+        return describe(*found);
     }
 
 private:
@@ -2225,10 +2543,10 @@ private:
     [[nodiscard]] std::string source_name(std::string_view type_id, std::set<std::string>& active) const {
         if (!types_)
             return std::string{type_id};
-        const auto found = types_->by_id.find(std::string{type_id});
-        if (found == types_->by_id.end())
+        const auto found = types_->type_by_id(type_id);
+        if (!found)
             return std::string{type_id};
-        const auto& type = found->second;
+        const auto& type = *found;
         if (!active.insert(type.id).second)
             return qualified_name(type);
         if (type.kind == core::DataTypeKind::pointer) {
@@ -2719,19 +3037,18 @@ private:
     windows_float_parameter_storage(const core::DataTypeId& type_id, std::size_t parameter_index) const {
         if (!types_ || architecture_.pointer_size != 8U || parameter_index >= 4U)
             return std::nullopt;
-        const core::DataTypeDescriptor* type = nullptr;
+        std::optional<core::DataTypeDescriptor> type;
         std::set<std::string> visited;
         std::string current_id = type_id.value();
         while (visited.insert(current_id).second) {
-            const auto found = types_->by_id.find(current_id);
-            if (found == types_->by_id.end())
+            type = types_->type_by_id(current_id);
+            if (!type)
                 return std::nullopt;
-            type = std::addressof(found->second);
             if (type->kind != core::DataTypeKind::typedef_type)
                 break;
             current_id = type->element_type;
         }
-        if (type == nullptr || type->kind != core::DataTypeKind::floating_point ||
+        if (!type || type->kind != core::DataTypeKind::floating_point ||
             (type->size != 4U && type->size != 8U))
             return std::nullopt;
 
@@ -3749,7 +4066,7 @@ public:
             exception_stage = "imported_tail_call_provider_setup";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
-                exception_stage, instruction_snapshot_cache);
+                exception_stage, instruction_snapshot_cache, project_types);
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -3782,7 +4099,7 @@ public:
                            static_cast<std::int64_t>(imported_tail_evidence.decoded_jump_count));
             span.attribute("recode.decompiler.imported_tail_decoded_pcode_operation_count",
                            static_cast<std::int64_t>(imported_tail_evidence.decoded_pcode_operation_count));
-            span.attribute("recode.decompiler.imported_tail_project_symbol_count",
+            span.attribute("recode.decompiler.imported_tail_catalog_symbol_count",
                            static_cast<std::int64_t>(imported_tail_evidence.project_symbol_count));
             span.attribute("recode.decompiler.imported_tail_import_source_symbol_count",
                            static_cast<std::int64_t>(imported_tail_evidence.import_source_symbol_count));
@@ -4437,7 +4754,9 @@ private:
         const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
         const std::shared_ptr<const ProjectTypeSnapshot>& types, const core::AddressSpaceId& address_space,
         std::string& exception_stage) const {
+        static_cast<void>(types); // Data types are used only after a function's data accesses are known.
         constexpr std::size_t maximum_shared_catalog_bytes{64U * 1024U * 1024U};
+        constexpr std::size_t maximum_import_catalog_rows{16'384U};
         telemetry::Span span{"decompiler.provider.symbols.snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "decompiler"};
         if (!project_query) {
@@ -4447,12 +4766,13 @@ private:
         const auto revision = project_query->current_revision().value;
         const auto address_name = address_space.name();
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
+        span.attribute("recode.decompiler.provider.symbols.catalog_kind", "external_import_symbols");
         std::scoped_lock cache_lock{project_symbol_catalog_mutex_};
         if (project_symbol_catalog_ && project_symbol_catalog_->revision == revision &&
             project_symbol_catalog_->address_space == address_name) {
             span.attribute("recode.decompiler.provider.symbols.cache_hit", true);
-            span.attribute("recode.decompiler.provider.symbols.count",
-                           static_cast<std::int64_t>(project_symbol_catalog_->project_symbol_count));
+            span.attribute("recode.decompiler.provider.symbols.import_count",
+                           static_cast<std::int64_t>(project_symbol_catalog_->symbols.size()));
             span.attribute("recode.decompiler.provider.symbols.retained_bytes",
                            static_cast<std::int64_t>(project_symbol_catalog_->estimated_heap_bytes));
             span.result("cache_hit");
@@ -4463,198 +4783,74 @@ private:
         auto catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
         catalog->revision = revision;
         catalog->address_space = address_name;
-        // Serialize the cold page walk across workers. Keeping only relevant identities bounds both SQLite decoding
-        // work and the revision cache; type descriptors remain in the existing shared ProjectTypeSnapshot.
-        const auto append_symbol = [&](core::Symbol symbol) {
-            catalog->import_source_symbol_count += static_cast<std::uint64_t>(symbol.source == core::SymbolSource::import);
-            catalog->external_kind_symbol_count += static_cast<std::uint64_t>(symbol.kind == core::SymbolKind::external);
-            const bool imported = symbol.kind == core::SymbolKind::external &&
-                                  symbol.source == core::SymbolSource::import && !symbol.name.empty();
-            catalog->imported_symbol_count += static_cast<std::uint64_t>(imported);
-            catalog->same_space_import_count += static_cast<std::uint64_t>(
-                imported && symbol.address && symbol.address->space == address_space);
-            if (symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
-                symbol.address && symbol.address->space == address_space)
-                catalog->import_slot_addresses.push_back(symbol.address->offset);
-            // GZF references point from an IAT cell to an external program key. Keep those named API identities
-            // even though the external endpoint is not a RAM address; the callsite resolver assigns the exact IAT
-            // slot only after following that saved reference.
-            const bool opaque_import_identity = imported && !symbol.external_identity.empty();
-            const bool local_address = symbol.address && symbol.address->space == address_space;
-            if ((!local_address && !opaque_import_identity) || symbol.name.empty())
-                return;
-            const bool needed = symbol.kind == core::SymbolKind::function || symbol.kind == core::SymbolKind::data ||
-                                (symbol.kind == core::SymbolKind::external &&
-                                 symbol.source == core::SymbolSource::import);
-            if (needed)
-                catalog->symbols.push_back(std::move(symbol));
-        };
         using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
         constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
-        exception_stage = "project_symbol_query";
+        exception_stage = "project_import_symbol_query";
         std::size_t symbol_offset{};
         std::size_t symbol_page_count{};
         std::optional<std::size_t> symbol_total;
-        bool symbol_paging_unsupported{};
         while (!symbol_total || symbol_offset < *symbol_total) {
-            const auto page = project_query->project_model_enumeration_page(
-                {EnumerationKind::symbols}, symbol_offset, page_size);
+            const auto page = project_query->project_symbol_classification_page(
+                core::SymbolKind::external, core::SymbolSource::import, symbol_offset, page_size);
             if (!page) {
-                if (page.error().code == core::DiagnosticCode::unsupported && symbol_offset == 0U) {
-                    symbol_paging_unsupported = true;
-                    break;
-                }
-                span.fail(page.error(), "read_symbol_page");
-                throw std::runtime_error("Unable to read project symbol page: " + page.error().message);
+                span.fail(page.error(), "read_import_symbol_page");
+                throw std::runtime_error("Unable to read indexed imported symbol page: " + page.error().message);
             }
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
                     *page, EnumerationKind::symbols, symbol_offset, page_size, symbol_total);
                 !valid) {
-                span.fail(valid.error(), "validate_symbol_page");
-                throw std::runtime_error("Invalid project symbol page: " + valid.error().message);
+                span.fail(valid.error(), "validate_import_symbol_page");
+                throw std::runtime_error("Invalid indexed imported symbol page: " + valid.error().message);
             }
             ++symbol_page_count;
             const auto* rows = std::get_if<std::vector<core::Symbol>>(&page->rows);
             if (rows == nullptr)
-                throw std::runtime_error("Project symbol page returned a different row family");
+                throw std::runtime_error("Imported symbol page returned a different row family");
             symbol_total = page->total_count;
-            for (const auto& row : *rows)
-                append_symbol(row);
+            if (*symbol_total > maximum_import_catalog_rows) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Imported symbol catalog exceeds the 16,384-row bounded decompiler metadata limit");
+                span.fail(error, "validate_import_catalog_size");
+                throw std::runtime_error(error.message);
+            }
+            for (const auto& symbol : *rows) {
+                if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import)
+                    continue;
+                ++catalog->import_source_symbol_count;
+                ++catalog->external_kind_symbol_count;
+                ++catalog->imported_symbol_count;
+                if (symbol.address && symbol.address->space == address_space) {
+                    ++catalog->same_space_import_count;
+                    catalog->import_slot_addresses.push_back(symbol.address->offset);
+                }
+                // Opaque GZF external identities need their retained import spelling even when no native slot address
+                // exists on the symbol row. Address-only slots are kept separately for memory volatility handling.
+                if (!symbol.name.empty() &&
+                    ((symbol.address && symbol.address->space == address_space) ||
+                     !symbol.external_identity.empty()))
+                    catalog->symbols.push_back(symbol);
+            }
             if (rows->empty())
                 break;
             symbol_offset += rows->size();
         }
-        if (symbol_paging_unsupported) {
-            exception_stage = "project_symbol_query_full_fallback";
-            const auto all_symbols = project_query->symbols();
-            for (const auto& symbol : all_symbols)
-                append_symbol(symbol);
-            symbol_total = all_symbols.size();
-        }
-        catalog->project_symbol_count = symbol_total.value_or(0U);
-        span.attribute("recode.decompiler.provider.symbols.page_count",
-                       static_cast<std::int64_t>(symbol_page_count));
+        catalog->import_catalog_symbol_count = symbol_total.value_or(0U);
+        span.attribute("recode.decompiler.provider.symbols.page_count", static_cast<std::int64_t>(symbol_page_count));
         span.attribute("recode.decompiler.provider.symbols.page_size", static_cast<std::int64_t>(page_size));
-        span.attribute("recode.decompiler.provider.symbols.page_mode", "project_model_offset");
+        span.attribute("recode.decompiler.provider.symbols.page_mode", "symbols_by_classification_index");
         std::ranges::sort(catalog->import_slot_addresses);
         catalog->import_slot_addresses.erase(
             std::unique(catalog->import_slot_addresses.begin(), catalog->import_slot_addresses.end()),
             catalog->import_slot_addresses.end());
 
-        // Native child bodies can discover direct calls beyond the root's captured edges. Keep a compact index into
-        // the retained catalog so those lookups stay logarithmic without duplicating every function name in RAM.
-        catalog->named_function_symbol_indices_by_address.reserve(catalog->symbols.size());
-        for (std::size_t index = 0U; index < catalog->symbols.size(); ++index) {
-            const auto& symbol = catalog->symbols[index];
-            if (symbol.kind == core::SymbolKind::function && symbol.address &&
-                symbol.address->space == address_space && !symbol.name.empty())
-                catalog->named_function_symbol_indices_by_address.push_back(index);
-        }
-        std::ranges::sort(catalog->named_function_symbol_indices_by_address,
-                          [&](std::size_t left_index, std::size_t right_index) {
-                              const auto& left = catalog->symbols[left_index];
-                              const auto& right = catalog->symbols[right_index];
-                              if (left.address->offset != right.address->offset)
-                                  return left.address->offset < right.address->offset;
-                              if (left.primary != right.primary)
-                                  return left.primary;
-                              if (left.source_priority != right.source_priority)
-                                  return left.source_priority > right.source_priority;
-                              return std::tie(left.namespace_name, left.name) <
-                                     std::tie(right.namespace_name, right.name);
-                          });
-        catalog->named_function_symbol_indices_by_address.erase(
-            std::unique(catalog->named_function_symbol_indices_by_address.begin(),
-                        catalog->named_function_symbol_indices_by_address.end(),
-                        [&](std::size_t left_index, std::size_t right_index) {
-                            return catalog->symbols[left_index].address->offset ==
-                                   catalog->symbols[right_index].address->offset;
-                        }),
-            catalog->named_function_symbol_indices_by_address.end());
-
-        std::vector<core::DataObject> exact_data_objects;
-        std::set<core::Address> untyped_symbol_addresses;
-        for (const auto& symbol : catalog->symbols)
-            if (symbol.kind == core::SymbolKind::data && !symbol.data_type && symbol.address)
-                untyped_symbol_addresses.insert(*symbol.address);
-        if (!untyped_symbol_addresses.empty()) {
-            std::vector<core::Address> addresses(untyped_symbol_addresses.begin(), untyped_symbol_addresses.end());
-            exact_data_objects.reserve(addresses.size());
-            bool address_lookup_unsupported{};
-            for (std::size_t offset = 0; offset < addresses.size(); offset += page_size) {
-                const auto count = std::min(page_size, addresses.size() - offset);
-                exception_stage = "imported_data_object_query";
-                const auto page = project_query->data_objects_starting_at(
-                    std::span<const core::Address>{addresses}.subspan(offset, count));
-                if (!page) {
-                    if (page.error().code == core::DiagnosticCode::unsupported) {
-                        address_lookup_unsupported = true;
-                        break;
-                    }
-                    span.fail(page.error(), "read_exact_data_objects");
-                    throw std::runtime_error("Unable to read exact typed-data roots: " + page.error().message);
-                }
-                exact_data_objects.insert(exact_data_objects.end(), page->begin(), page->end());
-            }
-            if (address_lookup_unsupported) {
-                exception_stage = "imported_data_object_page_fallback";
-                std::size_t offset{};
-                std::optional<std::size_t> total;
-                while (!total || offset < *total) {
-                    const auto page = project_query->project_model_enumeration_page(
-                        {EnumerationKind::data_objects}, offset, page_size);
-                    if (!page)
-                        throw std::runtime_error("Unable to read project data-object page: " + page.error().message);
-                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                            *page, EnumerationKind::data_objects, offset, page_size, total);
-                        !valid)
-                        throw std::runtime_error("Invalid project data-object page: " + valid.error().message);
-                    const auto* rows = std::get_if<std::vector<core::DataObject>>(&page->rows);
-                    if (rows == nullptr)
-                        throw std::runtime_error("Project data-object page returned a different row family");
-                    total = page->total_count;
-                    for (const auto& row : *rows)
-                        if (untyped_symbol_addresses.contains(row.range.start))
-                            exact_data_objects.push_back(row);
-                    if (rows->empty())
-                        break;
-                    offset += rows->size();
-                }
-            }
-        }
-
-        exception_stage = "imported_global_symbol_projection";
-        if (types)
-            catalog->named_data_symbols = project_data_symbol_descriptions(
-                catalog->symbols, *types, exact_data_objects, address_space);
-        catalog->named_data_symbol_prefix_max_end.reserve(catalog->named_data_symbols.size());
-        std::uint64_t prefix_max_end{};
-        bool first_data_symbol = true;
-        for (const auto& symbol : catalog->named_data_symbols) {
-            const std::uint64_t extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
-            const std::uint64_t symbol_end = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
-                                                 ? std::numeric_limits<std::uint64_t>::max()
-                                                 : symbol.address + extent;
-            prefix_max_end = first_data_symbol ? symbol_end : std::max(prefix_max_end, symbol_end);
-            first_data_symbol = false;
-            catalog->named_data_symbol_prefix_max_end.push_back(prefix_max_end);
-        }
-        catalog->guard_dispatch_function_entries =
-            guard_dispatch_function_entries(catalog->symbols, address_space);
-
-        // Estimate every retained dynamic name plus the native map/vector structures before shared-cache admission.
         std::size_t estimated_bytes = sizeof(ProjectSymbolCatalogSnapshot) +
                                       catalog->symbols.capacity() * sizeof(core::Symbol) +
-                                      catalog->import_slot_addresses.capacity() * sizeof(std::uint64_t) +
-                                      catalog->named_data_symbols.capacity() *
-                                          sizeof(recode::decompiler::SymbolDescription) +
-                                      catalog->named_data_symbol_prefix_max_end.capacity() * sizeof(std::uint64_t) +
-                                      catalog->named_function_symbol_indices_by_address.capacity() *
-                                          sizeof(std::size_t);
+                                      catalog->import_slot_addresses.capacity() * sizeof(std::uint64_t);
         const auto add_estimate = [&estimated_bytes](std::size_t amount) {
             estimated_bytes = amount > std::numeric_limits<std::size_t>::max() - estimated_bytes
-                                   ? std::numeric_limits<std::size_t>::max()
-                                   : estimated_bytes + amount;
+                                  ? std::numeric_limits<std::size_t>::max()
+                                  : estimated_bytes + amount;
         };
         for (const auto& symbol : catalog->symbols) {
             add_estimate(symbol.id.value().capacity() + symbol.external_identity.capacity() + symbol.name.capacity() +
@@ -4662,31 +4858,25 @@ private:
             if (symbol.data_type)
                 add_estimate(symbol.data_type->value().capacity());
         }
-        for (const auto& symbol : catalog->named_data_symbols)
-            add_estimate(symbol.name.capacity() + symbol.namespace_name.capacity() + symbol.space.capacity() +
-                         3U * sizeof(void*));
-        add_estimate(catalog->guard_dispatch_function_entries.size() * (sizeof(std::uint64_t) + 48U));
         catalog->estimated_heap_bytes = estimated_bytes;
         span.attribute("recode.decompiler.provider.symbols.cache_hit", false);
-        span.attribute("recode.decompiler.provider.symbols.count",
-                       static_cast<std::int64_t>(catalog->project_symbol_count));
+        span.attribute("recode.decompiler.provider.symbols.import_count",
+                       static_cast<std::int64_t>(catalog->import_catalog_symbol_count));
         span.attribute("recode.decompiler.provider.symbols.retained_count",
                        static_cast<std::int64_t>(catalog->symbols.size()));
-        span.attribute("recode.decompiler.provider.symbols.named_data_count",
-                       static_cast<std::int64_t>(catalog->named_data_symbols.size()));
         span.attribute("recode.decompiler.provider.symbols.estimated_bytes",
                        static_cast<std::int64_t>(std::min<std::size_t>(
                            estimated_bytes, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         if (estimated_bytes <= maximum_shared_catalog_bytes) {
             project_symbol_catalog_ = catalog;
-            span.result("revision_snapshot_cached");
+            span.result("indexed_import_catalog_cached");
         } else {
-            span.result("request_snapshot_over_budget");
+            span.result("indexed_import_catalog_over_budget");
         }
         return ProjectSymbolCatalogAccess{std::move(catalog), false};
     }
 
-    /// Builds or reuses the immutable type index matching the supplied pinned project revision.
+    /// Builds or reuses a lightweight resolver for one pinned project revision without enumerating all types.
     /// @param project_query Immutable project view shared by all queries in this decompilation, or null when no
     /// project metadata provider is available.
     /// @return Immutable type index for the pinned revision, or an empty pointer when project metadata is unavailable.
@@ -4700,41 +4890,38 @@ private:
             return {};
         }
         std::scoped_lock lock(type_snapshot_mutex_);
-        std::uint64_t revision_retry_count{};
-        for (;;) {
-            const auto revision = project_query->current_revision().value;
-            if (type_snapshot_ && type_snapshot_revision_ == revision) {
-                snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
-                snapshot_span.attribute("recode.decompiler.provider.types.type_count",
-                                        static_cast<std::int64_t>(type_snapshot_->by_id.size()));
-                snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
-                                        static_cast<std::int64_t>(revision_retry_count));
-                snapshot_span.result("cache_hit");
-                return type_snapshot_;
-            }
-            const auto descriptors = project_query->data_types();
-            if (project_query->current_revision().value != revision) {
-                ++revision_retry_count;
-                continue;
-            }
-            auto snapshot = std::make_shared<ProjectTypeSnapshot>();
-            for (auto type : descriptors) {
-                const auto qualified = type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
-                snapshot->id_by_name.try_emplace(qualified, type.id);
-                if (type.namespace_name.empty())
-                    snapshot->id_by_name.try_emplace(type.name, type.id);
-                snapshot->by_id.emplace(type.id, std::move(type));
-            }
-            type_snapshot_revision_ = revision;
-            type_snapshot_ = std::move(snapshot);
-            snapshot_span.attribute("recode.decompiler.provider.types.source", "project_revision_snapshot");
-            snapshot_span.attribute("recode.decompiler.provider.types.type_count",
+        const auto revision = project_query->current_revision().value;
+        if (type_snapshot_ && type_snapshot_revision_ == revision) {
+            snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
+            snapshot_span.attribute("recode.decompiler.provider.types.cached_type_count",
                                     static_cast<std::int64_t>(type_snapshot_->by_id.size()));
-            snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
-                                    static_cast<std::int64_t>(revision_retry_count));
-            snapshot_span.result("rebuilt");
+            snapshot_span.result("cache_hit");
             return type_snapshot_;
         }
+        auto snapshot = std::make_shared<ProjectTypeSnapshot>();
+        snapshot->query = project_query;
+        if (const auto maximum_size = project_query->maximum_data_type_size_checked(); maximum_size) {
+            snapshot->maximum_type_size = std::max<std::uint64_t>(1U, *maximum_size);
+        } else if (maximum_size.error().code != core::DiagnosticCode::unsupported) {
+            snapshot_span.fail(maximum_size.error(), "read_maximum_type_size");
+            throw std::runtime_error("Unable to read indexed maximum type size: " + maximum_size.error().message);
+        }
+        if (project_query->current_revision().value != revision) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned project type resolver changed revision during setup");
+            snapshot_span.fail(error, "validate_project_revision");
+            throw std::runtime_error(error.message);
+        }
+        type_snapshot_revision_ = revision;
+        type_snapshot_ = std::move(snapshot);
+        snapshot_span.attribute("recode.decompiler.provider.types.source", "lazy_indexed_resolver");
+        snapshot_span.attribute("recode.decompiler.provider.types.maximum_size",
+                                static_cast<std::int64_t>(type_snapshot_->maximum_type_size));
+        snapshot_span.attribute("recode.decompiler.provider.types.cache_budget_bytes",
+                                static_cast<std::int64_t>(8U * 1024U * 1024U));
+        snapshot_span.result("resolver_ready");
+        return type_snapshot_;
     }
 
     /// Converts canonical architecture facts into the native frontend description without inventing x86 metadata.
