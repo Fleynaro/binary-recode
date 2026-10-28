@@ -1,0 +1,69 @@
+# Execution Report: Restore Source Selection and CodeLens in Migrated Projects
+
+## Task Statement
+
+Investigate and fix the behavioral difference between projects created by Ghidra migration and projects opened through the normal `dev:extension:real:ready` analysis workflow. In both directions, selecting source lines in a decompiled function must select the corresponding listing instructions, and selecting listing instructions must select the corresponding source lines. Migrated function files must expose the same CodeLens actions as normally analyzed function files (for example, Edit Function, Create Tests, Edit Prototype, Show Listing, Go to References, and Go to Declaration). Determine whether the code has an explicit migration-only path causing this difference, and make migrated projects behave like ordinary analyzed projects.
+
+The user attached two screenshots. The migration screenshot shows `FUN_140001000.cpp` beside the listing: the function source is selected, but the corresponding instruction range is not highlighted and the function CodeLens actions are absent. The `dev:extension:real:ready` screenshot shows the same function with the CodeLens row visible and its four instruction rows highlighted in the listing. The user expects identical bidirectional mapping and editor actions after migration.
+
+## Execution Timeline
+
+- 2026-10-28 18:58:14 UTC: Created this report before investigation.
+- Approximately 19:00 UTC: Compared the extension source lookup and CodeLens/selection paths with the backend's deferred `source/tree` behavior. Confirmed there is no migration-specific switch in the generated-source controller.
+- Approximately 19:04 UTC: Added a bounded overlay for exact function files discovered through listing navigation and passed the known function ID to source-map requests used by CodeLens, reverse source selection, and declaration resolution.
+- Approximately 19:07 UTC: Added focused tests for deferred-tree merging, root isolation, backend path precedence, bounded eviction, and LRU promotion. Fixed one TypeScript nullability issue and one import-order lint issue found by focused checks.
+- Approximately 19:10 UTC: Launched `dev:extension:real:ready`, used `rpc-agent` to load the analyzed fixture and check a function's source map, and inspected the one intentionally invalid path response in Grafana.
+- Approximately 19:12 UTC: Launched `dev:extension:real:migration` on the bundled GZF fixture. Confirmed the migrated project reached `ready` and returned the same function prototype/source-map ranges as the analyzed fixture.
+- Approximately 19:14 UTC: Removed an unnecessary tree-sized temporary ID set and reran focused frontend checks.
+- Approximately 19:16 UTC: Retried visual verification through the documented Windows computer-use runtime; the helper again failed before exposing a window.
+- Approximately 19:19 UTC: Relaunched the final ready-mode host after the last code edit and closed the older duplicate ready host. The latest ready and migration hosts remain available.
+- Approximately 19:22 UTC: Relaunched migration mode from the final packaged extension, verified `project/status` is `ready` and repeated the exact source-map request successfully, then closed the older migration host.
+- 2026-10-28 19:22 UTC: Finalized the report and checked both checkout diffs for whitespace errors.
+
+## Implementation Details
+
+There is no migration-specific editor implementation. Both workflows use the same generated-source tree and function artifacts. The discrepancy was an interaction between deliberate inventory deferral and extension-side metadata lookup:
+
+- For large catalogs, `source/tree` deliberately returns a lightweight summary rather than enumerating all generated files. The policy is documented in [`source/tree` handling](runtime/rpc/service/backend_source_rpc.cppm#L1948) and [`deferred_source_tree`](runtime/rpc/service/backend_source_rpc.cppm#L1805), with the function-inventory threshold defined in [`tree.cppm`](runtime/rpc/service/source/tree.cppm#L222). This keeps project opening from constructing an unbounded file catalog.
+- When a listing address identifies a function missing from that bounded catalog, [`openEntityInColumn`](../re-vscode/extension/src/generatedSource.ts#L446) asks `source/refreshEntity` for the exact generated path, then opens a temporary file record. Before this change it did not retain that record. Later, `findGeneratedFile` returned no match, so the CodeLens provider, editor-selection listener, and breakpoint lookup treated the open function as unknown.
+- The controller now keeps up to 256 recently opened function-source records. The cap is independent of project size; entries are refreshed in LRU order, evicted oldest first, and cleared when the project root changes. Same-root source-tree refreshes merge only missing remembered function IDs, and current backend paths take precedence. The merge uses only a 256-entry identity map for duplicate detection rather than allocating a second set proportional to the full returned tree.
+- The remembered path is registered before the editor is shown, and a CodeLens refresh event is fired. The function is therefore visible through the same lookup path as a function found in a complete source tree.
+- CodeLens generation, source-line-to-listing selection, and declaration lookup now pass the known `functionId` to `source/map`. The backend supports indexed exact-identity lookup outside the bounded workspace page; see [`source_map`](runtime/rpc/service/backend_source_rpc.cppm#L4148) and the [`source/map` API contract](runtime/rpc/API.md#L311). This avoids relying on the process-local bounded function page.
+- The small pure helper and focused tests are in [`generatedSourceInventory.ts`](../re-vscode/extension/src/generatedSourceInventory.ts#L1) and [`generatedSourceInventory.test.ts`](../re-vscode/extension/tests/generatedSourceInventory.test.ts#L1).
+
+The overlay retains metadata only (identity and source paths), never source contents. Its retained size is capped at 256 files; LRU eviction and project-root clearing prevent growth across long sessions. On a deferred tree, merging examines only that bounded overlay. If the backend explicitly supplies a complete inventory, merge checks that returned inventory once while allocating only bounded duplicate-detection state.
+
+## Problems and Resolutions
+
+- **CodeLens and bidirectional selection both disappeared for a function opened from the listing.** The large-project `source/tree` response omitted its full function-file catalog. Address-based navigation resolved the exact path but kept it only in a local variable. All three consumers later depended on the missing tree record. Resolved by retaining that exact file in the bounded overlay before showing the editor.
+- **A source-map call with a guessed path returned `-32602`.** The test initially used the display function name as its directory, while the generated artifact path was address-based (`FUN_140001000`). Grafana trace `0ee66a186f5e9578fc3e23d031dbd233` for operation `op_c5a8bf06c25a4e84afa70c33fe12f961` showed the expected ownership validation error and a 3.59 ms handler duration; it did not indicate a performance or mapping failure. Retrying with the canonical path and exact function ID succeeded in both modes.
+- **Focused TypeScript check initially reported a possibly undefined tree after a helper call.** Used the already resolved local tree root for watcher creation; the final check passes.
+- **Focused ESLint check found an import-order violation.** Reordered the readiness and inventory imports; the final focused lint passes.
+- **The first focused test command used a path relative to the repository root while `pnpm --filter recode-vscode exec` runs from the extension package directory.** Corrected the path and reran the suite successfully.
+- **Visual UI automation was unavailable.** Both `mcp__cua_repl` and the documented `@oai/sky` node-repl initialization failed with `failed to write kernel assets: The system cannot find the path specified`. The real hosts and RPC checks were still available, but a manual visual click check of CodeLens and selection highlight could not be completed in this environment.
+
+## Validation
+
+- `pnpm --filter recode-vscode exec tsx --test tests/generatedSourceInventory.test.ts`: **5 passed, 0 failed**. Run twice after the implementation, once before and once after the final bounded-memory adjustment; both runs passed. The final parallel validation took about 3.5 seconds at the command level.
+- `pnpm --filter recode-vscode typecheck`: first run failed with `TS2532` at the tree-root access after `setSourceTree`; after the correction, final run passed in 6.0 seconds as part of the final focused validation.
+- `pnpm --filter recode-vscode exec eslint src/generatedSource.ts src/generatedSourceInventory.ts tests/generatedSourceInventory.test.ts`: first completed rerun found one import-order issue; after correction, final run passed in 8.9 seconds as part of the final focused validation. An earlier invocation yielded after 30 seconds; its session identifier was not preserved by the wrapper, so its exit result could not be recovered. The process had exited before the successful rerun.
+- `git diff --check` in the frontend checkout: passed.
+- `pnpm run dev:extension:real:ready`: succeeded twice. The final run rebuilt the webview and extension, reused the unchanged backend build, prepared an analyzed fixture workspace, and launched the final ready-mode Extension Development Host. The final invocation took about 60 seconds, including dependency installation for the isolated host.
+- `pnpm run dev:extension:real:migration`: succeeded on the bundled `test_analyzers_integration.exe.gzf` fixture in about 20 seconds, reusing the unchanged backend build. `project/status` returned `state: open`, `analysisStatus: ready`; `workspace/load` reported 408 functions in the migrated project.
+- `runtime\\rpc\\rpc-agent.bat call-file ... workspace/load`: the ready fixture reported 356 functions and the expected `filler_engine_a` at `0x140001000`. The request completed in about 0.6 seconds.
+- `runtime\\rpc\\rpc-agent.bat call-file ... source/map` with canonical path `recode/functions/FUN_140001000/FUN_140001000.cpp` and `functionId: function-5368713216`: succeeded in both ready and migration projects. Both responses returned the same single-line prototype range and four instruction mappings for `0x140001006`, `0x140001009`, `0x14000100F`, and `0x140001000`; each request completed in under one second.
+- Grafana Loki confirmed `recode_telemetry_global_level_source=dotenv`, `recode_telemetry_component_levels_source=dotenv`, and TRACE level for the launched backend. The invalid-path operation trace was inspected as recorded above.
+- Full backend tests were not run because this change modifies only the VS Code extension and no backend source; focused frontend checks were used. Frontend E2E tests were not run. The visual UI interaction remains unverified because the computer-use runtime could not initialize.
+- Current runtime state: the final ready-mode host and the migration-mode host are live. The older duplicate ready host was closed after the final build.
+
+## Performance and Process Reflection
+
+Total elapsed wall-clock time was approximately 23 minutes 58 seconds, from 18:58:14 UTC to the final report at 19:22:12 UTC. Most implementation time was source tracing across the extension and the backend's deferred source-tree policy; edits took a few minutes. Focused tests and type/lint checks each completed in under 10 seconds on their final run. Ready-mode integration startup took about 30 seconds on the first launch and 60 seconds on the final launch; the final migration-mode startup took 18 seconds. Backend compilation was reused because backend sources were unchanged.
+
+Validation was deliberately focused: one new helper test file, extension typecheck, and ESLint on the three changed frontend files. The full backend suite and frontend E2E were not appropriate for this frontend-only fix. One test path error, one TypeScript error, one import-order issue, and one invalid guessed source path were corrected and recorded above. The first lint invocation spent 30 seconds before yielding, and its session handle was lost by the wrapper; this was avoidable by serializing the command result including `session_id`. Two CUA initialization attempts and one `@oai/sky` initialization attempt failed immediately or within two seconds because the helper's kernel assets were missing, so no additional UI automation retry was useful. For a similar task, start with an executable extension-host UI test for the exact CodeLens and selection callbacks; otherwise keep a single final ready host and use the bounded RPC map as the fallback evidence.
+
+## Final Outcome
+
+Implemented the shared deferred-source fix so a function discovered from the listing remains visible to CodeLens and both source/listing selection directions, without requesting or retaining a project-wide inventory. Function-specific source maps use the exact function identity. Focused frontend tests, typecheck, and lint pass; both ready and GZF migration launchers succeeded, and RPC returned matching source mappings for the same internal function.
+
+There is no migration-only source/decompiler format in the editor path. The difference was caused by intentionally deferred source-file inventory behavior plus the extension not retaining exact files resolved by interactive navigation. The latest real-ready window is open for the user. Remaining limitation: visual confirmation of the CodeLens row and selection highlight was not possible because the Windows computer-use helper failed to initialize; the equivalent frontend behavior is covered by the bounded inventory tests and the matching ready/migration RPC source maps.
