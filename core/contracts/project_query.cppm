@@ -24,6 +24,9 @@ inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4
 /// Maximum number of distinct type identities accepted by one compact type-size lookup.
 inline constexpr std::size_t maximum_project_model_type_size_lookup_count{4096U};
 
+/// Maximum number of distinct type identities accepted by one batched canonical type-descriptor lookup.
+inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{4096U};
+
 /// Maximum number of function identities a caller may resolve in one bounded metadata request.
 inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U};
 
@@ -110,6 +113,9 @@ struct ProjectModelEnumeration final {
 // Large model hydration is paged through SQLite and immutable objects. A 512-row page cuts query and
 // event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
+
+/// Maximum verified symbol events returned by a classification page that hydrates no unrelated symbol families.
+inline constexpr std::size_t maximum_project_model_symbol_classification_page_size{4096U};
 
 /// Maximum independent symbol address ranges joined into one decompiler metadata query.
 inline constexpr std::size_t maximum_project_model_symbol_address_ranges{128U};
@@ -1509,7 +1515,7 @@ public:
     /// @param kind Current projected symbol kind to match.
     /// @param source Current projected symbol provenance to match.
     /// @param offset Stable entity-identity offset within that classification.
-    /// @param limit Maximum rows returned, capped by the common project-model page size.
+    /// @param limit Maximum rows returned, capped by the classification-specific bounded event batch size.
     /// @return The exact classification count and one bounded symbol page, or an unsupported/storage diagnostic.
     [[nodiscard]] virtual Result<ProjectModelEnumerationPage>
     project_symbol_classification_page(SymbolKind kind, SymbolSource source, std::size_t offset,
@@ -2032,6 +2038,17 @@ public:
     /// Returns one canonical data type by stable identity, if it exists.
     /// @param id Stable identity of the item to look up or change.
     [[nodiscard]] virtual std::optional<DataTypeDescriptor> data_type(std::string_view id) const = 0;
+
+    /// Reads a bounded set of canonical data-type descriptors through the current identity index.
+    /// @param type_ids Distinct or repeated stable type identities needed by one bounded source operation.
+    /// @return Existing descriptors in input order, omitting identities that are not present.
+    [[nodiscard]] virtual Result<std::vector<DataTypeDescriptor>>
+    data_types_by_identity_checked(std::span<const std::string> type_ids) const {
+        static_cast<void>(type_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a bounded batch of data-type descriptors"));
+    }
 
     /// Reads declared sizes for a bounded set of current canonical type identities.
     /// @param type_ids Distinct or repeated type IDs whose scalar sizes are needed by an interactive provider.

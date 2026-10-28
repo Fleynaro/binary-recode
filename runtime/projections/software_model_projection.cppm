@@ -785,7 +785,7 @@ public:
                                        std::size_t limit) const override {
         using Page = core::contracts::ProjectModelEnumerationPage;
         using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
-        if (limit == 0U || limit > core::contracts::maximum_project_model_enumeration_page_size ||
+        if (limit == 0U || limit > core::contracts::maximum_project_model_symbol_classification_page_size ||
             offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project symbol classification page is outside its supported bounds"));
@@ -806,7 +806,8 @@ public:
             }
             Page page{EnumerationKind::symbols, offset, selected->total_count, std::move(rows)};
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                    page, EnumerationKind::symbols, offset, limit);
+                    page, EnumerationKind::symbols, offset, limit, std::nullopt,
+                    core::contracts::maximum_project_model_symbol_classification_page_size);
                 !valid)
                 return std::unexpected(valid.error());
             return page;
@@ -3063,6 +3064,50 @@ public:
             }
         }
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
+    }
+
+    /// Decodes only a bounded set of selected type events through the pinned SQLite identity index.
+    /// @param type_ids Stable identities required by a caller-side type dependency traversal.
+    /// @return Existing canonical descriptors in request order, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::DataTypeDescriptor>>
+    data_types_by_identity_checked(std::span<const std::string> type_ids) const override {
+        if (type_ids.size() > core::contracts::maximum_project_model_type_descriptor_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type descriptor lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto events = (*entity_query)->data_types_by_identity(type_ids);
+            if (!events) {
+                log_entity_query_failure("data_types_by_identity", events.error());
+                if (pinned_entity_query_)
+                    return std::unexpected(events.error());
+            } else {
+                std::vector<core::DataTypeDescriptor> descriptors;
+                descriptors.reserve(events->size());
+                for (const auto& event : *events) {
+                    auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                        event, [](const auto& model) { return model.data_types(); });
+                    if (!decoded) {
+                        log_entity_query_failure("data_types_by_identity_decode", decoded.error());
+                        return std::unexpected(decoded.error());
+                    }
+                    descriptors.push_back(std::move(*decoded));
+                }
+                return descriptors;
+            }
+        } else if (pinned_entity_query_) {
+            return std::unexpected(entity_query.error());
+        }
+
+        std::vector<core::DataTypeDescriptor> descriptors;
+        descriptors.reserve(type_ids.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || !seen.emplace(type_id).second)
+                continue;
+            if (auto descriptor = model_query::SoftwareModelQuery::data_type(query_context(), type_id))
+                descriptors.push_back(std::move(*descriptor));
+        }
+        return descriptors;
     }
 
     /// Reads compact sizes for a bounded type-ID batch from SQLite instead of hydrating full type events per symbol.

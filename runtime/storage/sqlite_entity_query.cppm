@@ -205,7 +205,7 @@ public:
         span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
         if (!connection_ || !event_store_ || limit == 0U ||
-            limit > contracts::maximum_project_model_enumeration_page_size ||
+            limit > contracts::maximum_project_model_symbol_classification_page_size ||
             offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Symbol classification page is outside its supported bounds");
@@ -1814,6 +1814,84 @@ public:
         span.attribute("recode.storage.sqlite.type_size.query_count", static_cast<std::int64_t>(query_count));
         span.attribute("recode.storage.sqlite.type_size.result_count", static_cast<std::int64_t>(result.size()));
         span.result("indexed_type_sizes_loaded");
+        return result;
+    }
+
+    /// Reads selected current type events in bounded SQL and event-store batches.
+    /// @param type_ids Canonical type identities selected by one caller-side dependency traversal.
+    /// @return Verified type events in first-input order, omitting types removed from the pinned revision.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_types_by_identity(std::span<const std::string> type_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_types_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.type_descriptor.input_count", static_cast<std::int64_t>(type_ids.size()));
+        if (!connection_ || !event_store_ ||
+            type_ids.size() > contracts::maximum_project_model_type_descriptor_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Data-type descriptor lookup exceeds its supported bounds");
+            span.fail(error, "validate_type_descriptor_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::string> unique_type_ids;
+        unique_type_ids.reserve(type_ids.size());
+        std::unordered_set<std::string> seen_type_ids;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || type_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type descriptor lookup contains an invalid identity");
+                span.fail(error, "validate_type_descriptor_identity");
+                return std::unexpected(error);
+            }
+            if (seen_type_ids.emplace(type_id).second)
+                unique_type_ids.push_back(type_id);
+        }
+        std::vector<core::events::EventEnvelope> result;
+        result.reserve(unique_type_ids.size());
+        if (unique_type_ids.empty()) {
+            span.result("no_type_descriptors_requested");
+            return result;
+        }
+
+        // Keep SQL bind counts well below SQLite's older 999-parameter limit. Each selected event set is hydrated
+        // through one authoritative event-store read instead of one data_type()/event read per identity.
+        constexpr std::size_t parameter_chunk_size{400U};
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_type_ids.size(); offset += parameter_chunk_size) {
+            const auto count = std::min(parameter_chunk_size, unique_type_ids.size() - offset);
+            std::string sql{"WITH requested(ordinal,type_id) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?)";
+                parameters.push_back(unique_type_ids[offset + index]);
+            }
+            sql += ") SELECT current.event_id,current.entity_id FROM requested "
+                   "JOIN current_entity_events current ON current.project_id=? "
+                   "AND current.aggregate_kind='type' AND current.entity_id=requested.type_id "
+                   "ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "select_type_descriptor_events");
+                return std::unexpected(rows.error());
+            }
+            auto events = read_verified_events(*rows, "type", "TypeStateChanged");
+            if (!events) {
+                span.fail(events.error(), "hydrate_type_descriptor_events");
+                return std::unexpected(events.error());
+            }
+            result.insert(result.end(), std::make_move_iterator(events->begin()),
+                          std::make_move_iterator(events->end()));
+        }
+        span.attribute("recode.storage.sqlite.type_descriptor.query_count", static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.type_descriptor.result_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_type_descriptors_loaded");
         return result;
     }
 
