@@ -820,6 +820,137 @@ public:
             span.result("no_project");
             throw RpcError{-32001, "No project is open"};
         }
+        // Function references can be resolved from the target's reverse-reference index. Avoid building type/global
+        // catalogs or walking every function and generated artifact for this common CodeLens operation.
+        const auto function_lookup = context_.query->function_by_identity(symbol_id);
+        if (!function_lookup)
+            throw RpcError{-32001, "Unable to resolve function identity: " + function_lookup.error().message};
+        if (*function_lookup) {
+            const auto& target_function = **function_lookup;
+            const auto root = std::filesystem::path(context_.project_root) / "recode";
+            JsonValue::Array references;
+            std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
+            std::set<std::string, std::less<>> visited_function_ids;
+            std::size_t incoming_reference_count{};
+            std::size_t caller_function_count{};
+            std::size_t function_artifact_count{};
+            std::size_t function_header_map_count{};
+            telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "search"};
+
+            const auto append_function_references = [&](std::string_view document_path, std::string_view kind,
+                                                        const JsonValue::Array& entries) {
+                for (const auto& entry : entries) {
+                    if (entry.at("entityType").string() != "function" ||
+                        entry.at("entityId").string() != symbol_id)
+                        continue;
+                    const auto& range = entry.at("range");
+                    const auto name = entry.at("name").string();
+                    const auto* edit_target = entry.find("editTarget");
+                    const bool prototype = edit_target != nullptr && edit_target->string() == "prototype";
+                    if (prototype &&
+                        (range.at("startLine").integer() != range.at("endLine").integer() ||
+                         range.at("endCharacter").integer() - range.at("startCharacter").integer() !=
+                             static_cast<std::int64_t>(name.size())))
+                        continue;
+                    const auto path = std::string{document_path};
+                    const auto key = std::tuple{path, range.at("startLine").integer(),
+                                                range.at("startCharacter").integer(),
+                                                range.at("endLine").integer(), range.at("endCharacter").integer()};
+                    if (!seen_ranges.insert(key).second)
+                        continue;
+                    references.push_back(object({{"documentPath", path},
+                                                 {"range", range},
+                                                 {"entityType", "function"},
+                                                 {"entityId", symbol_id},
+                                                 {"name", name},
+                                                 {"isDeclaration", prototype || kind == "function-header"}}));
+                }
+            };
+
+            const auto process_function = [&](const core::FunctionSnapshot& function) {
+                const auto& function_id = function.key.entity.value();
+                if (!visited_function_ids.emplace(function_id).second)
+                    return;
+                ++caller_function_count;
+                // Reference browsing is observational. Inspect files already published by the queue; do not enqueue
+                // missing artifacts or make Go to References block on decompilation.
+                if (!context_.function_source_materialized || !context_.function_source_materialized(function_id) ||
+                    !context_.generated_function_artifact)
+                    return;
+                const auto artifact = context_.generated_function_artifact(function);
+                if (!artifact)
+                    return;
+                ++function_artifact_count;
+                const auto source_path =
+                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
+                append_function_references(source_path, "function-source", artifact->entries);
+
+                if (function_id != symbol_id || !context_.generated_function_source_map)
+                    return;
+                const auto header_path =
+                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
+                const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
+                ++function_header_map_count;
+                append_function_references(header_path, "function-header", header_map.at("entries").array());
+            };
+
+            process_function(target_function);
+            constexpr std::size_t reference_page_size{core::contracts::maximum_listing_query_page_size};
+            constexpr std::size_t owner_batch_size{core::contracts::maximum_listing_query_page_size};
+            std::size_t reference_offset{};
+            std::size_t reference_total{};
+            bool first_page{true};
+            while (first_page || reference_offset < reference_total) {
+                first_page = false;
+                const auto page = context_.query->references_to_page_checked(
+                    target_function.key.entry, reference_offset, reference_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Unable to read function references: " + page.error().message};
+                reference_total = page->total_count;
+                incoming_reference_count += page->references.size();
+                if (page->references.empty())
+                    break;
+
+                // Keep only one bounded address page and one bounded owner page live at a time. Distinct source
+                // addresses avoid resolving several operand references from the same instruction repeatedly.
+                std::vector<core::Address> source_addresses;
+                source_addresses.reserve(page->references.size());
+                std::set<std::pair<std::string, std::uint64_t>> unique_addresses;
+                for (const auto& reference : page->references) {
+                    if (reference.source.space != target_function.key.entry.space)
+                        continue;
+                    if (unique_addresses.emplace(reference.source.space.name(), reference.source.offset).second)
+                        source_addresses.push_back(reference.source);
+                }
+                for (std::size_t address_offset{}; address_offset < source_addresses.size();
+                     address_offset += owner_batch_size) {
+                    const auto batch_count = std::min(owner_batch_size, source_addresses.size() - address_offset);
+                    const auto owners = context_.query->function_candidates_containing_batch(
+                        std::span<const core::Address>{source_addresses}.subspan(address_offset, batch_count));
+                    if (!owners)
+                        throw RpcError{-32001, "Unable to resolve function reference owners: " + owners.error().message};
+                    for (const auto& owner : *owners)
+                        process_function(owner.function);
+                }
+                reference_offset += page->references.size();
+            }
+
+            function_documents_span.attribute("recode.rpc.symbol_references.function_count",
+                                              static_cast<std::int64_t>(caller_function_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.function_artifact_count",
+                                              static_cast<std::int64_t>(function_artifact_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.function_header_map_count",
+                                              static_cast<std::int64_t>(function_header_map_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.incoming_reference_count",
+                                              static_cast<std::int64_t>(incoming_reference_count));
+            function_documents_span.result("indexed_function_candidates");
+            span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
+            span.attribute("recode.rpc.symbol_references.function_target_count", std::int64_t{1});
+            span.result("ok");
+            return references;
+        }
         // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
         auto known_symbol = context_.query->symbol_by_identity(symbol_id).has_value();
         const auto data_types = context_.query->data_types();

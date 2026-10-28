@@ -1196,6 +1196,48 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
             function_id_for_export(function_name), restore_requested_after_unix_ms));
 }
 
+/// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.
+TEST_F(BackendServiceIntegrationTest, FunctionReferencesUseIndexedOwnersInsteadOfWalkingAllFunctions) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, source_tree.at("files").array().end());
+
+    const auto workspace = service().handle("workspace/load", object({}));
+    const auto project_function_count = static_cast<std::size_t>(workspace.at("functionCount").integer());
+    JsonValue references{nullptr};
+    std::size_t inspected_function_count{};
+    std::size_t loaded_function_artifact_count{};
+    {
+        telemetry::SpanCaptureScope captured;
+        references = service().handle("symbol/references", object({{"symbolId", function_id}}));
+        const auto function_documents = std::ranges::find(
+            captured.spans(), "rpc.symbol.references.function_documents", &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(function_documents, captured.spans().end());
+        for (const auto& attribute : function_documents->attributes) {
+            if (attribute.key == "recode.rpc.symbol_references.function_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                inspected_function_count = static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+            if (attribute.key == "recode.rpc.symbol_references.function_artifact_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                loaded_function_artifact_count = static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+        }
+    }
+
+    EXPECT_LT(inspected_function_count, project_function_count)
+        << "A function reference query must inspect only the target and indexed caller functions";
+    EXPECT_LT(loaded_function_artifact_count, project_function_count)
+        << "A function reference query must not load every materialized function artifact";
+    EXPECT_TRUE(std::ranges::any_of(references.array(), [&](const auto& reference) {
+        return reference.at("documentPath").string() == function_header->at("absolutePath").string() &&
+               reference.at("isDeclaration").boolean();
+    })) << references.stringify();
+}
+
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
