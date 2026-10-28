@@ -961,6 +961,25 @@ public:
                            {"language", "c"},
                            {"source", *artifact},
                            {"version", static_cast<std::int64_t>(context_.source_version())}});
+        } catch (const RpcError& error) {
+            // Missing source is an accepted queue state, not a failed read. Returning it as data lets the UI keep
+            // the selected listing function usable while the durable worker publishes its .cpp/.h pair.
+            constexpr std::string_view queued_prefix{
+                "Function source is queued for asynchronous generation: "};
+            const std::string_view message{error.what()};
+            if (error.code() == -32001 && message.starts_with(queued_prefix)) {
+                span.attribute("recode.decompiler.source_artifact.cache_outcome", "queued");
+                span.attribute("recode.decompiler.source_artifact.queued", true);
+                span.result("queued");
+                return object({{"functionId", required_string(params, "functionId")},
+                               {"language", "c"},
+                               {"source", ""},
+                               {"version", static_cast<std::int64_t>(context_.source_version())},
+                               {"status", "queued"}});
+            }
+            // Keep the failed source stage useful in Tempo while the span helper bounds and sanitizes the exception.
+            span.exception("std.exception", error.what());
+            throw;
         } catch (const std::exception& error) {
             // Keep the failed source stage useful in Tempo while the span helper bounds and sanitizes the exception.
             span.exception("std.exception", error.what());

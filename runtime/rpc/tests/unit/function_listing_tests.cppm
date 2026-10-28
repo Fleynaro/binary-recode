@@ -11,6 +11,7 @@ import recode.runtime.rpc.service.backend_state;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.listing_row;
+import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;
 import std;
 
@@ -564,6 +565,56 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
     EXPECT_EQ(response.at("version").integer(), 12);
     EXPECT_TRUE(generator_called);
     EXPECT_FALSE(durable_source_called);
+}
+
+/// Verifies a successfully queued source request is represented as pending data instead of a red RPC failure.
+TEST(RuntimeRpcFunction, DecompilerGetReturnsQueuedStatusWhenSourceIsAcceptedByTheDurableQueue) {
+    core::FunctionSnapshot function{
+        .key = core::FunctionKey{core::EntityId{"function.queued-source"},
+                                 core::Address{core::AddressSpaceId{"ram"}, 0x1250U}},
+        .name = "queued_source_fixture",
+    };
+    std::vector<core::FunctionSnapshot> functions{function};
+    std::vector<core::Instruction> instructions;
+    std::vector<std::vector<std::size_t>> function_instruction_indices;
+    const std::string image_id{"image.queued-source"};
+    std::uint64_t listing_version{};
+    const std::string project_id{"project.queued-source"};
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision{17U};
+    bool queue_requested{};
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .function_instruction_indices = function_instruction_indices,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .find_function = [&functions](std::string_view requested_id) -> const core::FunctionSnapshot& {
+            EXPECT_EQ(requested_id, functions.front().key.entity.value());
+            return functions.front();
+        },
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+        .generated_source = [&queue_requested](const core::FunctionSnapshot&, bool&) -> std::string {
+            queue_requested = true;
+            throw recode::runtime::rpc::RpcError{
+                -32001, "Function source is queued for asynchronous generation: function.queued-source"};
+        },
+        .source_version = [] { return std::uint64_t{23U}; },
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+
+    const auto response = endpoint.decompiler_get(object({{"functionId", "function.queued-source"}}));
+
+    EXPECT_TRUE(queue_requested);
+    EXPECT_EQ(response.at("functionId").string(), "function.queued-source");
+    EXPECT_EQ(response.at("language").string(), "c");
+    EXPECT_TRUE(response.at("source").string().empty());
+    EXPECT_EQ(response.at("version").integer(), 23);
+    EXPECT_EQ(response.at("status").string(), "queued");
 }
 
 /// Verifies a service without the current artifact builder can still return an existing durable source artifact.
