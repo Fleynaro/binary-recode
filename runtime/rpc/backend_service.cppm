@@ -3571,9 +3571,7 @@ private:
                 const core::FunctionSnapshot& function) mutable {
                 return listing_function(function, type_name_cache, type_spelling_cache, project_query);
             },
-            [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
-                const auto* show_pcode = listing_state_.settings.find("showPCode");
-                const bool include_pcode = show_pcode != nullptr && show_pcode->is_boolean() && show_pcode->boolean();
+            [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner, bool include_pcode) {
                 return instruction_value(instruction, owner, false, include_pcode);
             },
             [project_query](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,

@@ -55,7 +55,7 @@ struct ListingRpcContext final {
     /// Callback that formats a function snapshot as a listing entry.
     std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
     /// Callback that builds the listing JSON value for an instruction.
-    std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
+    std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*, bool)> instruction_value;
     /// Callback that pulls a bounded page from the active chunk-candidate stream.
     std::function<core::Result<core::contracts::ListingQueryPage>(
         std::size_t, std::size_t, core::contracts::ListingQueryDirection, std::stop_token)> listing_candidate_page;
@@ -146,7 +146,7 @@ struct ListingRpcContext final {
         std::function<core::Address(std::string_view)> address_parser,
         std::function<std::string(const core::Address&)> address_formatter,
         std::function<JsonValue(const core::FunctionSnapshot&)> function_formatter,
-        std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
+        std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*, bool)> instruction_formatter,
         std::function<core::Result<core::contracts::ListingQueryPage>(
             std::size_t, std::size_t, core::contracts::ListingQueryDirection, std::stop_token)> candidate_page,
         std::function<core::Result<core::contracts::ListingQueryCursorPage>(
@@ -241,6 +241,21 @@ public:
     [[nodiscard]] bool show_unknown_bytes() const noexcept {
         const auto* setting = context_.settings.find("showUnknownBytes");
         return setting == nullptr || !setting->is_boolean() || setting->boolean();
+    }
+
+    /// Resolves whether one bounded Listing response should include derived P-Code rows.
+    /// @param params RPC object whose optional `includePCode` flag requests an on-demand expansion.
+    /// @returns True when the persistent display preference or this request asks for P-Code.
+    /// @throws RpcError when an explicitly supplied expansion flag is not a JSON boolean.
+    [[nodiscard]] bool include_pcode(const JsonValue& params) const {
+        const auto* setting = context_.settings.find("showPCode");
+        const bool globally_visible = setting != nullptr && setting->is_boolean() && setting->boolean();
+        const auto* requested = params.find("includePCode");
+        if (requested == nullptr)
+            return globally_visible;
+        if (!requested->is_boolean())
+            throw RpcError{-32602, "listing includePCode must be a boolean"};
+        return globally_visible || requested->boolean();
     }
 
     /// Resolves a run-relative byte offset while keeping the retained span descriptor compact.
@@ -677,6 +692,7 @@ public:
     /// @param prefetched Address-to-reference pages prepared once for the complete Listing range, when available.
     /// @param indexed_owner_rows Aggregate counter for constant-time ownership lookups.
     /// @param fallback_owner_scans Aggregate counter for directly constructed legacy rows.
+    /// @param include_instruction_pcode True when the bounded range explicitly requests P-Code.
     /// @return Complete JSON DTO with bounded destination-side references for navigable rows.
     /// @throws RpcError If an indexed row points outside its captured listing snapshots.
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position,
@@ -685,7 +701,8 @@ public:
                                              std::size_t* indexed_owner_rows = nullptr,
                                              std::size_t* fallback_owner_scans = nullptr,
                                              const core::FunctionSnapshot* owner_override = nullptr,
-                                             bool owner_resolved = false) const {
+                                             bool owner_resolved = false,
+                                             bool include_instruction_pcode = false) const {
         if (row.memory_region_index != ListingRow::no_memory_region_index) {
             if (row.memory_region_index >= context_.memory_regions.size())
                 throw RpcError{-32001, "Listing segment header is out of range"};
@@ -814,7 +831,7 @@ public:
                     break;
                 }
         }
-        auto result = context_.instruction_value(instruction, owner).object();
+        auto result = context_.instruction_value(instruction, owner, include_instruction_pcode).object();
         result.emplace("id", "entry." + context_.address_string(instruction.key.address));
         result.emplace("position", static_cast<std::int64_t>(position));
         result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
@@ -851,10 +868,11 @@ public:
     /// @param begin Absolute first row position requested by the frontend.
     /// @param count Requested row count, already capped by the RPC contract.
     /// @param total Exact global count from the persisted scope ranks.
+    /// @param include_instruction_pcode True when the bounded range explicitly requests P-Code.
     /// @param span Listing RPC span receiving bounded query measurements.
     /// @return Existing Listing DTO shape populated from the unified mixed-row query.
     [[nodiscard]] JsonValue mixed_listing_range(std::size_t begin, std::size_t count, std::size_t total,
-                                                telemetry::Span& span) const {
+                                                bool include_instruction_pcode, telemetry::Span& span) const {
         if (count == 0U)
             return object({{"imageId", context_.image_id},
                            {"startPosition", static_cast<std::int64_t>(begin)},
@@ -1144,7 +1162,8 @@ public:
                         throw RpcError{-32001, "Unified Listing instruction row has no candidate payload"};
                     const auto owner = owners.find(row.address);
                     const auto* function = owner == owners.end() ? nullptr : &owner->second;
-                    auto value = context_.instruction_value(record->instruction, function).object();
+                    auto value = context_.instruction_value(record->instruction, function,
+                                                            include_instruction_pcode).object();
                     auto entry_id = "entry." + address_text;
                     if (row.identity_disambiguated)
                         entry_id += "." + record->candidate_identity;
@@ -1331,6 +1350,8 @@ public:
         if (start == nullptr || count == nullptr || !start->is_number() || !count->is_number() ||
             start->integer() < 0 || count->integer() <= 0)
             throw RpcError{-32602, "listing range requires non-negative start and positive count"};
+        const bool include_instruction_pcode = include_pcode(params);
+        span.attribute("recode.listing.pcode_included", include_instruction_pcode);
         if (context_.mixed_listing_count) {
             const auto total = context_.mixed_listing_count(show_unknown_bytes());
             if (!total)
@@ -1347,7 +1368,7 @@ public:
             span.attribute("recode.listing.returned_row_count", static_cast<std::int64_t>(bounded_count));
             span.attribute("recode.listing.page_limit_applied", count->integer() > 512);
             span.attribute("recode.listing.unknown_byte_layout", show_unknown_bytes() ? "expanded" : "compact");
-            return mixed_listing_range(begin, bounded_count, *total, span);
+            return mixed_listing_range(begin, bounded_count, *total, include_instruction_pcode, span);
         }
         const auto total_count = logical_entry_count();
         const auto begin = std::min<std::size_t>(static_cast<std::size_t>(start->integer()), total_count);
@@ -1511,7 +1532,8 @@ public:
                         owner = &found->second;
                 }
                 entry = listing_row_value(row, position, &prefetched,
-                                          &indexed_owner_rows, &fallback_owner_scans, owner, owner_resolved);
+                                          &indexed_owner_rows, &fallback_owner_scans, owner, owner_resolved,
+                                          include_instruction_pcode);
             }
             if (reference_error) {
                 // Omit unavailable counts so callers can distinguish a failed preview from a true zero-reference row.
@@ -1903,6 +1925,7 @@ public:
             std::set<core::Address> target_addresses;
             std::map<core::Address, std::string> visible_ids;
             std::map<core::Address, std::string> visible_mnemonics;
+            std::map<core::Address, core::FlowInfo> visible_instruction_flows;
             std::map<core::Address, std::size_t> visible_positions;
             std::optional<core::Address> first_visible_address;
             std::optional<core::Address> last_visible_address;
@@ -1918,8 +1941,10 @@ public:
                 }
                 if (row.kind == Kind::instruction) {
                     source_addresses.insert(row.address);
-                    if (const auto* record = std::get_if<core::contracts::ListingQueryRecord>(&row.payload))
+                    if (const auto* record = std::get_if<core::contracts::ListingQueryRecord>(&row.payload)) {
                         visible_mnemonics.try_emplace(row.address, record->instruction.mnemonic);
+                        visible_instruction_flows.try_emplace(row.address, record->instruction.flow);
+                    }
                 }
             }
 
@@ -1973,6 +1998,28 @@ public:
                                 (!core::is_jump_reference(reference.kind) && !core::is_call_reference(reference.kind)) ||
                                 !emitted.insert(reference.id.value()).second)
                                 continue;
+                            const auto selected_flow = visible_instruction_flows.find(reference.source);
+                            if (selected_flow != visible_instruction_flows.end() && selected_flow->second.target &&
+                                selected_flow->second.target != reference.target)
+                                continue;
+                            if (selected_flow != visible_instruction_flows.end() &&
+                                selected_flow->second.kind != core::FlowKind::none &&
+                                selected_flow->second.kind != core::FlowKind::return_op) {
+                                const auto flow_kind = selected_flow->second.kind;
+                                const bool selected_call = flow_kind == core::FlowKind::call ||
+                                                           flow_kind == core::FlowKind::conditional_call ||
+                                                           flow_kind == core::FlowKind::indirect_call;
+                                const bool selected_conditional = flow_kind == core::FlowKind::conditional_branch ||
+                                                                 flow_kind == core::FlowKind::conditional_call;
+                                const bool reference_conditional =
+                                    reference.kind == core::ReferenceKind::conditional_jump ||
+                                    reference.kind == core::ReferenceKind::conditional_call ||
+                                    reference.kind == core::ReferenceKind::conditional_computed_jump ||
+                                    reference.kind == core::ReferenceKind::conditional_computed_call;
+                                if (selected_call != core::is_call_reference(reference.kind) ||
+                                    selected_conditional != reference_conditional)
+                                    continue;
+                            }
                             candidates.push_back(reference);
                         }
                         if (reference_page.total_count - std::min(reference_page.total_count, offset) >
@@ -1996,6 +2043,7 @@ public:
                 collect(target_addresses, target_reference_query, "target");
 
             std::set<core::Address> endpoint_set;
+            std::set<std::string> emitted_routes;
             for (const auto& reference : candidates) {
                 endpoint_set.insert(reference.source);
                 if (reference.target)
@@ -2080,6 +2128,11 @@ public:
                                          reference.kind == core::ReferenceKind::conditional_computed_jump ||
                                          reference.kind == core::ReferenceKind::conditional_computed_call;
                 const std::string_view kind = call ? "call" : conditional ? "conditional" : "unconditional";
+                const auto route_identity = context_.address_string(reference.source) + "|" +
+                                            context_.address_string(*reference.target) + "|" + std::string{kind};
+                // Distinct candidate publications can retain separate reference IDs for the same rendered route.
+                if (!emitted_routes.insert(route_identity).second)
+                    continue;
                 const std::string_view reference_type = call ? "call" : "jump";
                 const std::string_view source_kind = call ? "call" : conditional ? "conditional-branch"
                                                                                    : "unconditional-branch";
@@ -2132,6 +2185,7 @@ public:
         span.attribute("recode.listing.edge.indexed_row_count", static_cast<std::int64_t>(range_end - range_start));
         JsonValue::Array edges;
         std::set<std::string> emitted_reference_ids;
+        std::set<std::string> emitted_route_identities;
         std::set<core::Address> source_addresses;
         std::set<core::Address> target_addresses;
         for (std::size_t position = range_start; position < range_end; ++position) {
@@ -2181,6 +2235,11 @@ public:
                                      reference.kind == core::ReferenceKind::conditional_computed_jump ||
                                      reference.kind == core::ReferenceKind::conditional_computed_call;
             const std::string_view kind = call ? "call" : conditional ? "conditional" : "unconditional";
+            const auto route_identity = context_.address_string(reference.source) + "|" +
+                                        context_.address_string(*reference.target) + "|" + std::string{kind};
+            // Analyzer and candidate projections may preserve distinct IDs for one visible machine-code edge.
+            if (!emitted_route_identities.insert(route_identity).second)
+                return;
             const std::string_view reference_type = call ? "call" : "jump";
             const std::string_view source_kind = call ? "call" : conditional ? "conditional-branch"
                                                                          : "unconditional-branch";
@@ -2482,7 +2541,8 @@ private:
                                          {"publicationId", record.publication_identity},
                                          {"publicationSequence", static_cast<std::int64_t>(record.publication_sequence)},
                                          {"instructionLength", static_cast<std::int64_t>(record.instruction.length)},
-                                         {"instruction", context_.instruction_value(record.instruction, nullptr)}}));
+                                         {"instruction", context_.instruction_value(record.instruction, nullptr,
+                                                                                    include_pcode(JsonValue::Object{}))}}));
         }
         return candidates;
     }

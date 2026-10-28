@@ -102,7 +102,7 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         [](std::string_view) { return core::Address{core::AddressSpaceId{"ram"}, 0x1000U}; },
         [](const core::Address&) { return std::string{"ram:0x1000"}; },
         format_function,
-        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
         {},
         {},
         {},
@@ -182,7 +182,7 @@ TEST(RuntimeRpcListing, RangeResolvesFunctionOwnersThroughOneBoundedBatch) {
         [](std::string_view) { return core::Address{core::AddressSpaceId{"ram"}, 0x3000U}; },
         [](const core::Address& value) { return core::format_address(value); },
         [](const core::FunctionSnapshot& value) { return object({{"name", value.name}}); },
-        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({{"mnemonic", "NOP"}}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({{"mnemonic", "NOP"}}); },
         {},
         {},
         {},
@@ -225,6 +225,7 @@ TEST(RuntimeRpcListing, UnifiedListingUsesBoundedPagesForMetadataAndRanges) {
     std::uint64_t marker_sequence{};
     std::uint64_t service_timestamp{};
     std::size_t page_queries{};
+    std::vector<bool> pcode_requests;
 
     const auto read_candidate_page = [&](std::size_t offset, std::size_t limit,
                                          core::contracts::ListingQueryDirection direction, std::stop_token)
@@ -282,7 +283,13 @@ TEST(RuntimeRpcListing, UnifiedListingUsesBoundedPagesForMetadataAndRanges) {
         [](std::string_view) { return core::Address{core::AddressSpaceId{"ram"}, 0x4000U}; },
         [](const core::Address& value) { return core::format_address(value); },
         [](const core::FunctionSnapshot& value) { return object({{"name", value.name}}); },
-        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({{"mnemonic", "RET"}}); },
+        [&pcode_requests](const core::Instruction&, const core::FunctionSnapshot*, bool include_pcode) {
+            pcode_requests.push_back(include_pcode);
+            JsonValue::Array pcode;
+            if (include_pcode)
+                pcode.push_back(object({{"id", "pcode.fixture.0"}, {"text", "RAX = COPY RCX"}}));
+            return object({{"mnemonic", "RET"}, {"pcode", std::move(pcode)}});
+        },
         read_candidate_page,
         {},
         {},
@@ -312,7 +319,18 @@ TEST(RuntimeRpcListing, UnifiedListingUsesBoundedPagesForMetadataAndRanges) {
     ASSERT_EQ(page.at("entries").array().size(), 1U);
     EXPECT_EQ(page.at("entries").array().front().at("kind").string(), "instruction");
     EXPECT_EQ(page.at("entries").array().front().at("position").integer(), 0);
+    EXPECT_TRUE(page.at("entries").array().front().at("pcode").array().empty());
     EXPECT_EQ(page_queries, 3U);
+    EXPECT_EQ(pcode_requests, std::vector<bool>{false});
+
+    const auto expanded = endpoint.listing_range(object({{"imageId", image_id},
+                                                         {"startPosition", std::int64_t{0}},
+                                                         {"count", std::int64_t{1}},
+                                                         {"includePCode", true}}));
+    ASSERT_EQ(expanded.at("entries").array().size(), 1U);
+    EXPECT_EQ(expanded.at("entries").array().front().at("pcode").array().size(), 1U);
+    EXPECT_EQ(pcode_requests, (std::vector<bool>{false, true}));
+    EXPECT_EQ(page_queries, 4U);
 }
 
 /// Verifies unknown PE bytes expand to byte rows by default, use one bounded image read per page, and fold to one data row when compact mode is selected.
@@ -385,7 +403,7 @@ TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
         [space](std::string_view) { return core::Address{space, 0x2002U}; },
         [](const core::Address& address) { return core::format_address(address); },
         [](const core::FunctionSnapshot&) { return object({}); },
-        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
         {},
         {},
         {},
@@ -479,7 +497,7 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
         [address](std::string_view) { return address; },
         [](const core::Address&) { return std::string{"ram:0x1000"}; },
         format_function,
-        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
         {},
         {},
         {},
@@ -508,6 +526,134 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     ASSERT_NE(result_attribute, edge_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(result_attribute->value));
     EXPECT_EQ(std::get<std::string>(result_attribute->value), "references_unavailable");
+}
+
+/// Verifies unified flow overlays follow the selected instruction candidate and collapse duplicate logical routes.
+TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
+    const core::Address source{core::AddressSpaceId{"ram"}, 0x1000U};
+    const core::Address selected_target{core::AddressSpaceId{"ram"}, 0x1010U};
+    const core::Address hidden_target{core::AddressSpaceId{"ram"}, 0x1020U};
+    core::Instruction selected_instruction;
+    selected_instruction.key = core::InstructionKey{core::EntityId{"instruction.selected"}, source};
+    selected_instruction.length = 2U;
+    selected_instruction.mnemonic = "JZ";
+    selected_instruction.flow = core::FlowInfo{core::FlowKind::conditional_branch, selected_target};
+    core::Instruction selected_destination;
+    selected_destination.key = core::InstructionKey{core::EntityId{"instruction.destination"}, selected_target};
+    selected_destination.length = 1U;
+    core::Instruction hidden_destination;
+    hidden_destination.key = core::InstructionKey{core::EntityId{"instruction.hidden-destination"}, hidden_target};
+    hidden_destination.length = 1U;
+    const std::vector<core::Instruction> visible_instructions{
+        selected_instruction, selected_destination, hidden_destination};
+    std::vector<core::FunctionSnapshot> functions;
+    std::vector<core::Instruction> instructions;
+    std::vector<core::Symbol> symbols;
+    std::vector<core::MemoryRegion> memory_regions;
+    std::vector<rpc_service::ListingRow> rows;
+    std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
+    const std::string image_id{"image.selected-flow"};
+    std::uint64_t listing_version{1U};
+    JsonValue::Array bookmarks;
+    JsonValue::Array breakpoints;
+    JsonValue settings{rpc_service::ListingRpcService::default_settings()};
+    std::uint64_t marker_sequence{};
+    std::uint64_t service_timestamp{};
+    const std::vector<core::Reference> candidates{
+        core::Reference{.id = core::EntityId{"reference.selected-a"}, .source = source,
+                        .target = selected_target, .kind = core::ReferenceKind::conditional_jump},
+        core::Reference{.id = core::EntityId{"reference.selected-b"}, .source = source,
+                        .target = selected_target, .kind = core::ReferenceKind::conditional_jump},
+        core::Reference{.id = core::EntityId{"reference.hidden-candidate"}, .source = source,
+                        .target = hidden_target, .kind = core::ReferenceKind::conditional_jump},
+    };
+    const auto read_reference_pages = [&candidates, source](std::span<const core::Address> addresses,
+                                                             std::size_t offset, std::size_t limit)
+        -> core::Result<std::vector<core::ReferencePage>> {
+        std::vector<core::ReferencePage> pages;
+        pages.reserve(addresses.size());
+        for (const auto& address : addresses) {
+            core::ReferencePage page{.offset = offset};
+            if (address == source) {
+                page.total_count = candidates.size();
+                const auto begin = std::min(offset, candidates.size());
+                const auto end = std::min(candidates.size(), begin + limit);
+                page.references.insert(page.references.end(), candidates.begin() + static_cast<std::ptrdiff_t>(begin),
+                                        candidates.begin() + static_cast<std::ptrdiff_t>(end));
+            }
+            pages.push_back(std::move(page));
+        }
+        return pages;
+    };
+    const auto empty_reference_pages = [](std::span<const core::Address> addresses, std::size_t offset,
+                                          std::size_t) -> core::Result<std::vector<core::ReferencePage>> {
+        std::vector<core::ReferencePage> pages(addresses.size());
+        for (auto& page : pages) page.offset = offset;
+        return pages;
+    };
+    const auto mixed_page = [&visible_instructions](std::size_t offset, std::size_t limit, bool)
+        -> core::Result<core::contracts::ListingViewPage> {
+        core::contracts::ListingViewPage page{.offset = offset, .total_count = visible_instructions.size()};
+        const auto end = std::min(visible_instructions.size(), offset + limit);
+        for (auto index = offset; index < end; ++index) {
+            const auto& instruction = visible_instructions[index];
+            page.rows.push_back(core::contracts::ListingViewRow{
+                .kind = core::contracts::ListingViewRowKind::instruction,
+                .address = instruction.key.address,
+                .byte_length = instruction.length,
+                .payload = core::contracts::ListingQueryRecord{.instruction = instruction,
+                                                               .candidate_identity = "selected-candidate"}});
+        }
+        return page;
+    };
+    rpc_service::ListingRpcService endpoint{rpc_service::ListingRpcContext{
+        functions,
+        instructions,
+        symbols,
+        memory_regions,
+        rows,
+        unknown_spans,
+        image_id,
+        listing_version,
+        bookmarks,
+        breakpoints,
+        settings,
+        marker_sequence,
+        service_timestamp,
+        [](const JsonValue&) {},
+        [source](std::string_view) { return source; },
+        [](const core::Address& address) { return core::format_address(address); },
+        [](const core::FunctionSnapshot&) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*, bool) { return object({}); },
+        {},
+        {},
+        {},
+        {},
+        {},
+        {},
+        empty_reference_pages,
+        {},
+        {},
+        {},
+        {},
+        [](bool) { return core::Result<std::size_t>{3U}; },
+        mixed_page,
+        {},
+        [](bool) {
+            return core::Result<std::vector<core::contracts::ListingViewSegment>>{
+                std::vector<core::contracts::ListingViewSegment>{}};
+        },
+        {},
+        read_reference_pages,
+    }};
+
+    const auto response = endpoint.listing_edges(
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"endPosition", std::int64_t{3}}}));
+
+    ASSERT_EQ(response.at("edges").array().size(), 1U);
+    EXPECT_EQ(response.at("edges").array().front().at("sourceAddress").string(), core::format_address(source));
+    EXPECT_EQ(response.at("edges").array().front().at("targetAddress").string(),
+              core::format_address(selected_target));
 }
 
 /// Verifies decompiler/get delegates artifact selection to the current builder when that contract is available.
