@@ -83,6 +83,37 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     }));
 }
 
+/// Verifies global-header source maps resolve markers and types from one source snapshot instead of per-symbol SQL.
+TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndTypeIndexes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    // Populate the bounded generated-artifact cache with a fixture function that references engine_state. The
+    // default.h inventory is intentionally lazy and can otherwise be empty in this test fixture.
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+    const auto tree = service().handle("source/tree", object({}));
+    const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "global-header" &&
+               file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_file, tree.at("files").array().end());
+
+    telemetry::SpanCaptureScope captured;
+    const auto mapped = service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
+
+    EXPECT_FALSE(mapped.at("entries").array().empty()) << mapped.stringify();
+    const auto entry_map = std::ranges::find(captured.spans(), "source.global_header.entry_map",
+                                             &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(entry_map, captured.spans().end());
+
+    const auto snapshot_count = std::ranges::count_if(captured.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_projection.query_snapshot";
+    });
+    EXPECT_LE(snapshot_count, 3U)
+        << "A complete global-header map may pin a small number of shared snapshots, but must not create one query "
+           "snapshot per global or nested pointer/array type";
+}
+
 /// Verifies selected type navigation can recreate only its indexed header when a deferred inventory omitted the file.
 TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIndexedHeader) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

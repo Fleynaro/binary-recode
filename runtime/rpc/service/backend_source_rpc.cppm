@@ -3215,82 +3215,136 @@ public:
         const std::map<std::string, GeneratedGlobalSymbol>& symbols,
         std::shared_ptr<const core::contracts::IProjectQuery> query,
         std::shared_ptr<const SourceProjectMetadata> metadata) const {
+        telemetry::Span span{"source.global_header.entry_map", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.global_header.entry_map.symbol_count",
+                       static_cast<std::int64_t>(symbols.size()));
         JsonValue::Array entries;
-        const auto source = generated_global_file(symbols, std::move(query), std::move(metadata));
-        std::vector<std::string> lines;
+        const auto source = generated_global_file(symbols, query, metadata);
+        span.attribute("recode.source.global_header.entry_map.source_bytes", static_cast<std::int64_t>(source.size()));
+
+        // Walk the rendered header once and resolve each marker directly to its symbol identity. Copying the tiny
+        // marker ID for std::map lookup is bounded per row; retaining a second project-sized ID index would cost RAM.
+        constexpr std::string_view marker_prefix{"// <recode-global id=\""};
+        constexpr std::string_view marker_suffix{"\">"};
+        std::size_t marker_count{};
+        std::size_t metadata_type_lookup_count{};
+        std::size_t fallback_type_lookup_count{};
+        std::optional<core::DataTypeDescriptor> fallback_type;
+        const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+            ++metadata_type_lookup_count;
+            if (metadata) {
+                const auto indexed = metadata->type_indices.find(id);
+                if (indexed != metadata->type_indices.end())
+                    return std::addressof(metadata->data_types[indexed->second]);
+            }
+            if (!query)
+                return nullptr;
+            // Compatibility fallback for providers whose source metadata omitted the selected descriptor. Reuse the
+            // request's query object; never create a new facade query (and SQLite snapshot) for each global.
+            ++fallback_type_lookup_count;
+            fallback_type = query->data_type(id);
+            return fallback_type ? std::addressof(*fallback_type) : nullptr;
+        };
+        std::size_t line_index{};
         std::size_t line_start = 0;
         while (line_start <= source.size()) {
             const auto line_end = source.find('\n', line_start);
-            lines.push_back(
-                source.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start));
+            const auto line = std::string_view{source}.substr(
+                line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start);
+            const auto marker_start = line.find(marker_prefix);
+            if (marker_start != std::string_view::npos) {
+                const auto id_start = marker_start + marker_prefix.size();
+                const auto id_end = line.find(marker_suffix, id_start);
+                if (id_end != std::string_view::npos && id_end > id_start) {
+                    const auto marker_id = line.substr(id_start, id_end - id_start);
+                    ++marker_count;
+                    const auto symbol_iterator = symbols.find(std::string{marker_id});
+                    if (symbol_iterator != symbols.end() && line_index < std::numeric_limits<std::uint32_t>::max() &&
+                        line_end != std::string::npos) {
+                        const auto declaration_start = line_end + 1U;
+                        const auto declaration_end = source.find('\n', declaration_start);
+                        const auto declaration = std::string_view{source}.substr(
+                            declaration_start, declaration_end == std::string::npos
+                                                   ? std::string::npos
+                                                   : declaration_end - declaration_start);
+                        const auto& [id, symbol] = *symbol_iterator;
+                        const auto override = context_.source_state.global_type_overrides.find(id);
+                        auto type_id = override == context_.source_state.global_type_overrides.end()
+                                           ? symbol.type_id
+                                           : override->second;
+                        const auto name_position = find_identifier(declaration, symbol.name);
+                        if (name_position) {
+                            const auto line = static_cast<std::uint32_t>(line_index + 1U);
+                            entries.push_back(
+                                object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
+                                                               static_cast<std::uint32_t>(*name_position +
+                                                                                          symbol.name.size()))},
+                                        {"entityType", "global"},
+                                        {"entityId", id},
+                                        {"name", symbol.name},
+                                        {"editTarget", "name"}}));
+
+                            if (type_id.empty())
+                                type_id = primitive_global_type_id(symbol.size);
+                            if (type_id.empty())
+                                type_id = "type.uint1";
+                            const auto* type = find_type(type_id);
+                            if (type) {
+                                const auto outer_type_kind = type->kind;
+                                std::set<std::string> visited;
+                                while ((type->kind == core::DataTypeKind::pointer ||
+                                        type->kind == core::DataTypeKind::array) &&
+                                       visited.insert(type->id).second) {
+                                    const auto element_type_id = type->element_type;
+                                    type = find_type(element_type_id);
+                                    if (!type)
+                                        break;
+                                }
+                                if (type) {
+                                    const auto type_position = find_identifier(declaration.substr(0, *name_position),
+                                                                               type->name);
+                                    if (type_position) {
+                                        entries.push_back(object(
+                                            {{"range", source_range(line, static_cast<std::uint32_t>(*type_position),
+                                                                     line, static_cast<std::uint32_t>(
+                                                                               *type_position + type->name.size()))},
+                                             {"entityType", "global"},
+                                             {"entityId", id},
+                                             {"name", symbol.name},
+                                             {"typeId", type_id},
+                                             {"typeKind", type_wire_kind(outer_type_kind)},
+                                             {"editTarget", "type"}}));
+                                        // Keep the referenced type identity separate from the global's editable type
+                                        // token for navigation.
+                                        entries.push_back(object(
+                                            {{"range", source_range(line, static_cast<std::uint32_t>(*type_position),
+                                                                     line, static_cast<std::uint32_t>(
+                                                                               *type_position + type->name.size()))},
+                                             {"entityType", "type"},
+                                             {"entityId", type->id},
+                                             {"name", type->name},
+                                             {"typeId", type_id}}));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (line_end == std::string::npos)
                 break;
             line_start = line_end + 1U;
+            ++line_index;
         }
-        for (const auto& [id, symbol] : symbols) {
-            const auto override = context_.source_state.global_type_overrides.find(id);
-            auto type_id = override == context_.source_state.global_type_overrides.end() ? symbol.type_id
-                                                                                           : override->second;
-            const auto marker = "// <recode-global id=\"" + id + "\">";
-            // The marker immediately precedes the editable declaration in generated_global_file.
-            const auto marker_line =
-                std::ranges::find_if(lines, [&](const auto& candidate) { return candidate == marker; });
-            if (marker_line == lines.end())
-                continue;
-            const auto declaration_index = static_cast<std::size_t>(std::distance(lines.begin(), marker_line)) + 1U;
-            if (declaration_index >= lines.size())
-                continue;
-            const auto declaration = std::string_view{lines[declaration_index]};
-            const auto name_position = find_identifier(declaration, symbol.name);
-            if (!name_position)
-                continue;
-            const auto line = static_cast<std::uint32_t>(declaration_index);
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
-                                               static_cast<std::uint32_t>(*name_position + symbol.name.size()))},
-                        {"entityType", "global"},
-                        {"entityId", id},
-                        {"name", symbol.name},
-                        {"editTarget", "name"}}));
-
-            if (type_id.empty())
-                type_id = primitive_global_type_id(symbol.size);
-            if (type_id.empty())
-                type_id = "type.uint1";
-            auto type = context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
-            if (!type)
-                continue;
-            const auto outer_type_kind = type->kind;
-            std::set<std::string> visited;
-            while ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
-                   visited.insert(type->id).second) {
-                type = context_.project_state.facade->query()->data_type(type->element_type);
-                if (!type)
-                    break;
-            }
-            if (!type)
-                continue;
-            const auto type_position = find_identifier(declaration.substr(0, *name_position), type->name);
-            if (!type_position)
-                continue;
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
-                        {"entityType", "global"},
-                        {"entityId", id},
-                        {"name", symbol.name},
-                        {"typeId", type_id},
-                        {"typeKind", type_wire_kind(outer_type_kind)},
-                        {"editTarget", "type"}}));
-            // Keep the referenced type identity separate from the global's editable type token for navigation.
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
-                        {"entityType", "type"},
-                        {"entityId", type->id},
-                        {"name", type->name},
-                        {"typeId", type_id}}));
-        }
+        span.attribute("recode.source.global_header.entry_map.marker_count", static_cast<std::int64_t>(marker_count));
+        span.attribute("recode.source.global_header.entry_map.type_lookup_count",
+                       static_cast<std::int64_t>(metadata_type_lookup_count));
+        span.attribute("recode.source.global_header.entry_map.fallback_type_lookup_count",
+                       static_cast<std::int64_t>(fallback_type_lookup_count));
+        span.attribute("recode.source.global_header.entry_map.entry_count",
+                       static_cast<std::int64_t>(entries.size()));
+        span.result("mapped_global_header");
         return entries;
     }
 
