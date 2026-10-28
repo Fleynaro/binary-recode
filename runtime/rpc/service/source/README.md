@@ -107,8 +107,10 @@ LOAD use.
 For Listing and Global Search navigation, `BackendService` handles
 `source/refreshEntity` for a function directly: it resolves one analyzed
 function, queues its durable `decompile_function` task, and returns invalidation
-paths without waiting. The queue publishes that function's `.cpp` and `.h`
-before task completion. Dependency backfill and direct source requests use the
+paths without waiting. Listing and deferred-source opens set `ensureOnly`; the
+backend checks only the selected `.cpp` path and preserves an already published
+file instead of invalidating or duplicating its task. The queue publishes that
+function's `.cpp` and `.h` before task completion. Dependency backfill and direct source requests use the
 `decompile_function` task kind; indexed mutation refreshes use the preceding
 durable fan-out chain to queue only dependent functions. An identical source
 request joins an in-flight task, while a new input revision or event-gated
@@ -125,7 +127,6 @@ durable task. The typed
 `source/tree` `generateAll` flag is reserved for the explicit **ReCode: Generate
 All Function Sources** Command Palette action, which reuses the existing
 low-priority worker and generation-status endpoint.
-
 ## Navigation
 
 - [`type_rendering.cppm`](type_rendering.cppm) maps canonical type kinds to

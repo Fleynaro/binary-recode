@@ -233,7 +233,7 @@ inline constexpr std::size_t synchronous_workspace_function_inventory_limit{4'09
 /// @return True when the function has a nonempty persisted body; declarations and external API records remain in
 /// workspace/search models but are omitted from decompilation progress and generated-source inventories.
 [[nodiscard]] inline bool is_function_source_candidate(const core::FunctionSnapshot& function) noexcept {
-    return !function.body.empty();
+    return !function.external && !function.body.empty();
 }
 
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.

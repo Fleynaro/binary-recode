@@ -413,8 +413,10 @@ protected:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
+        const auto queue_status = backend.handle("taskQueue/status", object({}));
         throw std::runtime_error("Timed out waiting for the decompilation task for " + std::string{function_id} +
-                                 ": " + last_page.stringify());
+                                 "; queue status=" + queue_status.stringify() +
+                                 "; function tasks=" + last_page.stringify());
     }
 
     /// Extracts the function identity from the backend's documented asynchronous-source response.

@@ -41,16 +41,21 @@ TEST(SourceTreeGenerationPolicy, DefersLargeWorkspaceFunctionInventories) {
         source::synchronous_workspace_function_inventory_limit + 1U));
 }
 
-/// Ensures only snapshots with durable code ranges enter decompilation progress; empty imported API declarations
-/// remain part of the workspace/search inventory but cannot produce source artifacts.
-TEST(SourceTreeGenerationPolicy, ExcludesFunctionsWithoutSavedBodiesFromSourceGeneration) {
+/// Ensures only local snapshots with durable code ranges enter decompilation progress; imported APIs remain searchable.
+TEST(SourceTreeGenerationPolicy, ExcludesExternalAndBodylessFunctionsFromSourceGeneration) {
     core::FunctionSnapshot external_declaration;
+    external_declaration.external = true;
+    external_declaration.body.add(core::AddressRange{
+        core::Address{core::AddressSpaceId{"ghidra-external"}, 0x1000U},
+        core::Address{core::AddressSpaceId{"ghidra-external"}, 0x1003U}});
+    core::FunctionSnapshot bodyless_declaration;
     core::FunctionSnapshot analyzed_function;
     analyzed_function.body.add(core::AddressRange{
         core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
         core::Address{core::AddressSpaceId{"ram"}, 0x1003U}});
 
     EXPECT_FALSE(source::is_function_source_candidate(external_declaration));
+    EXPECT_FALSE(source::is_function_source_candidate(bodyless_declaration));
     EXPECT_TRUE(source::is_function_source_candidate(analyzed_function));
 }
 

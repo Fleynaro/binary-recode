@@ -32,7 +32,8 @@ namespace {
     const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
     std::span<const core::DataTypeDescriptor> data_types = {}, const JsonValue* durable_envelope = nullptr,
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
-    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {}) {
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {},
+    std::span<const core::FunctionSnapshot> callees = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -96,9 +97,13 @@ namespace {
                 target, generated_source, signature, text_context);
         },
         .type_name = [](std::string_view type_id) { return std::string{type_id}; },
-        // The test source has no calls, branch provenance, or declaration mappings beyond the function text itself.
-        .called_functions = [](const core::FunctionSnapshot&) {
-            return std::vector<const core::FunctionSnapshot*>{};
+        // Direct callee snapshots let focused cases exercise namespace qualification without a project database.
+        .called_functions = [callees](const core::FunctionSnapshot&) {
+            std::vector<const core::FunctionSnapshot*> result;
+            result.reserve(callees.size());
+            for (const auto& callee : callees)
+                result.push_back(std::addressof(callee));
+            return result;
         },
         // Stable placeholder paths meet the artifact contract without introducing unrelated generated-file state.
         .function_source_relative_path = [](const core::FunctionSnapshot& target, std::string_view extension) {
@@ -140,6 +145,63 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
               std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
+}
+
+/// Ensures source calls retain their canonical namespace when native C emits a class constructor without it.
+TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnConstructorCalls) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"namespaced-caller"}, core::Address{ram, 0x140001000U}};
+    caller.name = "CreateAsset";
+
+    core::FunctionSnapshot constructor;
+    constructor.key = core::FunctionKey{core::EntityId{"engine-asset-constructor"},
+                                        core::Address{ram, 0x140001100U}};
+    constructor.name = "Asset";
+    constructor.namespace_name = "engine::Asset";
+    const std::array callees{constructor};
+
+    core::Decompilation decompilation;
+    decompilation.function = caller.key;
+    decompilation.c_source = "void FUN_140001000(void) { Asset::Asset(); }\n";
+
+    const auto artifact = build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
+    EXPECT_NE(artifact.source.find("engine::Asset::Asset();"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("engine::Asset::engine::Asset::Asset"), std::string::npos) << artifact.source;
+
+    decompilation.c_source = "void FUN_140001000(void) { engine::Asset::Asset(); }\n";
+    const auto already_qualified =
+        build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
+    EXPECT_NE(already_qualified.source.find("engine::Asset::Asset();"), std::string::npos)
+        << already_qualified.source;
+    EXPECT_EQ(already_qualified.source.find("engine::Asset::engine::Asset::Asset"), std::string::npos)
+        << already_qualified.source;
+}
+
+/// Ensures a resolved class destructor keeps its existing namespace and destructor marker.
+TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnDestructorCalls) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot caller;
+    caller.key = core::FunctionKey{core::EntityId{"namespaced-destructor-caller"},
+                                   core::Address{ram, 0x140001000U}};
+    caller.name = "ReleaseAsset";
+
+    core::FunctionSnapshot destructor;
+    destructor.key = core::FunctionKey{core::EntityId{"engine-script-asset-destructor"},
+                                       core::Address{ram, 0x140001100U}};
+    destructor.name = "ScriptAsset";
+    destructor.namespace_name = "engine::ScriptAsset";
+    const std::array callees{destructor};
+
+    core::Decompilation decompilation;
+    decompilation.function = caller.key;
+    decompilation.c_source = "void FUN_140001000(void) { engine::ScriptAsset::~ScriptAsset(&asset); }\n";
+
+    const auto artifact = build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
+
+    EXPECT_NE(artifact.source.find("engine::ScriptAsset::~ScriptAsset(&asset);"), std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("~engine::ScriptAsset::ScriptAsset"), std::string::npos) << artifact.source;
 }
 
 /// Ensures function-scoped global lookup callbacks provide names without a project-wide symbol snapshot.

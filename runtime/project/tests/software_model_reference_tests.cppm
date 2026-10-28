@@ -250,8 +250,8 @@ TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProj
     EXPECT_EQ((*source_pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
 }
 
-/// Verifies incoming Listing previews return exact bucket counts and the first eight references in stable event order.
-TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnExactCountsAndStableTopEight) {
+/// Verifies incoming Listing previews return bounded counts and the first eight references in stable event order.
+TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnBoundedCountsAndStableTopEight) {
     const auto project = core::ProjectId{"target-reference-preview-project"};
     const auto ram = core::AddressSpaceId{"ram"};
     const auto target = core::Address{ram, 0x9000U};
@@ -283,11 +283,13 @@ TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnExactCountsAnd
     const auto pages = query->pages_to(targets, 0U, 8U);
     ASSERT_TRUE(pages);
     ASSERT_EQ(pages->size(), targets.size());
-    EXPECT_EQ((*pages)[0U].total_count, 10U);
+    EXPECT_EQ((*pages)[0U].total_count, 8U);
+    EXPECT_FALSE((*pages)[0U].total_count_is_exact);
     EXPECT_EQ((*pages)[0U].references.size(), 8U);
     EXPECT_EQ((*pages)[1U].total_count, 1U);
     EXPECT_EQ((*pages)[1U].references.size(), 1U);
-    EXPECT_EQ((*pages)[2U].total_count, 10U);
+    EXPECT_EQ((*pages)[2U].total_count, 8U);
+    EXPECT_FALSE((*pages)[2U].total_count_is_exact);
     EXPECT_EQ((*pages)[2U].references.size(), 8U);
 
     const auto all_references = projection.references_to(target);

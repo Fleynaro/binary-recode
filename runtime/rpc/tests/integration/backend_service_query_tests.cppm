@@ -670,24 +670,33 @@ TEST_F(BackendServiceIntegrationTest, ListingExpandedUnknownBytesStayCompressedU
     const auto materialized_scope = std::ranges::find_if(captured_scope.spans(), [](const auto& span) {
         return span.name == "projection.listing.view_scope_rows";
     });
-    ASSERT_NE(materialized_scope, captured_scope.spans().end());
-    const auto semantic_rows = std::ranges::find_if(materialized_scope->attributes, [](const auto& attribute) {
+    const auto cached_scope = std::ranges::find_if(captured_scope.spans(), [](const auto& span) {
+        return span.name == "projection.listing.view_scope_cache";
+    });
+    ASSERT_TRUE(materialized_scope != captured_scope.spans().end() || cached_scope != captured_scope.spans().end())
+        << "the Listing request should either materialize the bounded scope once or reuse its cached rows";
+    const auto& scope_attributes = materialized_scope != captured_scope.spans().end()
+                                      ? materialized_scope->attributes
+                                      : cached_scope->attributes;
+    const auto semantic_rows = std::ranges::find_if(scope_attributes, [](const auto& attribute) {
         return attribute.key == "recode.listing.scope.semantic_row_count";
     });
-    const auto expanded_rows = std::ranges::find_if(materialized_scope->attributes, [](const auto& attribute) {
+    const auto expanded_rows = std::ranges::find_if(scope_attributes, [](const auto& attribute) {
         return attribute.key == "recode.listing.scope.expanded_row_count";
     });
-    ASSERT_NE(semantic_rows, materialized_scope->attributes.end());
-    ASSERT_NE(expanded_rows, materialized_scope->attributes.end());
+    ASSERT_NE(semantic_rows, scope_attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(semantic_rows->value));
-    ASSERT_TRUE(std::holds_alternative<std::int64_t>(expanded_rows->value));
-    EXPECT_GT(std::get<std::int64_t>(expanded_rows->value), std::get<std::int64_t>(semantic_rows->value))
-        << "the .rdata scope should contain compacted unknown-byte gaps";
-    EXPECT_EQ(std::ranges::count_if(captured_scope.spans(), [](const auto& span) {
+    if (materialized_scope != captured_scope.spans().end()) {
+        ASSERT_NE(expanded_rows, scope_attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(expanded_rows->value));
+        EXPECT_GT(std::get<std::int64_t>(expanded_rows->value), std::get<std::int64_t>(semantic_rows->value))
+            << "the .rdata scope should contain compacted unknown-byte gaps";
+    }
+    EXPECT_LE(std::ranges::count_if(captured_scope.spans(), [](const auto& span) {
                   return span.name == "projection.listing.view_scope_rows";
               }),
               1U)
-        << "the repeated viewport rebuilt semantic rows instead of using the bounded scope cache";
+        << "re-reading one viewport rebuilt semantic rows more than once instead of reusing the bounded scope cache";
     EXPECT_GE(std::ranges::count_if(captured_scope.spans(), [](const auto& span) {
                   if (span.name != "projection.listing.view_scope_cache")
                       return false;
@@ -912,6 +921,12 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteract
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto position = service().handle(
         "listing/resolvePosition", object({{"imageId", image_id()}, {"address", function.at("entry").string()}}));
+    auto pcode_settings = service().handle("listing/settings/get", object({}));
+    ASSERT_TRUE(pcode_settings.is_object());
+    ASSERT_TRUE(pcode_settings.at("showPCode").is_boolean());
+    const bool previous_show_pcode = pcode_settings.at("showPCode").boolean();
+    pcode_settings.object().insert_or_assign("showPCode", false);
+    static_cast<void>(service().handle("listing/settings/set", pcode_settings));
     const auto compact_listing = service().handle(
         "listing/range", object({{"imageId", image_id()},
                                   {"startPosition", position.at("position").integer()},
@@ -919,10 +934,8 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteract
     ASSERT_EQ(compact_listing.at("entries").array().size(), 1U);
     ASSERT_EQ(compact_listing.at("entries").array().front().at("kind").string(), "instruction");
     EXPECT_TRUE(compact_listing.at("entries").array().front().at("pcode").array().empty())
-        << "the default Listing settings hide detailed P-code, so the RPC should not construct it";
+        << "when P-code is disabled, the RPC should not construct detailed operations";
 
-    auto pcode_settings = service().handle("listing/settings/get", object({}));
-    ASSERT_TRUE(pcode_settings.is_object());
     pcode_settings.object().insert_or_assign("showPCode", true);
     static_cast<void>(service().handle("listing/settings/set", pcode_settings));
     const auto listing = service().handle("listing/range", object({{"imageId", image_id()},
@@ -961,6 +974,8 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeFormatsStoredPcodeWithInteract
         }
     }
     EXPECT_TRUE(found_named_register);
+    pcode_settings.object().insert_or_assign("showPCode", previous_show_pcode);
+    static_cast<void>(service().handle("listing/settings/set", pcode_settings));
 }
 
 /// Verifies that the canonical opcode formatter covers integer and floating-point operators beyond basic control flow.

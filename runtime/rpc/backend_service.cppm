@@ -3113,14 +3113,37 @@ private:
             write_descriptor();
             refresh_model();
             // Loading the extracted input above used the ordinary PE loader, input manifest, and model event path.
-            // The importer has now committed Ghidra facts and listing chunks, so the shared durable task queue can run.
+            // Publish the complete imported type/global headers before source workers start. source/tree intentionally
+            // bounds huge inventories and can defer header materialization, while migration promises usable files on
+            // first open even when the imported type count exceeds that interactive inventory threshold.
+            outcome.stage = "publish_project_headers";
+            const bool migration_owned_state_lock = state_lock.owns_lock();
+            if (migration_owned_state_lock)
+                state_lock.unlock();
+            core::Result<void> headers_published;
+            try {
+                headers_published = source_rpc_.publish_project_headers();
+            } catch (...) {
+                if (migration_owned_state_lock)
+                    state_lock.lock();
+                throw;
+            }
+            if (migration_owned_state_lock)
+                state_lock.lock();
+            if (!headers_published) {
+                outcome.failure_category = "project_headers_failed";
+                publish_failure(headers_published.error().message);
+                span.fail(headers_published.error(), "publish_project_headers");
+                throw RpcError{-32001, "Unable to publish migrated project headers: " + headers_published.error().message};
+            }
+            // Imported facts and generated shared headers are now committed, so the durable queue can run.
             if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
                 outcome.failure_category = "decompilation_queue_start_failed";
                 publish_failure(enabled.error().message);
                 throw RpcError{-32001, "Unable to start migrated project decompilation: " + enabled.error().message};
             }
-            // Publish imported headers and globals immediately. Keep migrated function generation behind the same
-            // configured automatic limit as ordinary project opens; selected-function requests remain on demand.
+            // Keep migrated function generation behind the same configured automatic limit as ordinary opens;
+            // selected-function requests remain on demand. source/tree only builds its bounded inventory here.
             outcome.stage = "materialize_generated_source_tree";
             const auto generated_tree = source_rpc_.source_tree(true, false, true);
             std::size_t generated_type_header_count{};

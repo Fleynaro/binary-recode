@@ -32,6 +32,142 @@ namespace recode::runtime::rpc::tests {
 namespace {
 namespace telemetry = recode::observability::telemetry;
 
+/// Verifies Global Search can resolve one declaration from its stable symbol identity without mapping every global.
+TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentityAndReturnsExactNameRange) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto tree = service().handle("source/tree", object({}));
+    const auto global_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "global-header" &&
+               file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_file, tree.at("files").array().end());
+    // Exercise the identity emitted by Global Search. Its row ID is the projected symbol identity used to open
+    // source; `dependencyEntityId` is the address-based identity used by function references and overlays.
+    const auto search = service().handle(
+        "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "global-nav"}}));
+    const auto result = std::ranges::find_if(search.at("results").array(), [](const auto& entry) {
+        return entry.at("kind").string() == "globals" && entry.at("name").string() == "engine_state";
+    });
+    ASSERT_NE(result, search.at("results").array().end()) << search.stringify();
+    const auto global_id = result->at("id").string();
+    ASSERT_FALSE(global_id.empty());
+
+    telemetry::SpanCaptureScope captured;
+    const auto mapped = service().handle(
+        "source/map", object({{"documentPath", global_file->at("absolutePath")}, {"globalId", global_id}}));
+
+    ASSERT_EQ(mapped.at("entries").array().size(), 1U) << mapped.stringify();
+    const auto& declaration = mapped.at("entries").array().front();
+    EXPECT_EQ(declaration.at("entityType").string(), "global");
+    EXPECT_EQ(declaration.at("entityId").string(), global_id);
+    EXPECT_EQ(declaration.at("editTarget").string(), "name");
+    std::ifstream input{global_file->at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(input);
+    const auto target_line = declaration.at("range").at("startLine").integer();
+    ASSERT_GE(target_line, 0);
+    std::string line;
+    for (std::int64_t line_index{}; line_index <= target_line && std::getline(input, line); ++line_index) {
+        if (line_index != target_line)
+            continue;
+        const auto start = static_cast<std::size_t>(declaration.at("range").at("startCharacter").integer());
+        const auto end = static_cast<std::size_t>(declaration.at("range").at("endCharacter").integer());
+        ASSERT_LE(end, line.size());
+        EXPECT_EQ(line.substr(start, end - start), declaration.at("name").string());
+    }
+    const auto rpc_span = std::ranges::find(captured.spans(), "rpc.source.map", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(rpc_span, captured.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(rpc_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.rpc.source.map.global_lookup" &&
+               std::holds_alternative<std::string>(attribute.value) &&
+               std::get<std::string>(attribute.value) == "indexed_identity_and_header_scan";
+    }));
+}
+
+/// Verifies selected type navigation can recreate only its indexed header when a deferred inventory omitted the file.
+TEST_F(BackendServiceIntegrationTest, SelectedTypeSourceMapMaterializesMissingIndexedHeader) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto tree = service().handle("source/tree", object({}));
+    const auto type_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("relativePath").string() == "types/player.h";
+    });
+    ASSERT_NE(type_file, tree.at("files").array().end());
+    std::error_code remove_error;
+    ASSERT_TRUE(std::filesystem::remove(type_file->at("absolutePath").string(), remove_error));
+    ASSERT_FALSE(remove_error) << remove_error.message();
+
+    telemetry::SpanCaptureScope captured_type_map;
+    const auto mapped = service().handle(
+        "source/map", object({{"documentPath", type_file->at("absolutePath")},
+                              {"typeFileRelativePath", "types/player.h"}}));
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(type_file->at("absolutePath").string()));
+    EXPECT_TRUE(std::ranges::any_of(mapped.at("entries").array(), [](const auto& entry) {
+        return entry.at("entityType").string() == "type" && entry.at("entityId").string() == "type.player_kind";
+    })) << mapped.stringify();
+    EXPECT_GT(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
+                  return span.name == "storage.sqlite_entity_query.data_types_by_identity";
+              }),
+              0U)
+        << "Selected type headers should hydrate their descriptors through bounded indexed batches";
+    EXPECT_LE(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
+                  return span.name == "event_store.read_event";
+              }),
+              2U)
+        << "Mapping/materializing one selected header may read its indexed binding twice, but must not read one "
+           "event per referenced type";
+}
+
+/// Verifies selecting an already published function in a deferred listing does not invalidate or requeue it.
+TEST_F(BackendServiceIntegrationTest, EnsureSelectedFunctionSourceDoesNotRequeueMaterializedArtifact) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto tree = wait_for_function_source_files(function_id);
+    const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" &&
+               file.at("entityId").string() == function_id && file.at("materialized").boolean();
+    });
+    ASSERT_NE(source_file, tree.at("files").array().end()) << tree.stringify();
+    ASSERT_TRUE(std::filesystem::is_regular_file(source_file->at("absolutePath").string()))
+        << source_file->stringify();
+
+    telemetry::SpanCaptureScope captured;
+    const auto ensured = service().handle(
+        "source/refreshEntity", object({{"entityId", function_id}, {"ensureOnly", true}}));
+    EXPECT_EQ(ensured.at("entityId").string(), function_id);
+    const auto enqueue_span = std::ranges::find(captured.spans(), "source.function.refresh.enqueue",
+                                                &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(enqueue_span, captured.spans().end());
+    const auto outcome = std::ranges::find_if(enqueue_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.result";
+    });
+    ASSERT_NE(outcome, enqueue_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(outcome->value));
+    EXPECT_EQ(std::get<std::string>(outcome->value), "already_materialized");
+
+    auto header_path = std::filesystem::path{source_file->at("absolutePath").string()};
+    header_path.replace_extension(".h");
+    std::error_code remove_header_error;
+    ASSERT_TRUE(std::filesystem::remove(header_path, remove_header_error)) << remove_header_error.message();
+    telemetry::SpanCaptureScope repair_capture;
+    const auto repaired = service().handle(
+        "source/refreshEntity", object({{"entityId", function_id}, {"ensureOnly", true}}));
+    EXPECT_EQ(repaired.at("entityId").string(), function_id);
+    const auto repair_span = std::ranges::find(repair_capture.spans(), "source.function.refresh.enqueue",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(repair_span, repair_capture.spans().end());
+    const auto repair_outcome = std::ranges::find_if(repair_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.result";
+    });
+    ASSERT_NE(repair_outcome, repair_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(repair_outcome->value));
+    EXPECT_EQ(std::get<std::string>(repair_outcome->value), "queued")
+        << "A source-only file is not a fully materialized function artifact pair";
+    static_cast<void>(wait_for_function_source_files(function_id));
+    EXPECT_TRUE(std::filesystem::is_regular_file(header_path));
+}
+
 /// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.
 TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

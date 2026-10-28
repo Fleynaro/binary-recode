@@ -344,10 +344,10 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
     EXPECT_EQ(std::get<std::int64_t>(batch_statement_spans->value), 0);
 
     const auto statistics = projection_store.statement_statistics();
-    // Batched FTS writes use two additional prepared statements while eliminating five executions per event batch.
-    EXPECT_EQ(statistics.execution_calls, 28U);
+    // The projection batch executes each prepared statement once; there are no per-event cached re-executions.
+    EXPECT_EQ(statistics.execution_calls, 7U);
     EXPECT_EQ(statistics.preparations, 7U);
-    EXPECT_EQ(statistics.cache_hits, 21U);
+    EXPECT_EQ(statistics.cache_hits, 0U);
     EXPECT_EQ(statistics.failure_count, 0U);
 
     const auto reader = storage::SqliteConnection::open_readonly(database_path);

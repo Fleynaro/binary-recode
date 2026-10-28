@@ -69,20 +69,30 @@ public:
                         bound_types.push_back(*type);
                 const auto source = context.render_type_file(bound_types, file.relative_path);
                 const auto lines = split_lines(source);
-                const auto token_range = [&](std::string_view token, std::size_t first_line,
-                                             std::size_t last_line) -> std::optional<JsonValue> {
-                    for (std::size_t line_index = first_line; line_index < last_line && line_index < lines.size();
-                         ++line_index) {
-                        const auto character = TypeRendering::find_identifier(lines[line_index], token);
-                        if (!character)
-                            continue;
-                        return source_range(static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(*character),
-                                            static_cast<std::uint32_t>(line_index),
-                                            static_cast<std::uint32_t>(*character + token.size()));
-                    }
-                    return std::nullopt;
-                };
+                // Index marker boundaries once. Searching the complete generated header for every descriptor makes
+                // a header with N declarations perform an avoidable O(N^2) scan before any ranges are returned.
+                constexpr std::string_view type_marker_prefix{"// <recode-type id=\""};
+                constexpr std::string_view type_marker_suffix{"\">"};
+                std::vector<std::pair<std::string, std::size_t>> marker_lines;
+                marker_lines.reserve(file.type_ids.size());
+                for (std::size_t line_index{}; line_index < lines.size(); ++line_index) {
+                    const auto marker_start = lines[line_index].find(type_marker_prefix);
+                    if (marker_start == std::string::npos)
+                        continue;
+                    const auto id_start = marker_start + type_marker_prefix.size();
+                    const auto id_end = lines[line_index].find(type_marker_suffix, id_start);
+                    if (id_end == std::string::npos || id_end == id_start)
+                        continue;
+                    marker_lines.emplace_back(lines[line_index].substr(id_start, id_end - id_start), line_index);
+                }
+                std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> type_sections;
+                type_sections.reserve(marker_lines.size());
+                for (std::size_t index{}; index < marker_lines.size(); ++index) {
+                    const auto section_end = index + 1U < marker_lines.size() ? marker_lines[index + 1U].second
+                                                                              : lines.size();
+                    type_sections.try_emplace(marker_lines[index].first,
+                                              std::pair{marker_lines[index].second, section_end});
+                }
                 // Type references resolve through pointer and array wrappers while preserving the original child ID.
                 const auto append_type_reference = [&](std::string_view referenced_type_id, std::size_t line_index,
                                                        std::size_t search_start, std::size_t search_end,
@@ -119,20 +129,75 @@ public:
                     const auto type = context.find_type(type_id);
                     if (!type || type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array)
                         continue;
-                    const auto marker = "// <recode-type id=\"" + type->id + "\">";
-                    const auto marker_iterator = std::ranges::find_if(
-                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
-                    if (marker_iterator == lines.end())
+                    const auto section = type_sections.find(type->id);
+                    if (section == type_sections.end())
                         continue;
-                    const auto marker_line = static_cast<std::size_t>(std::distance(lines.begin(), marker_iterator));
-                    const auto next_marker =
-                        std::ranges::find_if(lines.begin() + static_cast<std::ptrdiff_t>(marker_line + 1U), lines.end(),
-                                             [](const auto& candidate) {
-                                                 return candidate.find("// <recode-type id=\"") != std::string::npos;
-                                             });
-                    const auto section_end = next_marker == lines.end()
-                                                 ? lines.size()
-                                                 : static_cast<std::size_t>(std::distance(lines.begin(), next_marker));
+                    const auto [marker_line, section_end] = section->second;
+                    // Index the declaration's relevant identifier tokens once. Scanning all lines in the same
+                    // aggregate again for every field makes one large structure quadratic in its field count.
+                    std::unordered_set<std::string_view> wanted_tokens;
+                    wanted_tokens.reserve(1U + type->fields.size() + type->enum_values.size() +
+                                          (type->function_signature ? type->function_signature->parameters.size()
+                                                                    : 0U));
+                    wanted_tokens.emplace(type->name);
+                    for (const auto& field : type->fields)
+                        if (!field.name.empty())
+                            wanted_tokens.emplace(field.name);
+                    for (const auto& value : type->enum_values)
+                        if (!value.name.empty())
+                            wanted_tokens.emplace(value.name);
+                    if (type->function_signature)
+                        for (const auto& parameter : type->function_signature->parameters)
+                            if (!parameter.name.empty())
+                                wanted_tokens.emplace(parameter.name);
+
+                    std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>> token_positions;
+                    token_positions.reserve(wanted_tokens.size());
+                    for (std::size_t line_index = marker_line + 1U; line_index < section_end &&
+                                                                      line_index < lines.size();
+                         ++line_index) {
+                        const auto& line = lines[line_index];
+                        std::size_t cursor{};
+                        while (cursor < line.size()) {
+                            const auto is_identifier_character = [](char value) {
+                                return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+                            };
+                            while (cursor < line.size() && !is_identifier_character(line[cursor]))
+                                ++cursor;
+                            const auto token_start = cursor;
+                            while (cursor < line.size() && is_identifier_character(line[cursor]))
+                                ++cursor;
+                            if (token_start == cursor)
+                                continue;
+                            const auto token = std::string_view{line}.substr(token_start, cursor - token_start);
+                            if (wanted_tokens.contains(token))
+                                token_positions.try_emplace(token, std::pair{line_index, token_start});
+                        }
+                    }
+                    const auto token_range = [&](std::string_view token, std::size_t first_line,
+                                                 std::size_t last_line) -> std::optional<JsonValue> {
+                        if (std::ranges::all_of(token, [](char value) {
+                                return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+                            })) {
+                            const auto position = token_positions.find(token);
+                            if (position == token_positions.end() || position->second.first < first_line ||
+                                position->second.first >= last_line)
+                                return std::nullopt;
+                            return source_range(static_cast<std::uint32_t>(position->second.first),
+                                                static_cast<std::uint32_t>(position->second.second),
+                                                static_cast<std::uint32_t>(position->second.first),
+                                                static_cast<std::uint32_t>(position->second.second + token.size()));
+                        }
+                        // Keep the prior exact search for unusual source tokens that are not plain identifiers.
+                        for (std::size_t line_index = first_line; line_index < last_line && line_index < lines.size();
+                             ++line_index)
+                            if (const auto character = TypeRendering::find_identifier(lines[line_index], token))
+                                return source_range(static_cast<std::uint32_t>(line_index),
+                                                    static_cast<std::uint32_t>(*character),
+                                                    static_cast<std::uint32_t>(line_index),
+                                                    static_cast<std::uint32_t>(*character + token.size()));
+                        return std::nullopt;
+                    };
                     if (const auto range = token_range(type->name, marker_line + 1U, section_end))
                         entries.push_back(object(
                             {{"range", *range}, {"entityType", "type"}, {"entityId", type->id}, {"name", type->name}}));

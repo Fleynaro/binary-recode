@@ -1082,6 +1082,14 @@ public:
         // Markup belongs to the C body; header paths can repeat callee identifiers.
         const auto source_body_offset = includes.size();
         artifact.source = includes + artifact.source;
+        // Preserve the canonical namespace on direct calls whose decompiler spelling omits it. Ghidra can emit
+        // constructor calls such as `Asset::Asset` even when the projected callee belongs to `engine::Asset`.
+        // Qualify only calls resolved to a canonical callee; unresolved and indirect calls keep native spelling.
+        const auto function_body_open = artifact.source.find('{', source_body_offset);
+        if (function_body_open != std::string::npos)
+            for (const auto* callee : callees)
+                if (callee != nullptr && !callee->namespace_name.empty())
+                    qualify_namespaced_calls(artifact.source, function_body_open + 1U, *callee);
         auto function_declaration_search_start = source_body_offset;
         if (artifact.signature) {
             const auto comments = function_comment_text(*artifact.signature);
@@ -1121,6 +1129,16 @@ public:
             if (node.content.empty())
                 continue;
             auto effective_content = node.content;
+            if (node.element == "funcname") {
+                const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
+                    return candidate != nullptr && function_name_matches(node.content, *candidate, context);
+                });
+                if (callee != callees.end() && !(*callee)->namespace_name.empty()) {
+                    const auto qualified_name = source_qualified_function_name(**callee);
+                    if (artifact.source.find(qualified_name, search_cursor) != std::string::npos)
+                        effective_content = qualified_name;
+                }
+            }
             for (const auto& [variable_id, rename] : context.variable_renames)
                 if (variable_id.starts_with(function.key.entity.value() + "."))
                     effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
@@ -1369,14 +1387,15 @@ public:
             if (range == node_ranges.end())
                 continue;
             const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
-                return node.content == context.function_source_name(*candidate) || node.content == candidate->name;
+                return candidate != nullptr && function_name_matches(node.content, *candidate, context);
             });
             if (callee == callees.end())
                 continue;
+            const auto name = source_qualified_function_name(**callee);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
                                                {"entityType", "function"},
                                                {"entityId", (*callee)->key.entity.value()},
-                                               {"name", node.content}}));
+                                               {"name", name}}));
         }
         // Some decompiler providers omit `funcname` markup for a direct call
         // even though the generated source and include graph identify it.
@@ -1399,7 +1418,9 @@ public:
         };
         if (body_start != std::string::npos) {
             for (const auto* callee : callees) {
-                const std::array<std::string, 2> candidate_names{context.function_source_name(*callee), callee->name};
+                if (callee == nullptr)
+                    continue;
+                auto candidate_names = function_call_spellings(*callee, context);
                 for (const auto& candidate_name : candidate_names) {
                     if (candidate_name.empty())
                         continue;
@@ -2281,6 +2302,136 @@ private:
             if (!parameter.comment.empty())
                 result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
         return result;
+    }
+
+    /// Returns the canonical source spelling of a function with its namespace path attached.
+    /// @param function Canonical function whose namespace and leaf name form the source-level qualified name.
+    /// @return Namespace-qualified name without duplicating a prefix already present in the function name.
+    [[nodiscard]] static std::string source_qualified_function_name(const core::FunctionSnapshot& function) {
+        if (function.namespace_name.empty() || function.name.starts_with(function.namespace_name + "::"))
+            return function.name;
+        return function.namespace_name + "::" + function.name;
+    }
+
+    /// Checks whether one decompiler markup spelling identifies the supplied canonical function.
+    /// @param spelling Name token carried by one native `funcname` markup node.
+    /// @param function Canonical candidate resolved from the caller's direct call graph.
+    /// @param context Artifact context supplying the stable address-derived source alias.
+    /// @return True for the leaf, address alias, fully qualified spelling, or a namespace suffix.
+    [[nodiscard]] static bool function_name_matches(std::string_view spelling,
+                                                    const core::FunctionSnapshot& function,
+                                                    const GeneratedFunctionArtifactBuildContext& context) {
+        if (spelling.empty() || spelling == function.name || spelling == context.function_source_name(function))
+            return !spelling.empty();
+        const auto qualified_name = source_qualified_function_name(function);
+        if (spelling == qualified_name)
+            return true;
+        return spelling.size() < qualified_name.size() && qualified_name.ends_with(spelling) &&
+               qualified_name[qualified_name.size() - spelling.size() - 1U] == ':' &&
+               spelling.find("::") != std::string_view::npos;
+    }
+
+    /// Provides longest-first source spellings for recovering source-map ranges after call qualification.
+    /// @param function Canonical resolved callee.
+    /// @param context Artifact context supplying the stable address-derived alias.
+    /// @return Distinct spellings ordered from fully qualified to address-derived forms.
+    [[nodiscard]] static std::vector<std::string>
+    function_call_spellings(const core::FunctionSnapshot& function,
+                            const GeneratedFunctionArtifactBuildContext& context) {
+        std::vector<std::string> spellings;
+        const auto append_unique = [&](std::string value) {
+            if (!value.empty() && std::ranges::find(spellings, value) == spellings.end())
+                spellings.push_back(std::move(value));
+        };
+        append_unique(source_qualified_function_name(function));
+        if (!function.namespace_name.empty()) {
+            const auto separator = function.namespace_name.rfind("::");
+            const auto leaf_namespace = separator == std::string::npos
+                                            ? function.namespace_name
+                                            : function.namespace_name.substr(separator + 2U);
+            append_unique(leaf_namespace + "::" + function.name);
+        }
+        append_unique(context.function_source_name(function));
+        if (function.namespace_name.empty())
+            append_unique(function.name);
+        return spellings;
+    }
+
+    /// Adds the canonical namespace to resolved call spellings while leaving member syntax and existing qualifiers intact.
+    /// @param source Generated C body to update in place.
+    /// @param body_start First byte after the caller's opening brace.
+    /// @param callee Canonical resolved function target.
+    static void qualify_namespaced_calls(std::string& source, std::size_t body_start,
+                                         const core::FunctionSnapshot& callee) {
+        const auto qualified_name = source_qualified_function_name(callee);
+        if (qualified_name == callee.name || body_start >= source.size())
+            return;
+
+        const auto replace_scoped_call = [&](std::string_view spelling) {
+            if (spelling.empty() || spelling == qualified_name)
+                return;
+            std::size_t cursor = body_start;
+            while ((cursor = source.find(spelling, cursor)) != std::string::npos) {
+                const auto end = cursor + spelling.size();
+                const bool left_boundary = cursor == body_start ||
+                                           !(std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) ||
+                                             source[cursor - 1U] == '_');
+                const bool right_boundary = end == source.size() ||
+                                            !(std::isalnum(static_cast<unsigned char>(source[end])) ||
+                                              source[end] == '_');
+                // A matching suffix in an already qualified name starts after `::` and must remain untouched.
+                const bool already_qualified = cursor >= 2U && source[cursor - 1U] == ':' &&
+                                               source[cursor - 2U] == ':';
+                if (left_boundary && right_boundary && !already_qualified) {
+                    source.replace(cursor, spelling.size(), qualified_name);
+                    cursor += qualified_name.size();
+                } else {
+                    cursor = end;
+                }
+            }
+        };
+
+        const auto separator = callee.namespace_name.rfind("::");
+        const auto leaf_namespace = separator == std::string::npos
+                                        ? callee.namespace_name
+                                        : callee.namespace_name.substr(separator + 2U);
+        replace_scoped_call(leaf_namespace + "::" + callee.name);
+
+        // Namespace-scope calls may be emitted as bare `name(...)`; do not alter member calls, already qualified
+        // names, or same-named identifiers that are not being called.
+        if (callee.name.empty() ||
+            !(std::isalpha(static_cast<unsigned char>(callee.name.front())) || callee.name.front() == '_') ||
+            !std::ranges::all_of(callee.name, [](char value) {
+                return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+            }))
+            return;
+        std::size_t cursor = body_start;
+        while ((cursor = source.find(callee.name, cursor)) != std::string::npos) {
+            const auto end = cursor + callee.name.size();
+            const bool left_boundary = cursor == body_start ||
+                                       !(std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) ||
+                                         source[cursor - 1U] == '_');
+            const bool right_boundary = end == source.size() ||
+                                        !(std::isalnum(static_cast<unsigned char>(source[end])) ||
+                                          source[end] == '_');
+            std::size_t call_paren = end;
+            while (call_paren < source.size() && (source[call_paren] == ' ' || source[call_paren] == '\t' ||
+                                                   source[call_paren] == '\r' || source[call_paren] == '\n'))
+                ++call_paren;
+            const bool member_access = cursor > body_start &&
+                                       (source[cursor - 1U] == ':' || source[cursor - 1U] == '.' ||
+                                        source[cursor - 1U] == '>');
+            // A destructor's leaf name follows `~`; it is not a bare constructor or namespace call target.
+            const bool destructor_designator = cursor > body_start && source[cursor - 1U] == '~';
+            const bool qualified_suffix = end < source.size() && source[end] == ':';
+            if (left_boundary && right_boundary && !member_access && !destructor_designator && !qualified_suffix &&
+                call_paren < source.size() && source[call_paren] == '(') {
+                source.replace(cursor, callee.name.size(), qualified_name);
+                cursor += qualified_name.size();
+            } else {
+                cursor = end;
+            }
+        }
     }
 
     /// Replaces identifier tokens without changing strings or longer names.

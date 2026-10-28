@@ -157,7 +157,6 @@ public:
                 throw RpcError{-32602, "functionIds must identify local functions in the active project"};
             if (limit && selected.size() > *limit)
                 selected.resize(*limit);
-
             const auto call_relationships = build_function_call_relationships();
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
