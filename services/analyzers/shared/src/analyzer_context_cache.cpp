@@ -97,7 +97,7 @@ void AnalysisContext::write_cache_checkpoint(const std::filesystem::path& path) 
 /// @return No value; canonical facts, statistics, and derived indexes are ready before ordinary work resumes.
 /// @throws std::runtime_error When an analyzer callback is active, the file is corrupt, or its schema is unsupported.
 /// @sideeffects Replaces mutable analysis facts and calls the installed mutation observer once per final function and
-/// string data row; initial loader events are cleared because their committed facts are already present in the saved
+/// defined string, including virtual fields; initial loader events are cleared because their committed facts are saved
 /// context, and no analyzer-manager event is queued by these diagnostic notifications.
 void AnalysisContext::read_cache_checkpoint(const std::filesystem::path& path) {
     if (!active_analyzer_name_.empty()) {
@@ -111,7 +111,7 @@ void AnalysisContext::read_cache_checkpoint(const std::filesystem::path& path) {
         throw std::runtime_error("Unable to read analyzer cache checkpoint: " +
                                  glz::format_error(read_error, buffer));
     }
-    if (snapshot.schema_version != 8U) {
+    if (snapshot.schema_version != 10U) {
         throw std::runtime_error("Analyzer cache checkpoint uses an unsupported context schema.");
     }
     restore_cache_snapshot(std::move(snapshot));

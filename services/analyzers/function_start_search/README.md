@@ -25,12 +25,17 @@ the corresponding `x86win` files. This mirrors
 `AnalysisOptions::pattern_root` is configured, each phase loads masked
 hexadecimal/binary patterns, marked patternpairs, and action attributes from
 the bundled [`data/patterns/`](data/patterns/) XML corpus and validates each
-match through Sleigh. Without a pattern directory the analyzer reports that it
-cannot analyze rather than inventing filler-boundary functions. Candidates are
-restricted to executable memory, rejected when already functions, and
-materialized through the same flow-based function creation path. Pattern
-indexes are retained in bookmark comments. The compiled provider profiles
-currently limit execution to architectures for which an SLA is available.
+match through Sleigh. Pair parsing enforces Ghidra's `totalbits` and `postbits`
+fixed-bit thresholds, honors complete byte/nibble/bit masks, XML pattern marks,
+and `<align>` post-rules. Search windows are derived from the current memory
+callback address set, include bounded pattern look-behind/look-ahead, and never
+cross an executable PE memory-region boundary. Without a pattern directory the
+analyzer reports that it cannot analyze rather than inventing filler-boundary
+functions. Candidates are restricted to executable memory, rejected when
+already functions, and materialized through the same flow-based function
+creation path. Pattern indexes are retained in bookmark comments. The compiled
+provider profiles currently limit execution to architectures for which an SLA
+is available.
 When a valid pattern mark starts a decoded instruction whose extent would cross
 an existing Listing instruction, the analyzer preserves Ghidra's one-byte
 function boundary without publishing the overlapping instruction.

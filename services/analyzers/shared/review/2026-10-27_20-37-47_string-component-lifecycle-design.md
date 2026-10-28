@@ -1,0 +1,153 @@
+# Defined String Component Lifecycle Design
+
+## Scope
+
+- Date: 2026-10-27. Investigation started at 20:37:47 UTC; this report uses that UTC start timestamp in its filename.
+- Researcher: Kilo Code, read-only lifecycle/API research subagent.
+- Repository: `C:\RE\wt\analyzer-oracle-min\re`; HEAD at start was `f9c6dbf4`.
+- Reviewed state: source inspection included concurrent staged work in this worktree. The main agent owns that work; this subtask made no source, test, CLI, or cache edits.
+- Task is limited to sparse defined-string component ownership/lifecycle, current data mutation/removal and BEVE checkpoint paths, CLI inventory/dossier integration, and resource bounds. It does not revisit PE header layout/extent calculation or implement header/loader initialization.
+- Assumption: each supported header field is represented as a child `DataObject` with its own absolute start and exact byte extent; child rows describe defined strings but do not replace their parent Listing `DataObject`.
+
+## Inspected Sources and Evidence
+
+- Native canonical model and mutations: [analyzer_context.cppm](../src/analyzer_context.cppm), especially `CacheSnapshot` (L306-L342), snapshot take/restore (L2820-L2878, L2888-L2933), cache observer seed (L3013-L3029), `data_` and `strings_` fields (L2567, L2590), `add_data` (L4973-L5027), `add_alignment_data` (L5037-L5111), `add_pointer_data` (L5120-L5233), `add_string` (L5244-L5368), `add_address_table` (L5428-L5595), data accessor (L6828-L6831), and string-record accessor (L6910-L6913).
+- Native cache serialization: [analyzer_context_cache.cpp](../src/analyzer_context_cache.cpp), direct Glaze BEVE write/read and exact schema validation (L73-L118); [analyzer_manager_cache.cpp](../src/analyzer_manager_cache.cpp), scheduler schema/key validation (L19-L31); [analyzer_manager.cppm](../src/analyzer_manager.cppm), cache fingerprint inputs/version (L795-L841), manifest hit and restore (L1205-L1268), and atomic cache publication (L1352-L1378); [analyzer_types.cppm](../src/analyzer_types.cppm), `AnalyzerPhaseCacheSchedulerState` schema 5 (L165-L190).
+- Native StringOracle: [analyzer_cli_oracle.cppm](../../tests/cli/analyzer_cli_oracle.cppm), live observation (L1100-L1155), finalization (L1157-L1191), Glaze-independent strings JSON row validation/loading (L1293-L1393), and final inventory (L1570-L1690); [analyzer_cli_runner.cppm](../../tests/cli/analyzer_cli_runner.cppm), context/observer setup (L286-L309, L397-L519), artifact counts (L940-L1008), final comparison (L627-L660); [analyzer_cli_differential.cppm](../../tests/cli/analyzer_cli_differential.cppm), bounded string mismatch dossier (L787-L879); [analyzer_cli_progress.cppm](../../tests/cli/analyzer_cli_progress.cppm), top-level data trace (L781-L809) and final inventory display (L1418-L1427).
+- Ghidra inventory producer: [run_ghidra.py](../../../../tests/ghidra_analysis_oracle/data/run_ghidra.py#L651-L674) uses `DefinedStringIterator.forProgram`, then emits address, inclusive end, length, datatype, and value preview. The specified artifact is [strings.json](../../../../build/analyzer_parity_audit_20261027/ascii_ghidra_123/strings.json#L1-L314).
+- Tests/build registration inspected: [function_body_tests.cppm](../tests/function_body_tests.cppm), data replacement tests (L3780 onward) and cache cold/warm coverage (L3650-L3778); [shared test CMakeLists](../tests/CMakeLists.txt); [analyzer test CMakeLists](../../tests/CMakeLists.txt); [analyzer_global_integration_tests.cppm](../../tests/analyzer_global_integration_tests.cppm), state fingerprint (L129-L212).
+- The exact names `analyzer_context_cache.cppm` and `cache.cpp` did not exist in the inspected source tree. Their relevant implementations are `analyzer_context_cache.cpp` and `analyzer_manager_cache.cpp`.
+- CLI has a `StringOracleIndex` class, not a class named `StringsOracle`. No dedicated StringOracle test module/CTest target was found under `services/analyzers/tests`; `analyzer_cli` is `EXCLUDE_FROM_ALL` and is not itself registered as a test in its CMakeLists.
+
+## Oracle Evidence Clarification
+
+The supplied Ghidra 12.3 artifact is internally consistent. `before_count` is 14, `after_count` is 21, and `added_count` is 7. The 14 baseline rows comprise five nested header fields and nine imported `TerminatedCString` rows. The five nested rows are `char[2]` “MZ” at `0x140000000`, `char[4]` “PE” at `0x1400000C8`, and three `char[8]` section names at `0x1400001D0`, `0x1400001F8`, and `0x140000220`. The nine `TerminatedCString` baseline rows span `0x140002178` through `0x140002205`. The final 21 rows add the seven analyzer-created rows already listed under `added` (four strings in the sample data region and three additional section-name-like strings). Thus “five nested plus nine imported C strings” describes the 14-row baseline, not the seven additions.
+
+## Design Findings
+
+### High
+
+#### SC-001 (High): Owner replacement must invalidate or atomically replace child records
+
+- [ ] **Unresolved implementation gate.** Components keyed by owner address can outlive or become semantically detached from their parent if owner lifecycle is not coupled to `data_` mutation.
+- Evidence: `add_data` accepts same-start, larger `DataObject` records and replaces the existing record wholesale at [analyzer_context.cppm L5012-L5018](../src/analyzer_context.cppm#L5012). This can change the owner's datatype while preserving its address and extent. There is no public `remove_data` API. Other current erase/replacement paths either erase explicit undefined placeholders or replace an exact pointer; none manages a future component map.
+- Required invariant: every component-map key names an extant non-string owner in `data_`; all child ranges fit wholly within that owner; owner replacement cannot leave children describing the old type/layout.
+- Concrete recommendation: add a private owner-removal/replacement helper and route every canonical owner deletion/replacement through it. On any `add_data` same-address replacement, either clear that owner's component vector and let the loader reattach it after the final parent is defined, or preserve only when the caller explicitly supplies a compatible replacement vector in the same atomic operation. Prefer clear-and-reattach for the minimal contract. Do not store raw pointers/references to `data_` nodes in the component map.
+- Current erasures and their scope: alignment replacement preflights only undefined data before erase/merge (`L5063-L5107`); pointer creation replaces undefined ranges and updates exact pointer targets (`L5132-L5216`); string creation removes undefined placeholders or one opt-in contained top-level string and its `StringRecord` (`L5280-L5355`); address-table creation removes undefined ranges and updates/creates pointer cells (`L5482-L5583`). Child attachment must reject undefined and string owners so those existing erasers cannot own children by construction, but central cleanup remains necessary for future parent replacement and restore/reset work.
+- Regression risk: do not clear another owner’s components while splitting undefined prefixes/suffixes; reject pointer/string/address-table overlap with a defined structure parent as today. Preserve an owner’s children only when a deliberate compatible parent update validates every child again.
+
+### Medium
+
+#### SC-002 (Medium): BEVE checkpoint must carry the map through every move and use a new context schema
+
+- [ ] **Unresolved implementation gate.** A live-only map or a snapshot-only map loses components on checkpoint write/restore; stale snapshots must not be accepted as schema-compatible.
+- Evidence: `CacheSnapshot` has `schema_version{8U}` and canonical `data` but no component map ([analyzer_context.cppm L306-L342](../src/analyzer_context.cppm#L306)). `take_cache_snapshot` moves `data_` into `snapshot.data` at [L2842](../src/analyzer_context.cppm#L2842), and `restore_cache_snapshot` moves it back at [L2905](../src/analyzer_context.cppm#L2905). `write_cache_checkpoint` serializes the snapshot with `glz::write_file_beve`, then restores it on both exception and success ([analyzer_context_cache.cpp L73-L93](../src/analyzer_context_cache.cpp#L73)). `read_cache_checkpoint` reads BEVE, requires schema 8, restores all state, and notifies observers (L102-L118). There is no `glz::meta<CacheSnapshot>` field list in the cache writer; the `CacheSnapshot` struct is serialized directly, so changing its member layout is a BEVE format change.
+- Concrete recommendation: add the sparse map as one `CacheSnapshot` member adjacent to `data`, add its canonical live member adjacent to `data_`, and move it into/out of the snapshot in both `take_cache_snapshot` and `restore_cache_snapshot`. Use no separate derived address index; the map and each sorted local vector are already queryable after restore. Bump `CacheSnapshot` schema from 8 to 9 and require 9 in `read_cache_checkpoint`.
+- Cache-key detail: `analyzer_manager.cppm` hashes the text `analysis-context-cache-schema-7` at L831 and hashes the current context/cache/type source files at L837-L841. Align the explicit text token to schema 9 when changing the snapshot. Source hashing currently also rotates the key when these files change. The manager checks the first manifest line/key and then restores scheduler/context (`L1205-L1225`); do not rely on a BEVE read failure being a cold-cache fallback. Keep `AnalyzerPhaseCacheSchedulerState` schema 5 unchanged because its scheduler record does not gain a field.
+- Observer restoration: `notify_cache_checkpoint_observers` currently replays only top-level `data_` records with `string_data` set (L3024-L3027). Replay the complete defined-string iterator after the component map is restored and before ordinary work resumes. Update the cache API comments that currently promise one notification per string data row (`analyzer_context_cache.cpp` L95-L101).
+- Regression risk: test successful serialization, Glaze write failure restoration, and warm-cache observer reseeding; forgetting a map move on the write exception path can make the live context differ from its pre-write state. Old schema-8 context snapshots should be rejected, not partially read as an empty component map.
+
+#### SC-003 (Medium): Current StringOracle lookup and inventory see only top-level data
+
+- [ ] **Confirmed integration gap for component-backed strings.** The existing CLI inventory assumes every defined string is a top-level `data_` row.
+- Evidence: live observer calls `context.data().find(mutation.address)` and requires the found row to be `string_data` (`analyzer_cli_oracle.cppm` L1114-L1118). Finalization directly looks up expected/deferred strings in `context.data()` (L1164-L1188). `compare_final_inventory` walks only `context.data()` and materializes string-backed rows into `native_rows` (L1570-L1581). The merge and mismatch counts are already address-sorted and exact (L1623-L1689). Ghidra’s producer iterates `DefinedStringIterator.forProgram` rather than only top-level defined-data records (`run_ghidra.py` L651-L674).
+- Concrete recommendation: add `defined_string_at(Address)` for exact point lookup and `for_each_defined_string(visitor)` for the explicit full-inventory/observer paths. Change live/final expected-row lookups in `StringOracleIndex` to use `defined_string_at`; build `native_rows` by visiting top-level strings and child components through the iterator. Keep the existing ordered merge and row shape (`address`, inclusive end, length, datatype, preview); the current JSON parser already accepts `char[2]`, `char[4]`, and `char[8]` without a schema change.
+- Cache event nuance: initial header/string imports occur before the CLI installs its live event observer. The final inventory is what validates that initial state. On warm cache, however, `read_cache_checkpoint` explicitly re-seeds the observer, so component strings must be included there. Do not enqueue one scheduler `data_added` event per nested field: they are part of the imported parent Listing object, not extra top-level code units.
+- Diagnostic integration: `write_string_dossier` enumerates only overlapping top-level data at [analyzer_cli_differential.cppm L868-L879](../../tests/cli/analyzer_cli_differential.cppm#L868); add the bounded local component strings for the sample range so a mismatch at a nested field displays its datatype/value rather than only its parent structure. `analyzer_cli_progress.cppm` L781-L809 intentionally describes the owning Listing code unit; retain that parent view and optionally add a distinct child-string field for an exact component address.
+- Regression risk: do not add child rows to `context.data()` or count each child as another top-level Listing `DataObject`; the ordered map is intentionally non-overlapping. `context.strings()` is the separate analyzer-produced `StringRecord` vector (`analyzer_context.cppm` L2590, L6910-L6913), not the complete Ghidra defined-string inventory. Keep `data_items`/`data_items_by_type` and `strings` summary semantics stable; `StringOracleIndex.final_inventory.native_defined_strings` is the appropriate complete count.
+
+#### SC-004 (Medium): The lookup API must stay sparse and owner-bounded
+
+- [ ] **Design constraint.** A global component-address index or per-`DataObject` empty component vector would turn a small header feature into a project-wide retained structure.
+- Concrete recommendation: use exactly one `std::map<Address, std::vector<DataObject>>` keyed by owner start. Keep `data_` canonical and non-overlapping. `defined_string_at(a)` first returns an exact top-level string if present; otherwise, find the unique containing owner using `data_.upper_bound(a)` and its predecessor, verify `a` lies within its checked inclusive extent, find that owner’s vector, and binary-search the child start. The child at the owner’s own address is valid, so the MZ `char[2]` field must not be rejected as a duplicate of the owner key. Return a child only for an exact string start, not an interior byte.
+- The aggregate visitor should stream address order without creating a second persistent index: walk `data_` in order; yield any top-level `string_data` row; then yield that owner’s strictly address-sorted component vector before advancing to the next non-overlapping owner. Disallow components on a top-level string owner and enforce unique child starts to prevent duplicate rows in StringOracle’s address-keyed maps.
+- Attach validation should require an existing, explicitly permitted non-string owner, `string_data == true` for every child, checked nonzero extents wholly inside the owner, strict child ordering, no sibling overlap, and a total/per-owner child bound no greater than the parsed section count plus the small fixed header fields. Replace the complete vector atomically after validation; do not append duplicates on repeated initialization.
+- Complexity: exact point lookup is `O(log D + log C_owner)`, where D is top-level data count and `C_owner` is bounded by section-header components. Full enumeration is `O(D + C)` and is reserved for the explicit CLI final inventory and cache observer seed, not open-time/project-wide indexing or a per-row RPC path.
+- Regression risk: do not linearly search all owners or all components per StringOracle row, build a second global map from every listing/data row, or add a component vector to every `DataObject`.
+
+## Minimal API and Field Recommendation
+
+- Canonical owner storage: `std::map<Address, std::vector<DataObject>> string_components_by_owner_`, with a matching `CacheSnapshot::string_components_by_owner` field. Keep the two maps separate; do not place child rows in `data_`, and do not add an always-present vector to `DataObject`.
+- Exact lookup: `const DataObject* defined_string_at(Address address) const noexcept` (or an equivalent stable read-only view). It accepts the MZ same-address child, resolves the containing top-level owner by ordered predecessor lookup, and uses `lower_bound` over that owner's child vector.
+- Aggregate lookup: a callback-based `for_each_defined_string(visitor) const`, or an equivalent lazy iterator. It yields top-level string data and nested string components once, in ascending child start address, without allocating a global merged vector/map.
+- Attachment: an atomic owner-scoped API such as `set_string_components(Address owner, std::vector<DataObject> children)`. It is used by initialization after the parent DataObject exists. Validate the full replacement before publishing, and clear/revalidate the old vector on owner replacement.
+- Component records reuse `DataObject` fields: exact `address`, `size` 2/4/8, Ghidra datatype name (`char[2]`, `char[4]`, `char[8]`), display `value`, `string_data=true`, and `character_width=1`. They are not separately appended to `strings_`; that vector tracks analyzer `StringRecord` outputs and has termination/alignment/existing semantics not present on imported structure fields.
+
+## Data Lifecycle Matrix
+
+- `add_data`: new starts are inserted; exact-start duplicates with equal/larger current size are no-op; a larger candidate overwrites the existing `DataObject` at the same key (L5012-L5024). This is the only current arbitrary type replacement and must clear or atomically replace that owner’s component vector.
+- `add_alignment_data`: after complete validation it erases only undefined units (L5063-L5068, L5100-L5105), merges an alignment and optional undefined fragments, and leaves defined structure data untouched. An owner attachment API must reject undefined owners.
+- `add_pointer_data`: it updates an exact pointer target in place (L5164-L5169); in the replacement path it removes only undefined data and adds a pointer (L5139-L5145, L5209-L5225). A valid component owner is defined non-pointer data and is rejected by the preflight.
+- `add_string`: it removes undefined placeholders and may remove only one contained, same-type, same-width top-level string when explicit replacement checks pass; then it erases the matching `StringRecord` (L5280-L5303, L5340-L5365). A component stored outside `data_` remains protected by the non-overlapping parent structure, whose defined bytes reject the string overwrite.
+- `add_address_table`: it rejects defined structure conflicts, removes only undefined units, and updates or inserts exact pointer cells (L5482-L5515, L5561-L5589). It cannot legitimately erase a component owner.
+- `add_embedded_media` and other producer wrappers call `add_data`; there is no separate `remove_data` path in the inspected context.
+- Recommended safeguard: make all canonical owner erases/replacements go through one private helper even though current erase loops are constrained to undefined/contained-string data. This keeps future removal paths from leaving a key with no parent and gives the one arbitrary replacement path explicit semantics.
+
+## Cache and Schema Migration
+
+- The `CacheSnapshot` struct is Glaze-serialized directly using `glz::write_file_beve`/`read_file_beve`; the explicit context schema marker is 8 and the reader compares it to 8. Add the map beside the `data` member, bump both marker and reader requirement to 9, and change the manager key token from `analysis-context-cache-schema-7` to `analysis-context-cache-schema-9`.
+- Source content hashes already include `analyzer_context.cppm`, `analyzer_context_cache.cpp`, `analyzer_manager.cppm`, `analyzer_manager_cache.cpp`, and `analyzer_types.cppm` (manager L837-L841), but the explicit key version must remain synchronized with the serialized snapshot contract. The complete manifest stores the cache key and scheduler schema; manager restore checks that key before reading the pair (L1205-L1225).
+- Scheduler BEVE has independent `AnalyzerPhaseCacheSchedulerState.schema_version{5U}` and reader check 5; leave it unchanged unless scheduler members also change.
+- `take_cache_snapshot` and `restore_cache_snapshot` must move the same component map. The cache writer’s exception path and success path both restore the snapshot (analyzer_context_cache.cpp L78-L93); the disk reader restores and then calls `notify_cache_checkpoint_observers` (L107-L118). No derived index means no project-wide reconstruction or extra RAM on cache open.
+- Cache persistence growth is one serialized row per component plus the owner key/vector framing, `O(C)`, not a clone of listing contents. Avoid copy assignment when moving the map into the snapshot; it should preserve the existing large-state checkpoint design.
+
+## StringOracle and CLI Integration Points
+
+- `StringOracleIndex::observe` should query `defined_string_at(mutation.address)` rather than requiring an exact top-level `context.data()` entry (L1114-L1118). Keep the existing `removed` early branch and analyzer attribution behavior.
+- `StringOracleIndex::finalize` should resolve deferred/expected rows with `defined_string_at` (L1164-L1188), so expected component rows are recognized even when owner and child share the same start.
+- `compare_final_inventory` should replace the `context.data()`-only loop with the full defined-string visitor (L1570-L1581), then retain its existing ordered-map comparison against `final_by_address_` (L1623-L1689). Existing `native_rows` already materializes only string rows for a full CLI inventory; adding at most section-count-plus-constant components does not justify a new persistent index.
+- The runner’s synchronous event observer routes all `data_added` mutations to StringOracle (analyzer_cli_runner.cppm L480-L493). Loader components are initial imported state, not separate analyzer-produced strings; final inventory checks cold runs, and cache restore seeding must cover warm runs. Do not invent manager scheduling events for child components.
+- The mismatch dossier’s top-level interval query (analyzer_cli_differential.cppm L868-L879) should include component rows only for that bounded sample range. The ordinary progress `data_items`, type breakdown, and `data_object_trace_json` should continue to describe top-level Listing owners; if useful, expose the nested string as a separate diagnostic field.
+- The `strings.json` producer and CLI row schema already cover these rows: Python `DefinedStringIterator` emits exact child ranges/types/values and `StringOracleIndex::parse_row` accepts generic datatype strings and validates exact extents (L1293-L1333). No JSON schema version bump is indicated.
+
+## Tests Recommended
+
+- In [function_body_tests.cppm](../tests/function_body_tests.cppm), add component-owner tests: root-address MZ lookup, nested PE/section string lookup, exact-start-only semantics, address-sorted aggregate order, no duplicate/overlapping/out-of-parent/overflow component acceptance, and invariance of `data()` size/ranges.
+- Exercise the mutation matrix: replacing an owner at the same address with a different larger type clears old children; replacing with a newly supplied compatible owner/vector is atomic; undefined alignment/pointer/string/table replacement does not erase a defined component owner; rejected operations leave the component map unchanged.
+- Extend the existing cache cold/warm fixture in [function_body_tests.cppm L3650-L3778](../tests/function_body_tests.cppm#L3650): add an owner and same-address child before the phase boundary, compare exact child rows after cold write and warm restore, and verify `notify_cache_checkpoint_observers` sees the child. Also exercise cache write failure and assert the live context still has its original child vector.
+- Add a stale schema test: schema-8 context snapshot must fail the version check or be excluded by the phase-cache key; schema-9 round-trip must preserve owner, sorted children, values, and exact lookup. Do not add backward-compat decoding unless explicitly required.
+- Extend [analyzer_global_integration_tests.cppm](../../tests/analyzer_global_integration_tests.cppm#L129-L212) repeat fingerprint with a distinct defined-string/component collection. Do not fold children into the top-level `data` fingerprint or `context.strings()` vector without retaining separate semantics.
+- Add focused `StringOracleIndex` coverage for a small fixture with the five nested baseline rows plus nine imported C strings and seven added rows; assert final native count 21, address/type/extent/value parity, zero missing baseline components, and no duplicate address. The currently supplied oracle at `build/analyzer_parity_audit_20261027/ascii_ghidra_123/strings.json` is build output, not a reliable source-controlled fixture; check in a minimal equivalent under `services/analyzers/tests/data` or generate it in the test.
+- No dedicated CLI-oracle test target was found. If testing `StringOracleIndex` directly, add one in `services/analyzers/tests/cli` and register it in [services/analyzers/tests/CMakeLists.txt](../../tests/CMakeLists.txt); otherwise add a focused CLI integration invocation that uses `--strings-oracle` against the checked-in fixture and verifies the final inventory summary/dossier. Keep `analyzer_cli` itself `EXCLUDE_FROM_ALL` behavior unchanged unless the test target requires it.
+
+## Performance and Storage Estimate
+
+- Let S be the PE section count, H the number of component-owning headers/rows, and C the total child strings. With the requested representation, `H <= S + 2` and `C <= S + 2`; both bounds are independent of functions, instructions, references, and ordinary data rows.
+- Point lookup costs `O(log D + log C_owner)` against the existing ordered top-level `data_` owner map (D owners) and a vector capped by section count. It does not scan all owners/components or construct a global address index.
+- Full inventory remains an explicit CLI operation and already walks top-level data and materializes an address-ordered map of string rows. It becomes `O(D + C)` enumeration with only C additional rows; it is not added to project opening or an ordinary RPC GET path.
+- At the planning baseline of 200,000 functions, 10 million instructions, and 500,000 references, additional retained metadata is `O(S)`, not `O(200,000 + 10,000,000 + 500,000)`. It creates no node per function/instruction/reference/data owner.
+- Approximate memory: a 64-bit MSVC `DataObject` is expected to be about 100-120 bytes before vector/map allocator overhead; exact `sizeof` was not measured. Around 98 one-child owners (a 96-section illustrative PE plus two fixed owners) is roughly 20-30 KiB including map nodes and per-owner vector allocations. At the raw 16-bit section-count ceiling, 65,537 one-child owners could be on the order of 12-18 MiB; validate the parser’s accepted section-count cap and use that exact maximum when implementation tests/build are authorized. The practical cost grows with header rows only.
+- Disk: BEVE stores only owner keys, vectors, and child `DataObject` values (short `char[n]` types and at most eight value bytes per supplied component), so growth is `O(C)` and likely single-digit KiB for ordinary PE section counts; a raw 65,537-row bound is on the order of several MiB. Exact serialized size was not measured.
+- Snapshot memory is moved into/out of the `CacheSnapshot`; no duplicate in-memory map is required. Existing BEVE checkpoint time already scales with all serialized state, but the added row payload remains bounded by section count.
+- Avoid embedding `std::vector<DataObject>` in every `DataObject`: that imposes a vector object even on every unrelated Listing data record and scales with D rather than S.
+
+## Validation and Areas Not Inspected
+
+- Validation performed: source searches/reads for every direct `data_` mutation, cache snapshot transfer and schema validation, CLI observer/final inventory paths, and the specified Ghidra oracle artifact; cross-checked artifact counts and the five+nine+seven row composition.
+- No build, test, static analysis, formatter, or CLI execution was performed; the user explicitly prohibited each. This is an authorization constraint, not unavailable infrastructure.
+- The exact component attachment/header extent code is being implemented and studied by the main agent and was not re-audited here. No claim is made that its extents/values are already correct.
+- Not inspected: runtime memory profiling or exact `sizeof(DataObject)`/BEVE bytes, cache corruption/recovery behavior beyond the direct control flow, all external `data()` consumers outside analyzer/CLI scope, and all supported non-PE images.
+- No source implementation or runtime parity claim is made. These are design gates and recommendations for the main agent, not evidence that a completed feature passed validation.
+
+## Verified Strengths
+
+- The canonical `data_` map explicitly enforces non-overlap and uses ordered predecessor/range checks. A sibling component map preserves that invariant and avoids invalidating existing code-unit/data ownership algorithms.
+- Current erasure loops are constrained to undefined placeholders or one validated contained top-level string. With an attachment API that rejects undefined/string owners, those existing loops cannot currently remove a valid structure owner; the uncovered lifecycle hole is arbitrary exact-start `add_data` replacement and any future general removal path.
+- Checkpoint writing already centralizes mutable-state ownership in `CacheSnapshot`, serializes it directly with Glaze BEVE, and restores moved state on both success and write failure. Adding the map there is consistent with existing value-based ownership and requires no new pointer index.
+- The Ghidra JSON row contract and native CLI parser already carry exact address, inclusive end, length, datatype, and preview. No strings JSON format expansion is needed for nested rows.
+
+## Areas Without Findings
+
+- No current pointer/reference consumer requires nested components to become top-level data; they must remain passive children of the existing owner.
+- No separate context cache JSON/XML export or `cache.cpp` serializer exists under the searched analyzer source paths. The relevant persistence route is the direct BEVE context snapshot paired with the BEVE scheduler record.
+- No dedicated existing CLI StringOracle test target was found. This is a coverage gap to address, not a source-level defect in the current JSON parser.
+- Critical: none identified. High: only SC-001. Medium: SC-002 through SC-004. Low: none identified.
+
+## Critical and High Findings
+
+- Critical: none.
+- High: SC-001, owner replacement must invalidate or atomically replace child records.
+
+## Low Findings
+
+- Low: none. The generic progress/data counts should retain their existing top-level semantics; the concern and recommendation are recorded under SC-003.

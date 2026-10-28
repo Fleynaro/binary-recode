@@ -22,6 +22,31 @@ namespace {
     return exported == exports.end() ? Address{} : exported->address_va;
 }
 
+/// Verifies FID's descriptor retains Ghidra's BYTE priority and one-time notification contract.
+TEST(FunctionIdAnalyzerTest, UsesGhidraByteOneTimeSchedule) {
+    const FunctionIdAnalyzer analyzer;
+    const auto descriptor = analyzer.descriptor();
+    EXPECT_EQ(descriptor.priority, 799);
+    EXPECT_EQ(descriptor.triggers, (std::set<EventKind>{EventKind::memory_added, EventKind::external_added}));
+    EXPECT_TRUE(descriptor.one_time);
+}
+
+/// Verifies Ghidra's raw and leading-underscore name strategies choose labels without inventing demangler results.
+TEST(FunctionIdAnalyzerTest, ResolvesNamesUsingRawAndUnderscoreStrategies) {
+    const std::vector<std::string> underscore_variants{"foo", "_foo", "__foo", "foo"};
+    const auto common_name = analyze_function_id_match_names(underscore_variants);
+    ASSERT_EQ(common_name.names, (std::vector<std::string>{"__foo"}));
+    ASSERT_TRUE(common_name.unique_name.has_value());
+    EXPECT_EQ(*common_name.unique_name, "__foo");
+    EXPECT_EQ(common_name.most_optimistic_count, 1U);
+
+    const std::vector<std::string> distinct_names{"foo", "bar", "_foo"};
+    const auto ambiguous_names = analyze_function_id_match_names(distinct_names);
+    EXPECT_EQ(ambiguous_names.names, (std::vector<std::string>{"bar", "foo"}));
+    EXPECT_FALSE(ambiguous_names.unique_name.has_value());
+    EXPECT_EQ(ambiguous_names.most_optimistic_count, 2U);
+}
+
 /// Verifies a real checked-in packed FID database labels the byte-identical fixture function.
 TEST(FunctionIdAnalyzerTest, AppliesRealDatabaseMatch) {
     auto context = load_fixture("function_id");
@@ -115,8 +140,9 @@ TEST(FunctionIdAnalyzerTest, SuppressesAmbiguousMatchesBelowTheMultipleNameThres
     }
 }
 
-/// Verifies FID name changes can re-enter the earlier Call-Fixup phase, as Ghidra's functionModifierChanged does.
-TEST(FunctionIdAnalyzerTest, FIDNameChangeRequeuesCallFixupInstaller) {
+/// Verifies a late FID name change does not wake Ghidra's earlier Call-Fixup analyzer.
+/// Function names are not FUNCTION_MODIFIERS notifications, so the one-time FID rename cannot install a late fixup.
+TEST(FunctionIdAnalyzerTest, FIDNameChangeDoesNotRequeueCallFixupInstaller) {
     auto context = load_fixture("function_id");
     context.options().seed_provider_functions = false;
     context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
@@ -139,7 +165,7 @@ TEST(FunctionIdAnalyzerTest, FIDNameChangeRequeuesCallFixupInstaller) {
     ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
     ASSERT_NE(context.function_at(entry), nullptr);
     EXPECT_EQ(context.function_at(entry)->name, "known_library_function");
-    EXPECT_EQ(context.function_at(entry)->call_fixup_name.value_or(""), "fixture_call_fixup");
+    EXPECT_FALSE(context.function_at(entry)->call_fixup_name.has_value());
 }
 
 /// Verifies metadata-only function events reuse a database result without hashing the unchanged body again.
@@ -179,6 +205,71 @@ TEST(FunctionIdAnalyzerTest, ReusesUnchangedBodyForFunctionChangeEvent) {
     EXPECT_EQ(progress.back().instructions_examined, 0U);
     EXPECT_EQ(progress.back().functions_examined, 2U);
     EXPECT_EQ(progress.back().phase, "affected function identification complete");
+}
+
+/// Verifies changing the source-language filter invalidates cached positive and negative database answers globally.
+/// The triggering event names only one function; a complete pass is required because every cached result was filtered
+/// using the previous program source-language set.
+TEST(FunctionIdAnalyzerTest, SourceLanguageChangeForcesFullDatabaseRescan) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+    ASSERT_NE(context.function_at(entry), nullptr);
+    ASSERT_EQ(context.function_at(entry)->name, "known_library_function");
+
+    context.options().source_language = "Changed Source Filter";
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+    const std::array changed_function{AnalysisEvent{.kind = EventKind::function_changed, .addresses = {entry}}};
+    analyzer.analyze(context, changed_function, cancellation);
+
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().phase, "full function identification complete");
+    EXPECT_EQ(progress.back().functions_examined, context.functions().size());
+}
+
+/// Verifies cancellation during initial database preparation leaves no partial markup and permits a later full retry.
+TEST(FunctionIdAnalyzerTest, CancellationBeforeDatabaseLoadCanRetryFullScan) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    cancellation.cancel();
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::none_of(context.symbols().begin(), context.symbols().end(), [](const SymbolRecord& symbol) {
+        return symbol.kind == "function_id";
+    }));
+    EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
+        return bookmark.category == "Function ID Analyzer";
+    }));
+
+    cancellation.reset();
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_NE(context.function_at(entry), nullptr);
+    EXPECT_EQ(context.function_at(entry)->name, "known_library_function");
 }
 
 /// Verifies a valid database match cannot replace an imported function name or primary symbol.

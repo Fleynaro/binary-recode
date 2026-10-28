@@ -11,12 +11,21 @@
 The native module retains priority `799`, packed `.fidb` opening, x86 language filtering,
 Sleigh-derived instruction hashing, PE relocation masking for HIGH/LOW/HIGHLOW/HIGHADJ/DIR64 fields, the four-unit
 hasher minimum, and the 14.6 default score threshold. If multiple best-score names remain ambiguous, a score below 30
-now suppresses all native labels, name changes, and bookmarks, matching the early return in
-`ApplyFidEntriesCommand.processMatches()`. The current gate compares exact names, leading-underscore variants, and
-balanced template-stripped MSVC-decorated names. A Ghidra 12.3 fixture verifies that two unrelated names scoring 25.4
-do not receive markup. Name analysis remains partial: Java uses the program demangler, common-base handling, and
-demangled base-name strategies to choose labels and bookmark wording. The native approximation can still classify or
-name some tied matches differently. Function ID bookmark category/comment shape is retained for handled cases.
+suppresses all native labels, name changes, and bookmarks, matching the early return in
+`ApplyFidEntriesCommand.processMatches()`. Name selection follows `MatchNameAnalysis`'s exact-name and
+leading-underscore ordered-set stages: it deduplicates identical raw names, chooses the lexically first raw spelling
+when all names share an underscore-insensitive base, and otherwise returns the reduced underscore-insensitive set
+when that set is smaller. Distinct names that remain after these stages are labeled as non-primary alternatives,
+without renaming the function to an arbitrary first candidate. A Ghidra 12.3 fixture verifies that two unrelated names
+scoring 25.4 do not receive markup; this assertion was not weakened.
+
+Name analysis remains partial. This analyzer target does not link the program demangler, so Java's demangled-no-template
+and demangled-base-name stages are not approximated by decorated-name syntax stripping. Multiple-name application also
+remains incomplete: the native configurable alias cap defaults to 3 rather than Ghidra's loop limit of 11, and the
+shared context currently exposes no symbol/bookmark removal or symbol-type query with which to faithfully implement
+cross-function duplicate filtering, conflict ownership cleanup, and the `FID_conflict:` primary-label/bookmark
+lifecycle. These are follow-up requirements, not claimed parity. Accepted results still use native generic bookmark
+text; Ghidra's same/different-name and library-detail wording remains missing.
 The analyzer constructs the same call-family evidence used by `FidProgramSeeker`: unique
 child hashes from calls in a function body, unique parent hashes from calls to a function entry and its direct thunk
 entries, and thunk following for child hashes. Matches from all loaded databases are culled together at the global
@@ -32,16 +41,20 @@ predicate, and the analyzer fixture continues to exercise the real packed databa
 
 ## Native Event-Scoped Reuse
 
-The Java command applies FID entries from the program's current function selection. The native analyzer additionally
-caches each considered function's ordered instruction-start signature and merged database result. Its first callback
-scans the current function map; later callbacks use `function_added` and `function_changed` event addresses when the
-analysis context, options, and database generation remain stable. A matching signature lets the analyzer reapply the
-cached answer through the same symbol/name APIs without rebuilding the instruction vector or querying the database.
-This is a native scheduling optimization, not a new Ghidra-visible matching rule. Context/database/option changes,
-removal events, absent event coverage, or cancellation force a full scan so stale answers cannot survive invalidation.
-The real-database regression tests verify that a metadata-only event inspects zero instruction records and preserves
-a higher-priority user-defined name. The cache also retains neighbor hashes and relation signatures; an affected
-function rechecks its direct callers and callees so a changed relation score cannot leave a stale cached match.
+The Java command applies FID entries from the program's current function selection. Native caches each considered
+function's ordered instruction-start signature and merged database result within the one-time pass. Its initial BYTE
+callback scans the current function map after loaded memory events at priority 799; the `AnalyzerDescriptor::one_time`
+contract prevents FID's own name/symbol updates from scheduling another full identification pass. This now mirrors
+Ghidra's `BYTE_ANALYZER` and `setSupportsOneTimeAnalysis()`. The native adapter still scans its current function map
+rather than explicitly intersecting it with the callback's full execute/load AddressSet; this is a remaining selection
+scope difference. The local cache retains neighbor hashes and relation signatures during the pass. The normalized
+source-language filter set participates in cache settings because it changes candidate database eligibility.
+
+Cancellation is checked at function boundaries, every 256 body instructions, throughout call-reference traversal, and
+before/after each database query. The individual hasher operation, immutable database parser, and
+`Database::identify()` candidate/relation scoring call are not interruptible because those APIs are outside this
+analyzer module; a stop requested during one such call is observed after it returns. Full cancellation parity requires
+a stop-token/predicate in the shared Function ID service API.
 
 ## Public API Boundaries
 

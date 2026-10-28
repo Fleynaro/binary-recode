@@ -38,11 +38,53 @@ TEST(AutoAnalysisManagerTest, SchedulesPriorityAndNewEvents) {
     auto context = load_fixture("disassemble_entry_points");
     context.options() = {};
     const std::size_t loader_data_count = context.data().size();
+    // PE loading now defines headers, export strings, and runtime metadata before this synthetic memory callback.
+    // Find a mapped byte outside all current Listing ownership so RecordingAnalyzer can add its one-byte test object.
+    const auto is_unowned = [&context](Address address) {
+        auto data = context.data().upper_bound(address);
+        if (data != context.data().begin()) {
+            --data;
+            if (address >= data->first && address - data->first < data->second.size) {
+                return false;
+            }
+        }
+        auto instruction = context.instructions().upper_bound(address);
+        if (instruction != context.instructions().begin()) {
+            --instruction;
+            if (address >= instruction->first &&
+                address - instruction->first < instruction->second.instruction.length) {
+                return false;
+            }
+        }
+        if (context.function_containing(address) != nullptr || context.external_entries().contains(address) ||
+            context.is_external_iat_address(address)) {
+            return false;
+        }
+        return std::ranges::none_of(context.symbols(), [address](const SymbolRecord& symbol) {
+            return symbol.address == address;
+        });
+    };
+    std::optional<Address> scratch_address;
+    for (const auto& region : context.image().memory_regions()) {
+        // Keep fixture setup bounded while allowing loader-owned rows near the beginning of a region to be skipped.
+        const Address search_size = std::min<Address>(region.size, 0x10000U);
+        for (Address offset = 0U; offset < search_size; ++offset) {
+            const Address candidate = region.start + offset;
+            if (context.image().find_memory_region(candidate, 1U) && is_unowned(candidate)) {
+                scratch_address = candidate;
+                break;
+            }
+        }
+        if (scratch_address) {
+            break;
+        }
+    }
+    ASSERT_TRUE(scratch_address.has_value()) << "Fixture must provide a mapped byte outside loader Listing ownership";
     std::vector<std::string> order;
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<RecordingAnalyzer>("late", 300, order));
     manager.register_analyzer(std::make_unique<RecordingAnalyzer>("early", 100, order, true));
-    const auto result = manager.analyze(std::array<Address, 1>{context.image().memory_regions().front().start});
+    const auto result = manager.analyze(std::array<Address, 1>{*scratch_address});
     ASSERT_TRUE(result.completed);
     ASSERT_EQ(order.size(), 2U);
     EXPECT_EQ(order[0], "early");

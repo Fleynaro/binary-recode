@@ -31,11 +31,16 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   when its value is already a mapped program-space address. Raw scalar values are not rebased from PE RVA to preferred
   VA; Ghidra's ScalarOperandAnalyzer.addReference() resolves an address-space offset directly.
 - **Complete within the modeled reference contract:** a target inside an instruction or away from a function entry is
-  rejected. Existing operand references and matching control-flow references retain precedence over a speculative
-  scalar reference. Added references keep the source instruction and operand index.
+  rejected. Any existing reference on the same operand suppresses scalar speculation, regardless of its destination;
+  matching control-flow references also retain precedence. [`PreservesExistingOperandReference`](tests/scalar_operand_references_tests.cppm)
+  covers an existing different-target operand reference. Added references keep the source instruction and operand index.
 - **Partial relocation parity:** supported PE relocation entries are checked against the bytes encoded in the
   instruction, using the relocation type's width and the current architecture's pointer width. This does not model
-  Ghidra's general `RelocationTable.isRelocatable()` policy or every non-PE relocation format.
+  Ghidra's exact `Scalar.bitLength()` read at each relocation-bearing instruction byte, its general
+  `RelocationTable.isRelocatable()` policy, or every non-PE relocation format. The native decoded operand currently
+  carries a numeric value and instruction-sized mask but no scalar bit-width contract; inferring it from either PE
+  relocation type or mask extent is not established as equivalent. The shared decoded-operand API must expose the
+  scalar's exact bit width before this discrepancy can be corrected safely.
 - **Runtime optimization, behavior preserved:** scalar analysis visits only addresses in the delivered `code_added` batch
   (direct calls with an empty batch keep the complete scan). The maximum instruction width is initialized from the listing
   and extended from later code events. Offcut checks walk only preceding starts within that exact width bound, preserving
@@ -65,3 +70,9 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   lookup.
 - Follow-up parity work should compare general symbol-space behavior and jump-table offset salvage against Ghidra
   before claiming broader compatibility. Do not infer full Java equivalence from these PE fixtures.
+- `PreservesExistingOperandReference` now protects Ghidra's exact per-operand guard with different existing and scalar
+  targets. Source inspection confirmed the native predicate already matched; the earlier SOR-007 finding was withdrawn.
+  The strengthened assertion awaits the main agent's validation.
+- Relocation width parity remains pending a shared decoded-operand bit-width field. The analyzer-local test filter for
+  the operand suppression case is `AnalyzerPipelineTest.PreservesExistingOperandReference`; validation is delegated
+  to the main agent for this implementation phase.

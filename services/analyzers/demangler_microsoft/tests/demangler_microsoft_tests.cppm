@@ -13,6 +13,15 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
+/// The abstract Ghidra demangler is a one-time BYTE analyzer, not a per-function mutation callback.
+TEST(MicrosoftDemanglerTest, UsesGhidraOneTimeByteSchedule) {
+    const DemanglerMicrosoftAnalyzer analyzer;
+    const auto descriptor = analyzer.descriptor();
+    EXPECT_EQ(descriptor.priority, 897);
+    EXPECT_EQ(descriptor.triggers, (std::set<EventKind>{EventKind::memory_added, EventKind::external_added}));
+    EXPECT_TRUE(descriptor.one_time);
+}
+
 /// Verifies member and static MSVC signatures, including the implicit member receiver.
 TEST(MicrosoftDemanglerTest, ParsesMemberAndStaticFunctions) {
     const MicrosoftDemangler demangler;
@@ -20,7 +29,8 @@ TEST(MicrosoftDemanglerTest, ParsesMemberAndStaticFunctions) {
     ASSERT_TRUE(member.valid);
     EXPECT_EQ(member.short_name, "add");
     EXPECT_EQ(member.namespace_name, "fixture::Calculator");
-    EXPECT_EQ(member.calling_convention, "__cdecl");
+    // Ghidra promotes the encoded cdecl convention on non-static members to thiscall.
+    EXPECT_EQ(member.calling_convention, "__thiscall");
     EXPECT_EQ(member.return_type, "int");
     ASSERT_EQ(member.parameter_types.size(), 3U);
     EXPECT_EQ(member.parameter_types[0], "Calculator *");
@@ -171,6 +181,7 @@ TEST(MicrosoftDemanglerTest, ParsesGhidraNestedTemplateTypeVector) {
     ASSERT_TRUE(wrapper_default.valid);
     EXPECT_EQ(wrapper_default.data_type, "class Tc<Tb<int> >");
 
+    // The inner class terminator is present, but A starts an outer template reference argument with no referent.
     const auto truncated_template = demangler.demangle("?Ti@@3V?$Tc@V?$Tb@H@@A");
     EXPECT_FALSE(truncated_template.valid);
 }
@@ -252,14 +263,44 @@ TEST(MicrosoftDemanglerTest, HonorsRemainingCharacterOption) {
     EXPECT_TRUE(demangler.demangle(decorated, MicrosoftDemanglerOptions{true, false, false}).valid);
 }
 
-/// Verifies Ghidra's demangleType vector preserves the UDT tag and reverses encoded namespace components.
+/// Verifies a global variable's CV production is consumed before strict mode checks for stray suffix bytes.
+TEST(MicrosoftDemanglerTest, HonorsRemainingCharacterOptionForData) {
+    const MicrosoftDemangler demangler;
+    EXPECT_TRUE(demangler.demangle("?value@@3HA").valid);
+    const auto const_value = demangler.demangle("?value@@3HB");
+    ASSERT_TRUE(const_value.valid);
+    EXPECT_EQ(const_value.data_type, "const int");
+
+    EXPECT_FALSE(demangler.demangle("?value@@3HAtrailing").valid);
+    EXPECT_TRUE(demangler.demangle("?value@@3HAtrailing", MicrosoftDemanglerOptions{true, false, false}).valid);
+}
+
+/// Verifies demangleType parses supported primitive, pointer, and tagged UDT productions.
 TEST(MicrosoftDemanglerTest, ParsesGhidraTaggedTypeVector) {
     const MicrosoftDemangler demangler;
     EXPECT_EQ(demangler.demangle_type(".?AUname0@name1@@"), std::optional<std::string>{"struct name1::name0"});
     EXPECT_EQ(demangler.demangle_type(".?AVThing@scope@@"), std::optional<std::string>{"class scope::Thing"});
     EXPECT_EQ(demangler.demangle_type(".?AW4Mode@scope@@"), std::optional<std::string>{"enum scope::Mode"});
+    // MDQualifiedName accepts its last fragment terminator at end-of-input, even with a single '@'.
+    EXPECT_EQ(demangler.demangle_type(".?AUunterminated@name1@"),
+              std::optional<std::string>{"struct name1::unterminated"});
+    EXPECT_EQ(demangler.demangle_type(".?AU"), std::optional<std::string>{"struct"});
+    EXPECT_EQ(demangler.demangle_type(".?AV?$Foo@H@"), std::optional<std::string>{"class Foo<int>"});
+    EXPECT_EQ(demangler.demangle_type(".?AV?$Foo@H"), std::optional<std::string>{"class Foo<int>"});
+    // Ghidra's public demangleType path also accepts ordinary productions, not only RTTI UDT names.
+    EXPECT_EQ(demangler.demangle_type("H"), std::optional<std::string>{"int"});
+    EXPECT_EQ(demangler.demangle_type("PAH"), std::optional<std::string>{"int *"});
     EXPECT_FALSE(demangler.demangle_type(".?AXname0@name1@@"));
-    EXPECT_FALSE(demangler.demangle_type(".?AUunterminated@name1@"));
+    // Ghidra's MDEnumType rejects base code 8; keep the malformed-type rejection contract on this true invalid case.
+    EXPECT_FALSE(demangler.demangle_type(".?AW8Mode@scope@@"));
+}
+
+/// Verifies public type parsing honors Ghidra's strict and permissive remaining-character setting.
+TEST(MicrosoftDemanglerTest, HonorsRemainingCharacterOptionForTypes) {
+    const MicrosoftDemangler demangler;
+    EXPECT_FALSE(demangler.demangle_type("Htrailing"));
+    EXPECT_EQ(demangler.demangle_type("Htrailing", MicrosoftDemanglerOptions{true, false, false}),
+              std::optional<std::string>{"int"});
 }
 
 /// Verifies standard operator IDs map to the spellings declared by Ghidra's MDSpecialName parser.
@@ -349,11 +390,61 @@ TEST(MicrosoftDemanglerTest, RejectsIncompleteFunctionEncoding) {
     EXPECT_FALSE(incomplete.function);
 }
 
-/// Verifies ordinary C-linkage names are not normalized as Microsoft-decorated symbols.
-TEST(MicrosoftDemanglerTest, RejectsUndecoratedLeadingUnderscoreNames) {
+/// Verifies context-free input and compiler-reserved symbols do not trigger speculative C-style function decoding.
+TEST(MicrosoftDemanglerTest, RejectsCStyleFunctionsWithoutRequiredContext) {
     const MicrosoftDemangler demangler;
     EXPECT_FALSE(demangler.demangle("_guard_check_icall").valid);
     EXPECT_FALSE(demangler.demangle("__chkstk").valid);
+}
+
+/// Verifies Ghidra's C-style function interpretation depends on architecture and function-at-address facts.
+TEST(MicrosoftDemanglerTest, ParsesGhidraCStyleFunctionsWithProgramContext) {
+    const MicrosoftDemangler demangler;
+    MicrosoftDemanglerContext x86_function;
+    x86_function.architecture_bits = 32U;
+    x86_function.function_at_address = true;
+
+    // ABI spellings are compiler macro names on Windows; local identifiers must remain macro-safe.
+    const auto cdecl_result = demangler.demangle("_func_cdecl", {}, x86_function);
+    ASSERT_TRUE(cdecl_result.valid);
+    EXPECT_TRUE(cdecl_result.function);
+    EXPECT_TRUE(cdecl_result.calling_convention_only);
+    EXPECT_EQ(cdecl_result.short_name, "func_cdecl");
+    EXPECT_EQ(cdecl_result.calling_convention, "__cdecl");
+    EXPECT_TRUE(cdecl_result.return_type.empty());
+    EXPECT_TRUE(cdecl_result.parameter_types.empty());
+
+    const auto stdcall_result = demangler.demangle("_func_stdcall@12", {}, x86_function);
+    ASSERT_TRUE(stdcall_result.valid);
+    EXPECT_EQ(stdcall_result.short_name, "func_stdcall");
+    EXPECT_EQ(stdcall_result.calling_convention, "__stdcall");
+    const auto fastcall_result = demangler.demangle("@func_fastcall@12", {}, x86_function);
+    ASSERT_TRUE(fastcall_result.valid);
+    EXPECT_EQ(fastcall_result.short_name, "func_fastcall");
+    EXPECT_EQ(fastcall_result.calling_convention, "__fastcall");
+
+    MicrosoftDemanglerContext x64_function = x86_function;
+    x64_function.architecture_bits = 64U;
+    EXPECT_FALSE(demangler.demangle("_func_cdecl", {}, x64_function).valid);
+    const auto vectorcall_result = demangler.demangle("func_vectorcall@@12", {}, x64_function);
+    ASSERT_TRUE(vectorcall_result.valid);
+    EXPECT_EQ(vectorcall_result.calling_convention, "__vectorcall");
+}
+
+/// Verifies FUNCTION_IF_EXISTS and explicit C-style interpretation modes do not guess when context is missing.
+TEST(MicrosoftDemanglerTest, HonorsCStyleInterpretationPolicy) {
+    const MicrosoftDemangler demangler;
+    MicrosoftDemanglerContext context;
+    context.architecture_bits = 32U;
+    EXPECT_FALSE(demangler.demangle("_func_cdecl", {}, context).valid);
+
+    context.function_at_address = false;
+    EXPECT_FALSE(demangler.demangle("_func_cdecl", {}, context).valid);
+    context.c_style_interpretation = MicrosoftCStyleInterpretation::function;
+    EXPECT_TRUE(demangler.demangle("_func_cdecl", {}, context).valid);
+    context.c_style_interpretation = MicrosoftCStyleInterpretation::non_function;
+    context.function_at_address = true;
+    EXPECT_FALSE(demangler.demangle("_func_cdecl", {}, context).valid);
 }
 
 /// Verifies namespace output follows the analyzer option while preserving the leaf symbol name.
@@ -390,7 +481,8 @@ TEST(MicrosoftDemanglerAnalyzerTest, CreatesDecoratedFunctionsAndAppliesFixtureS
     const auto add = std::find_if(context.functions().begin(), context.functions().end(),
                                   [](const auto& item) { return item.second.name == "add"; });
     ASSERT_NE(add, context.functions().end());
-    EXPECT_EQ(add->second.calling_convention, "__cdecl");
+    // Ghidra's processFunction rule promotes encoded cdecl on this non-static member to thiscall.
+    EXPECT_EQ(add->second.calling_convention, "__thiscall");
     ASSERT_EQ(add->second.parameters.size(), 3U);
     EXPECT_EQ(add->second.parameters[0].name, "this");
     EXPECT_EQ(add->second.parameters[0].type, "Calculator *");
@@ -430,7 +522,8 @@ TEST(MicrosoftDemanglerAnalyzerTest, DemanglesExistingImportedPrimaryExportName)
     EXPECT_EQ(after->name, "add");
     EXPECT_EQ(after->name_source, SymbolSource::imported);
     EXPECT_EQ(after->signature_source, SymbolSource::analysis);
-    EXPECT_EQ(after->calling_convention, "__cdecl");
+    // Ghidra's Java conversion sets thiscall and the Win64 cspec defines that convention explicitly.
+    EXPECT_EQ(after->calling_convention, "__thiscall");
 }
 
 /// Verifies Demangler uses the Function ID label name that Ghidra exposes in its symbol table.
@@ -465,7 +558,9 @@ TEST(MicrosoftDemanglerAnalyzerTest, DemanglesKnownLocalDataSymbols) {
     context.options().seed_provider_functions = false;
     const auto data_region = std::find_if(
         context.image().memory_regions().begin(), context.image().memory_regions().end(),
-        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size != 0U; });
+        [](const pe::MemoryRegion& region) {
+            return region.readable && region.writable && !region.executable && !region.headers && region.size != 0U;
+        });
     ASSERT_NE(data_region, context.image().memory_regions().end());
     const Address address = data_region->start;
     ASSERT_TRUE(context.add_symbol(
@@ -486,6 +581,117 @@ TEST(MicrosoftDemanglerAnalyzerTest, DemanglesKnownLocalDataSymbols) {
     ASSERT_NE(data, context.data().end());
     EXPECT_EQ(data->second.type, "int");
     EXPECT_EQ(data->second.size, 4U);
+}
+
+/// Verifies Microsoft extended signed and unsigned 64-bit scalar spellings receive their eight-byte PE width.
+TEST(MicrosoftDemanglerAnalyzerTest, AppliesKnownMicrosoftInt64DataWidths) {
+    auto context = load_fixture("demangler_microsoft");
+    context.options().seed_provider_functions = false;
+    constexpr std::uint64_t data_span_size = 16U;
+    std::optional<Address> untyped_data_span;
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.readable || region.executable || region.headers || region.size < data_span_size) {
+            continue;
+        }
+        for (std::uint64_t offset = 0U; offset <= region.size - data_span_size; offset += 8U) {
+            const Address candidate = region.start + offset;
+            const Address candidate_end = candidate + data_span_size;
+            const bool has_data = std::any_of(context.data().begin(), context.data().end(),
+                                              [candidate, candidate_end](const auto& existing) {
+                                                  const Address existing_end = existing.first + existing.second.size;
+                                                  return existing.first < candidate_end && candidate < existing_end;
+                                              });
+            const bool has_symbol = std::any_of(context.symbols().begin(), context.symbols().end(),
+                                                [candidate, candidate_end](const SymbolRecord& existing) {
+                                                    return existing.address >= candidate &&
+                                                           existing.address < candidate_end;
+                                                });
+            const bool has_export = std::any_of(context.image().exported_symbols().begin(),
+                                                context.image().exported_symbols().end(),
+                                                [candidate, candidate_end](const pe::ExportedSymbol& existing) {
+                                                    return existing.address_va >= candidate &&
+                                                           existing.address_va < candidate_end;
+                                                });
+            const bool has_import = std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
+                                                [candidate, candidate_end](const ExternalSymbol& existing) {
+                                                    return existing.iat_address >= candidate &&
+                                                           existing.iat_address < candidate_end;
+                                                });
+            if (!has_data && !has_symbol && !has_export && !has_import) {
+                untyped_data_span = candidate;
+                break;
+            }
+        }
+        if (untyped_data_span) {
+            break;
+        }
+    }
+    // Imported strings and headers are legitimate typed data, so use a separate mapped span instead of clearing them.
+    ASSERT_TRUE(untyped_data_span.has_value());
+    const Address signed_address = *untyped_data_span;
+    const Address unsigned_address = signed_address + 8U;
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{signed_address, "?wide@fixture@@3_JA", {}, {}, "global_data", false, true}));
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{unsigned_address, "?uWide@fixture@@3_KA", {}, {}, "global_data", false, true}));
+
+    CancellationToken cancellation;
+    DemanglerMicrosoftAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto signed_data = context.data().find(signed_address);
+    ASSERT_NE(signed_data, context.data().end());
+    EXPECT_EQ(signed_data->second.type, "__int64");
+    EXPECT_EQ(signed_data->second.size, 8U);
+    const auto unsigned_data = context.data().find(unsigned_address);
+    ASSERT_NE(unsigned_data, context.data().end());
+    EXPECT_EQ(unsigned_data->second.type, "unsigned __int64");
+    EXPECT_EQ(unsigned_data->second.size, 8U);
+}
+
+/// Verifies analyzer context enables x64 vectorcall demangling without replacing a known function prototype.
+TEST(MicrosoftDemanglerAnalyzerTest, AppliesCStyleCallingConventionWithoutReplacingPrototype) {
+    auto context = load_fixture("demangler_microsoft");
+    context.options().seed_provider_functions = false;
+    const auto code_region = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const pe::MemoryRegion& region) { return region.executable && !region.headers && region.size != 0U; });
+    ASSERT_NE(code_region, context.image().memory_regions().end());
+
+    std::optional<Address> entry;
+    const std::uint64_t search_size = std::min<std::uint64_t>(code_region->size, 0x1000U);
+    for (std::uint64_t offset = 0U; offset < search_size && !entry; ++offset) {
+        const Address candidate = code_region->start + offset;
+        const bool exported = std::any_of(context.image().exported_symbols().begin(),
+                                          context.image().exported_symbols().end(),
+                                          [candidate](const pe::ExportedSymbol& symbol) {
+                                              return symbol.address_va == candidate;
+                                          });
+        if (!exported && context.decode(candidate) && context.create_function(candidate, "existing")) {
+            entry = candidate;
+        }
+    }
+    ASSERT_TRUE(entry.has_value());
+    const std::vector<FunctionParameter> original_parameters{{"value", "int", "stack", 0, 4U, false}};
+    ASSERT_TRUE(context.set_function_signature(*entry, "__cdecl", "long", original_parameters, false, true,
+                                               SymbolSource::analysis, true));
+    ASSERT_TRUE(context.function_at(*entry)->parameter_id_complete);
+    ASSERT_TRUE(context.add_symbol(SymbolRecord{*entry, "func_vectorcall@@12", {}, {}, "function", false, true,
+                                                SymbolSource::analysis}));
+
+    CancellationToken cancellation;
+    DemanglerMicrosoftAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(*entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "func_vectorcall");
+    EXPECT_EQ(function->calling_convention, "__vectorcall");
+    EXPECT_EQ(function->return_type, "long");
+    ASSERT_EQ(function->parameters.size(), 1U);
+    EXPECT_EQ(function->parameters[0], original_parameters[0]);
+    EXPECT_EQ(function->signature_source, SymbolSource::analysis);
+    EXPECT_FALSE(function->parameter_id_complete);
 }
 
 /// Verifies a secondary FID-style symbol can gain a demangled alias without replacing the function's primary name.

@@ -874,6 +874,10 @@ void write_string_dossier(const std::filesystem::path& path, const AnalysisConte
         if (iterator != data.begin()) --iterator;
         for (; iterator != data.end() && iterator->first <= *candidate_end; ++iterator) {
             found_data = write_overlapping_string_data(output, iterator->second, start, *candidate_end) || found_data;
+            // Virtual string fields describe this owner, not separate top-level Listing units or a global scan.
+            for (const auto& field : context.string_components_of(iterator->first)) {
+                found_data = write_overlapping_string_data(output, field, start, *candidate_end) || found_data;
+            }
         }
     }
     if (!found_data) output << "| No intersecting native data object. | | | | | |\n";

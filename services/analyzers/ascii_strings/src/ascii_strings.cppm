@@ -36,9 +36,11 @@ private:
     bool completed_initialized_image_scan_{};
     /// Keeps the parsed model with this analyzer instance so event callbacks do not repeatedly parse its sparse table.
     std::optional<AsciiStringModel> string_model_;
-    /// Remembers which requested model was last attempted, including a missing model that selected fallback scoring.
+    /// Remembers which requested model was last attempted so unchanged missing/bad paths are not reparsed per event.
     std::string attempted_model_path_;
-    /// Distinguishes an unattempted load from a completed lookup that found no optional model file.
+    /// Retains the failure category needed when subsequent calls report a cached unavailable model.
+    std::string model_load_failure_category_;
+    /// Remembers a successful load; failed loads retry on later callbacks like Ghidra's failed model session.
     bool model_load_attempted_{};
 };
 } // namespace recode::analyzer
@@ -149,35 +151,6 @@ struct ResourcePayloadRange {
     return state;
 }
 
-/// Returns whether defined Listing data intersects a candidate range.
-/// @param context Listing model used to distinguish undefined placeholders from meaningful data.
-/// @param start Inclusive first address in the candidate range.
-/// @param end Inclusive final address in the candidate range.
-/// @return True when a defined data object overlaps the range; undefined code units remain replaceable.
-[[nodiscard]] bool overlaps_data(const AnalysisContext& context, Address start, Address end) {
-    return overlapping_data(context, start, end).defined;
-}
-
-/// Returns whether the candidate contains at least one printable alpha-numeric character.
-[[nodiscard]] bool has_text_character(std::span<const std::uint8_t> bytes) noexcept {
-    return std::any_of(bytes.begin(), bytes.end(), [](std::uint8_t value) {
-        return (value >= static_cast<std::uint8_t>('a') && value <= static_cast<std::uint8_t>('z')) ||
-               (value >= static_cast<std::uint8_t>('A') && value <= static_cast<std::uint8_t>('Z')) ||
-               (value >= static_cast<std::uint8_t>('0') && value <= static_cast<std::uint8_t>('9'));
-    });
-}
-
-/// Applies the conservative legacy filter only when Ghidra's statistical model is unavailable.
-[[nodiscard]] bool is_metadata_spelling(std::string_view value) noexcept {
-    if (value.empty() || value.front() == '.' || value.front() == '@') {
-        return true;
-    }
-    const bool has_space = std::any_of(value.begin(), value.end(), [](char character) {
-        return character == ' ' || character == '\t' || character == '\r' || character == '\n';
-    });
-    return !has_space && value.find('_') != std::string_view::npos;
-}
-
 /// Converts one accepted byte sequence into the native string record value.
 [[nodiscard]] std::string string_value(std::span<const std::uint8_t> bytes) {
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -205,9 +178,11 @@ struct ResourcePayloadRange {
 
 } // namespace
 
-/// Returns the StringsAnalyzer priority: DATA_TYPE_PROPOGATION.after() five times is 905.
+/// Returns the one-time BYTE trigger and StringsAnalyzer priority: DATA_TYPE_PROPOGATION after five steps is 905.
 AnalyzerDescriptor AsciiStringsAnalyzer::descriptor() const {
-    return {"ASCII Strings", 905, {EventKind::memory_added, EventKind::data_added}, {}};
+    AnalyzerDescriptor descriptor{"ASCII Strings", 905, {EventKind::memory_added, EventKind::external_added}, {}};
+    descriptor.one_time = true;
+    return descriptor;
 }
 
 /// Implements the StringSearcher null, alignment, minimum-length, and conflict gates.
@@ -217,8 +192,7 @@ AnalyzerDescriptor AsciiStringsAnalyzer::descriptor() const {
 /// @sideeffects Adds accepted strings, emits aggregate telemetry, and publishes bounded byte-scan checkpoints.
 void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] std::span<const AnalysisEvent> events,
                                    CancellationToken& cancellation) {
-    // Ghidra's sparse StringModel is loaded once per analyzer instance; only installations without that model use the
-    // documented fallback filter, which is explicitly reported because its candidate decisions can differ.
+    // Ghidra's sparse StringModel is mandatory for candidate decisions; failure must leave the Listing unchanged.
     telemetry::Span span{"analyzer.ascii_strings", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analyzer"};
     span.attribute("recode.analyzer.enabled", context.options().ascii_strings);
@@ -256,7 +230,6 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
     std::size_t alignment_padding_missing_data_seen = 0;
     std::size_t middle_references = 0;
     std::size_t model_rejections = 0;
-    std::size_t fallback_metadata_rejections = 0;
     std::size_t strings_added = 0;
     std::size_t contained_strings_replaced = 0;
     std::size_t duplicate_strings = 0;
@@ -274,32 +247,48 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                                     !completed_initialized_image_scan_;
     if (!model_load_attempted_ || model_path_changed || force_model_reload) {
         string_model_.reset();
+        model_load_failure_category_.clear();
         try {
             const char* install_directory = std::getenv("GHIDRA_INSTALL_DIR");
             string_model_ = AsciiStringModel::load(requested_model,
                                                    install_directory == nullptr ? std::string_view{}
                                                                                 : std::string_view{install_directory});
-        } catch (const std::exception& exception) {
-            // The model is optional for native-only installations, so malformed copies select the documented fallback.
-            telemetry::log(telemetry::Severity::warning, "analyzer", "ASCII string model could not be loaded",
-                           std::array{telemetry::Field{"recode.analyzer.model_load_error", std::string{exception.what()}},
-                                      telemetry::Field{"recode.analyzer.model_fallback", std::string{"legacy_filter"}}});
+            if (!string_model_) {
+                model_load_failure_category_ = requested_model.empty() ? "not_configured" : "not_found";
+            }
+        } catch (const std::exception&) {
+            // Do not disclose the requested path or untrusted file content; expose a bounded failure category instead.
+            model_load_failure_category_ = "unreadable_or_invalid";
         }
         attempted_model_path_ = requested_model;
-        model_load_attempted_ = true;
-        if (!string_model_) {
-            telemetry::log(telemetry::Severity::warning, "analyzer", "ASCII string model is unavailable",
-                           std::array{telemetry::Field{"recode.analyzer.model_fallback", std::string{"legacy_filter"}}});
-        }
+        model_load_attempted_ = string_model_.has_value();
     }
     span.attribute("recode.analyzer.ngram_model_available", string_model_.has_value());
+    if (!string_model_) {
+        if (model_load_failure_category_.empty()) {
+            model_load_failure_category_ = "not_found";
+        }
+        span.attribute("recode.analyzer.model_load_failure_category", model_load_failure_category_);
+        span.attribute("recode.analyzer.strings_added", static_cast<std::int64_t>(0));
+        span.result("model_unavailable");
+        telemetry::log(telemetry::Severity::warning, "analyzer",
+                       "ASCII string analysis stopped because the Ghidra scoring model is unavailable",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"model_unavailable"}},
+                                  telemetry::Field{"recode.analyzer.model_load_failure_category",
+                                                   model_load_failure_category_},
+                                  telemetry::Field{"recode.analyzer.listing_mutated", false}});
+        return;
+    }
     const auto minimum = std::max<std::uint32_t>(4U, context.options().ascii_minimum_length);
     const auto alignment = context.options().ascii_alignment == 1U || context.options().ascii_alignment == 2U ||
                                    context.options().ascii_alignment == 4U
                                ? context.options().ascii_alignment
                                : 1U;
+    // Java clamps non-positive end alignment to one before padding arithmetic; zero must never reach modulo.
+    const auto end_alignment = std::max<std::uint32_t>(1U, context.options().ascii_end_alignment);
+    // Ghidra does not categorically exclude PE header bytes; accessibility is controlled only by the user option.
     const auto is_searchable_region = [&](const pe::MemoryRegion& region) noexcept {
-        return region.initialized && !region.headers &&
+        return region.initialized &&
                (!context.options().ascii_search_accessible_memory || region.readable || region.writable ||
                 region.executable);
     };
@@ -329,7 +318,7 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                                                    static_cast<std::int64_t>(total_searchable_bytes)}});
         return;
     }
-    // The native Listing omits PE importer code units; keep Ghidra's resource-data ownership as an explicit scan gate.
+    // The shared context imports Ghidra's typed PE header Data; resource payloads remain indexed locally.
     const auto resource_ranges = imported_resource_ranges(context);
     constexpr std::uint64_t progress_interval = 4U * 1024U * 1024U;
     std::uint64_t completed_searchable_bytes = 0U;
@@ -404,10 +393,6 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 ++missing_terminator;
                 continue;
             }
-            if (!has_text_character(std::span<const std::uint8_t>(bytes->data() + candidate_start, character_count))) {
-                ++non_text;
-                continue;
-            }
             const auto start = region.start + candidate_start;
             const std::uint64_t unpadded_size = static_cast<std::uint64_t>(character_count) + (terminated ? 1U : 0U);
             if (overlaps_resource_payload(resource_ranges, start, start + unpadded_size - 1U)) {
@@ -415,10 +400,11 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 ++resource_payload_candidate_overlaps;
                 continue;
             }
+            const auto candidate_data = overlapping_data(context, start, start + unpadded_size - 1U);
             std::uint64_t size = unpadded_size;
-            if (terminated && context.options().ascii_end_alignment > 1U) {
-                const auto remainder = (start + size) % context.options().ascii_end_alignment;
-                const auto padding = remainder == 0U ? 0U : context.options().ascii_end_alignment - remainder;
+            if (terminated && context.options().ascii_require_null_termination && end_alignment > 1U) {
+                const auto remainder = (start + size) % end_alignment;
+                const auto padding = remainder == 0U ? 0U : end_alignment - remainder;
                 std::uint64_t zero_padding = 0U;
                 while (zero_padding < padding && candidate_start + size + zero_padding < bytes->size() &&
                        bytes->at(candidate_start + size + zero_padding) == 0U) {
@@ -431,15 +417,16 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                         ++alignment_padding_candidates;
                         const Address padding_start = start + size;
                         const Address padding_end = padding_start + padding - 1U;
-                        // Ghidra accepts only explicit undefined data units and stops at code or defined data. Native
-                        // records which listing state blocked this candidate to explain full-image extent deltas.
+                        // Ghidra virtualizes unowned mapped bytes as undefined Data, so absent native data entries are
+                        // valid padding; explicit defined data, instructions, and imported resources remain barriers.
                         const bool instruction_blocked =
                             context.instruction_range_overlaps(padding_start, padding_end);
                         const auto data_overlap = overlapping_data(context, padding_start, padding_end);
                         const bool resource_blocked =
                             overlaps_resource_payload(resource_ranges, padding_start, padding_end);
                         alignment_padding_instruction_blocked += instruction_blocked ? 1U : 0U;
-                        alignment_padding_defined_data_blocked += data_overlap.defined || resource_blocked ? 1U : 0U;
+                        alignment_padding_defined_data_blocked +=
+                            data_overlap.defined || resource_blocked ? 1U : 0U;
                         alignment_padding_resource_blocked += resource_blocked ? 1U : 0U;
                         if (!instruction_blocked && !data_overlap.defined && !resource_blocked) {
                             alignment_padding_undefined_data_seen += data_overlap.undefined ? 1U : 0U;
@@ -457,7 +444,7 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 ++instruction_overlaps;
                 continue;
             }
-            if (!context.options().ascii_allow_existing_substrings && overlaps_data(context, start, end)) {
+            if (!context.options().ascii_allow_existing_substrings && candidate_data.defined) {
                 ++data_overlaps;
                 continue;
             }
@@ -473,16 +460,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
             const auto replaceable_contained_string_end = context.options().ascii_allow_existing_substrings
                                                               ? std::optional<Address>{start + unpadded_size - 1U}
                                                               : std::nullopt;
-            if (string_model_) {
-                if (!string_model_->accepts(value)) {
-                    ++model_rejections;
-                    if (terminated) {
-                        ++offset;
-                    }
-                    continue;
-                }
-            } else if (is_metadata_spelling(value)) {
-                ++fallback_metadata_rejections;
+            if (!string_model_->accepts(value)) {
+                ++model_rejections;
                 if (terminated) {
                     ++offset;
                 }
@@ -559,8 +538,7 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
             }
             const auto value = utf16_ascii_value(
                 std::span<const std::uint8_t>(bytes->data() + candidate_start, byte_count));
-            if (!value.has_value() || !has_text_character(std::span<const std::uint8_t>(
-                                          reinterpret_cast<const std::uint8_t*>(value->data()), value->size()))) {
+            if (!value.has_value()) {
                 ++non_text;
                 continue;
             }
@@ -575,10 +553,11 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 }
                 continue;
             }
+            const auto candidate_data = overlapping_data(context, start, start + unpadded_size - 1U);
             std::uint64_t size = unpadded_size;
-            if (terminated && context.options().ascii_end_alignment > 1U) {
-                const auto remainder = (start + size) % context.options().ascii_end_alignment;
-                const auto padding = remainder == 0U ? 0U : context.options().ascii_end_alignment - remainder;
+            if (terminated && context.options().ascii_require_null_termination && end_alignment > 1U) {
+                const auto remainder = (start + size) % end_alignment;
+                const auto padding = remainder == 0U ? 0U : end_alignment - remainder;
                 std::uint64_t valid_padding = 0U;
                 while (valid_padding < padding && candidate_start + size + valid_padding < bytes->size() &&
                        bytes->at(candidate_start + size + valid_padding) == 0U) {
@@ -599,7 +578,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                         const bool resource_blocked =
                             overlaps_resource_payload(resource_ranges, padding_start, padding_end);
                         alignment_padding_instruction_blocked += instruction_blocked ? 1U : 0U;
-                        alignment_padding_defined_data_blocked += data_overlap.defined || resource_blocked ? 1U : 0U;
+                        alignment_padding_defined_data_blocked +=
+                            data_overlap.defined || resource_blocked ? 1U : 0U;
                         alignment_padding_resource_blocked += resource_blocked ? 1U : 0U;
                         if (!instruction_blocked && !data_overlap.defined && !resource_blocked) {
                             alignment_padding_undefined_data_seen += data_overlap.undefined ? 1U : 0U;
@@ -627,7 +607,7 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 }
                 continue;
             }
-            if (!context.options().ascii_allow_existing_substrings && overlaps_data(context, start, end)) {
+            if (!context.options().ascii_allow_existing_substrings && candidate_data.defined) {
                 ++data_overlaps;
                 if (terminated) {
                     wide_offset += 2U;
@@ -644,16 +624,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                 }
                 continue;
             }
-            if (string_model_) {
-                if (!string_model_->accepts(*value)) {
-                    ++model_rejections;
-                    if (terminated) {
-                        wide_offset += 2U;
-                    }
-                    continue;
-                }
-            } else if (is_metadata_spelling(*value)) {
-                ++fallback_metadata_rejections;
+            if (!string_model_->accepts(*value)) {
+                ++model_rejections;
                 if (terminated) {
                     wide_offset += 2U;
                 }
@@ -724,8 +696,6 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] st
                    static_cast<std::int64_t>(alignment_padding_missing_data_seen));
     span.attribute("recode.analyzer.middle_reference_rejections", static_cast<std::int64_t>(middle_references));
     span.attribute("recode.analyzer.ngram_model_rejections", static_cast<std::int64_t>(model_rejections));
-    span.attribute("recode.analyzer.fallback_metadata_rejections",
-                   static_cast<std::int64_t>(fallback_metadata_rejections));
     span.attribute("recode.analyzer.strings_added", static_cast<std::int64_t>(strings_added));
     span.attribute("recode.analyzer.contained_strings_replaced",
                    static_cast<std::int64_t>(contained_strings_replaced));

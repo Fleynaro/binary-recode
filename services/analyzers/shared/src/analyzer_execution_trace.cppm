@@ -528,6 +528,7 @@ private:
             case EventKind::constant_added: return "constant_added";
             case EventKind::function_name_changed: return "function_name_changed";
             case EventKind::function_body_changed: return "function_body_changed";
+            case EventKind::function_modifier_changed: return "function_modifier_changed";
         }
         return "unknown";
     }

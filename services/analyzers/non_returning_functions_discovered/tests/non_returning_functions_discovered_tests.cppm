@@ -1285,16 +1285,16 @@ TEST(AnalyzerPipelineTest, DoesNotOverrideFallthroughCallFixupWithNoReturnEviden
     listing_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     ASSERT_TRUE(listing_manager.analyze().completed);
 
-    // Apply fixup metadata after the fixture functions exist, then run discovery against that exact input state.
+    // Simulate the Ghidra primary CallFixupAnalyzer FUNCTION notification for the already seeded fixture entry.
     constexpr Address target = 0x140001000;
     ASSERT_NE(context.function_at(target), nullptr);
     const std::string target_name = context.function_at(target)->name;
     CallFixupInstallerAnalyzer fixup_installer({CallFixupRule{target_name, "fixture_fallthrough_fixup", false, true}});
     DiscoveredNoReturnFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
-    const std::array target_function_changed{
-        AnalysisEvent{EventKind::function_changed, {target}, context.latest_mutation_sequence(), false}};
-    fixup_installer.analyze(context, target_function_changed, cancellation);
+    const std::array target_function_added{
+        AnalysisEvent{EventKind::function_added, {target}, context.latest_mutation_sequence(), false}};
+    fixup_installer.analyze(context, target_function_added, cancellation);
     ASSERT_EQ(context.function_at(target)->call_fixup_name, std::optional<std::string>{"fixture_fallthrough_fixup"});
     analyzer.analyze(context, {}, cancellation);
 

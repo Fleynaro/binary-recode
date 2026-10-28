@@ -8,13 +8,82 @@ The original sources are under `GHIDRA_SOURCE_DIR`:
 
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Function.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Listing.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisScheduler.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisTaskList.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java`
+- `Ghidra/Framework/Generic/src/main/java/ghidra/util/datastruct/PriorityQueue.java`
 - `Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionCmd.java`
 - `Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateThunkFunctionCmd.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/block/FollowFlow.java`
 - `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ImageRuntimeFunctionEntries_X86.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/PortableExecutable.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/mz/DOSHeader.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/RichHeader.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/NTHeader.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/OptionalHeader.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/SectionHeader.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/ExportDataDirectory.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/DataDirectory.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/TerminatedStringDataType.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/AbstractStringDataType.java`
 - `Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/pe/PEx64UnwindInfo.java`
 
 ## Behavior transferred
+
+- **One-time analyzer lifecycle implemented and regression tested:** Ghidra's `setSupportsOneTimeAnalysis()` maps
+  to `AnalyzerDescriptor::one_time`. The manager suppresses later subscribed events after one successful callback,
+  across repeated analysis-loop entries. Cache restoration recovers completion from saved callback counts and skips
+  stale deferred tasks; failed/cancelled callbacks remain retryable. Function ID consumes this contract. Exact image
+  AddressSet filtering is still analyzer-local work.
+
+- **Indirect-branch indexing implemented; shared focused validation passed, GTA rerun pending:** `DecompilerSwitchAnalysisCmd` selects indirect
+  branches from affected function bodies. A sparse `AnalysisContext` index is now incrementally maintained on decoded
+  `BRANCHIND` insertions and listing code removal, queried only for each function's exact ranges, and persisted in
+  context cache schema 10 to avoid reconstructing from millions of instructions after restore. It is capped at two
+  million entries (~160 MiB conservative node estimate); overflow/insertion failure advertises an incomplete index and
+  retains an exact full-listing fallback. The focused range/checkpoint tests pass. This removes the unconditional
+  per-callback whole-listing branch-index rebuild; exact AnalyzerType subscriptions and function-set selection remain
+  separate pending parity work.
+
+- **Defined string components implemented and focused validation passed:** Ghidra `DefinedStringIterator.forProgram` visits
+  char arrays inside structures. A sparse owner map now retains the MZ `char[2]`, PE `char[4]`, and section-name
+  `char[8]` fields separately from non-overlapping Listing owners and ordinary StringRecords. Exact lookup and local
+  field views are indexed/bounded; complete enumeration is explicit, not an open-time or viewport RAM index.
+  Replacement validates shape/budget before commit and owner datatype enlargement clears its former children.
+  The cache context schema is 10; component maps move with snapshots, are validated before restore, and replay into
+  diagnostics. Native StringOracle and bounded string dossiers now include components. No Java datatype hierarchy
+  is replicated, and ordinary data counts remain top-level. Four new shared regressions cover lookup, ownership,
+  invalid replacement/capacity bounds, checkpoint round-trip and failed-write restoration. All seven component/header
+  cases pass. A CLI comparison with a fresh 12.3 oracle has 21/21 final rows, seven matched additions, and zero
+  missing/native-only/field mismatches. This is one fixture/configuration, not general analyzer parity.
+
+- **Export CString import implemented, validation pending; broader directory markup partial:**
+  `import_pe_export_string_listing()` follows `ExportDataDirectory.markup()` (164-170, 209-230) and
+  `DataDirectory.createTerminatedString()` (117-120). It uses actual name-pointer entries, preserves aliases as
+  duplicate no-ops, handles checked/missing ranges, and retains null-terminated extents without ASCII analyzer
+  minimum length/scoring/end alignment. `TerminatedStringDataType` / `AbstractStringDataType` default to ASCII,
+  so display replacement glyphs do not alter raw byte size. Existing `StringRecord`/`DataObject` cache fields are
+  reused. This does not yet port export header/table cells, primary/non-primary reference state, comments, or nested
+  header strings. The fresh Ghidra 12.3 oracle identifies these as initial-state metadata, not analyzer discoveries.
+
+- **Header extent parity implemented, validation pending; field model partial:**
+  `AnalysisContext::import_pe_header_listing()` follows `PeLoader.layoutHeaders()` (235-281).
+  `DOSHeader.toDataType()` (117-126) appends its program array; `parse()` (178-188) reads that array only below 64 KiB;
+  `PortableExecutable` (72-76) truncates it at a recognized Rich offset. `NTHeader.toDataType()` (129-134) composes
+  the signature/file/optional datatypes, with optional extent determined by the clamped directory count rather than
+  file padding. Each decoded section receives the Java 40-byte header structure. Unmapped/conflicting placement is
+  skipped and exposed by bounded telemetry, matching Java best-effort markup. This is not full datatype-hierarchy
+  parity: nested component metadata, automatic IBO32/pointer references, and header comments remain pending work,
+  not intentionally discarded functionality. Two shared placement/protection tests were added.
+
+- **Implemented, focused validation passed:** `AnalysisContext::add_alignment_data()` adapts
+  `CondenseFillerBytesAnalyzer.replaceFillerBytes()` / `Listing.createData()` for the isolated map-based Listing.
+  Whole-range preflight rejects any code or defined-data overlap before mutation. Only intersecting undefined units
+  are replaced, preserving outside fragments. `CodeManager.getCodeUnitContaining()` and
+  `instantiateUndefinedOrExternalData()` supply virtual default Data for mapped bytes without stored records; native
+  insertion accepts those bytes without building a full undefined-byte index. Three `AnalysisContextAlignmentDataTest`
+  regressions cover this boundary and pass alongside all five scheduler regressions (eight focused cases). CFB local
+  integration/full-suite validation remain pending. The API is not a general Java transaction or datatype insertion engine.
 
 - `AnalysisContext::add_stack_variable()` follows the conflict rule in `NewFunctionStackAnalysisCmd.accumulateVariable()`: when the first existing stack variable intersected by a new reference has the same width as that access, it remains unchanged, even if the access begins at a different offset. The Stack `test_stack_path.exe` fixture verifies both the retained `Stack[-0x18]:4` variable and the two distinct source references.
 
@@ -74,8 +143,8 @@ The original sources are under `GHIDRA_SOURCE_DIR`:
 | AMD64 PE loader `ImageRuntimeFunctionEntries_X86.markup()` | `AnalysisContext::import_amd64_runtime_function_listing()` creates each mapped 12-byte `_IMAGE_RUNTIME_FUNCTION_ENTRY` data unit and loader-owned DATA references for the IBO32 fields at offsets 0 and 8 before analyzer callbacks; this is loader state, not the separate Data Reference analyzer |
 | PE loader marks only non-chained AMD64 runtime rows as function entries | [`AnalysisContext::seed_provider_functions`](src/analyzer_context.cppm) consumes parent links decoded by [`pe_loader.cppm`](../../pe_loader/src/pe_loader.cppm) |
 | Imported one-byte `.pdata` body with no decoded Listing instruction | Provider body ownership is retained, but `Function::instruction_starts` stays empty until a body-flow analyzer accepts instruction evidence; benchmark oracle comparison counts global Listing instruction starts within body ranges, matching `Listing.getInstructions(body, true)` |
-| `AutoAnalysisManager` event scheduling | [`analyzer_manager.cppm`](src/analyzer_manager.cppm) with deterministic priorities, coalesced events, cancellation, aggregate telemetry, and opt-in `AnalyzerDescriptor::priority_reentry_triggers` for Ghidra-style late metadata callbacks; the Known no-return analyzer uses this for Function ID name events |
-| Scheduling newly decoded code back through earlier analyzers | `AnalysisContext::disassemble_flow_at_priority()` explicitly replaces the inherited callback floor for that flow and restores it afterward; `ScopedEventPriorityFloor` scopes multi-event late reanalysis such as CTA's Reference replay |
+| `AutoAnalysisManager` event scheduling (queue corrected; subscription mapping partial) | [`analyzer_manager.cppm`](src/analyzer_manager.cppm) sorts subscription lists by priority/name, then executes equal-priority callbacks FIFO. Deferred disassembly shares insertion order with callbacks. Native event families still need migration to exact Java analyzer types |
+| Scheduling newly decoded code back through earlier analyzers | Every subscribed event requeues earlier analyzers unconditionally, as `AnalysisScheduler` does. Historical `minimum_analyzer_priority` and `priority_reentry_triggers` remain serialized/readable but are no longer dispatch gates |
 
 ## Analysis Support Indexes
 
@@ -115,6 +184,13 @@ For AMD64 chain data, the PE loader retains only the fixed `RUNTIME_FUNCTION` pa
 - The analyzer integration fixture's Ghidra oracle and its analysis script are under [`../../../tests/ghidra_analysis_oracle/`](../../../tests/ghidra_analysis_oracle/). Its PDB sidecar exercises the function-symbol input in the RPC report-generation test.
 
 ## Validation and follow-up
+
+The 2026-10-27 queue correction has five dedicated `AnalyzerManagerSchedulingTest` regressions. Three failed against
+the original manager (dropped earlier callbacks, name-based tie order, and later commands overtaking queued callbacks).
+All five and the complete 82-case shared executable pass after the correction. Exact descriptor types/priorities,
+separate identities for combined-display-name Java analyzers, canonical accumulated address sets, and queued function
+commands remain pending. Historical claims elsewhere about opt-in priority-floor reentry are superseded by the current
+unconditional queue contract. Passing these tests does not establish full pipeline parity or large-binary performance.
 
 The chained-unwind parser tests cover a valid AMD64 parent tuple with odd unwind-code alignment and an unmapped tuple that must not be trusted. The shared tests check that the integration fixture's `0x140002292` row folds into root `0x140002200`, retains its provider end through `0x140002597`, and does not leave a function at `0x140002578`; the provider-flow fixture verifies that an out-of-row jump target, a tail-jump instruction beginning exactly after the row, a no-row call-discovered wrapper, and a path into another provider's row are handled like Ghidra before final overlap carving. The RPC report test compares the regenerated `qsort` body ranges and instruction count with the Ghidra oracle. Run the focused PE and shared analyzer tests first, then the owning RPC integration suite.
 

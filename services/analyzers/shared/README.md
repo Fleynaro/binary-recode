@@ -30,13 +30,93 @@ This module owns the common analysis model and event-driven scheduler used by ev
 - Full image analysis carries inclusive initialized-memory ranges alongside point seeds in `AnalysisEvent`; range metadata survives coalescing so EntryPointAnalyzer can decode functions without an entry instruction throughout newly imported blocks and repair one-byte bodies. Explicit seed-only analysis leaves those ranges empty.
 - `AnalysisContext::instruction_range_overlaps` is the shared inclusive code-conflict query used by data producers and Function Start candidate validation. Ordinary non-overlapping listings need only ordered neighbors; permissive direct instruction insertion lazily groups exact intervals into every 4 KiB page they intersect, and page buckets only narrow candidates before the exact interval test. Data Reference telemetry records fallback index size, query count, and build time.
 - [`src/analyzer_manager.cppm`](src/analyzer_manager.cppm) defines `AutoAnalysisManager` and its deterministic event scheduler. Initial memory seeds include every initialized mapped region so data analyzers receive read-only and non-executable storage as well as code. Event coalescing preserves first-seen address order while using address indexes for repeated event families and a unique-address append path for newly added code. Descriptors may explicitly allow selected metadata events to reenter an earlier-priority analyzer; the Known no-return analyzer uses this only for `function_name_changed`, so a later Function ID name can be checked before the queued discovered-flow pass. Its best-effort progress snapshots accumulate analyzer callback and finalization duration, input/output event records, per-invocation input addresses, and per-family entity collection deltas; observer failures remain isolated from analysis. Exact function/reference-derived totals are maintained at their mutation boundaries and read in constant time, preventing progress attribution from rescanning the growing context around each analyzer callback. Built-in feature registration is supplied by [`../analyzer_builtin.cpp`](../analyzer_builtin.cpp) through the aggregate target adapter to avoid a module import cycle.
-- `AnalysisContext::ScopedEventPriorityFloor` and `disassemble_flow_at_priority()` in [`src/analyzer_context.cppm`](src/analyzer_context.cppm) let a late analyzer explicitly schedule newly decoded Listing code for earlier analyzer priorities, then restore the enclosing callback floor. The CTA path uses this to replay Reference callbacks for code it discovers late; ordinary analyzer mutations continue to inherit the manager's callback priority.
+- `AnalysisContext::ScopedEventPriorityFloor` and `disassemble_flow_at_priority()` retain historical trace/cache priority annotations. These annotations no longer suppress any subscribed callback: newly decoded code always requeues its subscribers, including earlier-priority analyzers.
 - [`src/analyzer_execution_trace.cppm`](src/analyzer_execution_trace.cppm) writes opt-in schema-versioned JSONL traces when `RECODE_ANALYZER_JSONL_TRACE_DIR` is nonempty. Each run gets a unique folder with `analyzer-invocations.jsonl` and one `details/<invocation>_<analyzer>.jsonl` file for every scheduled analyzer and `analysis_ended` callback. The shared stream writes exact input/output event batches, address lists, cache-queue selection, and before/after artifact counts. Detail streams record committed mutation addresses, candidate decisions, and the analyzer's existing bounded work-progress checkpoints. The manager composes trace observers with existing oracle/CLI callbacks and restores them after the run. Trace writes stream directly to disk; they do not retain whole-run collections. File count and disk use grow with callback and event volume, so this is an opt-in diagnostic for runs whose trace output is needed.
 - The shared analyzer target uses [`../../../observability/cpp/telemetry.cppm`](../../../observability/cpp/telemetry.cppm) for aggregate profile and per-analyzer spans; hot event/address loops are represented by counts rather than per-item spans.
 - [`test_support/analyzer_test_support.cppm`](test_support/analyzer_test_support.cppm) contains shared GoogleTest fixture helpers and test analyzers.
 
 - [`tests/function_body_tests.cppm`](tests/function_body_tests.cppm) verifies shared `AnalysisContext` body and CFG behavior, exact range-only benchmark storage and overlap ownership, retained and count-only candidate proposals, candidate survival and producer provenance before overlap carving, duplicate-entry and overlap handling, late-decoded jump-target repair, exact fall-through across decoded gaps and overlapping instruction starts, synchronized function-entry index removal, indexed reference deduplication across flow overrides, exact incremental artifact totals across metadata/reference mutations and function removal, scheduler event-address coalescing, thunk and flow repair (including snapshot-before-target nested-thunk repair, Ghidra-compatible one-byte register handling, accepted in-place RAM arithmetic, imported indirect thunk resolution, rejection of unknown wide-register inputs, unresolved ordinary data-jump handling, a lower-address shared return, and preservation of the ordinary referring-body guard), executable IAT-slot exclusion, AMD64 chained runtime-function seeding, flow through provider rows, and directional overlap ownership, source priority, strings, signatures, and shared returns; its dedicated PE/oracle is under [`tests/data/`](tests/data/).
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the original Java behavior, transferred contracts, deviations, risks, and validation for the shared listing/function model.
+
+## Priority queue semantics
+
+`AutoAnalysisManager` dispatches every subscribed notification even when its producer has a later numeric priority.
+An earlier analyzer can requeue and runs before later pending phases, matching Ghidra's `AnalysisScheduler`.
+Historical event-priority and descriptor reentry annotations remain readable for trace/cache schemas but are not
+dispatch gates. Older descriptions of opt-in metadata reentry above refer to the superseded priority-floor policy.
+
+`AnalyzerDescriptor::one_time` models Ghidra's `setSupportsOneTimeAnalysis()`: later subscribed events are suppressed
+after the first successful callback, including across repeated `analyze()` calls on one manager. Cache restoration
+recovers completion from saved invocation counts and drops deferred duplicates; cancelled/failed callbacks remain
+retryable. Function ID is the current BYTE/one-time consumer. Its exact executable/loaded AddressSet filtering remains
+analyzer-local work.
+
+Subscription lists are sorted once by priority/name, matching `AnalysisTaskList` notification order. Already queued
+tasks execute FIFO at equal priorities by insertion sequence, not by name. Deferred disassembly commands share that
+sequence space, so a later command cannot overtake an equally prioritized callback already waiting. Five
+`AnalyzerManagerSchedulingTest` regressions in [`function_body_tests.cppm`](tests/function_body_tests.cppm) cover initial
+subscription sorting, added/removed reentry, event-family FIFO, and both command/callback insertion orders.
+
+This is a queue correction, not a claim that every native descriptor matches a Java `AnalyzerType`. Subscription
+migration must accompany algorithm changes, particularly the native constant propagation/x86 fact split. Sorting is
+bounded by registered analyzers, not Listing entities; coalesced event budgets are unchanged. Correct reentry may
+increase callback work until extra native subscriptions are removed. Large-binary convergence and memory remain to
+be measured after that migration.
+
+## Loader-owned header data
+
+### Incremental Indirect-Branch Index
+
+`AnalysisContext` indexes only instruction starts whose decoded flow kind is `indirect_branch`. Insertions and code
+clears maintain this sorted index incrementally; Decompiler Switch Analysis queries only entries intersecting each
+function body. Normal cost is logarithmic page/range lookup plus the indirect-branch candidates in those ranges,
+not a traversal of unrelated instructions. The cache snapshot serializes the index (schema 10), so restoring a large
+Listing does not reconstruct it with a full instruction pass. The index is capped at 2,000,000 entries, estimated
+at about 160 MiB worst-case tree-node cost; on saturation or allocation failure it marks itself incomplete and the
+analyzer uses the exact instruction Listing fallback rather than dropping targets. For the 200k-function/10M-instruction
+planning scale, normal binaries are expected to contain far fewer indirect branches than instructions; the actual
+count/heap should be measured on the GTA5 run. `AnalysisContextIndirectBranchIndexTest` verifies sorted, exact range
+results and checkpoint round-trip. No index is allocated per function or per instruction.
+
+Defined string components are retained in a separate, owner-keyed map rather than overlapping `data()` entries.
+`defined_string_at()` resolves an exact ordinary/component string in indexed, owner-bounded time;
+`string_components_of()` returns at most 64 local fields; `for_each_defined_string()` streams complete inventory only
+for explicit reports and cache diagnostics. Header MZ/PE/section fields are therefore visible without replacing their
+DOS/NT/section structures. Component records are not appended to the legacy `strings()` producer collection.
+
+`set_string_components()` validates the entire replacement, compacts caller allocation capacities, and enforces
+65,537 total fields, 64 fields per owner and a 32 MiB conservative retained metadata charge. No empty vector is added
+to unrelated data/instructions/functions. Owner replacement releases that owner's fields; rejected changes preserve
+them. Context checkpoints use schema 10, move components with their owners, validate bounded metadata before restore,
+and reseed diagnostic observers without scheduling extra virtual-field callbacks. All four component cases and three
+header/CString cases pass focused validation. The component-aware CLI matches the fresh Ghidra 12.3 ASCII fixture's
+complete 21-row inventory, including ranges, datatype names and values; this is not whole-pipeline parity evidence.
+
+`AnalysisContext` also defines loader-owned `IMAGE_DOS_HEADER`, optional `IMAGE_RICH_HEADER`,
+`IMAGE_NT_HEADERS32/64`, and `IMAGE_SECTION_HEADER` data before analyzer callbacks. The DOS datatype includes its
+program bytes below Ghidra's 64 KiB stub-reading cutoff and stops at a recognized Rich table. NT extent follows the
+actual datatype directory count; untyped optional/header padding is not covered indiscriminately. This supplies the
+defined-data conflicts needed by disassembly and string discovery without a binary-specific header-string filter.
+The initial implementation preserves top-level structure extents; nested field datatype metadata and corresponding
+automatic header references remain pending. Export DLL/name strings are now imported as unpadded
+`TerminatedCString` records before analyzer callbacks, following the name-pointer table rather than an
+ordinal-selected symbol list. Their source byte extents are independent of analyzer length/model/padding options.
+Default ASCII display decoding preserves raw extents while replacing non-ASCII bytes, and alias targets are
+duplicate no-ops. `AnalysisContextPeHeaderTest` covers placement, protection versus unused mapped padding, and exact
+export CString extents. Markup stages expose aggregate creation/rejection counts. Export table cells/references,
+comments remain pending. The five nested header string fields are now included by component-aware inventory;
+current validation still does not claim full loader parity.
+
+## Undefined alignment insertion
+
+`AnalysisContext::add_alignment_data()` provides the narrow undefined-to-alignment insertion contract required by
+Condense Filler Bytes. It validates the full mapped range and code/data conflicts before clearing anything, consumes
+only stored undefined units, and preserves unaffected undefined prefixes/suffixes. Missing data records in mapped
+memory are virtual undefined bytes, just as Ghidra's Listing factory supplies default Data lazily. Generic `add_data()`
+remains unchanged. This operation visits only intersecting ordered-map entries and prepares at most three replacement
+nodes; `AnalysisContextAlignmentDataTest` covers splitting, rejection without partial clearing, implicit undefined
+memory, code conflicts, and invalid extents. All three insertion cases and five scheduler cases pass the focused shared
+build; Condense Filler Bytes integration and the next full-suite rerun remain pending.
 
 ## Stack storage merge behavior
 

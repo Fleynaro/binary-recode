@@ -96,8 +96,7 @@ TEST(ScalarOperandReferencesIntegrationTest, DoesNotRebaseUnrelocatedScalarAsPeR
     })) << "a raw scalar is only an address if its value maps directly in an address space";
 }
 
-/// Verifies an existing stronger operand reference prevents a speculative
-/// scalar reference from being added for the same instruction operand.
+/// Verifies any existing relation on an operand suppresses scalar speculation even when its destination differs.
 TEST(AnalyzerPipelineTest, PreservesExistingOperandReference) {
     auto context = load_fixture("scalar_operand_references");
     context.options() = {};
@@ -107,14 +106,18 @@ TEST(AnalyzerPipelineTest, PreservesExistingOperandReference) {
                      [](const pe::MemoryRegion& region) { return region.executable; });
     ASSERT_NE(executable, context.image().memory_regions().end());
     const Address source = executable->start + 0x300U;
+    constexpr Address existing_target = 0x140002000ULL;
+    constexpr Address scalar_target = 0x140003000ULL;
+    ASSERT_TRUE(context.image().find_memory_region(existing_target));
+    ASSERT_TRUE(context.image().find_memory_region(scalar_target));
     sleigh_runtime::Instruction instruction;
     instruction.address = source;
     instruction.length = 1;
     instruction.operands.push_back(
-        sleigh_runtime::Operand{"0x140003000", sleigh_runtime::OperandKind::immediate, 0x140003000U});
+        sleigh_runtime::Operand{"0x140003000", sleigh_runtime::OperandKind::immediate, scalar_target});
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));
     ASSERT_TRUE(context.add_reference(
-        Reference{source, 0x140003000, ReferenceKind::data, 0, std::nullopt, FlowOverride::none, false}));
+        Reference{source, existing_target, ReferenceKind::data, 0, std::nullopt, FlowOverride::none, false}));
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
@@ -122,8 +125,13 @@ TEST(AnalyzerPipelineTest, PreservesExistingOperandReference) {
     const auto result = manager.analyze(std::array<Address, 1>{source});
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
-        return reference.source == source && reference.kind == ReferenceKind::scalar;
-    }));
+        return reference.source == source && reference.target == scalar_target &&
+               reference.kind == ReferenceKind::scalar;
+    })) << "Ghidra suppresses scalar speculation whenever the operand already has any reference";
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == existing_target &&
+               reference.kind == ReferenceKind::data && reference.operand_index == 0U;
+    })) << "the existing different-target operand reference remains intact";
 }
 
 /// Verifies a scalar target remains rejected when a synthetic overlapping code unit covers its exact instruction start.

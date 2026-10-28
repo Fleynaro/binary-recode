@@ -58,6 +58,8 @@ enum class EventKind : std::uint8_t {
     function_name_changed,
     /// A function's address-set body changed and may need function-scope analyzers to revisit its entry.
     function_body_changed,
+    /// A Ghidra FUNCTION_MODIFIERS change (thunk, inline, no-return, call-fixup, or purge metadata).
+    function_modifier_changed,
 };
 
 enum class ReferenceKind : std::uint8_t;
@@ -121,7 +123,7 @@ struct AnalysisEvent {
     std::vector<AddressRange> external_memory_ranges;
     /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
     std::vector<AnalysisEventAddressBatch> address_batches;
-    /// Lowest analyzer priority allowed to consume events emitted by a phase-delayed operation.
+    /// Legacy serialized priority annotation retained for trace/cache readers; it no longer restricts dispatch.
     std::int32_t minimum_analyzer_priority{};
 };
 
@@ -166,7 +168,7 @@ struct AnalyzerPhaseCacheDisassembly final {
 /// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
 struct AnalyzerPhaseCacheSchedulerState final {
     /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
-    std::uint32_t schema_version{5U};
+    std::uint32_t schema_version{6U};
     /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
     std::string cache_key;
     /// Next sequence number assigned to a newly scheduled callback after restore.
@@ -822,14 +824,16 @@ struct AnalyzerDescriptor {
     std::string name;
     /// Queue priority; lower numeric values run first.
     std::int32_t priority{};
+    /// True when the analyzer is eligible only for its first successful analysis callback in this manager lifetime.
+    bool one_time{};
     /// Event families that can schedule this implementation.
     std::set<EventKind> triggers;
     /// Analyzer names that must have a strictly higher priority.
     std::vector<std::string> prerequisites;
     /// Source file captured at the descriptor call site for automatic cache invalidation.
     std::string implementation_file;
-    /// Event families that may reschedule this analyzer after an earlier-priority callback emits them.
-    /// This is for explicit late metadata facts that Ghidra's category-specific queues revisit out of order.
+    /// Legacy descriptor annotation retained during subscription migration; all subscribed events now allow reentry.
+    /// Ghidra's global queue does not require an opt-in exception for notifications from later-priority callbacks.
     std::set<EventKind> priority_reentry_triggers;
 };
 

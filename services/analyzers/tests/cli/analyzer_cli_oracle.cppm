@@ -1109,13 +1109,14 @@ public:
         }
         if (mutation.removed) {
             deferred_contained_strings_.erase(mutation.address);
+            observed_native_addresses_.erase(mutation.address);
             return;
         }
-        const auto found = context.data().find(mutation.address);
-        if (found == context.data().end() || !found->second.string_data || found->second.size == 0U) {
+        const auto* found = context.defined_string_at(mutation.address);
+        if (found == nullptr || found->size == 0U) {
             return;
         }
-        const DataObject& actual = found->second;
+        const DataObject& actual = *found;
         if (!observed_native_addresses_.insert(mutation.address).second) {
             return;
         }
@@ -1162,9 +1163,9 @@ public:
             return;
         }
         for (const auto& [address, analyzer] : deferred_contained_strings_) {
-            const auto existing = context.data().find(address);
-            if (existing != context.data().end() && existing->second.string_data && existing->second.size > 0U) {
-                const DataObject& actual = existing->second;
+            const auto* existing = context.defined_string_at(address);
+            if (existing != nullptr && existing->size > 0U) {
+                const DataObject& actual = *existing;
                 record_mismatch("native retained a contained string that Ghidra replaced with its parent string",
                                 actual.address, actual.size, actual.type, actual_end_address(actual),
                                 actual_preview(actual), std::nullopt, {}, 0U, {}, analyzer);
@@ -1172,8 +1173,8 @@ public:
         }
         deferred_contained_strings_.clear();
         for (const auto& [address, expected] : expected_additions_by_address_) {
-            const auto actual = context.data().find(address);
-            if (actual == context.data().end() || !actual->second.string_data) {
+            const auto* actual = context.defined_string_at(address);
+            if (actual == nullptr) {
                 record_mismatch("Ghidra added a string that native did not materialize",
                                 address, 0U, {}, std::nullopt, {}, expected.end_address, expected.data_type,
                                 expected.length, expected.value_preview);
@@ -1569,16 +1570,13 @@ private:
     /// @sideeffects Stores exact membership and row-field counts plus a bounded mismatch sample in the summary.
     void compare_final_inventory(const AnalysisContext& context) {
         std::map<Address, Row> native_rows;
-        for (const auto& [address, data] : context.data()) {
-            if (!data.string_data || data.size == 0U) {
-                continue;
-            }
+        context.for_each_defined_string([&](const DataObject& data) {
             const auto end_address = actual_end_address(data);
             if (!end_address) {
-                continue;
+                return;
             }
-            native_rows.emplace(address, Row{address, *end_address, data.size, data.type, actual_preview(data)});
-        }
+            native_rows.emplace(data.address, Row{data.address, *end_address, data.size, data.type, actual_preview(data)});
+        });
 
         std::size_t matched_rows{};
         std::size_t missing_native_rows{};

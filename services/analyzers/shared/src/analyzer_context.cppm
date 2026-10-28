@@ -305,7 +305,7 @@ private:
     /// Pointer-bearing indexes and observers are excluded because restore rebuilds or preserves them from live context.
     struct CacheSnapshot final {
         /// Schema marker that rejects snapshots from incompatible state layouts.
-        std::uint32_t schema_version{8U};
+        std::uint32_t schema_version{10U};
         /// Current manager-run tag used to distinguish callbacks within one analysis from later manual phases.
         std::uint8_t analysis_run_generation{};
         /// Flow traversal generation used to keep visit stamps unique across resumed work.
@@ -316,6 +316,10 @@ private:
         std::uint64_t rebuilt_body_overlap_owner_edit_count{};
         /// Canonical decoded instructions and their outgoing reference-index lists.
         std::map<Address, InstructionRecord> instructions;
+        /// Sparse exact BRANCHIND instruction starts, persisted to avoid rebuilding from the full Listing on restore.
+        std::set<Address> indirect_branch_addresses;
+        /// False when the persisted sparse index reached its explicit bound and callers require exact fallback.
+        bool indirect_branch_index_complete{true};
         /// Whether ordered-neighbor checks remain exact for all code units.
         bool instruction_code_units_non_overlapping{true};
         /// Exact page-clipped instruction intervals used by the permissive overlap fallback.
@@ -340,6 +344,8 @@ private:
         std::map<Address, std::vector<std::size_t>> pending_reference_indices_by_source;
         /// Canonical defined data units keyed by their starting address.
         std::map<Address, DataObject> data;
+        /// Sorted virtual string fields retained separately from their non-overlapping top-level Listing owners.
+        std::map<Address, std::vector<DataObject>> string_components_by_owner;
         /// Canonical function map keyed by stable entry address.
         std::map<Address, Function> functions;
         /// Reverse unresolved body-extension targets keyed by newly decoded boundary addresses.
@@ -501,13 +507,16 @@ private:
         }
     }
 
-    /// Identifies listing placeholders that AddressTable.makeTable is allowed to replace with pointer units.
+public:
+    /// Classifies the isolated Listing's reserved undefined types for pointer, string, and alignment replacement.
     /// @param type Stored native type spelling for one data object.
     /// @return True when the object models Ghidra undefined data and carries no user-defined interpretation.
+    /// @remarks This pure trait does not authorize replacement by itself; callers still preflight mapping and overlap.
     [[nodiscard]] static bool is_undefined_data_type(std::string_view type) noexcept {
         return type == "undefined" || type.starts_with("undefined");
     }
 
+private:
     /// Finds an existing instruction code unit containing an address in
     /// logarithmic time, preserving Listing offcut rejection without scanning
     /// every decoded instruction.
@@ -2532,6 +2541,12 @@ private:
     /// Number of pre-existing bodies carved during rebuilt-body overlap reconciliation.
     std::uint64_t rebuilt_body_overlap_owner_edit_count_{};
     std::map<Address, InstructionRecord> instructions_;
+    /// Sparse index of BRANCHIND starts, maintained with canonical instruction insertions and code removals.
+    std::set<Address> indirect_branch_addresses_;
+    /// Saturation marker prevents callers from treating a truncated index as complete.
+    bool indirect_branch_index_complete_{true};
+    /// At most two million 64-bit branch starts are retained; this is roughly 160 MiB at 80 bytes per tree node.
+    static constexpr std::size_t maximum_indirect_branch_index_entries = 2'000'000U;
     /// Enables logarithmic range overlap probes while the listing's instruction code units remain non-overlapping.
     /// Direct fixture/provider insertion can retain overlapping starts, so that case uses an exact page index rather
     /// than a neighbor-only probe or a full-listing scan.
@@ -2561,7 +2576,20 @@ private:
     mutable bool reference_target_index_built_{};
     /// Keeps references whose source instruction is not decoded yet so they can be attached when it is defined.
     std::map<Address, std::vector<std::size_t>> pending_reference_indices_by_source_;
+    /// Non-overlapping top-level Listing units; virtual component fields cannot shadow these owners.
     std::map<Address, DataObject> data_;
+    /// Only owners with string fields allocate metadata; no index is built from unrelated project entities.
+    std::map<Address, std::vector<DataObject>> string_components_by_owner_;
+    /// Exact bounded component count, maintained with owner replacement.
+    std::size_t string_component_count_{};
+    /// Conservative retained metadata allocation charge, including owner/vector nodes and text capacities.
+    std::size_t string_component_memory_charge_{};
+    /// Covers all section-name fields plus DOS/NT signatures at the COFF section-count ceiling.
+    static constexpr std::size_t maximum_string_components = 65537U;
+    /// Prevents a single composite from hiding an unbounded per-owner query.
+    static constexpr std::size_t maximum_string_components_per_owner = 64U;
+    /// Metadata memory ceiling independent of instruction/function/reference cardinality.
+    static constexpr std::size_t maximum_string_component_memory = 32U * 1024U * 1024U;
     std::map<Address, Function> functions_;
     /// Exact function entries queried from the per-instruction body-walk loop; `functions_` remains canonical/orderable.
     /// Exact function entries mapped to stable ordered-map nodes for constant-time hot lookups.
@@ -2618,10 +2646,308 @@ private:
     std::map<std::tuple<EventKind, bool, std::int32_t>, std::size_t> pending_event_index_;
     /// Tracks adjacent event families so code additions can retain callback runs without per-instruction sequences.
     std::optional<std::tuple<EventKind, bool, std::int32_t>> last_pending_event_key_;
-    /// Minimum manager priority applied only while a delayed operation commits its Listing mutations.
+    /// Historical priority annotation applied to delayed-operation events; never a current dispatch gate.
     std::int32_t pending_event_priority_floor_{};
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
+
+    /// Validates a complete provider-declared field set before changing its owner or retained metadata.
+    /// @param owner Defined non-string/non-pointer top-level unit containing every field.
+    /// @param components Sorted, disjoint string fields with bounded type/value/extent sizes.
+    /// @return True only for a wholly valid composite interpretation.
+    [[nodiscard]] static bool valid_string_components(const DataObject& owner,
+                                                      const std::vector<DataObject>& components) noexcept {
+        if (owner.size == 0U || owner.string_data || owner.alignment || owner.type == "pointer" ||
+            owner.referenced_address || is_undefined_data_type(owner.type) ||
+            !checked_add(owner.address, owner.size - 1U) || components.size() > maximum_string_components_per_owner) {
+            return false;
+        }
+        std::optional<Address> previous_end;
+        for (const auto& field : components) {
+            if (!field.string_data || field.alignment || field.referenced_address || field.size == 0U ||
+                field.size > 4096U || field.type.empty() || field.type.size() > 128U || field.value.size() > field.size * 4U ||
+                (field.character_width != 1U && field.character_width != 2U && field.character_width != 4U) ||
+                field.address < owner.address || field.address - owner.address >= owner.size ||
+                field.size > owner.size - (field.address - owner.address)) {
+                return false;
+            }
+            const auto end = checked_add(field.address, field.size - 1U);
+            if (!end || (previous_end && field.address <= *previous_end)) {
+                return false;
+            }
+            previous_end = end;
+        }
+        return true;
+    }
+
+    /// Charges retained metadata conservatively without walking unrelated Listing units.
+    /// @param fields One compact owned vector, including its actual capacity.
+    /// @return Owner/vector/text allocation charge; bounded field lengths keep arithmetic representable.
+    [[nodiscard]] static std::size_t string_component_charge(const std::vector<DataObject>& fields) noexcept {
+        if (fields.empty()) {
+            return 0U;
+        }
+        std::size_t charge = sizeof(std::pair<const Address, std::vector<DataObject>>) + 4U * sizeof(void*) +
+                             fields.capacity() * sizeof(DataObject);
+        for (const auto& field : fields) {
+            // Charging short-string capacities twice is conservative when they reside inside DataObject.
+            charge += field.type.capacity() + field.value.capacity() + 2U;
+        }
+        return charge;
+    }
+
+    /// Releases only the virtual fields of one replaced owner, not any global string collection.
+    /// @param owner Exact top-level start whose old datatype interpretation is being replaced.
+    /// @sideeffects Updates metadata budgets and diagnostic observers; no manager event is queued for virtual fields.
+    void discard_string_components(Address owner) {
+        const auto found = string_components_by_owner_.find(owner);
+        if (found == string_components_by_owner_.end()) {
+            return;
+        }
+        string_component_count_ -= found->second.size();
+        string_component_memory_charge_ -= string_component_charge(found->second);
+        auto removed = std::move(found->second);
+        string_components_by_owner_.erase(found);
+        if (event_observer_) {
+            for (const auto& field : removed) {
+                event_observer_(*this, AnalysisMutation{EventKind::data_added, field.address, 0U, true});
+            }
+        }
+    }
+
+    /// Defines the export DLL/name C strings before analyzers can reinterpret their bytes or extend their ranges.
+    /// @remarks Follows ExportDataDirectory.markup's terminated-string creation, not its as-yet-unported table,
+    /// comment, or reference markup. Names are read from the validated name-pointer table so aliases are not lost
+    /// through the loader's ordinal-selected symbol catalog. Reads borrow at most 64 KiB (the PE parser's name
+    /// bound); default ASCII decoding uses UTF-8 replacement glyphs for non-ASCII bytes without changing byte extents.
+    /// @sideeffects Adds pre-analysis loader string/data records and coalesced data events; telemetry is stage-level.
+    void import_pe_export_string_listing() {
+        const auto& exports = image_.exports();
+        if (!exports) {
+            return;
+        }
+        using namespace recode::observability;
+        telemetry::Span span{"pe_loader.export_string_markup", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
+        const Address base = image_.optional_header().image_base;
+        std::size_t created{};
+        std::size_t duplicates{};
+        std::size_t rejected{};
+        /// Places one null-terminated name without analyzer minimum-length, scoring, or end-padding policies.
+        /// @param rva Validated export name RVA; zero is not a non-null IBO32 string target.
+        /// @return True for a new or already equivalent string, false for missing terminators or Listing conflicts.
+        const auto place_name = [&](std::uint32_t rva) {
+            const auto address = checked_add(base, rva);
+            if (!address || rva == 0U) {
+                ++rejected;
+                return false;
+            }
+            auto next_data = data_.upper_bound(*address);
+            if (next_data != data_.begin()) {
+                const auto previous = std::prev(next_data);
+                const auto previous_end = previous->second.size == 0U
+                                              ? std::optional<Address>{}
+                                              : checked_add(previous->first, previous->second.size - 1U);
+                if (!previous_end || *previous_end >= *address) {
+                    if (previous->first == *address && previous->second.type == "TerminatedCString" &&
+                        previous->second.string_data) {
+                        ++duplicates;
+                        return true;
+                    }
+                    if (!previous_end || !is_undefined_data_type(previous->second.type)) {
+                        ++rejected;
+                        return false;
+                    }
+                }
+            }
+            while (next_data != data_.end() && is_undefined_data_type(next_data->second.type)) {
+                ++next_data;
+            }
+            const std::uint64_t maximum_bytes = next_data == data_.end()
+                                                   ? 0x10000U
+                                                   : std::min<std::uint64_t>(0x10000U, next_data->first - *address);
+            std::string value;
+            std::uint32_t size{};
+            std::uint64_t consumed{};
+            while (consumed < maximum_bytes) {
+                const auto position = checked_add(*address, consumed);
+                if (!position) {
+                    break;
+                }
+                const auto bytes = image_.read_memory_window(*position, maximum_bytes - consumed);
+                if (!bytes || bytes->empty()) {
+                    break;
+                }
+                for (std::size_t index = 0U; index < bytes->size(); ++index) {
+                    const auto byte = static_cast<unsigned char>((*bytes)[index]);
+                    if (byte == 0U) {
+                        size = static_cast<std::uint32_t>(consumed + index + 1U);
+                        break;
+                    }
+                    // TerminatedStringDataType defaults to ASCII; display replacements do not expand stored bytes.
+                    if (byte < 0x80U) {
+                        value.push_back(static_cast<char>(byte));
+                    } else {
+                        value += "\xEF\xBF\xBD";
+                    }
+                }
+                if (size != 0U) {
+                    break;
+                }
+                consumed += bytes->size();
+            }
+            if (size == 0U || !image_.find_memory_region(*address, size) ||
+                instruction_range_overlaps(*address, *address + size - 1U)) {
+                ++rejected;
+                return false;
+            }
+            const auto region = image_.find_memory_region(*address, size);
+            // Constructor-owned markup permits empty C strings and already-decoded display text; analyzer
+            // add_string's value-length heuristic is not a substitute for this verified raw terminator extent.
+            if (!add_data(DataObject{*address, size, "TerminatedCString", value, !region->writable, false, true, 1U})) {
+                ++rejected;
+                return false;
+            }
+            strings_.push_back(StringRecord{*address, size, 1U, std::move(value), "TerminatedCString", true, false, true});
+            ++created;
+            return true;
+        };
+
+        // Java tests the signed DLL-name field for positivity, unlike IBO32 name-table targets.
+        if (exports->name_rva > 0U && exports->name_rva <= 0x7fffffffU) {
+            static_cast<void>(place_name(exports->name_rva));
+        }
+        // ExportDataDirectory.parse clears oversized or negative counts at NTHeader.MAX_SANE_COUNT (0x10000),
+        // independently of the native loader's potentially looser resource limits.
+        const auto name_count = exports->number_of_names <= 0x10000U ? exports->number_of_names : 0U;
+        if (name_count != exports->number_of_names) {
+            ++rejected;
+        }
+        for (std::uint64_t index = 0U; index < name_count; ++index) {
+            const auto slot = checked_add(base, static_cast<std::uint64_t>(exports->address_of_names_rva) + index * 4U);
+            if (!slot) {
+                ++rejected;
+                break;
+            }
+            const auto bytes = image_.read_memory_window(*slot, 4U);
+            if (!bytes || bytes->size() != 4U) {
+                ++rejected;
+                break;
+            }
+            const std::uint32_t target = static_cast<std::uint32_t>((*bytes)[0]) |
+                                         (static_cast<std::uint32_t>((*bytes)[1]) << 8U) |
+                                         (static_cast<std::uint32_t>((*bytes)[2]) << 16U) |
+                                         (static_cast<std::uint32_t>((*bytes)[3]) << 24U);
+            if (target == 0U) {
+                // Java's null IBO32 value cannot be used as an operand/string target; remaining name markup stops.
+                ++rejected;
+                break;
+            }
+            static_cast<void>(place_name(target));
+        }
+        span.attribute("recode.pe.export_strings.created_count", static_cast<std::int64_t>(created));
+        span.attribute("recode.pe.export_strings.duplicate_count", static_cast<std::int64_t>(duplicates));
+        span.attribute("recode.pe.export_strings.rejected_count", static_cast<std::int64_t>(rejected));
+        span.attribute("recode.pe.export_strings.applied_name_count", static_cast<std::int64_t>(name_count));
+        span.result(rejected == 0U ? "completed" : "partial");
+    }
+
+    /// Defines the PE loader's header structures before analyzers query defined versus undefined Listing bytes.
+    /// @remarks Adapts PeLoader.layoutHeaders and the DOS/Rich/NT/section datatype extents without duplicating their
+    /// full Java type hierarchy. DOSHeader includes its stub below the Java 64 KiB parsing cutoff; a Rich header
+    /// truncates that stub. NT datatype size follows its actual directory count, not optional-header padding.
+    /// Work and retained rows depend only on header/section metadata, not instructions, functions, or references.
+    /// @sideeffects Emits data-defined events for successfully placed structures and bounded aggregate telemetry.
+    void import_pe_header_listing() {
+        using namespace recode::observability;
+        telemetry::Span span{"pe_loader.header_listing_markup", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
+        const Address image_base = image_.optional_header().image_base;
+        std::size_t created_count{};
+        std::size_t rejected_count{};
+        /// Places one mapped header structure, preserving Ghidra's best-effort CHECK_FOR_SPACE failure semantics.
+        /// @param offset Validated image-relative header position; sums still use checked arithmetic.
+        /// @param size Actual datatype byte extent, excluding untyped padding.
+        /// @param type Ghidra structure name retained as isolated native datatype metadata.
+        /// @param string_width Optional leading char-array field size; zero means this structure has no such field.
+        /// @return True when the entire structure was defined; false on mapping or existing-data conflict.
+        const auto place_header = [&](std::uint64_t offset, std::uint32_t size, std::string type,
+                                      std::uint32_t string_width = 0U) {
+            const auto address = checked_add(image_base, offset);
+            if (!address) {
+                ++rejected_count;
+                return false;
+            }
+            const auto region = image_.find_memory_region(*address, size);
+            if (!region ||
+                !add_data(DataObject{*address, size, std::move(type), {}, !region->writable})) {
+                ++rejected_count;
+                return false;
+            }
+            ++created_count;
+            if (string_width != 0U) {
+                const auto bytes = image_.read_memory_window(*address, string_width);
+                if (!bytes || bytes->size() != string_width) {
+                    ++rejected_count;
+                    return false;
+                }
+                std::string value;
+                for (const auto raw : *bytes) {
+                    const auto byte = static_cast<unsigned char>(raw);
+                    if (byte == 0U) {
+                        break;
+                    }
+                    // char-array fields use Ghidra's default ASCII display charset, not the parsed section name.
+                    if (byte < 0x80U) {
+                        value.push_back(static_cast<char>(byte));
+                    } else {
+                        value += "\xEF\xBF\xBD";
+                    }
+                }
+                const DataObject component{*address, string_width, std::format("char[{}]", string_width),
+                                            std::move(value), !region->writable, false, true, 1U};
+                if (!set_string_components(*address, std::vector<DataObject>{component})) {
+                    ++rejected_count;
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const auto nt_offset = image_.dos_header().e_lfanew;
+        std::uint32_t dos_size = 64U;
+        if (nt_offset < 0x10000U) {
+            // DOSHeader.parse reads the intervening program only below its explicit 64 KiB cutoff.
+            dos_size = std::max(dos_size, nt_offset);
+            if (const auto& rich = image_.rich_header(); rich && rich->size != 0U && dos_size > 64U) {
+                // PortableExecutable.decrementStub prevents the DOS datatype from consuming the Rich table.
+                dos_size = static_cast<std::uint32_t>(std::max<std::uint64_t>(64U, rich->offset));
+            }
+        }
+        static_cast<void>(place_header(0U, dos_size, "IMAGE_DOS_HEADER", 2U));
+        if (const auto& rich = image_.rich_header(); rich && rich->size != 0U) {
+            static_cast<void>(place_header(rich->offset, rich->size, "IMAGE_RICH_HEADER"));
+        }
+
+        const auto& optional = image_.optional_header();
+        // OptionalHeader clamps out-of-range signed directory counts to its original sixteen-entry maximum.
+        const auto directory_count = std::min(optional.number_of_rva_and_sizes, 16U);
+        const std::uint32_t optional_prefix_size = optional.pe32_plus ? 112U : 96U;
+        const std::uint32_t nt_size = 4U + 20U + optional_prefix_size + directory_count * 8U;
+        static_cast<void>(place_header(nt_offset, nt_size,
+                                       optional.pe32_plus ? "IMAGE_NT_HEADERS64" : "IMAGE_NT_HEADERS32", 4U));
+
+        const std::uint64_t section_table_offset = static_cast<std::uint64_t>(nt_offset) + 4U + 20U +
+                                                   image_.coff_header().size_of_optional_header;
+        for (std::size_t index = 0U; index < image_.sections().size(); ++index) {
+            static_cast<void>(place_header(section_table_offset + index * 40U, 40U, "IMAGE_SECTION_HEADER", 8U));
+        }
+        span.attribute("recode.pe.headers.created_count", static_cast<std::int64_t>(created_count));
+        span.attribute("recode.pe.headers.rejected_count", static_cast<std::int64_t>(rejected_count));
+        span.attribute("recode.pe.headers.section_count", static_cast<std::int64_t>(image_.sections().size()));
+        span.attribute("recode.pe.headers.string_component_count", static_cast<std::int64_t>(string_component_count_));
+        span.result(rejected_count == 0U ? "completed" : "partial");
+    }
 
     /// Imports Guard CF/RF pointer cells, target labels, and function placeholders produced during Ghidra PE loading.
     /// @remarks Ghidra's `ControlFlowGuard.markup()` runs before byte analyzers, so these imported names must exist
@@ -2754,6 +3080,8 @@ private:
         snapshot.rebuilt_body_overlap_owner_edit_count =
             std::exchange(rebuilt_body_overlap_owner_edit_count_, 0U);
         snapshot.instructions = std::move(instructions_);
+        snapshot.indirect_branch_addresses = std::move(indirect_branch_addresses_);
+        snapshot.indirect_branch_index_complete = std::exchange(indirect_branch_index_complete_, true);
         snapshot.instruction_code_units_non_overlapping =
             std::exchange(instruction_code_units_non_overlapping_, true);
         snapshot.instruction_ranges_by_page = std::move(instruction_ranges_by_page_);
@@ -2769,6 +3097,9 @@ private:
         snapshot.reference_target_index_built = std::exchange(reference_target_index_built_, false);
         snapshot.pending_reference_indices_by_source = std::move(pending_reference_indices_by_source_);
         snapshot.data = std::move(data_);
+        snapshot.string_components_by_owner = std::move(string_components_by_owner_);
+        string_component_count_ = 0U;
+        string_component_memory_charge_ = 0U;
         snapshot.functions = std::move(functions_);
         snapshot.function_body_extension_owners_by_target =
             std::move(function_body_extension_owners_by_target_);
@@ -2815,11 +3146,41 @@ private:
     /// @sideeffects Replaces mutable analysis records, clears process-local iterators, and rebuilds function-entry and
     /// body-owner indexes while preserving the existing PE image, decoder, options, and observers.
     void restore_cache_snapshot(CacheSnapshot snapshot, bool rebuild_relation_indexes = true) {
+        std::size_t component_count{};
+        std::size_t component_memory{};
+        if (snapshot.string_components_by_owner.size() > maximum_string_components) {
+            throw std::runtime_error("Analyzer checkpoint exceeds the string-component owner budget.");
+        }
+        // Only bounded component metadata is validated before replacing any live canonical state.
+        for (const auto& [owner, fields] : snapshot.string_components_by_owner) {
+            const auto parent = snapshot.data.find(owner);
+            if (parent == snapshot.data.end() || fields.empty() || !valid_string_components(parent->second, fields)) {
+                throw std::runtime_error("Analyzer checkpoint contains invalid or orphaned string components.");
+            }
+            component_count += fields.size();
+            component_memory += string_component_charge(fields);
+            if (component_count > maximum_string_components || component_memory > maximum_string_component_memory) {
+                throw std::runtime_error("Analyzer checkpoint exceeds the string-component metadata budget.");
+            }
+        }
         analysis_run_generation_ = snapshot.analysis_run_generation;
         flow_visit_generation_ = snapshot.flow_visit_generation;
         function_body_visit_generation_ = snapshot.function_body_visit_generation;
         rebuilt_body_overlap_owner_edit_count_ = snapshot.rebuilt_body_overlap_owner_edit_count;
+        if (snapshot.indirect_branch_addresses.size() > maximum_indirect_branch_index_entries) {
+            throw std::runtime_error("Analyzer checkpoint exceeds the indirect-branch index budget.");
+        }
+        // Validate only sparse keys; rebuilding by walking all code during checkpoint restore would be unbounded work.
+        for (const Address branch : snapshot.indirect_branch_addresses) {
+            const auto instruction = snapshot.instructions.find(branch);
+            if (instruction == snapshot.instructions.end() ||
+                instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::indirect_branch) {
+                throw std::runtime_error("Analyzer checkpoint contains a stale indirect-branch index entry.");
+            }
+        }
         instructions_ = std::move(snapshot.instructions);
+        indirect_branch_addresses_ = std::move(snapshot.indirect_branch_addresses);
+        indirect_branch_index_complete_ = snapshot.indirect_branch_index_complete;
         instruction_code_units_non_overlapping_ = snapshot.instruction_code_units_non_overlapping;
         instruction_ranges_by_page_ = std::move(snapshot.instruction_ranges_by_page);
         instruction_overlap_index_built_ = snapshot.instruction_overlap_index_built;
@@ -2832,6 +3193,9 @@ private:
         reference_target_index_built_ = snapshot.reference_target_index_built;
         pending_reference_indices_by_source_ = std::move(snapshot.pending_reference_indices_by_source);
         data_ = std::move(snapshot.data);
+        string_components_by_owner_ = std::move(snapshot.string_components_by_owner);
+        string_component_count_ = component_count;
+        string_component_memory_charge_ = component_memory;
         functions_ = std::move(snapshot.functions);
         function_body_extension_owners_by_target_ =
             std::move(snapshot.function_body_extension_owners_by_target);
@@ -2950,35 +3314,41 @@ private:
             static_cast<void>(function);
             event_observer_(*this, AnalysisMutation{EventKind::function_added, entry, 0U, false});
         }
-        for (const auto& [address, data] : data_) {
-            if (data.string_data) {
-                event_observer_(*this, AnalysisMutation{EventKind::data_added, address, 0U, false});
-            }
-        }
+        for_each_defined_string([&](const DataObject& data) {
+            event_observer_(*this, AnalysisMutation{EventKind::data_added, data.address, 0U, false});
+        });
     }
 
     friend class AutoAnalysisManager;
 
 public:
-    /// Temporarily replaces the callback's event floor when an analyzer schedules work for another analyzer phase.
+    /// Scopes historical event-priority metadata without restricting the current scheduler's subscribed callbacks.
+    /// The referenced context must outlive the guard; destruction restores the enclosing annotation.
     class ScopedEventPriorityFloor final {
     public:
-        /// Starts an explicit event reanalysis scope.
-        /// @param context Mutable context whose future events receive the requested floor.
-        /// @param minimum_analyzer_priority Lowest analyzer priority allowed to consume emitted events.
+        /// Temporarily annotates events for existing trace/cache consumers; dispatch always permits priority reentry.
+        /// @param context Mutable context whose future events receive the annotation; it must outlive this guard.
+        /// @param minimum_analyzer_priority Historical numeric annotation, not a callback eligibility threshold.
         explicit ScopedEventPriorityFloor(AnalysisContext& context, std::int32_t minimum_analyzer_priority) noexcept
             : context_(context), previous_priority_floor_(context.pending_event_priority_floor_) {
             context_.pending_event_priority_floor_ = minimum_analyzer_priority;
         }
 
-        ScopedEventPriorityFloor(const ScopedEventPriorityFloor&) = delete;
-        ScopedEventPriorityFloor& operator=(const ScopedEventPriorityFloor&) = delete;
+        /// Prevents copying a restoration guard because two destructors must not restore one scope independently.
+        /// @param other Guard whose scope ownership cannot be duplicated.
+        ScopedEventPriorityFloor(const ScopedEventPriorityFloor& other) = delete;
+        /// Prevents reassignment of restoration ownership while an annotation scope is active.
+        /// @param other Guard whose context ownership cannot be reassigned.
+        /// @return No value; assignment is forbidden.
+        ScopedEventPriorityFloor& operator=(const ScopedEventPriorityFloor& other) = delete;
 
-        /// Restores the enclosing callback's event floor.
+        /// Restores the enclosing event annotation; no scheduler eligibility state is changed.
         ~ScopedEventPriorityFloor() { context_.pending_event_priority_floor_ = previous_priority_floor_; }
 
     private:
+        /// Context whose historical event annotation is temporarily owned by this guard.
         AnalysisContext& context_;
+        /// Saved enclosing annotation restored when this scope exits.
         std::int32_t previous_priority_floor_{};
     };
 
@@ -3003,17 +3373,16 @@ public:
             AnalysisDeferredDisassembly{priority, std::vector<Address>{targets.begin(), targets.end()}});
     }
 
-    /// Decodes one flow seed while tagging its mutations with an explicit minimum analyzer priority.
+    /// Decodes one flow seed while retaining historical priority metadata for trace/cache consumers.
     /// @param seed Address at which flow disassembly begins.
-    /// @param minimum_analyzer_priority Lowest descriptor priority allowed to consume the resulting events.
+    /// @param minimum_analyzer_priority Legacy annotation value; it does not suppress subscribed callbacks.
     /// @param cancellation Optional cooperative cancellation signal checked by the flow walk.
     /// @param progress_handler Optional bounded observer for long flow walks.
     /// @param instruction_handler Optional observer for each instruction committed by this seed.
     /// @return Number of instructions newly decoded by the flow walk.
-    /// @sideeffects Commits Listing facts and emits scheduler events carrying the requested priority floor.
-    /// @remarks The requested floor replaces the enclosing analyzer callback's floor. This permits a late analyzer
-    /// to schedule newly discovered code for the earlier analyzers that must process that code. The prior floor is
-    /// restored even when decoding throws, so unrelated later mutations keep their ordinary dispatch behavior.
+    /// @sideeffects Commits Listing facts and emits scheduler events carrying the requested legacy annotation.
+    /// @remarks All subscribed analyzers now receive newly decoded code unconditionally. The enclosing annotation
+    /// is restored even when decoding throws, preserving trace/cache metadata without changing dispatch eligibility.
     [[nodiscard]] std::size_t disassemble_flow_at_priority(
         Address seed, std::int32_t minimum_analyzer_priority, CancellationToken* cancellation = nullptr,
         const DisassemblyFlowProgressHandler& progress_handler = {},
@@ -3048,16 +3417,19 @@ public:
     /// Throws `std::runtime_error` when the decoder cannot load the SLA.
     /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
-    /// @post AMD64 `.pdata` structures and IBO32 DATA references are present before an analyzer manager is constructed.
+    /// @post PE headers/export CStrings, AMD64 `.pdata` structures and IBO32 DATA references precede callbacks.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
         : image_(std::move(image)), decoder_specification_path_(sleigh_runtime::resolve_sla_path(sla_path)),
           decoder_(decoder_specification_path_),
           decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
-        // Ghidra's x86 language defaults are part of the processor context, not
-        // instruction bytes. Keeping them here is required for correct relative
-        // CALL/JMP targets and prevents state leakage between decoded instructions.
+        // PE language defaults are part of processor context, not instruction bytes. The x86 pspec explicitly sets
+        // addrsize/opsize for both modes; omitting its 32-bit defaults decodes PUSH imm32 as a 16-bit instruction and
+        // corrupts every subsequent boundary until control flow happens to resynchronize.
         if (image_.coff_header().machine == pe::Machine::amd64) {
             processor_context_.values = {{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}};
+        } else if (image_.coff_header().machine == pe::Machine::i386) {
+            // x86.pspec context_data sets addrsize=1 and opsize=1; explicit zero mode flags match its 32-bit default.
+            processor_context_.values = {{"addrsize", 1}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 0}};
         }
         for (const auto& descriptor : image_.imports()) {
             for (const auto& symbol : descriptor.symbols) {
@@ -3087,6 +3459,8 @@ public:
         for (const auto& symbol : image_.exported_symbols()) {
             external_entries_.insert(symbol.address_va);
         }
+        import_pe_header_listing();
+        import_pe_export_string_listing();
         import_amd64_runtime_function_listing();
         import_control_flow_guard_listing();
     }
@@ -3698,6 +4072,19 @@ public:
         }
         inserted_instruction->second.has_load_store_pcode = has_load_store_pcode;
         inserted_instruction->second.has_indirect_control_transfer_pcode = has_indirect_control_transfer_pcode;
+        if (inserted_instruction->second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch) {
+            try {
+                if (indirect_branch_addresses_.size() < maximum_indirect_branch_index_entries) {
+                    indirect_branch_addresses_.insert(address);
+                } else if (!indirect_branch_addresses_.contains(address)) {
+                    // Preserve exact results when the sparse address budget is reached rather than truncating targets.
+                    indirect_branch_index_complete_ = false;
+                }
+            } catch (...) {
+                // The derived lookup must not turn a valid canonical code insertion into an allocation failure.
+                indirect_branch_index_complete_ = false;
+            }
+        }
         queue_function_body_repairs(address);
         if (instruction_code_units_non_overlapping_) {
             // The insertion iterator exposes both neighbors without another tree search. Direct insertion remains
@@ -4935,6 +5322,8 @@ public:
                 mutation.finish("duplicate_noop");
                 return false;
             }
+            // Same-start enlargement can replace the datatype; fields from the old layout must not survive.
+            discard_string_components(existing->first);
             existing->second = std::move(data);
             emit(EventKind::data_added, existing->first);
             mutation.finish("applied");
@@ -4943,6 +5332,90 @@ public:
         const Address address = data.address;
         data_.emplace(address, std::move(data));
         emit(EventKind::data_added, address);
+        mutation.finish("applied");
+        return true;
+    }
+
+    /// Replaces only undefined Listing units with alignment while preserving neighboring interpretations.
+    /// @param alignment Nonempty `alignment` DataObject in one mapped region; its supplied metadata is retained.
+    /// @return True after insertion, or false for overflow, missing memory, code overlap, or defined-data conflict.
+    /// @remarks Mirrors CondenseFillerBytesAnalyzer's Listing.createData replacement of undefined units. Missing
+    /// records are virtual undefined memory. Validation completes before mutation; unrelated objects, references,
+    /// and functions are untouched. Work is O(log(data count) + intersecting units), with at most three prepared
+    /// replacement nodes and no project-wide scan. The ordinary add_data rejection contract is unchanged.
+    /// @sideeffects Emits data events and aggregate mutation telemetry for the affected units only.
+    [[nodiscard]] bool add_alignment_data(DataObject alignment) {
+        MutationScope mutation{*this, "data"};
+        if (alignment.size == 0U || alignment.type != "alignment") {
+            return false;
+        }
+        const auto end = checked_add(alignment.address, alignment.size - 1U);
+        if (!end || !image_.find_memory_region(alignment.address, alignment.size) ||
+            instruction_range_overlaps(alignment.address, *end)) {
+            return false;
+        }
+
+        auto first = data_.lower_bound(alignment.address);
+        if (first != data_.begin()) {
+            const auto previous = std::prev(first);
+            if (previous->second.size == 0U) {
+                return false;
+            }
+            const auto previous_end = checked_add(previous->first, previous->second.size - 1U);
+            if (!previous_end) {
+                return false;
+            }
+            if (*previous_end >= alignment.address) {
+                first = previous;
+            }
+        }
+        const auto after = data_.upper_bound(*end);
+        for (auto candidate = first; candidate != after; ++candidate) {
+            // Reject the entire request before erasing even its undefined prefix when a later defined unit overlaps.
+            if (candidate->second.size == 0U || !is_undefined_data_type(candidate->second.type) ||
+                !checked_add(candidate->first, candidate->second.size - 1U)) {
+                return false;
+            }
+        }
+
+        // Allocate at most the alignment and two retained fragments before publishing Listing changes.
+        std::map<Address, DataObject> replacements;
+        if (first != after) {
+            if (first->first < alignment.address) {
+                DataObject prefix = first->second;
+                prefix.size = static_cast<std::uint32_t>(alignment.address - prefix.address);
+                prefix.type = "undefined";
+                prefix.value.clear();
+                replacements.emplace(prefix.address, std::move(prefix));
+            }
+            const auto& tail = std::prev(after)->second;
+            const Address tail_end = *checked_add(tail.address, tail.size - 1U);
+            if (tail_end > *end) {
+                DataObject suffix = tail;
+                suffix.address = *end + 1U;
+                suffix.size = static_cast<std::uint32_t>(tail_end - *end);
+                suffix.type = "undefined";
+                suffix.value.clear();
+                replacements.emplace(suffix.address, std::move(suffix));
+            }
+        }
+        alignment.alignment = true;
+        replacements.emplace(alignment.address, std::move(alignment));
+        std::array<Address, 3> added_addresses{};
+        std::size_t added_count{};
+        for (const auto& [address, object] : replacements) {
+            static_cast<void>(object);
+            added_addresses[added_count++] = address;
+        }
+        while (first != after) {
+            const Address removed_address = first->first;
+            first = data_.erase(first);
+            emit(EventKind::data_added, removed_address, true);
+        }
+        data_.merge(replacements);
+        for (std::size_t index = 0U; index < added_count; ++index) {
+            emit(EventKind::data_added, added_addresses[index]);
+        }
         mutation.finish("applied");
         return true;
     }
@@ -6279,6 +6752,7 @@ public:
             }
             instruction_byte_count_ -= instruction->second.instruction.bytes.size();
             shared_return_instruction_iterator_cache_.erase(address);
+            indirect_branch_addresses_.erase(address);
             instructions_.erase(instruction);
         }
         if (removed_instruction_addresses != nullptr) {
@@ -6342,7 +6816,7 @@ public:
         return removable_instructions.size();
     }
 
-    /// Sets the no-return property and emits a function-change event if needed.
+    /// Sets the no-return modifier and emits generic plus FUNCTION_MODIFIERS notifications when it changes.
     [[nodiscard]] bool set_function_no_return(Address entry, bool no_return) {
         MutationScope mutation{*this, "function_no_return"};
         auto function = functions_.find(entry);
@@ -6357,6 +6831,7 @@ public:
         }
         function->second.no_return = no_return;
         emit(EventKind::function_changed, entry);
+        emit(EventKind::function_modifier_changed, entry);
         mutation.finish("applied");
         return true;
     }
@@ -6366,7 +6841,7 @@ public:
     /// @param fixup_name Compiler-spec payload name; empty names are rejected because they cannot identify a payload.
     /// @param falls_through True when the payload resumes caller flow after replacing the call.
     /// @return True when the stored identity or fall-through behavior changed.
-    /// @sideeffects Emits `function_changed` so downstream analyzers can observe updated call semantics.
+    /// @sideeffects Emits `function_changed` and `function_modifier_changed` so both scheduler phases can observe it.
     /// @invariant A function without a resolved fixup has no call-fixup metadata; this operation requires an existing
     /// function and a non-empty payload name.
     [[nodiscard]] bool set_function_call_fixup(Address entry, std::string fixup_name, bool falls_through) {
@@ -6383,11 +6858,12 @@ public:
         function->second.call_fixup_name = std::move(fixup_name);
         function->second.call_fixup_fallthrough = falls_through;
         emit(EventKind::function_changed, entry);
+        emit(EventKind::function_modifier_changed, entry);
         mutation.finish("applied");
         return true;
     }
 
-    /// Sets the thunk property and emits the corresponding change.
+    /// Sets the thunk modifier and emits generic plus FUNCTION_MODIFIERS notifications when it changes.
     [[nodiscard]] bool set_function_thunk(Address entry, bool thunk) {
         MutationScope mutation{*this, "function_thunk"};
         auto function = functions_.find(entry);
@@ -6402,6 +6878,7 @@ public:
         }
         function->second.thunk = thunk;
         emit(EventKind::function_changed, entry);
+        emit(EventKind::function_modifier_changed, entry);
         mutation.finish("applied");
         return true;
     }
@@ -6421,6 +6898,7 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        const bool purge_changed = function->second.stack_pointer_delta != stack_pointer_delta;
         const bool had_frame_metadata = has_stack_frame_metadata(function->second);
         function->second.stack_frame_size = frame_size;
         function->second.stack_pointer_delta = stack_pointer_delta;
@@ -6434,6 +6912,10 @@ public:
             }
         }
         emit(EventKind::function_changed, entry);
+        if (purge_changed) {
+            // Purge changes share Ghidra's FUNCTION_MODIFIERS channel; frame-pointer/size-only edits do not.
+            emit(EventKind::function_modifier_changed, entry);
+        }
         mutation.finish("applied");
         return true;
     }
@@ -6479,6 +6961,8 @@ public:
         if (no_return_changed) {
             emit(EventKind::function_changed, external_address, false, std::nullopt, true, nullptr, std::nullopt,
                  symbol->name);
+            emit(EventKind::function_modifier_changed, external_address, false, std::nullopt, true, nullptr,
+                 std::nullopt, symbol->name);
         }
         mutation.finish("applied");
         return true;
@@ -6590,6 +7074,37 @@ public:
         return instructions_;
     }
 
+    /// Returns exact indirect-branch starts in a bounded set of inclusive body ranges.
+    /// @param ranges Body intervals to query; invalid/empty intervals are ignored.
+    /// @return Sorted unique branch addresses, or an empty vector when the index is incomplete.
+    /// @remarks Complete lookup costs O(R log B + K), where R is range count, B indexed branches, and K matches.
+    /// Index memory is O(min(B, 2,000,000)); after saturation the canonical Listing fallback preserves exact results.
+    [[nodiscard]] std::vector<Address> indirect_branch_addresses_in_ranges(
+        std::span<const AddressRange> ranges) const {
+        std::vector<Address> result;
+        if (!indirect_branch_index_complete_) {
+            return result;
+        }
+        for (const auto& range : ranges) {
+            if (range.start > range.end) {
+                continue;
+            }
+            for (auto branch = indirect_branch_addresses_.lower_bound(range.start);
+                 branch != indirect_branch_addresses_.end() && *branch <= range.end; ++branch) {
+                result.push_back(*branch);
+            }
+        }
+        std::ranges::sort(result);
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    }
+
+    /// Reports whether the sparse branch index contains every indirect transfer in the Listing.
+    /// @return False after its two-million-entry cap or an allocation failure; callers then scan exact instructions.
+    [[nodiscard]] bool indirect_branch_index_complete() const noexcept {
+        return indirect_branch_index_complete_;
+    }
+
     /// Marks one decoded source after Reference has consumed its ordered code callback.
     /// @param address Exact instruction start whose first Reference code-source callback is complete.
     /// @return True when the instruction exists and its callback state was recorded; false for an absent address.
@@ -6665,6 +7180,103 @@ public:
     /// Returns data objects in deterministic address order.
     [[nodiscard]] const std::map<Address, DataObject>& data() const noexcept {
         return data_;
+    }
+
+    /// Looks up one exact top-level/component string without materializing a complete inventory.
+    /// @param address String start; interior bytes do not identify additional strings.
+    /// @return Borrowed record or null; owner/field mutation and checkpoint restore can invalidate the pointer.
+    /// @remarks O(log(data count) + log(owner count) + log(local fields)); each owner has at most 64 fields.
+    [[nodiscard]] const DataObject* defined_string_at(Address address) const noexcept {
+        const auto next = data_.upper_bound(address);
+        if (next == data_.begin()) {
+            return nullptr;
+        }
+        const auto parent = std::prev(next);
+        if (parent->second.size == 0U || address - parent->first >= parent->second.size) {
+            return nullptr;
+        }
+        if (parent->first == address && parent->second.string_data) {
+            return &parent->second;
+        }
+        const auto owned = string_components_by_owner_.find(parent->first);
+        if (owned == string_components_by_owner_.end()) {
+            return nullptr;
+        }
+        const auto field = std::lower_bound(owned->second.begin(), owned->second.end(), address,
+                                           [](const DataObject& value, Address key) { return value.address < key; });
+        return field != owned->second.end() && field->address == address ? &*field : nullptr;
+    }
+
+    /// Returns only the bounded virtual fields owned by one exact top-level unit.
+    /// @param owner Top-level start; an absent metadata owner yields an empty span.
+    /// @return Borrowed sorted fields, valid until owner/metadata mutation or checkpoint restore.
+    /// @remarks O(log(component owners)), at most 64 records; suitable for bounded mismatch/viewport annotations.
+    [[nodiscard]] std::span<const DataObject> string_components_of(Address owner) const noexcept {
+        const auto found = string_components_by_owner_.find(owner);
+        return found == string_components_by_owner_.end() ? std::span<const DataObject>{}
+                                                         : std::span<const DataObject>{found->second};
+    }
+
+    /// Streams complete defined strings in address order without an extra merged index.
+    /// @param visitor Read-only synchronous callback; it must not mutate this context or retain borrowed records.
+    /// @remarks O(top-level data + fields), only for explicit full reports/cache reseeding. Point/viewport queries
+    /// must use defined_string_at or another bounded range lookup rather than enumerating this collection.
+    void for_each_defined_string(const std::function<void(const DataObject&)>& visitor) const {
+        auto owned = string_components_by_owner_.begin();
+        for (const auto& [address, data] : data_) {
+            if (data.string_data) {
+                visitor(data);
+            }
+            if (owned != string_components_by_owner_.end() && owned->first == address) {
+                for (const auto& field : owned->second) {
+                    visitor(field);
+                }
+                ++owned;
+            }
+        }
+    }
+
+    /// Atomically replaces the virtual string fields of one provider-declared composite after full validation.
+    /// @param owner Existing non-string/non-pointer/non-alignment unit whose datatype interpretation the provider owns.
+    /// @param fields Sorted, disjoint fields contained in owner; empty clears that owner's fields.
+    /// @return True for valid replacement/clear; false leaves the prior fields unchanged on shape or budget failure.
+    /// @remarks Fields do not enter data_ or strings_. At most 65,537 fields, 64 per owner and 32 MiB charged metadata
+    /// are retained, released on owner replacement/context destruction. Copying compacts caller capacities before
+    /// charging retained memory. The caller provides datatype interpretation; bytes alone do not imply components.
+    /// @sideeffects Diagnostic notifications only; virtual fields do not schedule additional CODE_ADDED callbacks.
+    [[nodiscard]] bool set_string_components(Address owner, const std::vector<DataObject>& fields) {
+        const auto parent = data_.find(owner);
+        if (parent == data_.end() || !valid_string_components(parent->second, fields)) {
+            return false;
+        }
+        const auto old = string_components_by_owner_.find(owner);
+        const auto old_count = old == string_components_by_owner_.end() ? 0U : old->second.size();
+        const auto old_charge = old == string_components_by_owner_.end() ? 0U : string_component_charge(old->second);
+        if (fields.size() > maximum_string_components - (string_component_count_ - old_count)) {
+            return false;
+        }
+        std::vector<DataObject> compact{fields};
+        const auto charge = string_component_charge(compact);
+        if (charge > maximum_string_component_memory - (string_component_memory_charge_ - old_charge)) {
+            return false;
+        }
+        if (compact.empty()) {
+            discard_string_components(owner);
+            return true;
+        }
+        auto previous = old == string_components_by_owner_.end() ? std::vector<DataObject>{} : std::move(old->second);
+        string_components_by_owner_.insert_or_assign(owner, std::move(compact));
+        string_component_count_ = string_component_count_ - old_count + fields.size();
+        string_component_memory_charge_ = string_component_memory_charge_ - old_charge + charge;
+        if (event_observer_) {
+            for (const auto& field : previous) {
+                event_observer_(*this, AnalysisMutation{EventKind::data_added, field.address, 0U, true});
+            }
+            for (const auto& field : string_components_by_owner_.at(owner)) {
+                event_observer_(*this, AnalysisMutation{EventKind::data_added, field.address, 0U, false});
+            }
+        }
+        return true;
     }
 
     /// Returns functions in deterministic entry-address order.

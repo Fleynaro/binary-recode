@@ -67,6 +67,11 @@ void configure_complete_pipeline(AnalysisContext& context) {
     options.ascii_minimum_length = 5U;
     options.ascii_require_null_termination = true;
     options.ascii_end_alignment = 4U;
+    // Ghidra 12.3's first Auto pass selects 0xCC for this fixture, but a second Auto callback excludes its now-defined
+    // AlignmentDataType samples and selects the remaining 0x90 observations. Pin the observed first-pass value here so
+    // this test checks pipeline idempotence under unchanged explicit options; a focused CFB test checks Auto reselection.
+    options.filler_auto_detect = false;
+    options.filler_byte = 0xCCU;
     options.filler_minimum_length = 1U;
     options.maximum_disassembly_instructions = 200000U;
     options.maximum_events = 300000U;
@@ -382,6 +387,12 @@ TEST(AnalyzerGlobalIntegrationTest, ResolvesThunkThroughLoaderMarkedLocalPointer
 TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable) {
     auto context = load_integration_fixture();
     configure_complete_pipeline(context);
+    // Ghidra 12.3's first Auto pass selects 0xCC for this fixture, but a repeated Auto callback excludes those now-
+    // defined AlignmentDataType samples and selects the remaining 0x90 observations. Pin the observed first-pass value
+    // here so this test checks reanalysis stability under unchanged explicit filler settings; a focused CFB test checks
+    // Java-equivalent Auto reselection separately.
+    context.options().filler_auto_detect = false;
+    context.options().filler_byte = 0xccU;
     AutoAnalysisManager manager(context);
     manager.register_builtin_analyzers();
     std::vector<AnalysisProgressSnapshot> progress_snapshots;

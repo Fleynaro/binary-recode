@@ -1,5 +1,7 @@
-// Module purpose: This test module exercises legacy analyzer function-body discovery at its semantic boundaries,
-// including flow filtering, duplicate entries, and transactional overlap carving.
+// Module purpose: These focused tests protect the isolated AnalysisContext and AutoAnalysisManager contracts using
+// real PE fixtures and bounded synthetic mutations. They cover loader-owned Listing state, queue reentry/FIFO,
+// code/data exclusion and indexed lookups, function CFG/body/thunk creation, transactional overlap carving, and cache
+// restoration. Full analyzer/oracle integration is tested separately; these cases isolate each shared boundary.
 module;
 
 #include <gtest/gtest.h>
@@ -157,6 +159,57 @@ private:
     std::int32_t priority_{};
 };
 
+/// Records scheduler callbacks and optionally emits bounded fixture work to test ordering without real analyzers.
+/// The descriptor and action are owned; the order sink must outlive the manager that owns this probe.
+class SchedulerProbeAnalyzer final : public Analyzer {
+public:
+    /// Configures one independently scheduled callback and its optional mutation action.
+    /// @param descriptor Trigger and priority contract being compared with Ghidra's scheduler.
+    /// @param order Test-owned callback sequence; it must remain alive through analysis finalization.
+    /// @param action Optional bounded action applied to each delivered event set, including removals.
+    SchedulerProbeAnalyzer(AnalyzerDescriptor descriptor, std::vector<std::string>& order,
+                           std::function<void(AnalysisContext&, std::span<const AnalysisEvent>)> action = {})
+        : descriptor_(std::move(descriptor)), order_(order), action_(std::move(action)) {}
+
+    /// Returns this probe's immutable subscription, independent of the other probe registrations.
+    /// @return Owned descriptor copied for manager dispatch.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return descriptor_;
+    }
+
+    /// Records the added callback before applying its bounded synthetic mutation.
+    /// @param context Fixture state supplied to the optional action.
+    /// @param events Accumulated added events supplied by the manager.
+    /// @param cancellation Unused cooperative token; each probe action is bounded by the test.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 [[maybe_unused]] CancellationToken& cancellation) override {
+        order_.push_back(descriptor_.name);
+        if (action_) {
+            action_(context, events);
+        }
+    }
+
+    /// Records removal callbacks separately so an earlier-priority removal cannot be silently suppressed.
+    /// @param context Fixture state supplied to the optional action.
+    /// @param events Accumulated removed events supplied by the manager.
+    /// @param cancellation Unused cooperative token; each probe action is bounded by the test.
+    void removed(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 [[maybe_unused]] CancellationToken& cancellation) override {
+        order_.push_back(descriptor_.name + " removed");
+        if (action_) {
+            action_(context, events);
+        }
+    }
+
+private:
+    /// Stable identity, priority, and subscriptions retained for each independent queue entry.
+    AnalyzerDescriptor descriptor_;
+    /// Test-owned sequence that observes actual execution rather than registration order.
+    std::vector<std::string>& order_;
+    /// Optional synchronous action; captures must outlive the manager's callbacks.
+    std::function<void(AnalysisContext&, std::span<const AnalysisEvent>)> action_;
+};
+
 /// Models a disabled no-op callback that can be explicitly included to extend an equivalent cache prefix.
 class CacheDisabledFixtureAnalyzer final : public Analyzer {
 public:
@@ -286,6 +339,161 @@ TEST(AnalyzerManagerEnablementTest, SkipsDisabledAnalyzerOutsidePhaseCache) {
     ASSERT_TRUE(result.completed);
     EXPECT_TRUE(result.errors.empty());
     EXPECT_EQ(callback_count, 0U);
+}
+
+/// Ghidra sorts each notification list by priority/name before insertion, even though its execution queue uses FIFO.
+TEST(AnalyzerManagerSchedulingTest, OrdersInitialSubscribersByPriorityThenName) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    std::vector<std::string> order;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Zulu", 100, {EventKind::memory_added}, {}}, order));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Alpha", 100, {EventKind::memory_added}, {}}, order));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"Alpha", "Zulu"}));
+}
+
+/// A later analyzer's new instruction notifications requeue an earlier analyzer without an opt-in priority exception.
+TEST(AnalyzerManagerSchedulingTest, RequeuesEarlierPriorityForAddedAndRemovedEvents) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    std::vector<std::string> order;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Earlier", 100, {EventKind::code_added, EventKind::function_changed}, {}}, order));
+    // Only the producer gets initial memory work; its synthetic code notifications must jump ahead of the tail.
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Producer", 200, {EventKind::memory_added}, {}}, order,
+        [](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            const Address entry = state.image().optional_header().image_base +
+                                  state.image().optional_header().address_of_entry_point;
+            sleigh_runtime::Instruction instruction;
+            instruction.address = entry;
+            instruction.length = 1U;
+            instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+            ASSERT_TRUE(state.define_instruction(std::move(instruction)));
+            // Use public Listing/function mutations rather than bypassing the context's private event emitter.
+            ASSERT_TRUE(state.create_function_placeholder(entry));
+            ASSERT_TRUE(state.remove_function(entry));
+        }));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Tail", 300, {EventKind::memory_added}, {}}, order));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"Producer", "Earlier", "Earlier removed", "Tail"}));
+}
+
+/// Equal-priority callbacks triggered by different event families retain notification order, not alphabetical order.
+TEST(AnalyzerManagerSchedulingTest, PreservesFifoAcrossEqualPriorityNotifications) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    const Address entry = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_data(DataObject{entry, 1U, "byte"}));
+    std::vector<std::string> order;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Alpha", 100, {EventKind::memory_added}, {}}, order));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Zulu", 100, {EventKind::data_added}, {}}, order));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"Zulu", "Alpha"}));
+}
+
+/// BYTE analyzers with one-time support run after the first successful callback, not after later matching events.
+TEST(AnalyzerManagerSchedulingTest, RunsOneTimeAnalyzerOnlyOnceAcrossManagerInvocations) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    const auto executable =
+        std::ranges::find_if(context.image().memory_regions(), [](const pe::MemoryRegion& region) {
+            // The fixture's loader classifies the first executable block as headers-backed even where no Data exists.
+            return region.executable && region.size >= 0x200U;
+        });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address first_entry = executable->start + 0xC0U;
+    const Address later_entry = executable->start + 0xE0U;
+    ASSERT_TRUE(context.create_function_placeholder(first_entry, "initial_one_time_candidate"));
+    std::vector<std::string> order;
+    AnalyzerDescriptor descriptor{"One-time probe", 100, {EventKind::function_added}, {}};
+    descriptor.one_time = true;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(descriptor, order));
+
+    ASSERT_TRUE(manager.analyze().completed);
+    ASSERT_EQ(order, (std::vector<std::string>{"One-time probe"}));
+    ASSERT_TRUE(context.create_function_placeholder(later_entry, "later_one_time_candidate"));
+    ASSERT_TRUE(manager.analyze().completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"One-time probe"}));
+}
+
+/// A command scheduled later at the same priority must not overtake an analyzer already waiting at that priority.
+TEST(AnalyzerManagerSchedulingTest, KeepsExistingCallbackBeforeEqualPriorityDisassembly) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    const Address entry = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    std::vector<std::string> order;
+    AutoAnalysisManager manager{context};
+    // The initial memory callback at priority 100 is queued before the producer can schedule its command.
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Existing", 100, {EventKind::memory_added}, {}}, order,
+        [entry](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            EXPECT_FALSE(state.instructions().contains(entry));
+        }));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Producer", 10, {EventKind::memory_added}, {}}, order,
+        [entry](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            state.schedule_disassembly(std::array<Address, 1>{entry}, 100);
+        }));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"Producer", "Existing"}));
+    EXPECT_TRUE(context.instructions().contains(entry));
+}
+
+/// Commands queued inside a callback precede equally prioritized analyzers queued by that callback's later event flush.
+TEST(AnalyzerManagerSchedulingTest, KeepsEarlierDisassemblyBeforeNewEqualPriorityCallback) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    // Imported pointer/data mutations predate this producer; drain them so the observer really is newly queued.
+    AutoAnalysisManager loader_event_drain{context};
+    ASSERT_TRUE(loader_event_drain.analyze().completed);
+    const Address entry = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    std::vector<std::string> order;
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Producer", 10, {EventKind::memory_added}, {}}, order,
+        [entry](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            state.schedule_disassembly(std::array<Address, 1>{entry}, 100);
+            // Use untyped mapped code bytes outside the seed instead of overwriting loader-defined PE header data.
+            ASSERT_TRUE(state.add_data(DataObject{entry + 0x20U, 1U, "byte"}));
+        }));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"New", 100, {EventKind::data_added}, {}}, order,
+        [entry](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            EXPECT_TRUE(state.instructions().contains(entry));
+        }));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_EQ(order, (std::vector<std::string>{"Producer", "New"}));
 }
 
 /// Verifies imported PE memory is delivered once as a coalesced set without synthetic loader function events.
@@ -2977,12 +3185,27 @@ TEST(AnalyzerPipelineTest, StoresStringAndFunctionSignatureState) {
 
     const auto string_region =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                     [](const pe::MemoryRegion& region) { return !region.executable && region.size >= 6U; });
+                     [](const pe::MemoryRegion& region) {
+                         return !region.headers && !region.executable && region.size >= 6U;
+                     });
+    // Loader header structures are not an empty scratch region; the same string contract is tested in untyped data.
     ASSERT_NE(string_region, context.image().memory_regions().end());
     const Address string_address = string_region->start;
+    const auto imported_strings = context.strings();
     EXPECT_TRUE(context.add_string(StringRecord{string_address, 6U, 1U, "hello", "string", true, true, false}));
-    EXPECT_EQ(context.strings().size(), 1U);
+    EXPECT_EQ(context.strings().size(), imported_strings.size() + 1U);
     EXPECT_EQ(context.data().at(string_address).type, "string");
+    for (const auto& imported : imported_strings) {
+        // Import metadata is part of initial state; adding the test string must preserve every preexisting record.
+        const auto retained = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+            return string.address == imported.address;
+        });
+        ASSERT_NE(retained, context.strings().end());
+        EXPECT_EQ(std::tie(retained->address, retained->size, retained->character_width, retained->value,
+                           retained->type, retained->terminated, retained->aligned, retained->existing),
+                  std::tie(imported.address, imported.size, imported.character_width, imported.value,
+                           imported.type, imported.terminated, imported.aligned, imported.existing));
+    }
 
     const std::vector<FunctionParameter> parameters{{"value", "int32", "register", 0x20, 4, false}};
     EXPECT_TRUE(context.set_function_signature(entry, "__cdecl", "int32", parameters, false));
@@ -3243,7 +3466,8 @@ TEST(AnalyzerPipelineTest, EnforcesCodeDataExclusionAndMaximumAddress) {
     EXPECT_FALSE(context.options().shared_return_allow_conditional_jumps);
     const auto non_executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                     [](const pe::MemoryRegion& region) { return !region.executable; });
+                     [](const pe::MemoryRegion& region) { return !region.headers && !region.executable; });
+    // Choose actual data bytes instead of treating the newly defined DOS structure's offcut as an empty CodeUnit.
     ASSERT_NE(non_executable, context.image().memory_regions().end());
     Address collision = non_executable->start;
     while (context.instructions().contains(collision) || context.data().contains(collision)) {
@@ -3296,7 +3520,9 @@ TEST(AnalysisContextDataOverlapTest, UsesOrderedDataNeighborsForRangeChecks) {
     auto context = load_shared_fixture("function_body");
     const auto region =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                     [](const pe::MemoryRegion& candidate) { return !candidate.executable && candidate.size >= 0x300U; });
+                     [](const pe::MemoryRegion& candidate) {
+                         return !candidate.headers && candidate.initialized && candidate.size >= 0x120U;
+                     });
     ASSERT_NE(region, context.image().memory_regions().end());
 
     // Pick an empty interval away from loader-created objects so the assertions exercise only this context's inserts.
@@ -3316,9 +3542,10 @@ TEST(AnalysisContextDataOverlapTest, UsesOrderedDataNeighborsForRangeChecks) {
         return candidate == context.data().end() || candidate->first > end;
     };
     std::optional<Address> base;
-    const Address last_start = region->start + region->size - 0x300U;
+    // All 128 sparse objects and the final neighbor fit in 0x120 bytes; header data is not cleared for test setup.
+    const Address last_start = region->start + region->size - 0x120U;
     for (Address candidate = region->start; candidate <= last_start; ++candidate) {
-        if (is_unlisted(candidate, candidate + 0x200U)) {
+        if (is_unlisted(candidate, candidate + 0x11FU)) {
             base = candidate;
             break;
         }
@@ -3589,6 +3816,363 @@ TEST(AnalyzerPhaseCacheTest, StoresSelectedPhaseAndRestoresEquivalentContext) {
     EXPECT_EQ(disabled_warm.maximum_reported_cacheable_invocations, disabled_warm.cacheable_invocations);
     EXPECT_EQ(disabled_cold.reference_identities, disabled_uncached.reference_identities);
     EXPECT_EQ(disabled_warm.reference_identities, disabled_uncached.reference_identities);
+}
+
+/// Alignment consumes only its requested undefined subrange and retains both neighboring fragments.
+TEST(AnalysisContextAlignmentDataTest, SplitsUndefinedUnitAroundAlignment) {
+    auto context = load_shared_fixture("function_body");
+    const Address start = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_data(DataObject{start, 32U, "undefined"}));
+    ASSERT_TRUE(context.add_alignment_data(DataObject{start + 8U, 8U, "alignment"}));
+
+    ASSERT_TRUE(context.data().contains(start));
+    EXPECT_EQ(context.data().at(start).size, 8U);
+    EXPECT_EQ(context.data().at(start).type, "undefined");
+    ASSERT_TRUE(context.data().contains(start + 8U));
+    EXPECT_EQ(context.data().at(start + 8U).size, 8U);
+    EXPECT_TRUE(context.data().at(start + 8U).alignment);
+    ASSERT_TRUE(context.data().contains(start + 16U));
+    EXPECT_EQ(context.data().at(start + 16U).size, 16U);
+    EXPECT_EQ(context.data().at(start + 16U).type, "undefined");
+}
+
+/// A later defined-data conflict leaves earlier undefined units intact instead of partially clearing them.
+TEST(AnalysisContextAlignmentDataTest, RejectsDefinedDataWithoutChangingUndefinedPrefix) {
+    auto context = load_shared_fixture("function_body");
+    const Address start = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_data(DataObject{start, 8U, "undefined"}));
+    ASSERT_TRUE(context.add_data(DataObject{start + 8U, 8U, "pointer"}));
+    const auto count = context.data().size();
+    const auto sequence = context.latest_mutation_sequence();
+
+    EXPECT_FALSE(context.add_alignment_data(DataObject{start, 16U, "alignment"}));
+    EXPECT_EQ(context.data().size(), count);
+    EXPECT_EQ(context.latest_mutation_sequence(), sequence);
+    EXPECT_EQ(context.data().at(start).type, "undefined");
+    EXPECT_EQ(context.data().at(start).size, 8U);
+    EXPECT_EQ(context.data().at(start + 8U).type, "pointer");
+}
+
+/// Mapped bytes with no stored data are virtual undefined units; code and invalid extents remain protected.
+TEST(AnalysisContextAlignmentDataTest, AcceptsImplicitUndefinedMemoryButRejectsCodeAndOverflow) {
+    auto context = load_shared_fixture("function_body");
+    const Address start = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_alignment_data(DataObject{start, 8U, "alignment"}));
+    EXPECT_TRUE(context.data().at(start).alignment);
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = start + 0x40U;
+    instruction.length = 1U;
+    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    EXPECT_FALSE(context.add_alignment_data(DataObject{start + 0x40U, 1U, "alignment"}));
+    EXPECT_FALSE(context.add_alignment_data(DataObject{std::numeric_limits<Address>::max(), 2U, "alignment"}));
+    EXPECT_FALSE(context.add_alignment_data(DataObject{start + 0x80U, 0U, "alignment"}));
+}
+
+/// Java PE loading defines the DOS program, optional Rich table, NT datatype, and each complete section header.
+TEST(AnalysisContextPeHeaderTest, SeedsHeaderStructuresIncludingDosStubBeforeAnalysis) {
+    auto context = load_shared_fixture("function_body");
+    const Address base = context.image().optional_header().image_base;
+    const auto& rich = context.image().rich_header();
+    const auto nt_offset = context.image().dos_header().e_lfanew;
+    ASSERT_LT(nt_offset, 0x10000U);
+    ASSERT_GT(nt_offset, 64U);
+    const auto expected_dos_size = rich && rich->size != 0U ? rich->offset : nt_offset;
+    ASSERT_TRUE(context.data().contains(base));
+    EXPECT_EQ(context.data().at(base).type, "IMAGE_DOS_HEADER");
+    EXPECT_EQ(context.data().at(base).size, expected_dos_size);
+    if (rich && rich->size != 0U) {
+        // The DOS program ends at the Rich offset; each structure occupies its own non-overlapping CodeUnit.
+        ASSERT_TRUE(context.data().contains(base + rich->offset));
+        EXPECT_EQ(context.data().at(base + rich->offset).type, "IMAGE_RICH_HEADER");
+        EXPECT_EQ(context.data().at(base + rich->offset).size, rich->size);
+    }
+    const auto& optional = context.image().optional_header();
+    ASSERT_TRUE(context.data().contains(base + nt_offset));
+    EXPECT_EQ(context.data().at(base + nt_offset).type,
+              optional.pe32_plus ? "IMAGE_NT_HEADERS64" : "IMAGE_NT_HEADERS32");
+    EXPECT_EQ(context.data().at(base + nt_offset).size,
+              24U + (optional.pe32_plus ? 112U : 96U) + std::min(optional.number_of_rva_and_sizes, 16U) * 8U);
+    const Address sections = base + nt_offset + 24U + context.image().coff_header().size_of_optional_header;
+    for (std::size_t index = 0U; index < context.image().sections().size(); ++index) {
+        const Address address = sections + index * 40U;
+        ASSERT_TRUE(context.data().contains(address));
+        EXPECT_EQ(context.data().at(address).type, "IMAGE_SECTION_HEADER");
+        EXPECT_EQ(context.data().at(address).size, 40U);
+    }
+}
+
+/// Typed headers protect their bytes, but unused mapped header padding remains eligible as virtual undefined Data.
+TEST(AnalysisContextPeHeaderTest, ProtectsDefinedHeadersWithoutExcludingUnusedHeaderPadding) {
+    auto context = load_shared_fixture("function_body");
+    const Address base = context.image().optional_header().image_base;
+    EXPECT_FALSE(context.add_alignment_data(DataObject{base + 0x40U, 1U, "alignment"}));
+    EXPECT_EQ(context.disassemble_flow(base + 0x4dU), 0U);
+
+    const Address section_end = base + context.image().dos_header().e_lfanew + 24U +
+                                context.image().coff_header().size_of_optional_header +
+                                context.image().sections().size() * 40U;
+    ASSERT_TRUE(context.image().find_memory_region(section_end, 1U).has_value());
+    EXPECT_TRUE(context.add_alignment_data(DataObject{section_end, 1U, "alignment"}));
+}
+
+/// x86 PE defaults come from x86.pspec, so imm32 pushes consume five bytes and later code starts remain aligned.
+TEST(AnalysisContextProcessorDefaultsTest, DecodesI386OperandsUsingProtectedMode32BitDefaults) {
+    const auto fixture = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "windows_pe_x86_propagate_external_parameters" /
+                         "tests" / "data" / "test_windows_pe_x86_propagate_external_parameters.exe";
+    auto image = pe::PeLoader::load_file(fixture);
+    ASSERT_TRUE(image.has_value());
+    ASSERT_EQ(image->coff_header().machine, pe::Machine::i386);
+    // The preserved runtime compiles x86-64.sla for both PE machine modes; longMode=0 selects i386 semantics.
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    const auto first_address_argument = context.decode(0x401015U);
+    ASSERT_TRUE(first_address_argument.has_value());
+    EXPECT_EQ(first_address_argument->mnemonic, "PUSH");
+    EXPECT_EQ(first_address_argument->length, 5U);
+    const auto second_address_argument = context.decode(0x40101aU);
+    ASSERT_TRUE(second_address_argument.has_value());
+    EXPECT_EQ(second_address_argument->mnemonic, "PUSH");
+    EXPECT_EQ(second_address_argument->length, 5U);
+    const auto final_zero_argument = context.decode(0x40101fU);
+    ASSERT_TRUE(final_zero_argument.has_value());
+    EXPECT_EQ(final_zero_argument->mnemonic, "PUSH");
+    EXPECT_EQ(final_zero_argument->length, 2U);
+}
+
+/// Loader-created export strings keep their raw CString extents instead of being scored/padded as new analyzer data.
+TEST(AnalysisContextPeHeaderTest, SeedsExportNamesWithUnpaddedTerminatedCStringExtents) {
+    const auto fixture = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "ascii_strings" / "tests" / "data" /
+                         "test_ascii_strings.exe";
+    auto image = pe::PeLoader::load_file(fixture);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    ASSERT_TRUE(image->exports().has_value());
+    const Address dll_address = image->optional_header().image_base + image->exports()->name_rva;
+    const auto expected_dll_size = image->exports()->name.size() + 1U;
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    // The fresh Ghidra 12.3 fixture oracle contains nine imported CStrings plus five nested header char arrays.
+    // Restrict this assertion to the supported CString family, leaving nested components as separately tracked work.
+    EXPECT_EQ(std::ranges::count_if(context.strings(), [](const StringRecord& string) {
+                  return string.type == "TerminatedCString";
+              }),
+              9);
+    ASSERT_TRUE(context.data().contains(dll_address));
+    EXPECT_EQ(context.data().at(dll_address).type, "TerminatedCString");
+    EXPECT_EQ(context.data().at(dll_address).size, expected_dll_size);
+    EXPECT_TRUE(context.data().at(dll_address).string_data);
+    const auto exported_name = std::ranges::find_if(context.strings(), [](const StringRecord& string) {
+        return string.value == "ascii_wide_text";
+    });
+    ASSERT_NE(exported_name, context.strings().end());
+    EXPECT_EQ(exported_name->size, 16U);
+    EXPECT_TRUE(exported_name->terminated);
+    EXPECT_TRUE(exported_name->existing);
+    EXPECT_FALSE(exported_name->aligned);
+    const auto padding = context.image().read_memory_window(exported_name->address + 16U, 3U);
+    ASSERT_TRUE(padding.has_value());
+    ASSERT_EQ(padding->size(), 3U);
+    EXPECT_TRUE(std::ranges::all_of(*padding, [](pe::Byte byte) { return byte == pe::Byte{}; }));
+}
+
+/// Ghidra's DefinedStringIterator includes signature/section fields without turning them into top-level CodeUnits.
+TEST(AnalysisContextStringComponentTest, ResolvesHeaderFieldsWithoutShadowingListingOwners) {
+    const auto fixture = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "ascii_strings" / "tests" / "data" /
+                         "test_ascii_strings.exe";
+    auto image = pe::PeLoader::load_file(fixture);
+    ASSERT_TRUE(image.has_value());
+    const Address base = image->optional_header().image_base;
+    const Address nt = base + image->dos_header().e_lfanew;
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    const auto* mz = context.defined_string_at(base);
+    ASSERT_NE(mz, nullptr);
+    EXPECT_EQ(mz->type, "char[2]");
+    EXPECT_EQ(mz->size, 2U);
+    EXPECT_EQ(mz->value, "MZ");
+    EXPECT_EQ(context.data().at(base).type, "IMAGE_DOS_HEADER");
+    EXPECT_FALSE(context.data().at(base).string_data);
+    EXPECT_EQ(context.defined_string_at(base + 1U), nullptr);
+    ASSERT_NE(context.defined_string_at(nt), nullptr);
+    EXPECT_EQ(context.defined_string_at(nt)->type, "char[4]");
+    EXPECT_EQ(context.defined_string_at(nt)->value, "PE");
+    std::size_t count{};
+    std::size_t nested{};
+    std::optional<Address> previous;
+    context.for_each_defined_string([&](const DataObject& string) {
+        if (previous) {
+            EXPECT_LT(*previous, string.address);
+        }
+        previous = string.address;
+        ++count;
+        if (string.type.starts_with("char[")) {
+            ++nested;
+        }
+    });
+    EXPECT_EQ(nested, 5U);
+    EXPECT_EQ(count, 14U); // Fresh Ghidra 12.3 import baseline: five fields plus nine export CStrings.
+    EXPECT_EQ(context.strings().size(), 9U); // The legacy produced/loader StringRecord collection remains distinct.
+}
+
+/// Invalid field sets must not partially replace a valid owner's interpretation or alter top-level data counts.
+TEST(AnalysisContextStringComponentTest, RejectsInvalidReplacementAndPreservesOtherOwners) {
+    auto context = load_shared_fixture("function_body");
+    const Address owner = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_data(DataObject{owner, 128U, "component_fixture"}));
+    ASSERT_TRUE(context.add_data(DataObject{owner + 0x100U, 16U, "second_component_fixture"}));
+    const DataObject field{owner + 4U, 4U, "char[4]", "TEST", false, false, true, 1U};
+    const DataObject second{owner + 0x100U, 2U, "char[2]", "OK", false, false, true, 1U};
+    const auto data_count = context.data().size();
+    const auto strings_count = context.strings().size();
+    ASSERT_TRUE(context.set_string_components(owner, {field}));
+    ASSERT_TRUE(context.set_string_components(owner + 0x100U, {second}));
+    ASSERT_TRUE(context.set_string_components(owner, {field}));
+    EXPECT_EQ(context.string_components_of(owner).size(), 1U);
+    const auto* retained = context.defined_string_at(field.address);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_FALSE(context.set_string_components(owner, {field, field}));
+    EXPECT_FALSE(context.set_string_components(owner, {second}));
+    DataObject invalid = field;
+    invalid.size = 0U;
+    EXPECT_FALSE(context.set_string_components(owner, {invalid}));
+    invalid = field;
+    invalid.address = std::numeric_limits<Address>::max();
+    invalid.size = 2U;
+    EXPECT_FALSE(context.set_string_components(owner, {invalid}));
+    EXPECT_EQ(context.defined_string_at(field.address), retained);
+    EXPECT_EQ(context.data().size(), data_count);
+    EXPECT_EQ(context.strings().size(), strings_count);
+
+    // Same-start enlargement can change the structure type; clear that owner's fields, not a neighboring owner.
+    ASSERT_TRUE(context.add_data(DataObject{owner, 192U, "replacement_fixture"}));
+    EXPECT_EQ(context.defined_string_at(field.address), nullptr);
+    ASSERT_NE(context.defined_string_at(second.address), nullptr);
+    EXPECT_EQ(context.defined_string_at(second.address)->value, "OK");
+}
+
+/// Composite metadata is bounded per owner and compacts oversized caller buffers before retaining them.
+TEST(AnalysisContextStringComponentTest, EnforcesFieldBudgetAndCompactsCallerStorage) {
+    auto context = load_shared_fixture("function_body");
+    const Address owner = context.image().optional_header().image_base + context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.add_data(DataObject{owner, 128U, "component_fixture"}));
+    std::vector<DataObject> too_many;
+    for (std::size_t index = 0U; index < 65U; ++index) {
+        too_many.push_back(DataObject{owner + index, 1U, "char[1]", "X", false, false, true, 1U});
+    }
+    EXPECT_FALSE(context.set_string_components(owner, too_many));
+    EXPECT_TRUE(context.string_components_of(owner).empty());
+    std::vector<DataObject> field{DataObject{owner, 4U, "char[4]", "TEST", false, false, true, 1U}};
+    field.reserve(4096U);
+    field.front().value.reserve(1024U * 1024U);
+    ASSERT_TRUE(context.set_string_components(owner, field));
+    ASSERT_EQ(context.string_components_of(owner).size(), 1U);
+    EXPECT_LT(context.string_components_of(owner).front().value.capacity(), 1024U * 1024U);
+    EXPECT_EQ(context.defined_string_at(owner)->value, "TEST");
+}
+
+/// Checkpoint ownership round trips preserve component and indirect-branch indexes without inventing manager work.
+TEST(AnalysisContextStringComponentTest, PreservesComponentsOnCheckpointAndFailedWrite) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    const Address indirect_branch = 0x900000000000ULL;
+    sleigh_runtime::Instruction indirect;
+    indirect.address = indirect_branch;
+    indirect.length = 2U;
+    indirect.bytes = {0xFFU, 0xE0U};
+    indirect.flow = {sleigh_runtime::FlowKind::indirect_branch, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(indirect)));
+    AutoAnalysisManager drain{context};
+    ASSERT_TRUE(drain.analyze().completed);
+    const Address base = context.image().optional_header().image_base;
+    std::vector<DataObject> before;
+    context.for_each_defined_string([&](const DataObject& field) { before.push_back(field); });
+    ScopedTemporaryDirectory directory;
+    const auto path = directory.path() / "component-state.beve";
+    ASSERT_NO_THROW(context.write_cache_checkpoint(path));
+    ASSERT_NE(context.defined_string_at(base), nullptr);
+    EXPECT_EQ(context.defined_string_at(base)->value, "MZ");
+    // A directory is not a writable checkpoint file; the failure must restore moved live metadata.
+    EXPECT_THROW(context.write_cache_checkpoint(directory.path()), std::runtime_error);
+    ASSERT_NE(context.defined_string_at(base), nullptr);
+    EXPECT_EQ(context.defined_string_at(base)->type, "char[2]");
+    auto restored = load_shared_fixture("function_body");
+    std::vector<Address> notified;
+    restored.set_event_observer([&](const AnalysisContext& state, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::data_added && state.defined_string_at(mutation.address)) {
+            notified.push_back(mutation.address);
+        }
+    });
+    ASSERT_NO_THROW(restored.read_cache_checkpoint(path));
+    const std::array<AddressRange, 1> indirect_range{{{indirect_branch, indirect_branch + 1U}}};
+    EXPECT_TRUE(restored.indirect_branch_index_complete());
+    EXPECT_EQ(restored.indirect_branch_addresses_in_ranges(indirect_range),
+              (std::vector<Address>{indirect_branch}));
+    EXPECT_EQ(notified.size(), before.size());
+    for (const auto& field : before) {
+        const auto* actual = restored.defined_string_at(field.address);
+        ASSERT_NE(actual, nullptr);
+        EXPECT_EQ(actual->size, field.size);
+        EXPECT_EQ(actual->type, field.type);
+        EXPECT_EQ(actual->value, field.value);
+    }
+    // Exercise the public scheduler boundary: diagnostic reseeding must not enqueue virtual data work.
+    restored.options().seed_provider_functions = false;
+    std::vector<std::string> callbacks;
+    AutoAnalysisManager manager{restored};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Restored data observer", 100, {EventKind::data_added}, {}}, callbacks));
+    ASSERT_TRUE(manager.analyze().completed);
+    EXPECT_TRUE(callbacks.empty());
+}
+
+/// Switch analysis queries sparse indirect-branch starts in body ranges without enumerating unrelated instructions.
+TEST(AnalysisContextIndirectBranchIndexTest, ReturnsExactSortedRangeMatchesAndIgnoresOtherFlowKinds) {
+    auto context = load_shared_fixture("function_body");
+    constexpr Address first_branch = 0x800000000000ULL;
+    constexpr Address direct_return = first_branch + 0x100U;
+    constexpr Address second_branch = first_branch + 0x2000U;
+    const auto insert = [&](Address address, sleigh_runtime::FlowKind kind) {
+        sleigh_runtime::Instruction instruction;
+        instruction.address = address;
+        instruction.length = 2U;
+        instruction.bytes = {0xFFU, 0xE0U};
+        instruction.flow = {kind, std::nullopt, false, true};
+        return context.define_instruction(std::move(instruction));
+    };
+    ASSERT_TRUE(insert(second_branch, sleigh_runtime::FlowKind::indirect_branch));
+    ASSERT_TRUE(insert(first_branch, sleigh_runtime::FlowKind::indirect_branch));
+    ASSERT_TRUE(insert(direct_return, sleigh_runtime::FlowKind::return_op));
+
+    const std::array<AddressRange, 2> ranges{{{first_branch, direct_return}, {second_branch, second_branch + 1U}}};
+
+    ASSERT_TRUE(context.indirect_branch_index_complete());
+    EXPECT_EQ(context.indirect_branch_addresses_in_ranges(ranges),
+              (std::vector<Address>{first_branch, second_branch}));
+    const std::array<AddressRange, 1> gap_only{{{direct_return, direct_return + 1U}}};
+    EXPECT_TRUE(context.indirect_branch_addresses_in_ranges(gap_only).empty());
+}
+
+/// Ghidra FUNCTION_MODIFIERS notification remains separate from generic changes used by legacy consumers.
+TEST(AnalysisContextFunctionModifierEventTest, EmitsTypedChangesForNoReturnFixupThunkAndPurge) {
+    auto context = load_shared_fixture("function_body");
+    const Address entry = context.image().optional_header().image_base +
+                          context.image().optional_header().address_of_entry_point;
+    ASSERT_TRUE(context.create_function_placeholder(entry, "modifier_fixture"));
+    std::vector<EventKind> events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry) {
+            events.push_back(mutation.kind);
+        }
+    });
+
+    ASSERT_TRUE(context.set_function_no_return(entry, true));
+    ASSERT_TRUE(context.set_function_call_fixup(entry, "modifier_fixture_fixup", false));
+    ASSERT_TRUE(context.set_function_thunk(entry, true));
+    ASSERT_TRUE(context.set_function_stack_frame(entry, 16U, 8, "RBP"));
+
+    EXPECT_EQ(std::ranges::count(events, EventKind::function_changed), 4U);
+    EXPECT_EQ(std::ranges::count(events, EventKind::function_modifier_changed), 4U);
 }
 
 } // namespace

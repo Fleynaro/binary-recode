@@ -18,6 +18,8 @@ namespace {
 TEST(DecompilerSwitchAnalysis, UsesGhidraCodeAnalysisPriority) {
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     EXPECT_EQ(analyzer.descriptor().priority, 400);
+    EXPECT_EQ(analyzer.descriptor().triggers,
+              (std::set{recode::analyzer::EventKind::code_added, recode::analyzer::EventKind::flow_changed}));
 }
 
 /// Supplies analyzed PE bytes to a direct native decompiler probe in switch recovery tests.
@@ -128,6 +130,28 @@ private:
     const recode::analyzer::AnalysisContext& context_;
 };
 
+/// Builds the bounded INSTRUCTION event used by Ghidra's DecompilerSwitchAnalyzer after a function is decoded.
+/// @param context Listing with the target function and its incrementally indexed indirect branches.
+/// @param entry Exact function entry whose switch branches are represented in the test callback set.
+/// @return A code-added event containing only this function's current indirect-branch instruction starts.
+[[nodiscard]] recode::analyzer::AnalysisEvent code_event_for_indirect_branches(
+    const recode::analyzer::AnalysisContext& context, recode::analyzer::Address entry) {
+    const auto* function = context.function_at(entry);
+    if (function == nullptr) {
+        return {recode::analyzer::EventKind::code_added, {}, 1U, false};
+    }
+    std::vector<recode::analyzer::AddressRange> fallback_range;
+    std::span<const recode::analyzer::AddressRange> ranges = function->body_ranges;
+    if (ranges.empty() && !function->body.empty()) {
+        fallback_range.push_back(
+            recode::analyzer::AddressRange{*function->body.begin(), *function->body.rbegin()});
+        ranges = fallback_range;
+    }
+    auto branches = context.indirect_branch_addresses_in_ranges(ranges);
+    std::erase_if(branches, [&](recode::analyzer::Address branch) { return !function->body.contains(branch); });
+    return {recode::analyzer::EventKind::code_added, std::move(branches), 1U, false};
+}
+
 } // namespace
 
 /// Verifies stable parsing of native control-flow addresses used by switch recovery.
@@ -148,12 +172,11 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     ASSERT_TRUE(context.create_function(0x140001000ULL, "switch_target"));
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    // Direct analyzer tests must provide the event the runtime scheduler normally emits after function creation.
-    const recode::analyzer::AnalysisEvent function_added{
-        recode::analyzer::EventKind::function_added, {0x140001000ULL}, 1U, false};
+    // The instruction analyzer receives switch instruction addresses, not a function-add notification.
+    const auto code_added = code_event_for_indirect_branches(context, 0x140001000ULL);
     std::vector<recode::analyzer::AnalyzerWorkProgressSnapshot> progress;
     context.set_analyzer_work_progress_handler([&](const auto& snapshot) { progress.push_back(snapshot); });
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(function->switch_recovered);
@@ -206,9 +229,8 @@ TEST(DecompilerSwitchAnalysis, RecoversSwitchCaseCallOutsideDispatchBodyRange) {
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const recode::analyzer::AnalysisEvent function_added{
-        recode::analyzer::EventKind::function_added, {entry}, 1U, false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* after = context.function_at(entry);
     ASSERT_NE(after, nullptr);
@@ -316,10 +338,9 @@ TEST(DecompilerSwitchAnalysis, RejectsIncompleteGtaSwitchMapFixture) {
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    // The CLI scheduler reaches this analyzer from the same function-added event after entry disassembly.
-    const recode::analyzer::AnalysisEvent function_added{
-        recode::analyzer::EventKind::function_added, {entry}, 1U, false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    // The CLI scheduler supplies code-defined instruction addresses to this instruction-type analyzer.
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* after = context.function_at(entry);
     ASSERT_NE(after, nullptr);
@@ -396,9 +417,8 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const recode::analyzer::AnalysisEvent function_added{recode::analyzer::EventKind::function_added, {entry}, 1U,
-                                                         false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
@@ -478,9 +498,8 @@ TEST(DecompilerSwitchAnalysis, MatchesGhidraBodyRangesForIntegrationSwitchFuncti
             initial_ranges += std::format("[0x{:X}-0x{:X}]", range.start, range.end);
         }
 
-        const recode::analyzer::AnalysisEvent function_added{
-            recode::analyzer::EventKind::function_added, {entry}, 1U, false};
-        analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+        const auto code_added = code_event_for_indirect_branches(context, entry);
+        analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
         const auto* function = context.function_at(entry);
         ASSERT_NE(function, nullptr);
@@ -553,9 +572,8 @@ TEST(DecompilerSwitchAnalysis, DoesNotClaimExternalTailCallAsSwitchCase) {
 
     recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
     recode::analyzer::CancellationToken cancellation;
-    const recode::analyzer::AnalysisEvent function_added{recode::analyzer::EventKind::function_added, {entry}, 1U,
-                                                         false};
-    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+    const auto code_added = code_event_for_indirect_branches(context, entry);
+    analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&code_added, 1U}, cancellation);
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);

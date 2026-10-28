@@ -21,16 +21,92 @@ namespace {
                                                                : std::string_view{install_directory});
 }
 
+/// Formats the complete accepted set when a fixture's exact-count assertion fails, exposing unexpected header strings.
+/// @param strings Native string records produced by the analyzer.
+/// @param model Optional Ghidra scoring model used to report whether each value meets the Java score threshold.
+/// @return One address, byte size, value, and optional model decision per record, suitable for a GoogleTest failure.
+[[nodiscard]] std::string describe_string_records(const std::vector<StringRecord>& strings,
+                                                   const std::optional<AsciiStringModel>& model) {
+    std::ostringstream output;
+    for (const auto& string : strings) {
+        output << "  address=0x" << std::hex << string.address << std::dec << " size=" << string.size << " value="
+               << std::quoted(string.value);
+        if (model.has_value()) {
+            output << " model_accepts=" << std::boolalpha << model->accepts(string.value) << std::noboolalpha;
+        } else {
+            output << " model_accepts=unavailable";
+        }
+        output << '\n';
+    }
+    return output.str();
+}
+
+/// Owns a valid temporary sparse model tailored to a punctuation-only candidate.
+class TemporaryPunctuationModel final {
+public:
+    /// Writes high counts for the exact boundary/trigram sequence that scores five exclamation marks above threshold.
+    TemporaryPunctuationModel() {
+        const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+        path_ = std::filesystem::temp_directory_path() /
+                ("recode_ascii_punctuation_model_" + std::to_string(unique) + ".sng");
+        std::ofstream output{path_, std::ios::binary};
+        if (!output) {
+            throw std::runtime_error{"Could not create the temporary ASCII punctuation model."};
+        }
+        output << "# Model Type: lowercase\n"
+                  "[^]\t!\t!\t1000000000000\n"
+                  "!\t!\t!\t1000000000000\n"
+                  "!\t!\t[$]\t1000000000000\n";
+        if (!output) {
+            throw std::runtime_error{"Could not write the temporary ASCII punctuation model."};
+        }
+    }
+
+    /// Removes the temporary model so test runs do not leave generated files behind.
+    ~TemporaryPunctuationModel() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+
+    /// Returns the absolute path consumed by the model loader and ASCII analyzer option.
+    /// @return Temporary model path, valid until this owner is destroyed.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Model file removed on destruction.
+    std::filesystem::path path_;
+};
+
 /// Verifies the ASCII candidates and linker spellings accepted by Ghidra's configured model.
+/// StringsAnalyzer is one-time BYTE analysis; listing data additions are not a Ghidra trigger.
+TEST(AsciiStringsAnalyzerTest, UsesGhidraOneTimeByteSchedule) {
+    const AsciiStringsAnalyzer analyzer;
+    const auto descriptor = analyzer.descriptor();
+    EXPECT_EQ(descriptor.priority, 905);
+    EXPECT_EQ(descriptor.triggers, (std::set<EventKind>{EventKind::memory_added, EventKind::external_added}));
+    EXPECT_TRUE(descriptor.one_time);
+}
+
+/// Verifies the accepted terminated strings and byte extents on the checked-in native fixture.
 TEST(AsciiStringsAnalyzerTest, CreatesExpectedTerminatedStrings) {
     auto context = load_fixture("ascii_strings");
     const auto model = load_installed_test_model();
+    const auto before_string_count = context.strings().size();
+    const auto before_data_count = context.data().size();
     CancellationToken cancellation;
     AsciiStringsAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
 
-    // Ghidra's import stage contributes linker/export names; the native fixture starts with an empty listing.
-    ASSERT_EQ(context.strings().size(), model.has_value() ? 16U : 4U);
+    if (!model.has_value()) {
+        EXPECT_EQ(context.strings().size(), before_string_count);
+        EXPECT_EQ(context.data().size(), before_data_count);
+        return;
+    }
+    ASSERT_EQ(context.strings().size(), 16U)
+        << "The internal typed-header fixture inventory remains 16; accepted records:\n"
+        << describe_string_records(context.strings(), model);
     const auto find_string = [&](Address address) {
         return std::find_if(context.strings().begin(), context.strings().end(),
                             [&](const StringRecord& item) { return item.address == address; });
@@ -72,11 +148,59 @@ TEST(AsciiStringsAnalyzerTest, CreatesExpectedTerminatedStrings) {
     EXPECT_EQ(find_string(short_symbol->address_va), context.strings().end());
 }
 
+/// Verifies an unavailable model reports failure before discovery and preserves pre-existing strings and DataObjects.
+TEST(AsciiStringsAnalyzerTest, LeavesPreexistingListingUntouchedWhenModelUnavailable) {
+    auto context = load_fixture("ascii_strings");
+    const auto welcome_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_welcome"; });
+    const auto short_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_short"; });
+    ASSERT_NE(welcome_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(short_symbol, context.image().exported_symbols().end());
+
+    const StringRecord existing_string{welcome_symbol->address_va, 44U, 1U,
+                                       "The quick brown fox jumps over the lazy dog", "string", true, true, false};
+    ASSERT_TRUE(context.add_string(existing_string));
+    constexpr std::uint32_t existing_data_size = 1U;
+    ASSERT_TRUE(context.add_data(DataObject{short_symbol->address_va, existing_data_size, "byte"}));
+    const auto before_string_count = context.strings().size();
+    const auto before_data_count = context.data().size();
+
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto missing_model = std::filesystem::temp_directory_path() /
+                               ("recode_missing_ascii_model_" + std::to_string(unique) + ".sng");
+    ASSERT_FALSE(std::filesystem::exists(missing_model));
+    context.options().ascii_model_file = missing_model;
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(progress.empty()) << "model loading fails before any initialized-memory scan starts";
+    ASSERT_EQ(context.strings().size(), before_string_count);
+    ASSERT_EQ(context.data().size(), before_data_count);
+    const auto retained_string = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == existing_string.address;
+    });
+    ASSERT_NE(retained_string, context.strings().end());
+    EXPECT_EQ(retained_string->value, existing_string.value);
+    EXPECT_EQ(retained_string->size, existing_string.size);
+    EXPECT_EQ(context.data().at(existing_string.address).type, "string");
+    EXPECT_EQ(context.data().at(short_symbol->address_va).type, "byte");
+    EXPECT_EQ(context.data().at(short_symbol->address_va).size, existing_data_size);
+}
+
 /// Verifies model-accepted GTA5 spellings remain discoverable by the native scan.
 TEST(AsciiStringsAnalyzerTest, FindsGhidraAcceptedGta5MismatchSpellings) {
     auto context = load_fixture("ascii_strings", "test_ascii_model_candidates.exe");
-    ASSERT_TRUE(load_installed_test_model().has_value())
-        << "The Ghidra StringModel.sng file is required to compare these exact candidate decisions";
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "The Ghidra StringModel.sng file is required to compare exact candidate decisions";
+    }
     CancellationToken cancellation;
     AsciiStringsAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
@@ -106,11 +230,31 @@ TEST(AsciiStringsAnalyzerTest, FindsGhidraAcceptedGta5MismatchSpellings) {
     }
 }
 
+/// Verifies a valid model-accepted punctuation-only candidate reaches the analyzer without an alphanumeric prefilter.
+TEST(AsciiStringsAnalyzerTest, AcceptsPunctuationOnlyCandidateWhenCustomModelScoresIt) {
+    TemporaryPunctuationModel model_file;
+    const auto model = AsciiStringModel::load(model_file.path().string(), {});
+    ASSERT_TRUE(model.has_value());
+    ASSERT_TRUE(model->accepts("!!!!!")) << "the custom sparse rows place this five-byte value above threshold";
+
+    auto context = load_fixture("ascii_strings", "test_ascii_model_candidates.exe");
+    context.options().ascii_model_file = model_file.path();
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_NE(std::ranges::find_if(context.strings(), [](const StringRecord& item) {
+                  return item.value == "!!!!!";
+              }), context.strings().end())
+        << "the sequence passes StringSearcher recognition, minimum length, and the configured model";
+}
+
 /// Verifies a GTA5 Ghidra row produced during wider analysis is not a false positive in standalone ASCII Strings.
 TEST(AsciiStringsAnalyzerTest, RejectsGta5ReferenceCreatedQuestionMarkCandidate) {
     auto context = load_fixture("ascii_strings", "test_ascii_model_candidates.exe");
-    ASSERT_TRUE(load_installed_test_model().has_value())
-        << "The Ghidra StringModel.sng file is required to reproduce the standalone Ghidra rejection";
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "The Ghidra StringModel.sng file is required to reproduce this Ghidra rejection";
+    }
     CancellationToken cancellation;
     AsciiStringsAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
@@ -129,6 +273,9 @@ TEST(AsciiStringsAnalyzerTest, RejectsGta5ReferenceCreatedQuestionMarkCandidate)
 
 /// Verifies ASCII Strings does not reinterpret bytes already owned by an imported PE resource payload.
 TEST(AsciiStringsAnalyzerTest, SkipsStringsInsideResourcePayloads) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
     auto context = load_fixture("ascii_strings", "test_ascii_resource.exe");
     ASSERT_TRUE(context.image().resources().has_value())
         << "The resource fixture must expose its parsed PE resource tree";
@@ -162,6 +309,9 @@ TEST(AsciiStringsAnalyzerTest, SkipsStringsInsideResourcePayloads) {
 /// Verifies the standalone Ghidra StringsAnalyzer can replace one Reference-created interior string with its
 /// larger same-ending parent string and then extend the parent through valid zero padding.
 TEST(AsciiStringsAnalyzerTest, ReplacesContainedReferenceStringWithAlignedParent) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
     auto context = load_fixture("reference");
     constexpr std::string_view parent_value = "prefix--interior-reference-probe";
     constexpr std::string_view interior_value = "interior-reference-probe";
@@ -231,6 +381,9 @@ TEST(AsciiStringsAnalyzerTest, ReplacesContainedReferenceStringWithAlignedParent
 
 /// Verifies the exported two-byte candidate is created with Ghidra's Unicode datatype and aligned byte extent.
 TEST(AsciiStringsAnalyzerTest, FindsUtf16StringUsingGhidraWideCharacterRules) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
     auto context = load_fixture("ascii_strings");
     const auto wide_symbol =
         std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
@@ -254,6 +407,9 @@ TEST(AsciiStringsAnalyzerTest, FindsUtf16StringUsingGhidraWideCharacterRules) {
 
 /// Verifies alignment padding cannot extend a string across a previously defined data object.
 TEST(AsciiStringsAnalyzerTest, StopsEndAlignmentPaddingAtDefinedData) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
     auto context = load_fixture("ascii_strings");
     const auto protocol_symbol =
         std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
@@ -276,16 +432,76 @@ TEST(AsciiStringsAnalyzerTest, StopsEndAlignmentPaddingAtDefinedData) {
     EXPECT_EQ(context.data().at(padding_start).type, "byte");
 }
 
+/// Verifies Ghidra's end-alignment option is ignored when null termination is disabled.
+TEST(AsciiStringsAnalyzerTest, DoesNotPadWhenNullTerminationIsDisabled) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    const auto alignment_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_alignment_probe"; });
+    ASSERT_NE(alignment_symbol, context.image().exported_symbols().end());
+    context.options().ascii_require_null_termination = false;
+    context.options().ascii_end_alignment = 4U;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == alignment_symbol->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_TRUE(found->terminated);
+    EXPECT_EQ(found->size, 7U) << "Java applies end padding only when Require Null Termination is enabled";
+
+    const auto wide_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_wide_text"; });
+    ASSERT_NE(wide_symbol, context.image().exported_symbols().end());
+    const auto wide = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == wide_symbol->address_va;
+    });
+    ASSERT_NE(wide, context.strings().end());
+    EXPECT_EQ(wide->size, 74U) << "the UTF-16 path must also omit alignment-only bytes";
+}
+
+/// Verifies zero end alignment is normalized to one instead of reaching modulo arithmetic.
+TEST(AsciiStringsAnalyzerTest, NormalizesZeroEndAlignmentToOne) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    const auto alignment_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_alignment_probe"; });
+    ASSERT_NE(alignment_symbol, context.image().exported_symbols().end());
+    context.options().ascii_end_alignment = 0U;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == alignment_symbol->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(found->size, 7U) << "Java clamps non-positive end alignment to one";
+}
+
 /// Verifies Ghidra's ASCII Strings analyzer may consume existing undefined code units as end-alignment padding.
 TEST(AsciiStringsAnalyzerTest, ReplacesUndefinedPaddingUnitsWhenAligningString) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
     auto context = load_fixture("ascii_strings");
     const auto alignment_symbol =
         std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
                      [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_alignment_probe"; });
     ASSERT_NE(alignment_symbol, context.image().exported_symbols().end());
 
-    // Ghidra's Listing can contain explicit undefined1 units in zero padding; model one so padding behavior is tested
-    // independently from the fixture loader's more compact absence-of-data representation.
+    // Explicit undefined records must remain replaceable, in addition to the fixture's implicit undefined memory.
     const Address padding_start = alignment_symbol->address_va + 7U;
     ASSERT_TRUE(context.add_data(DataObject{padding_start, 1U, "undefined", {}, false, false, false}));
 
@@ -299,6 +515,131 @@ TEST(AsciiStringsAnalyzerTest, ReplacesUndefinedPaddingUnitsWhenAligningString) 
     EXPECT_EQ(found->size, 8U);
     EXPECT_EQ(context.data().at(alignment_symbol->address_va).size, 8U);
     EXPECT_FALSE(context.data().contains(padding_start));
+}
+
+/// Verifies mapped zero bytes without a stored data record represent Ghidra's virtual undefined Data unit.
+TEST(AsciiStringsAnalyzerTest, PadsMappedImplicitUndefinedZeroBytes) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "String materialization requires Ghidra's statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    const auto alignment_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_alignment_probe"; });
+    ASSERT_NE(alignment_symbol, context.image().exported_symbols().end());
+    const Address padding_start = alignment_symbol->address_va + 7U;
+    ASSERT_FALSE(context.data().contains(padding_start)) << "the fixture should rely on virtual undefined Data";
+    const auto padding_byte = context.image().read_byte(padding_start);
+    ASSERT_TRUE(padding_byte.has_value());
+    ASSERT_EQ(*padding_byte, 0U) << "the implied undefined unit must contain the exact alignment byte";
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == alignment_symbol->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(found->size, 8U)
+        << "CodeManager synthesizes undefined Data for mapped bytes without stored instruction/data records";
+}
+
+/// Verifies the readable DOS stub remains owned by the importer's typed DOS Data and is not redefined as a string.
+TEST(AsciiStringsAnalyzerTest, PreservesTypedDosStubData) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "Ghidra header conflict decisions require its statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    constexpr std::string_view dos_message = "This program cannot be run in DOS mode";
+    std::optional<Address> candidate_address;
+    bool candidate_accessible = false;
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.initialized || !region.headers) {
+            continue;
+        }
+        const auto bytes = context.image().read_memory_window(region.start, region.size);
+        if (!bytes) {
+            continue;
+        }
+        const auto found = std::search(bytes->begin(), bytes->end(), dos_message.begin(), dos_message.end());
+        if (found != bytes->end()) {
+            auto candidate_start = found;
+            while (candidate_start != bytes->begin()) {
+                const auto previous = std::prev(candidate_start);
+                const auto value = *previous;
+                const bool recognized = (value >= static_cast<std::uint8_t>(' ') &&
+                                         value <= static_cast<std::uint8_t>('~')) ||
+                                        value == 0x09U || value == 0x0aU || value == 0x0dU;
+                if (!recognized) {
+                    break;
+                }
+                candidate_start = previous;
+            }
+            candidate_address = region.start + static_cast<Address>(std::distance(bytes->begin(), candidate_start));
+            candidate_accessible = region.readable || region.writable || region.executable;
+            break;
+        }
+    }
+    ASSERT_TRUE(candidate_address.has_value()) << "the PE fixture must map its initialized DOS stub";
+    ASSERT_TRUE(candidate_accessible) << "the loader gives the readable header block to accessible-only searching";
+    const auto dos_header = context.data().upper_bound(*candidate_address);
+    ASSERT_NE(dos_header, context.data().begin());
+    const auto& owner = *std::prev(dos_header);
+    ASSERT_EQ(owner.second.type, "IMAGE_DOS_HEADER");
+    ASSERT_LE(owner.first, *candidate_address);
+    ASSERT_LT(*candidate_address - owner.first, owner.second.size);
+    context.options().ascii_search_accessible_memory = true;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+                  return item.address == *candidate_address;
+              }), context.strings().end())
+        << "The initialized block is searchable, but Ghidra has already defined its DOS-stub byte range";
+}
+
+/// Verifies a model-valid section name cannot override Ghidra's defined IMAGE_SECTION_HEADER Listing object.
+TEST(AsciiStringsAnalyzerTest, DoesNotCreateStringFromDefinedSectionHeaderName) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "Ghidra header conflict decisions require its statistical model";
+    }
+    auto context = load_fixture("ascii_strings");
+    constexpr Address candidate_start = 0x1400001f7ULL;
+    const auto header_region =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.headers; });
+    ASSERT_NE(header_region, context.image().memory_regions().end());
+    const auto rdata_section =
+        std::find_if(context.image().sections().begin(), context.image().sections().end(),
+                     [](const pe::Section& section) { return section.name == ".rdata"; });
+    ASSERT_NE(rdata_section, context.image().sections().end());
+
+    constexpr std::uint64_t section_header_size = 40U;
+    const auto& optional = context.image().optional_header();
+    const auto section_table_offset = optional.file_offset + optional.declared_size;
+    const Address section_header_start = header_region->start + section_table_offset +
+                                         static_cast<Address>(rdata_section->index) * section_header_size;
+    ASSERT_EQ(section_header_start, candidate_start + 1U)
+        << "the candidate begins one byte before the typed section Name[8] field";
+    const auto section_data = context.data().find(section_header_start);
+    ASSERT_NE(section_data, context.data().end());
+    ASSERT_EQ(section_data->second.type, "IMAGE_SECTION_HEADER");
+    constexpr std::array<std::uint8_t, 8> section_name_prefix{0x60U, '.', 'r', 'd', 'a', 't', 'a', 0U};
+    const auto candidate_bytes = context.image().read_memory_window(candidate_start, section_name_prefix.size());
+    ASSERT_TRUE(candidate_bytes.has_value());
+    EXPECT_TRUE(std::ranges::equal(*candidate_bytes, section_name_prefix));
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(std::ranges::find_if(context.strings(), [](const StringRecord& item) {
+                  return item.address == candidate_start;
+              }), context.strings().end())
+        << "Ghidra rejects the candidate because it overlaps the imported IMAGE_SECTION_HEADER Data";
 }
 
 /// Verifies sparse n-gram scoring matches the installed Ghidra model's accepted and rejected fixture spellings.
@@ -334,6 +675,8 @@ TEST(AsciiStringsAnalyzerTest, StringDiscoveryDoesNotChangeExistingFunctionBody)
     const auto original_body = before->body;
     const auto original_body_ranges = before->body_ranges;
     const auto original_instruction_starts = before->instruction_starts;
+    const auto before_string_count = context.strings().size();
+    const auto before_data_count = context.data().size();
 
     CancellationToken cancellation;
     AsciiStringsAnalyzer analyzer;
@@ -345,11 +688,20 @@ TEST(AsciiStringsAnalyzerTest, StringDiscoveryDoesNotChangeExistingFunctionBody)
     EXPECT_EQ(after->body, original_body);
     EXPECT_EQ(after->body_ranges, original_body_ranges);
     EXPECT_EQ(after->instruction_starts, original_instruction_starts);
-    EXPECT_EQ(context.strings().size(), model.has_value() ? 16U : 4U);
+    if (!model.has_value()) {
+        EXPECT_EQ(context.strings().size(), before_string_count);
+        EXPECT_EQ(context.data().size(), before_data_count);
+        return;
+    }
+    EXPECT_EQ(context.strings().size(), 16U)
+        << "Loader-defined DOS and section-header Data are not new String records";
 }
 
 /// Verifies a whole-memory scan publishes bounded byte progress and terminates at the eligible memory total.
 TEST(AsciiStringsAnalyzerTest, ReportsInitializedMemoryScanProgress) {
+    if (!load_installed_test_model().has_value()) {
+        GTEST_SKIP() << "The scanner reports progress only after a valid Ghidra model is loaded";
+    }
     auto context = load_fixture("ascii_strings");
     std::vector<AnalyzerWorkProgressSnapshot> progress;
     context.set_analyzer_work_progress_handler(
@@ -375,8 +727,17 @@ TEST(AsciiStringsAnalyzerTest, ReusesCompletedScanForLaterDataEvents) {
         [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
     CancellationToken cancellation;
     AsciiStringsAnalyzer analyzer;
+    const auto before_string_count = context.strings().size();
+    const auto before_data_count = context.data().size();
     analyzer.analyze(context, {}, cancellation);
-    ASSERT_EQ(context.strings().size(), model.has_value() ? 16U : 4U);
+    if (!model.has_value()) {
+        EXPECT_EQ(context.strings().size(), before_string_count);
+        EXPECT_EQ(context.data().size(), before_data_count);
+        EXPECT_TRUE(progress.empty()) << "model failure aborts before a scan or completed-scan cache is published";
+        return;
+    }
+    ASSERT_EQ(context.strings().size(), 16U)
+        << "Loader-defined DOS and section-header Data are not new String records";
 
     // A data event changes listing ownership but cannot make the immutable PE byte scan discover another candidate.
     AnalysisEvent data_event;
@@ -388,7 +749,7 @@ TEST(AsciiStringsAnalyzerTest, ReusesCompletedScanForLaterDataEvents) {
     ASSERT_EQ(progress.size(), 1U);
     EXPECT_EQ(progress.front().phase, "reusing completed initialized string scan");
     EXPECT_EQ(progress.front().completed, progress.front().total);
-    EXPECT_EQ(context.strings().size(), model.has_value() ? 16U : 4U);
+    EXPECT_EQ(context.strings().size(), 16U) << "A data-only reentry reuses the same accepted set";
 }
 
 /// Verifies the public contract retains the original option defaults and late priority.

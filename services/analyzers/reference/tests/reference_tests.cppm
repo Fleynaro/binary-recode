@@ -60,6 +60,85 @@ namespace {
     return std::nullopt;
 }
 
+/// Reports whether one mapped fixture extent is free of loader and Listing ownership before a test inserts synthetic
+/// units into it.
+/// @param context PE-backed fixture whose loader-created Data, instructions, and function bodies must be preserved.
+/// @param start First byte of the candidate extent.
+/// @param size Number of contiguous mapped bytes the synthetic unit will occupy; zero is never a valid extent.
+/// @return True only when the full extent is mapped and overlaps no existing Data, instruction, or function body.
+[[nodiscard]] bool is_unowned_reference_fixture_extent(const AnalysisContext& context, Address start,
+                                                       std::uint32_t size) {
+    if (size == 0U || static_cast<std::uint64_t>(size - 1U) > std::numeric_limits<Address>::max() - start) {
+        return false;
+    }
+    const auto region = context.image().find_memory_region(start, size);
+    if (!region || region->headers) {
+        return false;
+    }
+    const Address end = start + static_cast<Address>(size - 1U);
+
+    const auto first_data = context.data().lower_bound(start);
+    if (first_data != context.data().begin()) {
+        const auto& [data_start, data] = *std::prev(first_data);
+        if (data.size != 0U && static_cast<std::uint64_t>(data.size - 1U) <=
+                                   std::numeric_limits<Address>::max() - data_start &&
+            data_start + static_cast<Address>(data.size - 1U) >= start) {
+            return false;
+        }
+    }
+    if (first_data != context.data().end() && first_data->first <= end) {
+        return false;
+    }
+
+    const auto first_instruction = context.instructions().lower_bound(start);
+    if (first_instruction != context.instructions().begin()) {
+        const auto& [instruction_start, record] = *std::prev(first_instruction);
+        const auto length = record.instruction.length;
+        if (length != 0U && static_cast<std::uint64_t>(length - 1U) <=
+                                 std::numeric_limits<Address>::max() - instruction_start &&
+            instruction_start + static_cast<Address>(length - 1U) >= start) {
+            return false;
+        }
+    }
+    if (first_instruction != context.instructions().end() && first_instruction->first <= end) {
+        return false;
+    }
+
+    // Function ownership can exist independently of a currently listed instruction, especially for loader seeds.
+    for (Address address = start;; ++address) {
+        if (context.function_containing(address) != nullptr) {
+            return false;
+        }
+        if (address == end) {
+            break;
+        }
+    }
+    return true;
+}
+
+/// Finds mapped readable bytes outside executable memory where a test may place a synthetic source CodeUnit.
+/// @param context PE-backed fixture whose imported and analyzer-created Listing units must not be overwritten.
+/// @param size Required contiguous byte count for the synthetic source.
+/// @return The first fully unowned non-executable extent, or no value when the fixture has no safe gap.
+[[nodiscard]] std::optional<Address> find_unowned_reference_fixture_source(const AnalysisContext& context,
+                                                                           std::uint32_t size) {
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.readable || region.executable || region.headers || region.size < size) {
+            continue;
+        }
+        const Address last_start = region.start + region.size - size;
+        for (Address candidate = region.start;; ++candidate) {
+            if (is_unowned_reference_fixture_extent(context, candidate, size)) {
+                return candidate;
+            }
+            if (candidate == last_start) {
+                break;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 /// Loads the relocation-bearing pointer cell used to compare Reference's pointer CodeUnit behavior with Ghidra.
 /// @return PE-backed analysis context whose entry reads a single pointer to otherwise unreferenced code.
 /// @throws std::runtime_error when the fixture is missing or rejected by the production PE loader.
@@ -1890,17 +1969,39 @@ TEST(ReferenceAnalyzerTest, IgnoresDataPhasePointerReferences) {
 /// Verifies string creation clears only overlapped undefined Listing units and preserves both unaffected edges.
 TEST(ReferenceAnalyzerTest, ReplacesUndefinedUnitsAroundReferencedString) {
     auto context = load_fixture("reference");
-    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                                     [](const pe::MemoryRegion& candidate) {
-                                         return candidate.readable && !candidate.executable && candidate.size > 0x200U;
-                                     });
-    ASSERT_NE(region, context.image().memory_regions().end());
-    const Address string_address = region->start + 0x100U;
+    constexpr std::array<std::string_view, 6> fixture_literals{
+        "reference-fixture", "pointer-table-alpha", "pointer-table-bravo", "pointer-table-delta",
+        "writable-table-alpha", "unscoped-reference-target"};
+    std::optional<Address> selected_address;
+    std::string_view selected_value;
+    std::uint32_t string_size{};
+    // Prefer the original literal, but skip any candidate already typed by the loader instead of clearing its CString.
+    for (const std::string_view candidate : fixture_literals) {
+        const auto address = find_reference_fixture_literal(context, candidate);
+        if (!address || *address < 2U) {
+            continue;
+        }
+        const auto candidate_size = static_cast<std::uint32_t>(candidate.size() + 1U);
+        const Address candidate_start = *address - 2U;
+        // The complete undefined placeholder includes two preserved bytes before and after the string extent.
+        if (!is_unowned_reference_fixture_extent(context, candidate_start, candidate_size + 4U)) {
+            continue;
+        }
+        selected_address = *address;
+        selected_value = candidate;
+        string_size = candidate_size;
+        break;
+    }
+    ASSERT_TRUE(selected_address.has_value())
+        << "The fixture must provide an unowned literal and two unowned edge bytes on each side";
+    const Address string_address = *selected_address;
     const Address placeholder_start = string_address - 2U;
-    ASSERT_TRUE(context.add_data(DataObject{placeholder_start, 22U, "undefined", {}, false, false, false, 1U}));
+    const std::uint32_t placeholder_size = string_size + 4U;
+    ASSERT_TRUE(context.add_data(
+        DataObject{placeholder_start, placeholder_size, "undefined", {}, false, false, false, 1U}));
 
     ASSERT_TRUE(context.add_string(
-        StringRecord{string_address, 18U, 1U, "reference-fixture", "string", true, false, false}));
+        StringRecord{string_address, string_size, 1U, std::string{selected_value}, "string", true, false, false}));
 
     const auto prefix = context.data().find(placeholder_start);
     ASSERT_NE(prefix, context.data().end());
@@ -1909,8 +2010,11 @@ TEST(ReferenceAnalyzerTest, ReplacesUndefinedUnitsAroundReferencedString) {
     const auto defined = context.data().find(string_address);
     ASSERT_NE(defined, context.data().end());
     EXPECT_EQ(defined->second.type, "string");
-    EXPECT_EQ(defined->second.size, 18U);
-    const auto suffix = context.data().find(string_address + 18U);
+    EXPECT_EQ(defined->second.value, selected_value);
+    EXPECT_EQ(defined->second.size, string_size);
+    EXPECT_EQ(defined->second.size, selected_value.size() + 1U)
+        << "The defined extent must include the selected fixture literal's terminating NUL";
+    const auto suffix = context.data().find(string_address + string_size);
     ASSERT_NE(suffix, context.data().end());
     EXPECT_EQ(suffix->second.type, "undefined");
     EXPECT_EQ(suffix->second.size, 2U);
@@ -2309,13 +2413,13 @@ TEST(ReferenceAnalyzerTest, DisassemblesValidatedAddressTargetsWithoutCreatingFu
     const auto executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
                      [](const pe::MemoryRegion& region) { return region.executable && region.size > 8U; });
-    const auto data_region = std::find_if(
-        context.image().memory_regions().begin(), context.image().memory_regions().end(),
-        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
     ASSERT_NE(executable, context.image().memory_regions().end());
-    ASSERT_NE(data_region, context.image().memory_regions().end());
     const Address target = executable->start;
-    const Address source = data_region->start;
+    // Keep the synthetic source out of the executable proof walk and away from loader-owned section starts.
+    const auto source_value = find_unowned_reference_fixture_source(context, 1U);
+    ASSERT_TRUE(source_value.has_value()) << "The synthetic source requires a mapped unowned non-executable byte";
+    const Address source = *source_value;
+    ASSERT_NE(source, target);
     ASSERT_TRUE(context.decode(target));
     ASSERT_FALSE(context.instructions().contains(target));
 
@@ -2589,13 +2693,13 @@ TEST(ReferenceAnalyzerTest, DoesNotDisassembleReadAccessTargetsAsCode) {
     const auto executable =
         std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
                      [](const pe::MemoryRegion& region) { return region.executable && region.size > 8U; });
-    const auto data_region = std::find_if(
-        context.image().memory_regions().begin(), context.image().memory_regions().end(),
-        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
     ASSERT_NE(executable, context.image().memory_regions().end());
-    ASSERT_NE(data_region, context.image().memory_regions().end());
     const Address target = executable->start;
-    const Address source = data_region->start;
+    // Keep the synthetic source out of the executable proof walk and away from loader-owned section starts.
+    const auto source_value = find_unowned_reference_fixture_source(context, 1U);
+    ASSERT_TRUE(source_value.has_value()) << "The synthetic source requires a mapped unowned non-executable byte";
+    const Address source = *source_value;
+    ASSERT_NE(source, target);
     ASSERT_TRUE(context.decode(target));
     const std::array diagnostic_addresses{target};
     context.set_diagnostic_trace_addresses(diagnostic_addresses);

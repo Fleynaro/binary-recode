@@ -1,5 +1,14 @@
 # Analyzer Benchmark CLI
 
+Defined-string oracle comparison includes fields inside composite Listing data through indexed
+`defined_string_at()` lookups and explicit full-inventory enumeration. Top-level data counts remain distinct from
+virtual MZ/PE/section-name fields; the summary's legacy `strings` producer count can be smaller than
+`string_oracle.final_inventory.native_defined_strings`. Complete range/type/value/membership parity is checked in
+`final_inventory`, not inferred from producer totals. The generated 12.3 fixture comparison at
+[`ascii_native/summary.json`](../../../../build/analyzer_parity_audit_20261027/ascii_native/summary.json) records 21
+defined strings, 21 matched rows, seven matched additions and zero mismatches. This transient report is not a test
+dependency or a claim of general whole-pipeline equivalence.
+
 The analyzer benchmark CLI runs the native analyzer pipeline directly against a Windows executable. It is intended for
 repeatable correctness checks and timing runs while developing analyzers. Each pass creates a fresh analysis context,
 reports aggregate entity counts, and discards the context when that pass ends.

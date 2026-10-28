@@ -829,6 +829,7 @@ private:
             case EventKind::function_added: return "function_added";
             case EventKind::function_changed: return "function_changed";
             case EventKind::function_body_changed: return "function_body_changed";
+            case EventKind::function_modifier_changed: return "function_modifier_changed";
             case EventKind::flow_changed: return "flow_changed";
             case EventKind::constant_added: return "constant_added";
             case EventKind::function_name_changed: return "function_name_changed";

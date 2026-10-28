@@ -149,14 +149,15 @@ private:
     return function.body.contains(address);
 }
 
-/// Rebuilds an address-ordered index of the indirect branches currently present in the listing.
-/// @param context Analysis context that owns the instruction map being indexed.
-/// @param branch_addresses Output vector replaced with all listed indirect-branch instruction starts.
-/// @param instruction_records_examined Cumulative count of instruction records traversed while refreshing the index.
-/// @return No value; the output vector is sorted by address because the context listing is address ordered.
-/// @sideeffects Reads the current listing and appends its inspected record count to the supplied aggregate counter.
-void rebuild_indirect_branch_index(const AnalysisContext& context, std::vector<Address>& branch_addresses,
-                                   std::uint64_t& instruction_records_examined) {
+/// Builds an exact fallback only when the shared sparse branch index exceeded its explicit safety bound.
+/// @param context Analysis context whose index was saturated and whose instruction map remains canonical.
+/// @param branch_addresses Output vector replaced with every listed indirect branch in address order.
+/// @param instruction_records_examined Cumulative count of records inspected in this rare correctness fallback.
+/// @return No value; the fallback retains the previous analyzer's exact Listing semantics.
+/// @sideeffects Performs one O(N) scan only when the two-million-entry sparse index is incomplete.
+void rebuild_saturated_indirect_branch_fallback(const AnalysisContext& context,
+                                                std::vector<Address>& branch_addresses,
+                                                std::uint64_t& instruction_records_examined) {
     branch_addresses.clear();
     for (const auto& [address, record] : context.instructions()) {
         ++instruction_records_examined;
@@ -166,47 +167,44 @@ void rebuild_indirect_branch_index(const AnalysisContext& context, std::vector<A
 }
 
 /// Appends indexed indirect branches contained by a function's exact body intervals.
+/// @param context Analysis context exposing the incremental, bounded indirect-branch index.
 /// @param function Function whose compact ranges, or legacy body fallback, define exact membership.
-/// @param branch_addresses Address-sorted indirect-branch starts returned by the current listing index.
+/// @param saturated_fallback Address-sorted scan result, populated only when the shared index reached its bound.
 /// @param result Reusable destination vector replaced with sorted, duplicate-free matching branch addresses.
 /// @param branch_records_examined Cumulative number of indexed branch records visited inside body intervals.
 /// @return No value; matching branch starts are written into `result` in ascending address order.
-/// @pre `branch_addresses` is sorted in ascending address order.
-/// @sideeffects Clears and repopulates `result`, and increments `branch_records_examined` for each match candidate.
-void append_indirect_branches_in_body(const Function& function, std::span<const Address> branch_addresses,
-                                     std::vector<Address>& result, std::uint64_t& branch_records_examined) {
+/// @sideeffects Queries only indexed branches in body ranges, or uses the exact Listing fallback if saturated.
+void append_indirect_branches_in_body(const AnalysisContext& context, const Function& function,
+                                      std::span<const Address> saturated_fallback, std::vector<Address>& result,
+                                      std::uint64_t& branch_records_examined) {
     result.clear();
+    std::vector<AddressRange> legacy_range;
+    std::span<const AddressRange> ranges = function.body_ranges;
     if (function.body_ranges.empty()) {
-        // Legacy byte sets have no compact intervals; search only indexed branch starts in their outer envelope,
-        // then retain exact set membership so holes remain excluded just as they are in the primary range path.
-        if (!function.body.empty()) {
-            const Address first_address = *function.body.begin();
-            const Address last_address = *function.body.rbegin();
-            auto branch = std::ranges::lower_bound(branch_addresses, first_address);
-            while (branch != branch_addresses.end() && *branch <= last_address) {
-                ++branch_records_examined;
-                if (function.body.contains(*branch))
-                    result.push_back(*branch);
-                ++branch;
-            }
+        // Legacy byte sets have no compact intervals; retain exact membership after querying their outer envelope.
+        if (function.body.empty()) {
+            return;
         }
-    } else {
-        const auto append_range = [&](const AddressRange& range) {
-            if (range.start > range.end)
-                return;
-            auto branch = std::ranges::lower_bound(branch_addresses, range.start);
-            while (branch != branch_addresses.end() && *branch <= range.end) {
-                result.push_back(*branch);
-                ++branch_records_examined;
-                ++branch;
-            }
-        };
-        for (const auto& range : function.body_ranges)
-            append_range(range);
+        legacy_range.push_back(AddressRange{*function.body.begin(), *function.body.rbegin()});
+        ranges = legacy_range;
     }
 
-    std::ranges::sort(result);
-    result.erase(std::unique(result.begin(), result.end()), result.end());
+    if (context.indirect_branch_index_complete()) {
+        result = context.indirect_branch_addresses_in_ranges(ranges);
+        branch_records_examined += result.size();
+    } else {
+        // The saturated exact fallback is built once per callback, never once per candidate function.
+        for (const Address branch : saturated_fallback) {
+            ++branch_records_examined;
+            if (contains_body_address(function, branch)) {
+                result.push_back(branch);
+            }
+        }
+    }
+
+    if (function.body_ranges.empty()) {
+        std::erase_if(result, [&](Address address) { return !function.body.contains(address); });
+    }
 }
 
 /// Runs native flow and switch recovery up to an exclusive function boundary.
@@ -302,14 +300,14 @@ std::vector<Address> decompiler_control_flow_addresses(std::string_view control_
     return result;
 }
 
-/// Returns Ghidra's CODE_ANALYSIS priority and the native function mutation triggers.
+/// Returns Ghidra's instruction-event subscription and CODE_ANALYSIS priority.
 AnalyzerDescriptor DecompilerSwitchAnalysisAnalyzer::descriptor() const {
-    return {"Decompiler Switch Analysis", 400, {EventKind::function_added, EventKind::function_changed}, {}};
+    return {"Decompiler Switch Analysis", 400, {EventKind::code_added, EventKind::flow_changed}, {}};
 }
 
-/// Runs the frontend only for functions changed in this event batch, then records reported switch destinations.
-/// @param context Accumulated function bodies, decoded instructions, references, and decompiler providers.
-/// @param events Coalesced function-add/change events whose addresses identify the candidates for this pass.
+/// Resolves affected owners from the delivered instruction set, then records switch destinations for those branches.
+/// @param context Accumulated function bodies, decoded instructions, sparse branch index, references, and providers.
+/// @param events Coalesced code-defined or flow-change addresses from the instruction analyzer event channel.
 /// @param cancellation Cooperative stop signal checked between candidate decompilations.
 /// @return No value; recovered switch labels, references, and completion flags are written into `context`.
 void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
@@ -324,6 +322,7 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t already_recovered_exclusions{};
     std::size_t duplicate_candidates{};
     std::size_t no_indirect_branch_evidence_exclusions{};
+    std::size_t ownerless_branch_exclusions{};
     std::size_t decompile_attempts{};
     std::size_t decompile_unavailable{};
     std::size_t no_switch_results{};
@@ -338,7 +337,7 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t recovered_functions{};
     std::size_t failed_candidates{};
     std::size_t candidate_functions_examined{};
-    std::size_t branch_index_rebuild_count{};
+    std::size_t saturated_index_fallback_count{};
     std::uint64_t instruction_records_examined{};
     std::uint64_t branch_records_examined{};
     bool cancelled = false;
@@ -349,23 +348,57 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         return;
     }
     std::vector<Address> entries;
+    std::vector<Address> saturated_fallback;
+    if (!context.indirect_branch_index_complete()) {
+        rebuild_saturated_indirect_branch_fallback(context, saturated_fallback, instruction_records_examined);
+        ++saturated_index_fallback_count;
+    }
     for (const auto& event : events) {
-        if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)
+        if (event.kind != EventKind::code_added && event.kind != EventKind::flow_changed)
             continue;
         ++relevant_events;
-        for (const Address address : event.addresses) {
-            ++candidate_addresses;
-            const auto* function = context.function_at(address);
-            if (function != nullptr && function->external) {
-                ++external_exclusions;
-                continue;
+        std::vector<Address> sorted_storage;
+        std::span<const Address> addresses = event.addresses;
+        if (!std::ranges::is_sorted(addresses)) {
+            sorted_storage = event.addresses;
+            std::ranges::sort(sorted_storage);
+            addresses = sorted_storage;
+        }
+        candidate_addresses += addresses.size();
+        constexpr std::size_t address_chunk_size = 1024U;
+        for (std::size_t first = 0U; first < addresses.size(); first += address_chunk_size) {
+            const auto chunk = addresses.subspan(first, std::min(address_chunk_size, addresses.size() - first));
+            const std::array<AddressRange, 1> range{{{chunk.front(), chunk.back()}}};
+            std::vector<Address> branches;
+            if (context.indirect_branch_index_complete()) {
+                branches = context.indirect_branch_addresses_in_ranges(range);
+            } else {
+                // A saturated index preserves exact event-set membership using the bounded prebuilt fallback list.
+                auto branch = std::ranges::lower_bound(saturated_fallback, chunk.front());
+                while (branch != saturated_fallback.end() && *branch <= chunk.back()) {
+                    branches.push_back(*branch++);
+                }
             }
-            if (function != nullptr && function->switch_recovered) {
-                ++already_recovered_exclusions;
-                continue;
-            }
-            if (function != nullptr)
+            branch_records_examined += branches.size();
+            for (const Address branch : branches) {
+                if (!std::ranges::binary_search(chunk, branch)) {
+                    continue;
+                }
+                const auto* function = context.function_containing(branch);
+                if (function == nullptr) {
+                    ++ownerless_branch_exclusions;
+                    continue;
+                }
+                if (function->external) {
+                    ++external_exclusions;
+                    continue;
+                }
+                if (function->switch_recovered) {
+                    ++already_recovered_exclusions;
+                    continue;
+                }
                 entries.push_back(function->entry);
+            }
         }
     }
     // Different event kinds are delivered separately, so deduplicate a function that was both created and changed.
@@ -373,17 +406,6 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     const auto unique_end = std::unique(entries.begin(), entries.end());
     duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
     entries.erase(unique_end, entries.end());
-    std::vector<Address> indirect_branch_addresses;
-    // One listing pass replaces a full instruction-map search for every function candidate.
-    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-        .analyzer = "Decompiler Switch Analysis",
-        .phase = "indexing indirect branch instructions",
-        .completed = 0U,
-        .total = context.instructions().size(),
-        .instructions_examined = 0U,
-        .functions_examined = 0U});
-    rebuild_indirect_branch_index(context, indirect_branch_addresses, instruction_records_examined);
-    ++branch_index_rebuild_count;
     auto last_progress_report = std::chrono::steady_clock::now();
     const auto report_function_progress = [&](bool force) {
         const auto now = std::chrono::steady_clock::now();
@@ -416,7 +438,7 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         // function recovered, but that completion flag must not hide later dispatch tables in the same function.
         std::set<Address> processed_branches;
         std::vector<Address> function_branch_addresses;
-        append_indirect_branches_in_body(*function, indirect_branch_addresses, function_branch_addresses,
+        append_indirect_branches_in_body(context, *function, saturated_fallback, function_branch_addresses,
                                          branch_records_examined);
         bool recovered_function = false;
         bool candidate_failed = false;
@@ -506,15 +528,18 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     recovered_function = true;
                 }
                 if (instruction_listing_changed) {
-                    // New case instructions can expose another indirect branch, so refresh once per recovered table.
-                    rebuild_indirect_branch_index(context, indirect_branch_addresses, instruction_records_examined);
-                    ++branch_index_rebuild_count;
+                    // Newly decoded case code updates the shared index at insertion; only rebuild on saturation.
+                    if (!context.indirect_branch_index_complete()) {
+                        rebuild_saturated_indirect_branch_fallback(context, saturated_fallback,
+                                                                   instruction_records_examined);
+                        ++saturated_index_fallback_count;
+                    }
                 }
                 if (!targets.empty() || instruction_listing_changed) {
                     function = context.function_at(entry);
                     if (function != nullptr)
-                        append_indirect_branches_in_body(*function, indirect_branch_addresses, function_branch_addresses,
-                                                         branch_records_examined);
+                        append_indirect_branches_in_body(context, *function, saturated_fallback,
+                                                         function_branch_addresses, branch_records_examined);
                 }
             } catch (...) {
                 // One unsupported table must not prevent independent dispatches in the same function from running.
@@ -539,8 +564,8 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                              static_cast<std::int64_t>(candidate_functions_examined));
     decompile_span.attribute("recode.analyzer.instruction_records_examined",
                              static_cast<std::int64_t>(instruction_records_examined + branch_records_examined));
-    decompile_span.attribute("recode.analyzer.branch_index_rebuild_count",
-                             static_cast<std::int64_t>(branch_index_rebuild_count));
+    decompile_span.attribute("recode.analyzer.saturated_branch_index_fallback_count",
+                             static_cast<std::int64_t>(saturated_index_fallback_count));
     decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
     decompile_span.attribute("recode.analyzer.full_function_bound_retry_count",
                              static_cast<std::int64_t>(full_function_bound_retry_count));

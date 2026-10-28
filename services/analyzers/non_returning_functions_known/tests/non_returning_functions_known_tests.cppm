@@ -148,7 +148,7 @@ TEST(AnalyzerPipelineTest, KnownNoReturnImportsAreScannedFromMemoryAdded) {
     ASSERT_NE(scanned_exit_process, context.external_symbols().end());
     EXPECT_TRUE(scanned_exit_process->no_return);
     EXPECT_TRUE(scanned_exit_process->function);
-    ASSERT_EQ(mutations.size(), 4U);
+    ASSERT_EQ(mutations.size(), 5U);
     EXPECT_EQ(mutations[0].kind, EventKind::symbol_added);
     EXPECT_EQ(mutations[0].address, 1U);
     EXPECT_TRUE(mutations[0].removed);
@@ -159,6 +159,8 @@ TEST(AnalyzerPipelineTest, KnownNoReturnImportsAreScannedFromMemoryAdded) {
     EXPECT_EQ(mutations[2].address, 1U);
     EXPECT_EQ(mutations[3].kind, EventKind::function_changed);
     EXPECT_EQ(mutations[3].address, 1U);
+    EXPECT_EQ(mutations[4].kind, EventKind::function_modifier_changed);
+    EXPECT_EQ(mutations[4].address, 1U);
 }
 
 /// Verifies an imported IAT READ operand stays a memory relation when the external function is no-return.

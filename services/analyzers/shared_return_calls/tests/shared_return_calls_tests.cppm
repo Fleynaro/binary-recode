@@ -202,10 +202,12 @@ TEST(SharedReturnCallsIntegrationTest, EmitsAddressScopedCallbackAndCandidateTra
     context.options().seed_provider_functions = false;
     context.options().shared_return_calls = true;
     context.options().shared_return_assume_contiguous_functions_only = true;
-    constexpr Address first_entry = 0x140001000ULL;
-    constexpr Address jump_source = 0x140001010ULL;
-    constexpr Address next_entry = 0x140001100ULL;
-    constexpr Address jump_target = 0x140001200ULL;
+    // AnalysisContext imports a typed DOS header at the synthetic image base, so keep every code/data scratch byte
+    // outside that loader-owned range while preserving the same entry/source/boundary/target ordering.
+    constexpr Address first_entry = 0x140001100ULL;
+    constexpr Address jump_source = 0x140001110ULL;
+    constexpr Address next_entry = 0x140001200ULL;
+    constexpr Address jump_target = 0x140001300ULL;
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(first_entry, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
     ASSERT_TRUE(context.define_instruction(
@@ -236,17 +238,17 @@ TEST(SharedReturnCallsIntegrationTest, EmitsAddressScopedCallbackAndCandidateTra
     }
     EXPECT_NE(context.function_at(jump_target), nullptr);
     EXPECT_TRUE(std::ranges::any_of(trace_phases, [](const std::string& phase) {
-        return phase.starts_with("TRACE callback") && phase.find("address=0x140001010") != std::string::npos &&
+        return phase.starts_with("TRACE callback") && phase.find("address=0x140001110") != std::string::npos &&
                phase.find("in-scan-set=true") != std::string::npos;
     })) << "Trace should expose whether the jump source belongs to a callback scan set.\n" << trace_summary;
     EXPECT_TRUE(std::ranges::any_of(trace_phases, [](const std::string& phase) {
-        return phase.starts_with("TRACE scope") && phase.find("address=0x140001010") != std::string::npos &&
+        return phase.starts_with("TRACE scope") && phase.find("address=0x140001110") != std::string::npos &&
                phase.find("candidate-enumerated=true") != std::string::npos;
     })) << "Address-filtered scope diagnostics should find the source in the sorted candidate list.\n" << trace_summary;
     EXPECT_TRUE(std::ranges::any_of(trace_phases, [](const std::string& phase) {
-        return phase.starts_with("TRACE candidate source=0x140001010 target=0x140001200") &&
+        return phase.starts_with("TRACE candidate source=0x140001110 target=0x140001300") &&
                phase.find("decision=accepted_deferred_function_creation") != std::string::npos &&
-               phase.find("next-updated-by=0x140001010") != std::string::npos;
+               phase.find("next-updated-by=0x140001110") != std::string::npos;
     })) << "Trace should record the boundary decision and the source that primed the cache.\n" << trace_summary;
 }
 

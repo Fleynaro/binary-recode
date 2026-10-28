@@ -72,6 +72,7 @@ private:
             case EventKind::pdb_type_added: return "pdb_type_added";
             case EventKind::flow_changed: return "flow_changed";
             case EventKind::function_name_changed: return "function_name_changed";
+            case EventKind::function_modifier_changed: return "function_modifier_changed";
         }
         return "unknown";
     }
@@ -498,6 +499,7 @@ public:
         telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "analyzer"};
         analysis_span.attribute("recode.analysis.profile", "legacy");
+        analysis_span.attribute("recode.analysis.scheduling_policy", "priority_fifo_reentry");
         analysis_span.attribute("recode.analysis.registered_analyzer_count",
                                 static_cast<std::int64_t>(registry_.analyzers().size()));
         analysis_span.attribute("recode.analysis.analyzer_set_identity", analyzer_set_identity(registry_.analyzers()));
@@ -505,10 +507,15 @@ public:
         analysis_span.attribute("recode.analysis.run_generation",
                                 static_cast<std::int64_t>(analysis_run_generation));
         record_event_budget(analysis_span, "recode.analysis.maximum_events", context_.options().maximum_events);
+        /// Identifies one queued analyzer callback; insertion sequence, not its display name, breaks priority ties.
         struct PendingTask {
+            /// Registry index used to retrieve the callback and its accumulated events.
             std::size_t index{};
+            /// Numeric Ghidra priority; the smallest value is selected first.
             std::int32_t priority{};
+            /// Stable display/cache identity, never an execution-queue tie breaker.
             std::string name;
+            /// Shared insertion ordinal used for FIFO ordering with other tasks and deferred commands.
             std::uint64_t sequence{};
         };
         /// Holds one delayed command emitted by an analyzer until its configured phase priority is reached.
@@ -520,14 +527,15 @@ public:
             /// Compound command targets retained in their original callback scope.
             std::vector<Address> targets;
         };
+        /// Mirrors Ghidra's global priority queue, whose per-priority lists append and remove FIFO.
         struct TaskOrder {
-            /// Places the numerically lowest analysis priority at the queue front.
+            /// Places the numerically lowest priority first, preserving insertion order at equal priorities.
+            /// @param left First queued callback being compared.
+            /// @param right Second queued callback being compared.
+            /// @return True when left belongs after right in the priority queue.
             bool operator()(const PendingTask& left, const PendingTask& right) const {
                 if (left.priority != right.priority) {
                     return left.priority > right.priority;
-                }
-                if (left.name != right.name) {
-                    return left.name > right.name;
                 }
                 return left.sequence > right.sequence;
             }
@@ -680,12 +688,30 @@ public:
             collect_trace_result();
             return result;
         }
-        constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::function_body_changed) + 1U;
+        // The enum may append compatibility event families; size by its terminal value rather than an older subtype.
+        constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::function_modifier_changed) + 1U;
         std::array<std::vector<std::size_t>, event_kind_slots> analyzers_by_event_kind;
         for (std::size_t analyzer_index = 0; analyzer_index < descriptors.size(); ++analyzer_index) {
             for (const EventKind kind : descriptors[analyzer_index].triggers) {
                 analyzers_by_event_kind[static_cast<std::size_t>(kind)].push_back(analyzer_index);
             }
+        }
+        // AnalysisTaskList sorts each subscription list before broadcasting a notification. That alphabetical
+        // registration tie-break is distinct from FIFO execution of work already inserted by earlier notifications.
+        for (auto& subscribers : analyzers_by_event_kind) {
+            std::ranges::stable_sort(subscribers, [&](std::size_t left, std::size_t right) {
+                const auto& left_descriptor = descriptors[left];
+                const auto& right_descriptor = descriptors[right];
+                if (left_descriptor.priority != right_descriptor.priority) {
+                    return left_descriptor.priority < right_descriptor.priority;
+                }
+                return left_descriptor.name < right_descriptor.name;
+            });
+        }
+        std::vector<bool> one_time_completed(descriptors.size(), false);
+        for (std::size_t index = 0U; index < descriptors.size(); ++index) {
+            one_time_completed[index] = descriptors[index].one_time &&
+                                        completed_one_time_analyzers_.contains(descriptors[index].name);
         }
         const char* cache_enabled_value = std::getenv("RECODE_ANALYZER_PHASE_CACHE");
         const bool phase_cache_enabled = cache_enabled_value != nullptr &&
@@ -809,7 +835,7 @@ public:
             if (image_path.empty()) {
                 throw std::runtime_error("Analyzer phase caching requires an executable file-backed PE image.");
             }
-            mix_text("analysis-context-cache-schema-7");
+            mix_text("analysis-context-cache-schema-10");
             mix_text(context_.analyzer_cache_configuration_identity_);
             mix_file(image_path, true);
             const std::filesystem::path shared_source_directory =
@@ -826,6 +852,7 @@ public:
                 }
                 mix_text(descriptors[index].name);
                 mix_text(std::to_string(descriptors[index].priority));
+                mix_text(descriptors[index].one_time ? "one_time" : "repeatable");
                 if (!descriptors[index].implementation_file.empty()) {
                     mix_file(descriptors[index].implementation_file, true);
                 } else {
@@ -939,6 +966,7 @@ public:
         std::size_t dispatched_events = 0;
         std::size_t triggered_dispatches = 0;
         std::size_t coalesced_events = 0;
+        // Retained for the persisted cache/telemetry schema; Ghidra scheduling no longer suppresses priority reentry.
         std::size_t priority_suppressed_dispatches = 0;
         std::size_t scheduled_analyzers = 0;
         std::size_t maximum_queue_depth = 0;
@@ -1006,16 +1034,17 @@ public:
                     // Ghidra does not queue a disabled analyzer callback. The phase-cache mode is the sole
                     // exception: it may explicitly select disabled no-op callbacks so the saved phase boundary
                     // remains stable for profiles that intentionally include the complete callback set.
+                    if (descriptor.one_time && one_time_completed[index]) {
+                        continue;
+                    }
                     const auto enabled = analyzer_enabled(context_.options(), descriptor.name);
                     if (enabled.has_value() && !*enabled &&
                         !(phase_cache_enabled && analyzer_cache_preferred[index])) {
                         continue;
                     }
-                    if (descriptor.priority < accepted_event.minimum_analyzer_priority &&
-                        !descriptor.priority_reentry_triggers.contains(accepted_event.kind)) {
-                        priority_suppressed_dispatches += accepted_source_events;
-                        continue;
-                    }
+                    // Every subscribed notification is eligible, even if a lower-priority analyzer emitted it.
+                    // AnalysisScheduler resets its scheduled flag before the callback, so newly discovered work
+                    // can requeue any earlier analyzer and must be drained before later phases continue.
                     triggered_dispatches += accepted_source_events;
                     auto& target = pending[index];
                     auto existing = std::find_if(target.begin(), target.end(), [&](const AnalysisEvent& queued) {
@@ -1166,6 +1195,9 @@ public:
         const auto restore_deferred_tasks = [&](const AnalyzerPhaseCacheSchedulerState& snapshot) {
             for (const auto& saved_task : snapshot.deferred_tasks) {
                 const PendingTask task = task_from_checkpoint(saved_task);
+                if (descriptors[task.index].one_time && one_time_completed[task.index]) {
+                    continue;
+                }
                 if (!scheduled.insert(task.index).second) {
                     throw std::runtime_error("Analyzer phase cache contains duplicate deferred tasks for " + task.name);
                 }
@@ -1204,6 +1236,16 @@ public:
             AnalyzerPhaseCacheSchedulerState snapshot =
                 read_phase_cache_scheduler(phase_cache_directory / "scheduler-state.beve", phase_cache_key);
             context_.read_cache_checkpoint(phase_cache_directory / "analysis-context.beve");
+            for (const auto& invocation : snapshot.invocations) {
+                if (invocation.invocation_count == 0U) {
+                    continue;
+                }
+                const auto descriptor = std::ranges::find(descriptors, invocation.name, &AnalyzerDescriptor::name);
+                if (descriptor != descriptors.end() && descriptor->one_time) {
+                    completed_one_time_analyzers_.insert(invocation.name);
+                    one_time_completed[static_cast<std::size_t>(descriptor - descriptors.begin())] = true;
+                }
+            }
             restore_deferred_tasks(snapshot);
             schedule_sequence = snapshot.schedule_sequence;
             processed_events = snapshot.processed_events;
@@ -1412,9 +1454,12 @@ public:
                 store_cache_phase();
                 continue;
             }
+            // The two storage queues share insertion ordinals, matching one Java FIFO queue at equal priorities.
             const bool disassembly_command_ready =
                 !cache_preferred_task && !disassembly_command_queue.empty() &&
-                (queue.empty() || disassembly_command_queue.top().priority <= queue.top().priority);
+                (queue.empty() || disassembly_command_queue.top().priority < queue.top().priority ||
+                 (disassembly_command_queue.top().priority == queue.top().priority &&
+                  disassembly_command_queue.top().sequence < queue.top().sequence));
             if (disassembly_command_ready) {
                 PendingDisassemblyCommand command = disassembly_command_queue.top();
                 disassembly_command_queue.pop();
@@ -1653,6 +1698,10 @@ public:
                     throw;
                 }
                 context_.pending_event_priority_floor_ = previous_priority_floor;
+                if (descriptor.one_time && !cancellation_.is_cancelled()) {
+                    one_time_completed[task.index] = true;
+                    completed_one_time_analyzers_.insert(task.name);
+                }
                 const auto analyzer_callback_elapsed = std::chrono::steady_clock::now() - analyzer_callback_started;
                 result.executed_analyzers.push_back(task.name);
                 if (progress_entry != analyzer_progress.end() &&
@@ -2037,6 +2086,8 @@ private:
     AnalysisContext& context_;
     AnalyzerRegistry registry_;
     CancellationToken cancellation_;
+    /// One-time callbacks are remembered across analysis-loop restarts for this manager/project lifetime.
+    std::unordered_set<std::string> completed_one_time_analyzers_;
     /// Observer retained for one manager lifetime and invoked only at aggregate analyzer lifecycle boundaries.
     AnalysisProgressHandler progress_handler_;
 };

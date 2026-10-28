@@ -29,11 +29,19 @@ namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 namespace {
 
-/// Reports whether a byte belongs to an existing code or data listing unit.
+/// Identifies native DataObjects that model Ghidra's virtual DefaultDataType rather than a sized undefined datatype.
+/// @param data Existing Listing object found at a boundary or within a candidate run.
+/// @return True only for the one-byte default undefined DataType; `undefined1`, `undefined8`, pointers, and alignment
+/// are defined under `DataDB.isDefined()` and therefore stop filler selection/counting.
+[[nodiscard]] bool is_default_undefined_data(const DataObject& data) noexcept {
+    return data.type == "undefined";
+}
+
+/// Reports whether a byte belongs to an instruction or defined data Listing unit.
 /// @param context Mutable listing state; the code query may lazily build its exact overlap index.
 /// @param address Byte address whose current definition status is requested.
 /// @param range_checks Counter incremented once per checked address for aggregate analyzer telemetry.
-/// @return True when an instruction or data unit already owns the byte.
+/// @return True for an instruction or any DataType other than Ghidra's exact DefaultDataType sentinel.
 /// @remarks Instructions use the shared neighbor/page-index query. Data units cannot overlap, so the nearest
 /// preceding ordered-map entry is the only data range that can contain this byte.
 [[nodiscard]] bool is_defined(AnalysisContext& context, Address address, std::size_t& range_checks) {
@@ -44,13 +52,14 @@ namespace {
     const auto& data = context.data();
     const auto next = data.lower_bound(address);
     if (next != data.end() && next->first == address) {
-        return true;
+        return !is_default_undefined_data(next->second);
     }
     if (next == data.begin()) {
         return false;
     }
     const auto previous = std::prev(next);
-    return previous->second.size != 0U && address - previous->first < previous->second.size;
+    return previous->second.size != 0U && address - previous->first < previous->second.size &&
+           !is_default_undefined_data(previous->second);
 }
 
 /// Finds the existing non-overlapping data object that owns one address.
@@ -76,9 +85,9 @@ namespace {
 /// @param context Mutable listing state used for exact code and data membership checks.
 /// @param function Function whose highest body range supplies the candidate boundary.
 /// @param range_checks Counter incremented by every code/data membership query.
-/// @return Boundary address and byte value, or no value for empty, overflowing, non-alignment-defined, or unreadable
-/// boundaries. Previously condensed alignment samples remain visible to Auto mode so its winner does not drift to a
-/// different byte pattern on an explicit repeat-analysis pass.
+/// @return Boundary address and byte value, or no value for empty, overflowing, defined/code-owned, or unreadable
+/// boundaries. Virtual and explicit DefaultDataType units remain eligible; sized `undefined8` and alignment are
+/// defined Data and are barriers.
 [[nodiscard]] std::optional<std::pair<Address, std::uint8_t>> first_filler_byte(AnalysisContext& context,
                                                                                 const Function& function,
                                                                                 std::size_t& range_checks) {
@@ -97,7 +106,7 @@ namespace {
         return std::nullopt;
     }
     const DataObject* existing_data = data_object_covering(context, address, range_checks);
-    if (existing_data != nullptr && !existing_data->alignment) {
+    if (existing_data != nullptr && !is_default_undefined_data(*existing_data)) {
         return std::nullopt;
     }
     const auto byte = context.image().read_byte(address);
@@ -271,8 +280,8 @@ void CondenseFillerBytesAnalyzer::analyze(AnalysisContext& context,
                 ++short_runs;
                 continue;
             }
-            // AlignmentDataType is represented as an alignment DataObject in the native listing model.
-            if (context.add_data(DataObject{sample.first, length, "alignment", "", false, true, false}))
+            // Ghidra's createData replaces undefined units but never overwrites defined Listing data or code.
+            if (context.add_alignment_data(DataObject{sample.first, length, "alignment", "", false, true, false}))
                 ++alignment_objects_added;
             else
                 ++alignment_object_noops;

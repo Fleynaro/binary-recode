@@ -12,6 +12,35 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
+/// Owns a unique temporary pattern root for tests that need precise XML rules.
+struct ScopedPatternDirectory {
+    /// Creates the directory used as one test context's pattern corpus.
+    ScopedPatternDirectory() {
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        root = std::filesystem::temp_directory_path() /
+               std::format("recode-function-start-patterns-{}", nonce);
+        std::filesystem::create_directories(root);
+    }
+
+    /// Removes the test-only corpus without masking the test's primary result.
+    ~ScopedPatternDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+
+    /// Writes the architecture-selected corpus file consumed by the PE analyzer.
+    /// @param xml Complete XML document parsed by the analyzer under test.
+    /// @return True when the corpus file was opened and all XML bytes were written.
+    [[nodiscard]] bool write(std::string_view xml) const {
+        std::ofstream output{root / "x86-64win_patterns.xml", std::ios::binary};
+        output.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+        return output.good();
+    }
+
+    /// Temporary directory passed through AnalysisOptions::pattern_root.
+    std::filesystem::path root;
+};
+
 /// Verifies the pattern phase creates both independent positive candidates while
 /// preserving the two already-defined compiler-generated negative candidates. A retained candidate from the earlier
 /// pre-search phase is injected to ensure it cannot suppress the ordinary x64 Windows corpus scan.
@@ -184,6 +213,116 @@ TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
     }));
 }
 
+/// Verifies paired patterns honor fixed-bit thresholds, nibble masks, alignment, marked starts, and callback bounds.
+/// The two fixture arrays intentionally share the pair bytes, so an address-limited event must select only one.
+TEST(FunctionStartSearchAnalyzerTest, AppliesPairedPatternRulesOnlyInsideCallbackRange) {
+    auto context = load_fixture("function_start_search");
+    const auto first = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                    [](const pe::ExportedSymbol& symbol) {
+                                        return symbol.name == "function_start_positive_pattern";
+                                    });
+    const auto second = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                     [](const pe::ExportedSymbol& symbol) {
+                                         return symbol.name == "function_start_positive_pattern_two";
+                                     });
+    ASSERT_NE(first, context.image().exported_symbols().end());
+    ASSERT_NE(second, context.image().exported_symbols().end());
+    const Address first_mark = first->address_va + 3U;
+    const Address second_mark = second->address_va + 3U;
+    const auto prefix = context.image().read_memory(first->address_va, 3U);
+    ASSERT_TRUE(prefix.has_value());
+
+    // Vary pair thresholds and the post-rule independently while keeping bytes and callback selection fixed.
+    const auto make_xml = [&](std::uint32_t total_bits, std::uint32_t post_bits, std::uint64_t align_mark) {
+        return std::format(
+            "<patternlist><patternpairs totalbits=\"{}\" postbits=\"{}\"><prepatterns>"
+            "<data>0x{:02x}{:02x}{:02x}</data></prepatterns><postpatterns>"
+            "<data>0x4. 0x83 0xec # high-nibble wildcard remains one fixed nibble\n</data>"
+            "<align mark=\"{}\" bits=\"3\"/><funcstart/></postpatterns></patternpairs></patternlist>",
+            total_bits, post_bits, (*prefix)[0], (*prefix)[1], (*prefix)[2], align_mark);
+    };
+    const std::uint64_t passing_alignment = (8U - (first->address_va % 8U)) % 8U;
+    ScopedPatternDirectory corpus;
+    ASSERT_TRUE(corpus.write(make_xml(44U, 20U, passing_alignment)));
+    context.options().pattern_root = corpus.root;
+
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {first_mark},
+                                          .memory_ranges = {{first_mark, first_mark}}}};
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, events, cancellation);
+
+    EXPECT_NE(context.function_at(first_mark), nullptr);
+    EXPECT_EQ(context.function_at(second_mark), nullptr)
+        << "a byte-identical match outside the callback AddressSet must not be searched";
+
+    auto threshold_context = load_fixture("function_start_search");
+    threshold_context.options().pattern_root = corpus.root;
+    ASSERT_TRUE(corpus.write(make_xml(45U, 20U, passing_alignment)));
+    const std::array threshold_events{AnalysisEvent{.kind = EventKind::memory_added,
+                                                    .addresses = {first_mark},
+                                                    .memory_ranges = {{first_mark, first_mark}}}};
+    FunctionStartAnalyzer threshold_analyzer;
+    CancellationToken threshold_cancellation;
+    threshold_analyzer.analyze(threshold_context, threshold_events, threshold_cancellation);
+    EXPECT_EQ(threshold_context.function_at(first_mark), nullptr)
+        << "totalbits above the exact 44 fixed-bit pair must reject the pattern";
+
+    auto alignment_context = load_fixture("function_start_search");
+    alignment_context.options().pattern_root = corpus.root;
+    const std::uint64_t failing_alignment = (passing_alignment + 1U) % 8U;
+    ASSERT_TRUE(corpus.write(make_xml(44U, 20U, failing_alignment)));
+    const std::array alignment_events{AnalysisEvent{.kind = EventKind::memory_added,
+                                                    .addresses = {first_mark},
+                                                    .memory_ranges = {{first_mark, first_mark}}}};
+    FunctionStartAnalyzer alignment_analyzer;
+    CancellationToken alignment_cancellation;
+    alignment_analyzer.analyze(alignment_context, alignment_events, alignment_cancellation);
+    EXPECT_EQ(alignment_context.function_at(first_mark), nullptr)
+        << "the alignment post-rule must check raw match start plus its declared mark";
+
+    auto post_threshold_context = load_fixture("function_start_search");
+    post_threshold_context.options().pattern_root = corpus.root;
+    ASSERT_TRUE(corpus.write(make_xml(44U, 21U, passing_alignment)));
+    const std::array post_threshold_events{AnalysisEvent{.kind = EventKind::memory_added,
+                                                         .addresses = {first_mark},
+                                                         .memory_ranges = {{first_mark, first_mark}}}};
+    FunctionStartAnalyzer post_threshold_analyzer;
+    CancellationToken post_threshold_cancellation;
+    post_threshold_analyzer.analyze(post_threshold_context, post_threshold_events, post_threshold_cancellation);
+    EXPECT_EQ(post_threshold_context.function_at(first_mark), nullptr)
+        << "postbits above the exact 20 fixed post bits must reject the pattern";
+}
+
+/// Verifies standalone XML mark attributes are used when `<data>` has no explicit `*` marker.
+TEST(FunctionStartSearchAnalyzerTest, UsesStandalonePatternMarkAttribute) {
+    auto context = load_fixture("function_start_search");
+    const auto target = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                     [](const pe::ExportedSymbol& symbol) {
+                                         return symbol.name == "function_start_positive_pattern";
+                                     });
+    ASSERT_NE(target, context.image().exported_symbols().end());
+    const Address mark = target->address_va + 3U;
+    const auto bytes = context.image().read_memory(target->address_va, 6U);
+    ASSERT_TRUE(bytes.has_value());
+    const auto pattern = std::format(
+        "<patternlist><pattern mark=\"3\"><data>0x{:02x}{:02x}{:02x} 0x{:02x}{:02x}{:02x}</data>"
+        "<funcstart/></pattern></patternlist>",
+        (*bytes)[0], (*bytes)[1], (*bytes)[2], (*bytes)[3], (*bytes)[4], (*bytes)[5]);
+    ScopedPatternDirectory corpus;
+    ASSERT_TRUE(corpus.write(pattern));
+    context.options().pattern_root = corpus.root;
+
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {mark},
+                                          .memory_ranges = {{mark, mark}}}};
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, events, cancellation);
+    EXPECT_NE(context.function_at(mark), nullptr);
+}
+
 /// Verifies a valid unreferenced leaf without a corpus pattern stays code rather than becoming a new function.
 /// @details The byte sequence is copied from a Ghidra-only GTA5 function; keeping it as a negative control tests
 /// whether Function Start Search itself can explain that missing entry before investigating surrounding analyzers.
@@ -204,7 +343,11 @@ TEST(FunctionStartSearchAnalyzerTest, DoesNotPromoteUnreferencedLeafWithoutStart
         std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_start_search" / "data" / "patterns";
     FunctionStartAnalyzer analyzer;
     CancellationToken cancellation;
-    analyzer.analyze(context, {}, cancellation);
+    const AddressRange selected_code{leaf->address_va, leaf->address_va + 14U};
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {selected_code.start},
+                                          .memory_ranges = {selected_code}}};
+    analyzer.analyze(context, events, cancellation);
 
     EXPECT_EQ(context.function_at(leaf->address_va), nullptr)
         << "The GTA5 leaf has no matching Function Start rule; another analyzer or prior Listing state must explain "

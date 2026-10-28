@@ -16,15 +16,34 @@ import std;
 
 /// Matches decoded native function bodies against the existing packed Function ID databases.
 export namespace recode::analyzer {
+
+/// Holds the names and uniqueness evidence from Ghidra's raw and underscore match-name strategies.
+/// @remarks This module does not link the program demangler, so demangler-derived strategies are omitted rather than
+/// approximated by parsing decorated names.
+struct FunctionIdMatchNameAnalysis final {
+    /// Sorted final labels after exact deduplication and leading-underscore comparison.
+    std::vector<std::string> names;
+    /// Smallest unique-name count across the raw and leading-underscore sets.
+    std::size_t most_optimistic_count{};
+    /// The final single label when these strategies prove uniqueness; otherwise no value.
+    std::optional<std::string> unique_name;
+};
+
+/// Resolves exact and underscore-equivalent FID names without approximating Ghidra's demangler behavior.
+/// @param candidate_names Raw names returned by equally scoring FID records; duplicates are removed during analysis.
+/// @return Sorted final names and uniqueness evidence from raw and underscore strategies.
+[[nodiscard]] FunctionIdMatchNameAnalysis analyze_function_id_match_names(
+    std::span<const std::string> candidate_names);
+
 class FunctionIdAnalyzer final : public Analyzer {
 public:
-    /// Returns the byte-analysis priority immediately before Function ID analysis.
+/// Returns Ghidra's one-time BYTE_ANALYZER trigger and priority for Function ID.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Hashes eligible functions, queries configured databases, and applies native labels/bookmarks.
     /// @param context Analysis state containing function bodies, decoded instructions, relocation records, and options.
     /// @param events Scheduled changes that caused this callback; the current selected function map is authoritative.
-    /// @param cancellation Cooperative stop signal checked between function hashes.
+    /// @param cancellation Cooperative stop signal checked during body/relation walks and between database lookups.
     /// @return No direct value; matching names, symbols, and bookmarks are applied to `context`.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 
@@ -39,6 +58,8 @@ private:
         bool create_analysis_bookmarks{};
         /// Whether compiler and source-language database filters are bypassed.
         bool ignore_database_filters{};
+        /// Normalized source-language identities used to filter candidate library records.
+        std::set<std::string> source_languages;
 
         /// Supports exact invalidation when caller-visible FID behavior settings change.
         friend bool operator==(const RunSettings&, const RunSettings&) = default;
@@ -165,42 +186,6 @@ void collect_database_paths(const AnalysisContext& context, std::vector<std::fil
 
 enum class MatchApplicationOutcome : std::uint8_t { applied, trusted_symbol_excluded, low_score_ambiguous_excluded };
 
-/// Removes balanced template argument lists from an MSVC-decorated name for a bounded ambiguity comparison.
-[[nodiscard]] std::string strip_template_arguments(std::string_view name) {
-    std::string result;
-    result.reserve(name.size());
-    std::size_t depth{};
-    for (const char character : name) {
-        if (character == '<') {
-            ++depth;
-        } else if (character == '>' && depth != 0U) {
-            --depth;
-        } else if (depth == 0U) {
-            result.push_back(character);
-        }
-    }
-    return depth == 0U ? result : std::string{name};
-}
-
-/// Counts candidate labels after the name normalization currently represented by the native port.
-/// This approximates Ghidra's underscore, common-base, and demangled-no-template checks for MSVC template names.
-[[nodiscard]] std::size_t normalized_match_name_count(const std::vector<std::string>& names) {
-    std::set<std::string> normalized_names;
-    std::set<std::string> template_stripped_names;
-    bool all_msvc_decorated = !names.empty();
-    for (const auto& name : names) {
-        const auto first_non_underscore = name.find_first_not_of('_');
-        const std::string_view base = first_non_underscore == std::string::npos
-                                          ? std::string_view{}
-                                          : std::string_view{name}.substr(first_non_underscore);
-        normalized_names.emplace(base);
-        all_msvc_decorated = all_msvc_decorated && base.starts_with('?');
-        template_stripped_names.insert(strip_template_arguments(base));
-    }
-    return all_msvc_decorated ? std::min(normalized_names.size(), template_stripped_names.size())
-                              : normalized_names.size();
-}
-
 /// Applies one best match unless Ghidra's trusted-symbol or low-score ambiguity rule suppresses all FID markup.
 /// @param context Analysis state that owns symbols, source priorities, and bookmarks.
 /// @param function Function whose exact entry is being considered for FID markup.
@@ -221,29 +206,32 @@ enum class MatchApplicationOutcome : std::uint8_t { applied, trusted_symbol_excl
         // Ghidra ApplyFidEntriesCommand exits before adding either labels or a bookmark for trusted entry symbols.
         return MatchApplicationOutcome::trusted_symbol_excluded;
     }
-    if (normalized_match_name_count(result.names) > 1U && !result.matches.empty() &&
+    const auto name_analysis = analyze_function_id_match_names(result.names);
+    if (name_analysis.most_optimistic_count > 1U && !result.matches.empty() &&
         result.matches.front().overall_score() < 30.0F) {
         // ApplyFidEntriesCommand exits before adding labels or a bookmark when its best name analysis is still
         // ambiguous below the multiple-name threshold. Previously native applied those outputs and only gated rename.
         return MatchApplicationOutcome::low_score_ambiguous_excluded;
     }
-    const auto limit = std::min<std::size_t>(context.options().function_id_maximum_matches, result.names.size());
-    const auto multiple = result.names.size() > 1U;
+    const auto limit = std::min<std::size_t>(context.options().function_id_maximum_matches, name_analysis.names.size());
+    const auto multiple = !name_analysis.unique_name.has_value();
     const auto prefix = multiple ? "Library Function - Multiple Matches,  " : "Library Function - Single Match,  ";
     for (std::size_t index = 0; index < limit; ++index) {
+        // Multiple candidates are alternatives, so none may displace the current primary name by insertion order.
         static_cast<void>(context.add_symbol(
-            SymbolRecord{function.entry, function.name, result.names[index], {}, "function_id", false, index == 0}));
+            SymbolRecord{function.entry, function.name, name_analysis.names[index], {}, "function_id", false,
+                         !multiple && index == 0U}));
     }
-    if (!multiple || (!result.matches.empty() && result.matches.front().overall_score() >= 30.0F)) {
+    if (name_analysis.unique_name) {
         // Ghidra's FidAnalyzer calls AutoAnalysisManager.functionModifierChanged() for FID locations after applying
         // names. Revisit the name-sensitive Call-Fixup Installer even though its normal byte/function phase (601)
         // precedes FID (799). The scoped floor keeps the reanalysis limited to this and later analyzer phases.
         AnalysisContext::ScopedEventPriorityFloor reanalysis_scope{context, 601};
-        static_cast<void>(context.set_function_name(function.entry, result.names.front()));
+        static_cast<void>(context.set_function_name(function.entry, *name_analysis.unique_name));
     }
     if (context.options().create_analysis_bookmarks) {
         static_cast<void>(context.add_bookmark(
-            Bookmark{function.entry, "Function ID Analyzer", std::string(prefix) + result.names.front()}));
+            Bookmark{function.entry, "Function ID Analyzer", std::string(prefix) + name_analysis.names.front()}));
     }
     return MatchApplicationOutcome::applied;
 }
@@ -284,9 +272,43 @@ enum class MatchApplicationOutcome : std::uint8_t { applied, trusted_symbol_excl
 
 } // namespace
 
-/// Returns FidAnalyzer's `FUNCTION_ID_ANALYSIS.before()` priority and function lifecycle events.
+/// Resolves candidate names using Ghidra's raw-name and underscore-only stages in sorted order.
+/// @param candidate_names Raw names from equally scoring database records; exact duplicates are removed first.
+/// @return Final names and the best uniqueness count available without a program-specific demangler.
+FunctionIdMatchNameAnalysis analyze_function_id_match_names(std::span<const std::string> candidate_names) {
+    const std::set<std::string> raw_names{candidate_names.begin(), candidate_names.end()};
+    FunctionIdMatchNameAnalysis result;
+    if (raw_names.empty()) {
+        return result;
+    }
+
+    std::set<std::string> similar_names;
+    for (const auto& raw_name : raw_names) {
+        const auto first_non_underscore = raw_name.find_first_not_of('_');
+        similar_names.emplace(first_non_underscore == std::string::npos ? std::string{}
+                                                                        : raw_name.substr(first_non_underscore));
+    }
+    result.most_optimistic_count = std::min(raw_names.size(), similar_names.size());
+
+    // Ghidra prefers the lexically first raw spelling when all candidates share one underscore-insensitive base.
+    if (raw_names.size() == 1U || similar_names.size() == 1U) {
+        result.names.push_back(*raw_names.begin());
+    } else if (raw_names.size() > similar_names.size()) {
+        result.names.assign(similar_names.begin(), similar_names.end());
+    } else {
+        result.names.assign(raw_names.begin(), raw_names.end());
+    }
+    if (result.names.size() == 1U) {
+        result.unique_name = result.names.front();
+    }
+    return result;
+}
+
+/// Returns FidAnalyzer's `FUNCTION_ID_ANALYSIS.before()` byte events and one-time analysis contract.
 AnalyzerDescriptor FunctionIdAnalyzer::descriptor() const {
-    return {"Function ID", 799, {EventKind::function_added, EventKind::function_changed}, {}};
+    AnalyzerDescriptor descriptor{"Function ID", 799, {EventKind::memory_added, EventKind::external_added}, {}};
+    descriptor.one_time = true;
+    return descriptor;
 }
 
 /// Uses the existing autonomous Function ID hasher/database instead of duplicating either subsystem.
@@ -371,11 +393,13 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         identification_cache_.clear();
         full_scan_required_ = true;
     }
+    const auto source_languages = source_language_ids(context.options());
     const RunSettings settings{
         .minimum_instruction_count = context.options().function_id_minimum_instructions,
         .maximum_names_per_match = context.options().function_id_maximum_matches,
         .create_analysis_bookmarks = context.options().create_analysis_bookmarks,
         .ignore_database_filters = context.options().function_id_ignore_database_filters,
+        .source_languages = source_languages,
     };
     if (!indexed_settings_ || *indexed_settings_ != settings) {
         // Threshold and output-option changes can affect functions absent from the triggering event batch.
@@ -546,7 +570,7 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
     const fid::ProgramInfo program{
         .language_id = language_id(context),
         .compiler_spec = std::string{"windows"},
-        .source_languages = source_language_ids(context.options()),
+        .source_languages = source_languages,
         .ignore_database_filters = context.options().function_id_ignore_database_filters,
     };
     std::size_t functions_examined{};
@@ -570,7 +594,14 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         }
         std::vector<sleigh_runtime::Instruction> instructions;
         instructions.reserve(function.instruction_starts.size());
+        std::size_t instruction_index{};
         for (const Address address : function.instruction_starts) {
+            if ((instruction_index++ % 256U) == 0U && cancellation.is_cancelled()) {
+                cancelled = true;
+                // A partial body walk is not a reusable negative hash result.
+                cached.hash_computed = false;
+                return std::nullopt;
+            }
             ++instructions_examined;
             const auto instruction = context.instructions().find(address);
             if (instruction == context.instructions().end()) {
@@ -606,6 +637,13 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
             return std::nullopt;
         }
         const auto hash = fid::Hasher::hash_sleigh_indexed(instructions, relocation_index);
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            // The underlying hasher has no stop parameter, so discard its output if cancellation arrived mid-call.
+            cached.hash.reset();
+            cached.hash_computed = false;
+            return std::nullopt;
+        }
         if (!hash) {
             ++hash_failures;
             return std::nullopt;
@@ -618,12 +656,21 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         std::map<std::uint64_t, fid::HashQuad> unique_children;
         std::map<std::uint64_t, fid::HashQuad> unique_parents;
         std::set<Address> visited_child_targets;
+        // Return before exposing a partial family; the caller will preserve retry coverage after cancellation.
         for (const Address instruction : function.instruction_starts) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                return;
+            }
             const auto* outgoing = context.reference_indices_from(instruction);
             if (outgoing == nullptr) {
                 continue;
             }
             for (const auto reference_index : *outgoing) {
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return;
+                }
                 if (reference_index >= context.references().size()) {
                     continue;
                 }
@@ -637,8 +684,13 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                     continue;
                 }
                 ++relation_hash_requests;
-                if (const auto hash = hash_function(*target)) {
+                const auto hash = hash_function(*target);
+                if (hash) {
                     unique_children.insert_or_assign(hash->full_hash, *hash);
+                }
+                if (cancelled || cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return;
                 }
             }
         }
@@ -650,11 +702,19 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
             parent_reference_targets.insert(thunk_entries->second.begin(), thunk_entries->second.end());
         }
         for (const Address target : parent_reference_targets) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                return;
+            }
             const auto* incoming = context.reference_indices_to(target);
             if (incoming == nullptr) {
                 continue;
             }
             for (const auto reference_index : *incoming) {
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return;
+                }
                 if (reference_index >= context.references().size()) {
                     continue;
                 }
@@ -668,8 +728,13 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                 }
                 ++call_relations_observed;
                 ++relation_hash_requests;
-                if (const auto hash = hash_function(*parent)) {
+                const auto hash = hash_function(*parent);
+                if (hash) {
                     unique_parents.insert_or_assign(hash->full_hash, *hash);
+                }
+                if (cancelled || cancellation.is_cancelled()) {
+                    cancelled = true;
+                    return;
                 }
             }
         }
@@ -704,6 +769,10 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                 .instructions_examined = instructions_examined,
                 .functions_examined = functions_examined,
             });
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
         }
         if (function->external) {
             auto& cached = identification_cache_[entry];
@@ -728,6 +797,15 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         }
         ++eligible_functions;
         const auto hash = hash_function(*function);
+        if (cancellation.is_cancelled()) {
+            auto& interrupted = identification_cache_[entry];
+            interrupted.hash.reset();
+            interrupted.hash_computed = false;
+            cancelled = true;
+        }
+        if (cancelled) {
+            break;
+        }
         if (!hash) {
             auto& cached = identification_cache_[entry];
             cached.children.clear();
@@ -740,6 +818,9 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         std::vector<fid::HashQuad> children;
         std::vector<fid::HashQuad> parents;
         call_family(*function, children, parents);
+        if (cancelled) {
+            break;
+        }
         auto& cached = identification_cache_[entry];
         const bool answer_is_unchanged = cached.identification_computed && cached.hash == hash &&
                                          cached.children == children && cached.parents == parents;
@@ -761,13 +842,25 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
         const fid::FunctionContext query{*hash, children, parents};
         std::vector<fid::Match> all_matches;
         for (const auto& database : databases_) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
             ++database_queries;
             const auto identified = database.identify(query, program);
+            if (cancellation.is_cancelled()) {
+                // Discard this database's completed answer rather than caching a partially aggregated result set.
+                cancelled = true;
+                break;
+            }
             if (!identified || identified->matches.empty()) {
                 continue;
             }
             ++database_matches;
             all_matches.insert(all_matches.end(), identified->matches.begin(), identified->matches.end());
+        }
+        if (cancelled) {
+            break;
         }
         cached.children = std::move(children);
         cached.parents = std::move(parents);

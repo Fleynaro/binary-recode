@@ -135,20 +135,21 @@ struct BytePattern {
     std::vector<MaskedByte> bytes;
     std::size_t mark_offset{};
     FunctionStartProperties properties;
+    /// Source XML offset used to restore file-order pattern indexes after pair expansion.
+    std::size_t source_offset{};
 };
 
-/// Parses one hexadecimal or binary token with bit/nibble wildcards.
+/// Parses one complete hexadecimal or binary token with bit/nibble wildcards.
+/// @param token Whitespace-delimited Ghidra pattern token, including `0x` for hexadecimal bytes.
+/// @return Parsed bytes, or an empty vector when the token is malformed or incomplete.
 [[nodiscard]] std::vector<MaskedByte> parse_pattern_token(std::string token) {
     std::vector<MaskedByte> bytes;
-    if (token.starts_with("0x") || token.starts_with("0X")) {
+    if (token.starts_with("0x")) {
         token.erase(0, 2);
-        if (std::any_of(token.begin(), token.end(), [](char value) {
+        if (token.empty() || token.size() % 2U != 0U || std::any_of(token.begin(), token.end(), [](char value) {
                 return value != '.' && std::isxdigit(static_cast<unsigned char>(value)) == 0;
             }))
             return {};
-        if (token.size() % 2 != 0) {
-            token.insert(token.begin(), '0');
-        }
         for (std::size_t index = 0; index < token.size(); index += 2) {
             MaskedByte byte;
             const auto nibble = [](char value) -> std::pair<std::uint8_t, std::uint8_t> {
@@ -189,21 +190,63 @@ struct BytePattern {
     return bytes;
 }
 
-/// Parses one `<data>` body and returns bytes plus the post-wildcard mark offset.
-[[nodiscard]] std::pair<std::vector<MaskedByte>, std::size_t> parse_data_body(std::string_view body) {
+/// Retains parsed data and distinguishes an omitted mark from a malformed byte token.
+struct ParsedPatternData {
+    /// Byte values and masks in source order.
     std::vector<MaskedByte> bytes;
-    std::size_t mark = 0;
-    std::istringstream tokens{std::string(body)};
-    std::string token;
-    while (tokens >> token) {
-        if (token == "*") {
-            mark = bytes.size();
-            continue;
+    /// Optional byte offset set by the source data's `*` marker.
+    std::optional<std::size_t> mark;
+    /// False when any non-comment token violates Ghidra's complete-byte grammar.
+    bool valid{true};
+};
+
+/// Parses one `<data>` body using Ghidra's byte-token, line-comment, and marker rules.
+/// @param body Text content of one XML data element.
+/// @return Parsed bytes, optional marker, and whether every token was complete and valid.
+[[nodiscard]] ParsedPatternData parse_data_body(std::string_view body) {
+    ParsedPatternData parsed_data;
+    std::size_t line_start = 0U;
+    while (line_start < body.size()) {
+        const std::size_t line_end = body.find('\n', line_start);
+        const std::size_t length = (line_end == std::string_view::npos ? body.size() : line_end) - line_start;
+        std::string_view line = body.substr(line_start, length);
+        if (const std::size_t comment = line.find('#'); comment != std::string_view::npos) {
+            line = line.substr(0U, comment);
         }
-        const auto parsed = parse_pattern_token(token);
-        bytes.insert(bytes.end(), parsed.begin(), parsed.end());
+        std::istringstream tokens{std::string{line}};
+        std::string token;
+        while (tokens >> token) {
+            if (token == "*") {
+                parsed_data.mark = parsed_data.bytes.size();
+                continue;
+            }
+            const auto bytes = parse_pattern_token(std::move(token));
+            if (bytes.empty()) {
+                parsed_data.valid = false;
+                parsed_data.bytes.clear();
+                return parsed_data;
+            }
+            parsed_data.bytes.insert(parsed_data.bytes.end(), bytes.begin(), bytes.end());
+        }
+        if (line_end == std::string_view::npos) {
+            break;
+        }
+        line_start = line_end + 1U;
     }
-    return {std::move(bytes), mark};
+    return parsed_data;
+}
+
+/// Counts cared-about bits for Ghidra's minimum pair thresholds.
+/// @param bytes Pattern bytes whose masks identify fixed bits.
+/// @return Number of fixed bits represented by the sequence.
+[[nodiscard]] std::uint64_t fixed_bit_count(std::span<const MaskedByte> bytes) {
+    std::uint64_t count = 0U;
+    for (const MaskedByte byte : bytes) {
+        for (std::uint8_t mask = byte.mask; mask != 0U; mask = static_cast<std::uint8_t>(mask & (mask - 1U))) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 /// Reads one XML attribute without imposing an XML-library dependency.
@@ -224,22 +267,28 @@ struct BytePattern {
     return std::string(tag.substr(start + key.size() + 1, end - start - key.size() - 1));
 }
 
-/// Converts Ghidra's after attribute into the native action enum.
+/// Converts Ghidra's prefix-matched after attribute into the native action enum.
+/// @param value XML value whose Java implementation is tested with `startsWith` semantics.
+/// @return Native predecessor category, or `none` for an unknown attribute value.
 [[nodiscard]] FunctionStartAfter parse_after(std::string_view value) {
-    if (value == "function")
+    if (value.starts_with("func"))
         return FunctionStartAfter::function;
-    if (value == "instruction")
+    if (value.starts_with("inst"))
         return FunctionStartAfter::instruction;
-    if (value == "data")
+    if (value.starts_with("data"))
         return FunctionStartAfter::data;
-    if (value == "ptr")
+    if (value.starts_with("ptr"))
         return FunctionStartAfter::pointer;
-    if (value == "defined")
+    if (value.starts_with("def"))
         return FunctionStartAfter::defined;
     return FunctionStartAfter::none;
 }
 
 /// Parses a funcstart or possiblefuncstart XML action and its constraints.
+/// @param tag Complete opening action tag including attributes.
+/// @param mark_offset Effective address offset relative to the matched first byte.
+/// @param alignment Optional Ghidra post-rule offset and alignment-mask bit count.
+/// @return Delayed action properties represented by the native candidate model.
 [[nodiscard]] FunctionStartProperties parse_action(std::string_view tag, std::size_t mark_offset,
                                                    std::optional<std::pair<std::int64_t, std::uint32_t>> alignment) {
     FunctionStartProperties properties;
@@ -256,30 +305,94 @@ struct BytePattern {
         properties.label = *value;
     properties.thunk = xml_attribute(tag, "thunk").has_value();
     properties.no_return = xml_attribute(tag, "noreturn").has_value();
-    if (const auto value = xml_attribute(tag, "validcode")) {
-        if (*value == "function") {
+    const auto valid_code = xml_attribute(tag, "validcode");
+    // Ghidra normalizes these two textual action values without changing numeric instruction counts.
+    const auto lowercase = [](std::string value) {
+        std::ranges::transform(value, value.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return value;
+    };
+    if (valid_code) {
+        const auto normalized = lowercase(*valid_code);
+        if (normalized == "function") {
             properties.valid_code.existing_function = true;
-        } else if (*value == "true" || *value == "subroutine") {
+        } else if (normalized == "true" || normalized == "subroutine") {
             properties.valid_code.subroutine = true;
-        } else if (const auto parsed = std::from_chars(value->data(), value->data() + value->size(),
-                                                       properties.valid_code.minimum_instructions);
-                   parsed.ec == std::errc{}) {
-            properties.valid_code.contiguous = true;
+        } else if (normalized != "false" && normalized != "0") {
+            const auto parsed = std::from_chars(valid_code->data(), valid_code->data() + valid_code->size(),
+                                                properties.valid_code.minimum_instructions);
+            if (parsed.ec == std::errc{} && parsed.ptr == valid_code->data() + valid_code->size()) {
+                properties.valid_code.contiguous = true;
+            } else {
+                properties.valid_code.minimum_instructions = 0U;
+            }
         }
     }
     if (const auto value = xml_attribute(tag, "validcodemax")) {
         std::uint32_t maximum = 0;
         const auto parsed = std::from_chars(value->data(), value->data() + value->size(), maximum);
-        if (parsed.ec == std::errc{})
+        if (parsed.ec == std::errc{} && parsed.ptr == value->data() + value->size() && maximum > 0U) {
             properties.valid_code.maximum_instructions = maximum;
+            if (!valid_code) {
+                properties.valid_code.subroutine = true;
+            }
+        }
     }
     if (const auto value = xml_attribute(tag, "contiguous"))
-        properties.valid_code.contiguous = *value != "false";
+        properties.valid_code.contiguous = lowercase(*value) != "false";
     if (alignment) {
         properties.alignment_mark = alignment->first;
         properties.alignment_bits = alignment->second;
     }
     return properties;
+}
+
+/// Parses a `<align>` post-rule attached to one standalone or paired pattern.
+/// @param tag Complete opening alignment tag including its `mark` and `bits` attributes.
+/// @return Alignment rule operands when both attributes are unsigned decimal integers.
+[[nodiscard]] std::optional<std::pair<std::int64_t, std::uint32_t>> parse_alignment(std::string_view tag) {
+    const auto mark = xml_attribute(tag, "mark");
+    const auto bits = xml_attribute(tag, "bits");
+    if (!mark || !bits) {
+        return std::nullopt;
+    }
+    std::int64_t mark_value{};
+    std::uint32_t bit_value{};
+    const auto mark_result = std::from_chars(mark->data(), mark->data() + mark->size(), mark_value);
+    const auto bit_result = std::from_chars(bits->data(), bits->data() + bits->size(), bit_value);
+    if (mark_result.ec != std::errc{} || mark_result.ptr != mark->data() + mark->size() ||
+        bit_result.ec != std::errc{} || bit_result.ptr != bits->data() + bits->size() || bit_value > 63U) {
+        return std::nullopt;
+    }
+    return std::pair{mark_value, bit_value};
+}
+
+/// Parses a pattern's XML mark attribute unless its data body supplies a `*` marker.
+/// @param xml Complete pattern-list source used to find the nearest enclosing pattern start.
+/// @param data_begin Offset of the opening `<data>` tag.
+/// @param body_mark Optional marker from the data body.
+/// @return Effective matched-byte offset, defaulting to Ghidra's zero mark.
+[[nodiscard]] std::size_t parse_pattern_mark(std::string_view xml, std::size_t data_begin,
+                                             std::optional<std::size_t> body_mark) {
+    if (body_mark) {
+        return *body_mark;
+    }
+    const auto pattern_begin = xml.rfind("<pattern", data_begin);
+    if (pattern_begin == std::string_view::npos) {
+        return 0U;
+    }
+    const auto pattern_end = xml.find('>', pattern_begin);
+    if (pattern_end == std::string_view::npos || pattern_end >= data_begin) {
+        return 0U;
+    }
+    const auto mark = xml_attribute(xml.substr(pattern_begin, pattern_end - pattern_begin + 1U), "mark");
+    if (!mark) {
+        return 0U;
+    }
+    std::size_t value{};
+    const auto result = std::from_chars(mark->data(), mark->data() + mark->size(), value);
+    return result.ec == std::errc{} && result.ptr == mark->data() + mark->size() ? value : 0U;
 }
 
 /// Selects the corpus that Ghidra's PE language/compiler constraints assign to one x86 image.
@@ -318,72 +431,133 @@ struct BytePattern {
         if (!matches_pe_pattern_corpus(filename, machine, pre_patterns)) {
             continue;
         }
+        const std::size_t file_patterns_begin = patterns.size();
         std::ifstream input(file.path());
         const std::string xml{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
         std::vector<std::pair<std::size_t, std::size_t>> pair_ranges;
-        std::size_t pair_cursor = 0;
+        std::size_t pair_cursor = 0U;
         while ((pair_cursor = xml.find("<patternpairs", pair_cursor)) != std::string::npos) {
-            const auto pair_end = xml.find("</patternpairs>", pair_cursor);
-            if (pair_end == std::string::npos)
+            const auto pair_open_end = xml.find('>', pair_cursor);
+            const auto pair_close = xml.find("</patternpairs>", pair_cursor);
+            if (pair_open_end == std::string::npos || pair_close == std::string::npos) {
                 break;
-            pair_ranges.emplace_back(pair_cursor, pair_end + 15);
-            const auto pre_begin = xml.find("<prepatterns>", pair_cursor);
-            const auto pre_end = xml.find("</prepatterns>", pre_begin);
-            const auto post_begin = xml.find("<postpatterns>", pair_cursor);
-            const auto post_end = xml.find("</postpatterns>", post_begin);
-            if (pre_begin != std::string::npos && pre_begin < pair_end && post_begin != std::string::npos &&
-                post_begin < pair_end && pre_end != std::string::npos && post_end != std::string::npos) {
-                std::vector<std::pair<std::vector<MaskedByte>, std::size_t>> prefixes;
-                std::vector<std::pair<std::vector<MaskedByte>, std::size_t>> suffixes;
-                for (std::size_t data = pre_begin; data < pre_end;) {
-                    const auto begin = xml.find("<data", data);
-                    if (begin == std::string::npos || begin >= pre_end)
-                        break;
-                    const auto start = xml.find('>', begin);
-                    const auto close = xml.find("</data>", start);
-                    if (start == std::string::npos || close == std::string::npos || close > pre_end)
-                        break;
-                    prefixes.push_back(parse_data_body(std::string_view(xml).substr(start + 1, close - start - 1)));
-                    data = close + 7;
+            }
+            const auto pair_end = pair_close + std::string_view{"</patternpairs>"}.size();
+            pair_ranges.emplace_back(pair_cursor, pair_end);
+            const std::string_view pair_tag{xml.data() + pair_cursor, pair_open_end - pair_cursor + 1U};
+            const auto total_bits_text = xml_attribute(pair_tag, "totalbits");
+            const auto post_bits_text = xml_attribute(pair_tag, "postbits");
+            std::uint64_t total_bits{};
+            std::uint64_t post_bits{};
+            if (!total_bits_text || !post_bits_text) {
+                pair_cursor = pair_end;
+                continue;
+            }
+            const auto total_result = std::from_chars(total_bits_text->data(),
+                                                      total_bits_text->data() + total_bits_text->size(), total_bits);
+            const auto post_result = std::from_chars(post_bits_text->data(),
+                                                     post_bits_text->data() + post_bits_text->size(), post_bits);
+            // Ghidra does not admit an unqualified pair with missing or malformed strength thresholds.
+            if (total_result.ec != std::errc{} ||
+                total_result.ptr != total_bits_text->data() + total_bits_text->size() ||
+                post_result.ec != std::errc{} || post_result.ptr != post_bits_text->data() + post_bits_text->size()) {
+                pair_cursor = pair_end;
+                continue;
+            }
+
+            const auto pre_begin = xml.find("<prepatterns>", pair_open_end);
+            const auto pre_end = pre_begin == std::string::npos ? std::string::npos : xml.find("</prepatterns>", pre_begin);
+            if (pre_begin == std::string::npos || pre_begin >= pair_close || pre_end == std::string::npos ||
+                pre_end >= pair_close) {
+                pair_cursor = pair_end;
+                continue;
+            }
+            std::vector<std::vector<MaskedByte>> prefixes;
+            for (std::size_t data = pre_begin; data < pre_end;) {
+                const auto begin = xml.find("<data", data);
+                if (begin == std::string::npos || begin >= pre_end) {
+                    break;
                 }
-                for (std::size_t data = post_begin; data < post_end;) {
-                    const auto begin = xml.find("<data", data);
-                    if (begin == std::string::npos || begin >= post_end)
-                        break;
-                    const auto start = xml.find('>', begin);
-                    const auto close = xml.find("</data>", start);
-                    if (start == std::string::npos || close == std::string::npos || close > post_end)
-                        break;
-                    suffixes.push_back(parse_data_body(std::string_view(xml).substr(start + 1, close - start - 1)));
-                    data = close + 7;
+                const auto open_end = xml.find('>', begin);
+                const auto close = open_end == std::string::npos ? std::string::npos : xml.find("</data>", open_end);
+                if (open_end == std::string::npos || close == std::string::npos || close > pre_end) {
+                    break;
                 }
-                const auto action = xml.find("<funcstart", post_end);
-                const auto possible = xml.find("<possiblefuncstart", post_end);
-                const auto action_begin =
-                    action != std::string::npos && action < pair_end
-                        ? action
-                        : (possible != std::string::npos && possible < pair_end ? possible : std::string::npos);
+                auto prefix = parse_data_body(std::string_view{xml}.substr(open_end + 1U, close - open_end - 1U));
+                // Invalid tokens cannot participate in a complete Ghidra byte sequence.
+                if (prefix.valid && !prefix.bytes.empty()) {
+                    prefixes.push_back(std::move(prefix.bytes));
+                }
+                data = close + std::string_view{"</data>"}.size();
+            }
+
+            std::size_t post_block = pre_end + std::string_view{"</prepatterns>"}.size();
+            while ((post_block = xml.find("<postpatterns>", post_block)) != std::string::npos && post_block < pair_close) {
+                const auto post_open_end = post_block + std::string_view{"<postpatterns>"}.size() - 1U;
+                const auto post_end = xml.find("</postpatterns>", post_open_end);
+                if (post_end == std::string::npos || post_end > pair_close) {
+                    break;
+                }
+                std::vector<std::vector<MaskedByte>> suffixes;
+                for (std::size_t data = post_open_end + 1U; data < post_end;) {
+                    const auto begin = xml.find("<data", data);
+                    if (begin == std::string::npos || begin >= post_end) {
+                        break;
+                    }
+                    const auto open_end = xml.find('>', begin);
+                    const auto close = open_end == std::string::npos ? std::string::npos : xml.find("</data>", open_end);
+                    if (open_end == std::string::npos || close == std::string::npos || close > post_end) {
+                        break;
+                    }
+                    auto suffix = parse_data_body(std::string_view{xml}.substr(open_end + 1U, close - open_end - 1U));
+                    // postbits filters suffixes before pairing; totalbits is then applied to each combination.
+                    if (suffix.valid && !suffix.bytes.empty() && fixed_bit_count(suffix.bytes) >= post_bits) {
+                        suffixes.push_back(std::move(suffix.bytes));
+                    }
+                    data = close + std::string_view{"</data>"}.size();
+                }
+
+                const auto function_action = xml.find("<funcstart", post_open_end);
+                const auto possible_action = xml.find("<possiblefuncstart", post_open_end);
+                const bool has_function_action = function_action != std::string::npos && function_action < post_end;
+                const bool has_possible_action = possible_action != std::string::npos && possible_action < post_end;
+                const auto action_begin = has_function_action && has_possible_action
+                                              ? std::min(function_action, possible_action)
+                                              : (has_function_action ? function_action
+                                                                     : (has_possible_action ? possible_action
+                                                                                           : std::string::npos));
+                const auto alignment_begin = xml.find("<align", post_open_end);
+                std::optional<std::pair<std::int64_t, std::uint32_t>> alignment;
+                if (alignment_begin != std::string::npos && alignment_begin < post_end) {
+                    const auto alignment_end = xml.find('>', alignment_begin);
+                    if (alignment_end != std::string::npos && alignment_end < post_end) {
+                        alignment = parse_alignment(
+                            std::string_view{xml}.substr(alignment_begin, alignment_end - alignment_begin + 1U));
+                    }
+                }
                 if (action_begin != std::string::npos) {
                     const auto action_end = xml.find('>', action_begin);
-                    if (action_end != std::string::npos) {
-                        for (const auto& prefix : prefixes) {
-                            for (const auto& suffix : suffixes) {
-                                if (prefix.first.empty() || suffix.first.empty())
+                    if (action_end != std::string::npos && action_end < post_end) {
+                        const auto action_tag = std::string_view{xml}.substr(action_begin, action_end - action_begin + 1U);
+                        for (const auto& suffix : suffixes) {
+                            for (const auto& prefix : prefixes) {
+                                if (fixed_bit_count(prefix) + fixed_bit_count(suffix) < total_bits) {
                                     continue;
+                                }
                                 BytePattern pattern;
-                                pattern.bytes = prefix.first;
-                                pattern.mark_offset = pattern.bytes.size() + suffix.second;
-                                pattern.bytes.insert(pattern.bytes.end(), suffix.first.begin(), suffix.first.end());
-                                pattern.properties = parse_action(
-                                    std::string_view(xml).substr(action_begin, action_end - action_begin + 1),
-                                    pattern.mark_offset, std::nullopt);
+                                pattern.mark_offset = prefix.size();
+                                pattern.source_offset = pair_cursor;
+                                pattern.bytes = prefix;
+                                pattern.bytes.insert(pattern.bytes.end(), suffix.begin(), suffix.end());
+                                pattern.properties = parse_action(action_tag, pattern.mark_offset, alignment);
                                 patterns.push_back(std::move(pattern));
                             }
                         }
                     }
                 }
+                post_block = post_end + std::string_view{"</postpatterns>"}.size();
             }
-            pair_cursor = pair_end + 15;
+            pair_cursor = pair_end;
         }
         std::size_t cursor = 0;
         while ((cursor = xml.find("<data", cursor)) != std::string::npos) {
@@ -400,17 +574,23 @@ struct BytePattern {
                 continue;
             }
             BytePattern pattern;
-            auto [bytes, mark] = parse_data_body(std::string_view(xml).substr(data_start + 1, end - data_start - 1));
-            pattern.bytes = std::move(bytes);
-            pattern.mark_offset = mark;
+            auto parsed_data = parse_data_body(std::string_view{xml}.substr(data_start + 1U, end - data_start - 1U));
+            if (!parsed_data.valid || parsed_data.bytes.empty()) {
+                cursor = end + std::string_view{"</data>"}.size();
+                continue;
+            }
+            pattern.bytes = std::move(parsed_data.bytes);
+            pattern.mark_offset = parse_pattern_mark(xml, cursor, parsed_data.mark);
+            pattern.source_offset = xml.rfind("<pattern", cursor);
             const auto pattern_end = xml.find("</pattern>", end);
             const auto action_begin = xml.find("<funcstart", end);
             const auto possible_begin = xml.find("<possiblefuncstart", end);
-            const auto action =
-                action_begin != std::string::npos && action_begin < pattern_end
-                    ? action_begin
-                    : (possible_begin != std::string::npos && possible_begin < pattern_end ? possible_begin
-                                                                                           : std::string::npos);
+            const auto action = action_begin != std::string::npos && action_begin < pattern_end
+                                    ? std::min(action_begin, possible_begin == std::string::npos ? action_begin
+                                                                                               : possible_begin)
+                                    : (possible_begin != std::string::npos && possible_begin < pattern_end
+                                           ? possible_begin
+                                           : std::string::npos);
             if (action != std::string::npos) {
                 const auto action_end = xml.find('>', action);
                 std::optional<std::pair<std::int64_t, std::uint32_t>> alignment;
@@ -419,21 +599,8 @@ struct BytePattern {
                     (pattern_end == std::string::npos || align_begin < pattern_end)) {
                     const auto align_end = xml.find('>', align_begin);
                     if (align_end != std::string::npos) {
-                        const auto mark = xml_attribute(
-                            std::string_view(xml).substr(align_begin, align_end - align_begin + 1), "mark");
-                        const auto bits = xml_attribute(
-                            std::string_view(xml).substr(align_begin, align_end - align_begin + 1), "bits");
-                        if (mark && bits) {
-                            std::int64_t mark_value = 0;
-                            std::uint32_t bit_value = 0;
-                            const auto mark_result =
-                                std::from_chars(mark->data(), mark->data() + mark->size(), mark_value);
-                            const auto bit_result =
-                                std::from_chars(bits->data(), bits->data() + bits->size(), bit_value);
-                            if (mark_result.ec == std::errc{} && bit_result.ec == std::errc{}) {
-                                alignment = std::pair{mark_value, bit_value};
-                            }
-                        }
+                        alignment = parse_alignment(
+                            std::string_view{xml}.substr(align_begin, align_end - align_begin + 1U));
                     }
                 }
                 if (action_end != std::string::npos) {
@@ -445,6 +612,10 @@ struct BytePattern {
                 patterns.push_back(std::move(pattern));
             cursor = end + 7;
         }
+        std::stable_sort(patterns.begin() + static_cast<std::ptrdiff_t>(file_patterns_begin), patterns.end(),
+                         [](const BytePattern& left, const BytePattern& right) {
+                             return left.source_offset < right.source_offset;
+                         });
     }
     return patterns;
 }
@@ -524,8 +695,42 @@ struct BytePattern {
 /// @return No direct value; matching candidates and their action properties are retained in the context.
 void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent> events,
                         CancellationToken& cancellation, bool pre_patterns) {
+    std::vector<AddressRange> search_ranges;
+    for (const AnalysisEvent& event : events) {
+        // Only memory-added callbacks run this corpus search; unrelated event families cannot authorize byte scans.
+        if (event.kind != EventKind::memory_added) {
+            continue;
+        }
+        for (const AddressRange& range : event.memory_ranges) {
+            if (range.start <= range.end) {
+                search_ranges.push_back(range);
+            }
+        }
+        for (const Address address : event.addresses) {
+            search_ranges.push_back(AddressRange{address, address});
+        }
+    }
+    std::ranges::sort(search_ranges, {}, &AddressRange::start);
+    std::vector<AddressRange> merged_search_ranges;
+    for (const AddressRange& range : search_ranges) {
+        if (merged_search_ranges.empty()) {
+            merged_search_ranges.push_back(range);
+            continue;
+        }
+        AddressRange& previous = merged_search_ranges.back();
+        if (range.start <= previous.end ||
+            (previous.end != std::numeric_limits<Address>::max() && range.start == previous.end + 1U)) {
+            previous.end = std::max(previous.end, range.end);
+        } else {
+            merged_search_ranges.push_back(range);
+        }
+    }
+    if (merged_search_ranges.empty()) {
+        // An empty callback set means no search, not the whole executable image.
+        return;
+    }
+
     std::set<Address> candidates;
-    static_cast<void>(events);
     const auto patterns = load_patterns(resolve_pattern_root(context), context.image().coff_header().machine,
                                         pre_patterns);
     if (!patterns.empty()) {
@@ -548,138 +753,198 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         }
         constexpr std::uint64_t scan_chunk_size = 1U << 20U;
         std::uint64_t total_scan_bytes{};
-        const auto event_touches_region = [&events](const auto& region) {
-            if (events.empty()) {
-                return true;
+        const auto merge_ranges = [](std::vector<AddressRange> ranges) {
+            std::ranges::sort(ranges, {}, &AddressRange::start);
+            std::vector<AddressRange> merged;
+            for (const AddressRange& range : ranges) {
+                if (merged.empty()) {
+                    merged.push_back(range);
+                    continue;
+                }
+                AddressRange& previous = merged.back();
+                if (range.start <= previous.end ||
+                    (previous.end != std::numeric_limits<Address>::max() && range.start == previous.end + 1U)) {
+                    previous.end = std::max(previous.end, range.end);
+                } else {
+                    merged.push_back(range);
+                }
             }
-            if (region.size == 0U ||
-                region.start > std::numeric_limits<Address>::max() - static_cast<Address>(region.size - 1U)) {
-                return false;
-            }
-            const Address region_end = region.start + static_cast<Address>(region.size - 1U);
-            return std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
-                const bool point_touches = std::any_of(event.addresses.begin(), event.addresses.end(),
-                                                       [&](Address address) {
-                                                           return address >= region.start && address <= region_end;
-                                                       });
-                const bool range_touches = std::any_of(event.memory_ranges.begin(), event.memory_ranges.end(),
-                                                       [&](const AddressRange& range) {
-                                                           return range.start <= region_end && range.end >= region.start;
-                                                       });
-                return point_touches || range_touches;
-            });
+            return merged;
         };
+        const auto selected_address = [&merged_search_ranges](Address address) {
+            const auto range = std::lower_bound(merged_search_ranges.begin(), merged_search_ranges.end(), address,
+                                                [](const AddressRange& candidate, Address value) {
+                                                    return candidate.end < value;
+                                                });
+            return range != merged_search_ranges.end() && range->contains(address);
+        };
+        struct RegionScan {
+            /// Inclusive last address; this prevents match lookahead crossing a Ghidra memory block.
+            Address end{};
+            /// Bounded raw-pattern start ranges whose effective marks belong to the callback AddressSet.
+            std::vector<AddressRange> ranges;
+        };
+        std::vector<RegionScan> region_scans;
         for (const auto& region : context.image().memory_regions()) {
-            if (!region.executable) {
+            // Ghidra searches executable initialized blocks independently; ranges never bridge a PE region boundary.
+            if (!region.executable || !region.initialized || region.size == 0U ||
+                region.start > std::numeric_limits<Address>::max() - static_cast<Address>(region.size - 1U)) {
                 continue;
             }
-            const bool touched = event_touches_region(region);
-            if (touched && region.size <= std::numeric_limits<std::uint64_t>::max() - total_scan_bytes) {
-                total_scan_bytes += region.size;
+            RegionScan scan{region.start + static_cast<Address>(region.size - 1U), {}};
+            for (const BytePattern& pattern : patterns) {
+                if (pattern.mark_offset > scan.end - region.start) {
+                    continue;
+                }
+                for (const AddressRange& selected : merged_search_ranges) {
+                    if (selected.end < pattern.mark_offset) {
+                        continue;
+                    }
+                    Address first = selected.start > pattern.mark_offset ? selected.start - pattern.mark_offset : 0U;
+                    Address last = selected.end - pattern.mark_offset;
+                    first = std::max(first, region.start);
+                    last = std::min(last, scan.end - pattern.mark_offset);
+                    if (first <= last) {
+                        scan.ranges.push_back(AddressRange{first, last});
+                    }
+                }
+            }
+            scan.ranges = merge_ranges(std::move(scan.ranges));
+            for (const AddressRange& range : scan.ranges) {
+                const Address length = range.end - range.start + 1U;
+                if (length <= std::numeric_limits<std::uint64_t>::max() - total_scan_bytes) {
+                    total_scan_bytes += length;
+                } else {
+                    total_scan_bytes = std::numeric_limits<std::uint64_t>::max();
+                }
+            }
+            if (!scan.ranges.empty()) {
+                region_scans.push_back(std::move(scan));
             }
         }
         std::uint64_t scanned_bytes{};
-        for (const auto& region : context.image().memory_regions()) {
-            if (!region.executable) {
-                continue;
-            }
-            const bool touched = event_touches_region(region);
-            if (!touched) {
-                continue;
-            }
-            for (std::uint64_t offset = 0; offset < region.size;) {
-                if (cancellation.is_cancelled()) {
-                    return;
-                }
-                const std::uint64_t scan_size = std::min(scan_chunk_size, region.size - offset);
-                const std::uint64_t available_size = std::min(
-                    region.size - offset,
-                    scan_size + static_cast<std::uint64_t>(maximum_pattern_size == 0U ? 0U
-                                                                                     : maximum_pattern_size - 1U));
-                const Address chunk_start = region.start + offset;
-                const auto chunk = context.image().read_memory(chunk_start, available_size);
-                if (chunk) {
-                    for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
-                        if ((index_in_chunk & 0xffffU) == 0U && cancellation.is_cancelled()) {
-                            return;
-                        }
-                        const auto address = chunk_start + index_in_chunk;
-                        const auto byte_value = (*chunk)[static_cast<std::size_t>(index_in_chunk)];
-                        for (const auto pattern_index : patterns_by_first_byte[byte_value]) {
-                            const auto& pattern = patterns[pattern_index];
-                            const auto remaining = chunk->size() - static_cast<std::size_t>(index_in_chunk);
-                            if (!matches_pattern(
-                                    std::span<const std::uint8_t>{chunk->data() + index_in_chunk, remaining}, pattern)) {
-                                continue;
+        for (const RegionScan& region_scan : region_scans) {
+            for (const AddressRange& scan_range : region_scan.ranges) {
+                for (Address chunk_start = scan_range.start; chunk_start <= scan_range.end;) {
+                    if (cancellation.is_cancelled()) {
+                        return;
+                    }
+                    const std::uint64_t scan_size = std::min<std::uint64_t>(
+                        scan_chunk_size, scan_range.end - chunk_start + 1U);
+                    const std::uint64_t region_remaining = region_scan.end - chunk_start + 1U;
+                    const std::uint64_t lookahead = static_cast<std::uint64_t>(maximum_pattern_size - 1U);
+                    const std::uint64_t available_size = std::min(
+                        region_remaining, scan_size > std::numeric_limits<std::uint64_t>::max() - lookahead
+                                              ? std::numeric_limits<std::uint64_t>::max()
+                                              : scan_size + lookahead);
+                    const auto chunk = context.image().read_memory(chunk_start, available_size);
+                    if (chunk) {
+                        for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
+                            if ((index_in_chunk & 0xffffU) == 0U && cancellation.is_cancelled()) {
+                                return;
                             }
+                            const auto address = chunk_start + index_in_chunk;
+                            const auto byte_value = (*chunk)[static_cast<std::size_t>(index_in_chunk)];
+                            for (const auto pattern_index : patterns_by_first_byte[byte_value]) {
+                                const auto& pattern = patterns[pattern_index];
+                                const auto remaining = chunk->size() - static_cast<std::size_t>(index_in_chunk);
+                                if (!matches_pattern(std::span<const std::uint8_t>{chunk->data() + index_in_chunk,
+                                                                                   remaining},
+                                                     pattern)) {
+                                    continue;
+                                }
+                                if (pattern.mark_offset > std::numeric_limits<Address>::max() - address) {
+                                    continue;
+                                }
                             const Address effective = address + pattern.mark_offset;
-                            if (effective < region.start || effective - region.start >= region.size) {
+                            // The selected set contains effective marks; raw match bytes may legally precede its edge.
+                            if (effective > region_scan.end || !selected_address(effective)) {
                                 continue;
                             }
-                            auto properties = pattern.properties;
-                            properties.pattern_mark_offset = pattern.mark_offset;
-                            // Retain this match in the trace because delayed action validation can reject it without
-                            // ever reaching the shared function-creation routine.
-                            if (candidates.insert(effective).second) {
-                                context.report_function_candidate_decision(
-                                    effective, "Function Start Search", "observed",
-                                    "byte_pattern_match:index=" + std::to_string(pattern_index));
-                                static_cast<void>(context.mark_potential_function_start(
-                                    effective, pattern_index, std::move(properties)));
-                                break;
+                            if (pattern.properties.alignment_bits != 0U) {
+                                const Address mask = (std::uint64_t{1} << pattern.properties.alignment_bits) - 1U;
+                                const Address aligned_offset =
+                                    address + static_cast<Address>(pattern.properties.alignment_mark);
+                                // AlignRule is evaluated at the raw match start, not at the effective function mark.
+                                if ((aligned_offset & mask) != 0U) {
+                                        continue;
+                                    }
+                                }
+                                auto properties = pattern.properties;
+                                properties.pattern_mark_offset = pattern.mark_offset;
+                                // Retain this match in the trace because delayed action validation can reject it
+                                // without ever reaching the shared function-creation routine.
+                                if (candidates.insert(effective).second) {
+                                    context.report_function_candidate_decision(
+                                        effective, "Function Start Search", "observed",
+                                        "byte_pattern_match:index=" + std::to_string(pattern_index));
+                                    static_cast<void>(context.mark_potential_function_start(
+                                        effective, pattern_index, std::move(properties)));
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        // A malformed or split mapping should preserve the old per-pattern read behavior for this chunk.
+                        for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
+                            if (cancellation.is_cancelled()) {
+                                return;
+                            }
+                            const Address address = chunk_start + index_in_chunk;
+                            for (const auto pattern_index : patterns_by_first_byte[
+                                     context.image().read_byte(address).value_or(std::uint8_t{})]) {
+                                const auto& pattern = patterns[pattern_index];
+                                const auto bytes = context.image().read_memory(address, pattern.bytes.size());
+                                if (!bytes || !matches_pattern(std::span<const std::uint8_t>{*bytes}, pattern)) {
+                                    continue;
+                                }
+                                if (pattern.mark_offset > std::numeric_limits<Address>::max() - address) {
+                                    continue;
+                                }
+                                const Address effective = address + pattern.mark_offset;
+                                if (effective > region_scan.end || !selected_address(effective)) {
+                                    continue;
+                                }
+                                if (pattern.properties.alignment_bits != 0U) {
+                                    const Address mask = (std::uint64_t{1} << pattern.properties.alignment_bits) - 1U;
+                                    const Address aligned_offset =
+                                        address + static_cast<Address>(pattern.properties.alignment_mark);
+                                    // The fallback path must use the same raw-start post-rule as the chunk matcher.
+                                    if ((aligned_offset & mask) != 0U) {
+                                        continue;
+                                    }
+                                }
+                                auto properties = pattern.properties;
+                                properties.pattern_mark_offset = pattern.mark_offset;
+                                // Keep the fallback read path's decision evidence aligned with the optimized chunk
+                                // path.
+                                if (candidates.insert(effective).second) {
+                                    context.report_function_candidate_decision(
+                                        effective, "Function Start Search", "observed",
+                                        "byte_pattern_match:index=" + std::to_string(pattern_index));
+                                    static_cast<void>(context.mark_potential_function_start(
+                                        effective, pattern_index, std::move(properties)));
+                                    break;
+                                }
                             }
                         }
                     }
-                } else {
-                    // A malformed or split mapping should preserve the old per-pattern read behavior for this chunk.
-                    for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
-                        if (cancellation.is_cancelled()) {
-                            return;
-                        }
-                        const Address address = chunk_start + index_in_chunk;
-                        for (const auto pattern_index : patterns_by_first_byte[
-                                 context.image().read_byte(address).value_or(std::uint8_t{})]) {
-                            const auto& pattern = patterns[pattern_index];
-                            const auto bytes = context.image().read_memory(address, pattern.bytes.size());
-                            if (!bytes || !matches_pattern(std::span<const std::uint8_t>{*bytes}, pattern)) {
-                                continue;
-                            }
-                            const Address effective = address + pattern.mark_offset;
-                            if (effective < region.start || effective - region.start >= region.size) {
-                                continue;
-                            }
-                            auto properties = pattern.properties;
-                            properties.pattern_mark_offset = pattern.mark_offset;
-                            // Keep the fallback read path's decision evidence aligned with the optimized chunk path.
-                            if (candidates.insert(effective).second) {
-                                context.report_function_candidate_decision(
-                                    effective, "Function Start Search", "observed",
-                                    "byte_pattern_match:index=" + std::to_string(pattern_index));
-                                static_cast<void>(context.mark_potential_function_start(
-                                    effective, pattern_index, std::move(properties)));
-                                break;
-                            }
-                        }
+                    if (scan_size > scan_range.end - chunk_start) {
+                        break;
                     }
+                    chunk_start += scan_size;
+                    scanned_bytes += scan_size;
+                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                        .analyzer = pre_patterns ? "Function Start Pre Search" : "Function Start Search",
+                        .phase = "scanning executable bytes for patterns",
+                        .completed = scanned_bytes,
+                        .total = total_scan_bytes,
+                        .instructions_examined = context.instructions().size(),
+                        .references_examined = context.references().size(),
+                        .functions_examined = context.functions().size(),
+                    });
                 }
-                offset += scan_size;
-                scanned_bytes += scan_size;
-                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                    .analyzer = pre_patterns ? "Function Start Pre Search" : "Function Start Search",
-                    .phase = "scanning executable bytes for patterns",
-                    .completed = scanned_bytes,
-                    .total = total_scan_bytes,
-                    .instructions_examined = context.instructions().size(),
-                    .references_examined = context.references().size(),
-                    .functions_examined = context.functions().size(),
-                });
             }
-        }
-    }
-    std::size_t pattern_index = 0;
-    for (const Address candidate : candidates) {
-        if (!context.functions().contains(candidate) && context.executable_region(candidate)) {
-            static_cast<void>(context.mark_potential_function_start(candidate, pattern_index++));
         }
     }
 }
@@ -841,7 +1106,6 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     if (properties.valid_code.existing_function)
         return context.function_at(address) != nullptr || reject("valid_code_requires_existing_function_entry");
     const bool has_valid_code_constraint = properties.valid_code.minimum_instructions != 0 ||
-                                           properties.valid_code.maximum_instructions.has_value() ||
                                            properties.valid_code.subroutine;
     if (!has_valid_code_constraint)
         return true;

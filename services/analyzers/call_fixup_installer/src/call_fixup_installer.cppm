@@ -1,3 +1,7 @@
+// Module purpose: Match native function names to adapter-supplied compiler call-fixup metadata, preserve an existing
+// fixup assignment, and mark direct caller edges terminal when either the function or its payload does not return.
+// This module deliberately leaves AnalyzerType scheduling, protected listing repair, payload resolution, and p-code
+// execution to shared infrastructure so its event-time decisions remain bounded to supplied addresses and references.
 export module analyzer_call_fixup_installer;
 
 import analyzer;
@@ -7,20 +11,30 @@ import std;
 // Original source:
 // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/CallFixupAnalyzer.java
 
-/// Installs supplied compiler-spec fixup mappings and repairs known non-fallthrough callers.
+/// Installs supplied compiler-spec fixup mappings and repairs callers of already-terminal functions or payloads.
+/// The analyzer owns only mapping lookup and direct caller-flow decisions; shared scheduling, listing damage repair,
+/// compiler-spec discovery, and injected-p-code execution remain separate infrastructure responsibilities.
 export namespace recode::analyzer {
+/// Applies the current adapter mapping snapshot without replacing an existing function fixup or conflating payload
+/// termination with the function's independent no-return modifier.
 class CallFixupInstallerAnalyzer final : public Analyzer {
 public:
     /// Constructs an installer with immutable compiler-spec mappings.
+    /// @param rules Optional target-to-fixup mappings for focused adapters; an empty list selects context options.
     explicit CallFixupInstallerAnalyzer(std::vector<CallFixupRule> rules = {});
 
-    /// Returns the original analyzer identity and DISASSEMBLY.after() priority.
+    /// Returns function lifecycle notifications at Ghidra's priority; modifier-only subscription remains a shared gap.
+    /// @return Function add/change descriptor at priority 301, with no reference/name event trigger.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
-    /// Applies target matching, fixup evidence, no-return state, and caller flow repairs.
+    /// Applies target matching, preserves existing fixups, and repairs caller flow without inventing function flags.
+    /// @param context Mutable analysis listing and function state used for mapping, metadata, and caller updates.
+    /// @param events Scheduled function lifecycle batches; reference-only events are intentionally not subscribed.
+    /// @param cancellation Cooperative stop token checked between affected functions and caller repairs.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
 
 private:
+    /// Immutable adapter mappings retained for focused direct-analyzer use; production may instead use context options.
     std::vector<CallFixupRule> rules_;
 };
 } // namespace recode::analyzer
@@ -50,26 +64,48 @@ namespace {
     return output.str();
 }
 
-/// Returns the compiler-spec target name variants used by the Java analyzer.
-[[nodiscard]] std::array<std::string, 3> target_variants(std::string_view name) {
+/// Removes every library-conflict marker as Java's String.replace call does before target lookup.
+/// @param name Function spelling, possibly containing one or more library conflict markers.
+/// @return A copy with every literal `libID_conflict_` occurrence removed.
+[[nodiscard]] std::string normalize_function_name(std::string_view name) {
     std::string normalized(name);
     constexpr std::string_view conflict = "libID_conflict_";
-    if (normalized.starts_with(conflict)) {
-        normalized.erase(0, conflict.size());
+    std::size_t position{};
+    while ((position = normalized.find(conflict, position)) != std::string::npos) {
+        normalized.erase(position, conflict.size());
     }
+    return normalized;
+}
+
+/// Returns the compiler-spec target name variants in Java's lookup-precedence order.
+/// @param name Function spelling after library-conflict marker removal.
+/// @return The exact, one-leading-underscore, and two-leading-underscore spellings, in that order.
+[[nodiscard]] std::array<std::string, 3> target_variants(std::string_view name) {
+    const std::string normalized = normalize_function_name(name);
     return {normalized, "_" + normalized, "__" + normalized};
 }
 
-/// Finds a matching supplied compiler-spec rule for one native function name.
+/// Finds a supplied compiler-spec rule using Java's exact-name-first fallback order.
+/// @param rules Adapter-supplied target-to-fixup mappings, kept in their source order for duplicate exact targets.
+/// @param name Current primary function name.
+/// @return The first rule matching the most specific spelling, or null when none matches.
 [[nodiscard]] const CallFixupRule* find_rule(std::span<const CallFixupRule> rules, std::string_view name) {
     const auto variants = target_variants(name);
-    const auto rule = std::find_if(rules.begin(), rules.end(), [&](const CallFixupRule& candidate) {
-        return std::find(variants.begin(), variants.end(), candidate.target_name) != variants.end();
-    });
-    return rule == rules.end() ? nullptr : &*rule;
+    for (const auto& variant : variants) {
+        const auto rule = std::find_if(rules.begin(), rules.end(), [&](const CallFixupRule& candidate) {
+            return candidate.target_name == variant;
+        });
+        if (rule != rules.end()) {
+            return &*rule;
+        }
+    }
+    return nullptr;
 }
 
 /// Repairs direct call references to a non-fallthrough function using the flow override and body rebuild APIs.
+/// @param context Analysis state whose incoming call references and caller bodies are updated.
+/// @param target Local function entry whose terminal behavior must propagate to direct callers.
+/// @return Number of distinct call sites changed to `CALL_RETURN`.
 std::size_t repair_callers(AnalysisContext& context, Address target) {
     std::size_t repaired_callers{};
     const auto* incoming = context.reference_indices_to(target);
@@ -112,17 +148,20 @@ std::size_t repair_callers(AnalysisContext& context, Address target) {
 } // namespace
 
 /// Stores the compiler-spec target mappings without copying or parsing compiler-spec XML.
+/// @param rules Target-to-payload mappings copied into the analyzer's immutable adapter snapshot.
 CallFixupInstallerAnalyzer::CallFixupInstallerAnalyzer(std::vector<CallFixupRule> rules) : rules_(std::move(rules)) {}
 
 /// Returns the Call-Fixup Installer priority and function lifecycle contract.
+/// @return The existing single native descriptor; separate Ghidra analyzer types await shared scheduler support.
 AnalyzerDescriptor CallFixupInstallerAnalyzer::descriptor() const {
-    // Local function mutations follow the Java FunctionAnalyzer contract. Reference events are needed because the
-    // native scheduler can discover a direct call edge after a no-return function event has already run.
-    return {"Call-Fixup Installer", 601,
-            {EventKind::function_added, EventKind::function_changed, EventKind::reference_added}, {}};
+    // Java registers the primary CallFixupAnalyzer at DISASSEMBLY.after() == 301, not late reference-analysis priority.
+    return {"Call-Fixup Installer", 301, {EventKind::function_added, EventKind::function_modifier_changed}, {}};
 }
 
 /// Applies only rules supplied by the existing compiler-spec integration boundary.
+/// @param context Mutable listing and function state used to apply fixups and repair calls.
+/// @param events Scheduled function lifecycle batches; reference-only mutations are not a Ghidra trigger.
+/// @param cancellation Cooperative cancellation token checked during address and reference processing.
 void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                          CancellationToken& cancellation) {
     // The analyzer's explicit constructor rules support focused unit adapters; benchmark and production contexts use
@@ -136,7 +175,6 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
     std::size_t functions_scanned{};
     std::size_t functions_matched{};
     std::size_t fixup_writes{};
-    std::size_t no_return_writes{};
     std::size_t caller_repairs{};
     std::size_t no_op_fallthrough_rules{};
     bool cancelled = false;
@@ -145,14 +183,11 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
         return;
     }
     const bool has_function_events = std::ranges::any_of(events, [](const AnalysisEvent& event) {
-        return event.kind == EventKind::function_added || event.kind == EventKind::function_changed;
-    });
-    const bool has_reference_events = std::ranges::any_of(events, [](const AnalysisEvent& event) {
-        return event.kind == EventKind::reference_added;
+        return event.kind == EventKind::function_added || event.kind == EventKind::function_modifier_changed;
     });
     if (has_function_events) {
         for (const auto& event : events) {
-            if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed) {
+            if (event.kind != EventKind::function_added && event.kind != EventKind::function_modifier_changed) {
                 continue;
             }
             for (const Address entry : event.addresses) {
@@ -168,20 +203,22 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
                 const auto* rule = find_rule(rules, function->name);
                 if (rule != nullptr) {
                     ++functions_matched;
-                    static_cast<void>(context.add_symbol(
-                        SymbolRecord{entry, function->name, rule->fixup_name, {}, "call_fixup", false, true}));
-                    fixup_writes += context.set_function_call_fixup(entry, rule->fixup_name, rule->fallthrough) ? 1U : 0U;
-                    if (rule->no_return) {
-                        no_return_writes += context.set_function_no_return(entry, true) ? 1U : 0U;
+                    // A call-fixup is function metadata, not a symbol, and a prior assignment remains authoritative.
+                    if (!function->call_fixup_name || function->call_fixup_name->empty()) {
+                        fixup_writes += context.set_function_call_fixup(entry, rule->fixup_name, rule->fallthrough) ? 1U : 0U;
                     }
                 }
 
-                // Ghidra's CallFixupAnalyzer repairs direct calls whenever a function is no-return, whether or not a
-                // compiler-spec payload exists. Indirect import operands are not call references to the external
-                // function entry and are intentionally excluded by repair_callers().
+                // Java uses independent function no-return state or an attached non-fallthrough payload to decide
+                // caller repair. A terminal payload does not itself set Function.hasNoReturn().
                 const auto* updated_function = context.function_at(entry);
                 const bool no_return = updated_function != nullptr && updated_function->no_return;
-                if (no_return || (rule != nullptr && !rule->fallthrough)) {
+                const bool has_call_fixup = updated_function != nullptr && updated_function->call_fixup_name &&
+                                            !updated_function->call_fixup_name->empty();
+                const bool fixup_falls_through = !has_call_fixup || updated_function->call_fixup_fallthrough;
+                // The rule's no_return adapter bit is not a Java function modifier; payload flow alone selects repair.
+                // Indirect import operands remain excluded because Ghidra has no call reference to the local IAT slot.
+                if (no_return || (has_call_fixup && !fixup_falls_through)) {
                     caller_repairs += repair_callers(context, entry);
                 } else if (rule != nullptr) {
                     ++no_op_fallthrough_rules;
@@ -193,58 +230,9 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
         }
     }
 
-    if (has_reference_events && !cancelled) {
-        // Revisit only direct call targets reached by newly added references. The native external pseudo-call to an
-        // IAT slot has no Ghidra call-reference equivalent and must not acquire CALL_RETURN here.
-        std::unordered_set<Address> affected_targets;
-        for (const auto& event : events) {
-            if (event.kind != EventKind::reference_added) {
-                continue;
-            }
-            for (const Address source : event.addresses) {
-                if (cancellation.is_cancelled()) {
-                    cancelled = true;
-                    break;
-                }
-                const auto instruction = context.instructions().find(source);
-                if (instruction == context.instructions().end()) {
-                    continue;
-                }
-                for (const std::size_t reference_index : instruction->second.reference_indices) {
-                    if (reference_index >= context.references().size()) {
-                        continue;
-                    }
-                    const auto& reference = context.references()[reference_index];
-                    if (reference.kind == ReferenceKind::external) {
-                        continue;
-                    }
-                    if (reference.kind != ReferenceKind::unconditional_call &&
-                        reference.kind != ReferenceKind::conditional_call &&
-                        reference.kind != ReferenceKind::computed_call) {
-                        continue;
-                    }
-                    const auto* target_function = context.function_at(reference.target);
-                    if (target_function != nullptr && target_function->no_return) {
-                        affected_targets.insert(reference.target);
-                    }
-                }
-            }
-            if (cancelled) {
-                break;
-            }
-        }
-        for (const Address target : affected_targets) {
-            if (cancellation.is_cancelled()) {
-                cancelled = true;
-                break;
-            }
-            caller_repairs += repair_callers(context, target);
-        }
-    }
     span.attribute("recode.analyzer.functions_scanned", static_cast<std::int64_t>(functions_scanned));
     span.attribute("recode.analyzer.functions_matched", static_cast<std::int64_t>(functions_matched));
     span.attribute("recode.analyzer.fixup_writes", static_cast<std::int64_t>(fixup_writes));
-    span.attribute("recode.analyzer.no_return_writes", static_cast<std::int64_t>(no_return_writes));
     span.attribute("recode.analyzer.caller_repairs", static_cast<std::int64_t>(caller_repairs));
     span.attribute("recode.analyzer.fallthrough_rule_matches", static_cast<std::int64_t>(no_op_fallthrough_rules));
     span.attribute("recode.analyzer.cancelled", cancelled);
@@ -253,12 +241,12 @@ void CallFixupInstallerAnalyzer::analyze(AnalysisContext& context, std::span<con
                          : functions_matched != 0U ? "matched"
                                                   : rules.empty() ? "no_rules" : "no_match";
     span.result(outcome);
-    if (cancelled || (functions_matched != 0U && fixup_writes == 0U)) {
+    if (cancelled) {
         telemetry::log(telemetry::Severity::warning, "analyzer", "Call-fixup installation had incomplete effects",
                        std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
-                                  telemetry::Field{"recode.analyzer.functions_matched",
-                                                   static_cast<std::int64_t>(functions_matched)},
-                                  telemetry::Field{"recode.analyzer.fixup_writes", static_cast<std::int64_t>(fixup_writes)}});
+                                   telemetry::Field{"recode.analyzer.functions_matched",
+                                                    static_cast<std::int64_t>(functions_matched)},
+                                   telemetry::Field{"recode.analyzer.fixup_writes", static_cast<std::int64_t>(fixup_writes)}});
     } else {
         telemetry::log(functions_matched != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
                        "analyzer", "Call-fixup analysis completed",
