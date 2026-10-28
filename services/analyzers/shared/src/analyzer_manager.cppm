@@ -128,7 +128,10 @@ private:
         if (analyzer_name == "PDB Universal") return options.pdb_universal;
         if (analyzer_name == "Reference") return options.reference;
         if (analyzer_name == "Scalar Operand References") return options.scalar_operand_references;
-        if (analyzer_name == "Shared Return Calls") return options.shared_return_calls;
+        if (analyzer_name == "Shared Return Calls" ||
+            analyzer_name == "Shared Return Calls - Function" ||
+            analyzer_name == "Shared Return Calls - Instruction")
+            return options.shared_return_calls;
         if (analyzer_name == "Stack") return options.stack;
         if (analyzer_name == "Create Thunks Early")
             return options.subroutine_references && options.create_thunks_early;
@@ -161,6 +164,15 @@ private:
             }
             for (const auto trigger : descriptor.triggers) {
                 mix(static_cast<unsigned char>(trigger));
+            }
+            mix(0xfeU);
+            if (descriptor.initial_reanalysis_event) {
+                mix(static_cast<unsigned char>(*descriptor.initial_reanalysis_event));
+            }
+            mix(0xfdU);
+            for (const auto& [source, callback] : descriptor.callback_event_aliases) {
+                mix(static_cast<unsigned char>(source));
+                mix(static_cast<unsigned char>(callback));
             }
             mix(0xffU);
         }
@@ -527,6 +539,21 @@ public:
             /// Compound command targets retained in their original callback scope.
             std::vector<Address> targets;
         };
+        /// Holds one delayed function-creation command emitted by an analyzer until its requested priority boundary.
+        struct PendingFunctionCreationCommand final {
+            /// Queue priority copied from the currently active analyzer task.
+            std::int32_t priority{};
+            /// Shared insertion order used to preserve FIFO ordering with callbacks and other commands.
+            std::uint64_t sequence{};
+            /// Ordered entries executed as one CreateFunctionCmd-equivalent command.
+            std::vector<Address> entries;
+            /// Analyzer that requested this command, retained for candidate diagnostics.
+            std::string producer;
+            /// Whether one-byte existing function bodies should be repaired by this command.
+            bool repair_placeholders{};
+            /// Analyzer callback that submitted the command; zero identifies restored work without a live parent.
+            std::uint64_t parent_invocation_id{};
+        };
         /// Mirrors Ghidra's global priority queue, whose per-priority lists append and remove FIFO.
         struct TaskOrder {
             /// Places the numerically lowest priority first, preserving insertion order at equal priorities.
@@ -543,6 +570,16 @@ public:
         struct DisassemblyCommandOrder {
             /// Places the lowest-priority-number command at the queue front, then preserves insertion order.
             bool operator()(const PendingDisassemblyCommand& left, const PendingDisassemblyCommand& right) const {
+                if (left.priority != right.priority) {
+                    return left.priority > right.priority;
+                }
+                return left.sequence > right.sequence;
+            }
+        };
+        struct FunctionCreationCommandOrder {
+            /// Places the lowest-priority-number command first, then preserves insertion order.
+            bool operator()(const PendingFunctionCreationCommand& left,
+                            const PendingFunctionCreationCommand& right) const {
                 if (left.priority != right.priority) {
                     return left.priority > right.priority;
                 }
@@ -954,6 +991,8 @@ public:
         std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> cache_queue;
         std::priority_queue<PendingDisassemblyCommand, std::vector<PendingDisassemblyCommand>,
                             DisassemblyCommandOrder> disassembly_command_queue;
+        std::priority_queue<PendingFunctionCreationCommand, std::vector<PendingFunctionCreationCommand>,
+                            FunctionCreationCommandOrder> function_creation_command_queue;
         bool cache_phase_open = phase_cache_enabled;
         const auto cache_phase_started = std::chrono::steady_clock::now();
         std::map<std::size_t, std::vector<AnalysisEvent>> pending;
@@ -971,21 +1010,106 @@ public:
         std::size_t scheduled_analyzers = 0;
         std::size_t maximum_queue_depth = 0;
         bool event_limit_reached = false;
-        const auto merge_memory_ranges = [](AnalysisEvent& destination, const AnalysisEvent& source) {
-            for (const AddressRange& range : source.memory_ranges) {
-                if (std::ranges::find(destination.memory_ranges, range) == destination.memory_ranges.end()) {
-                    destination.memory_ranges.push_back(range);
+        // A yielded analyzer still owns mutations emitted before AutoAnalysisManager.startAnalysis() drains them.
+        // Keep those output batches on its stack so nested callbacks do not erase the parent's completion summary.
+        std::vector<AnalysisEvent>* active_yielded_output_events = nullptr;
+        const auto append_output_events = [](std::vector<AnalysisEvent>& destination,
+                                             std::span<const AnalysisEvent> source) {
+            for (const AnalysisEvent& event : source) {
+                const auto existing = std::find_if(destination.begin(), destination.end(), [&](const auto& queued) {
+                    return queued.kind == event.kind && queued.removed == event.removed &&
+                           queued.minimum_analyzer_priority == event.minimum_analyzer_priority;
+                });
+                if (existing == destination.end()) {
+                    destination.push_back(event);
+                    continue;
+                }
+                const std::size_t address_offset = existing->addresses.size();
+                existing->addresses.insert(existing->addresses.end(), event.addresses.begin(), event.addresses.end());
+                existing->trace_code_unit_addresses.insert(existing->trace_code_unit_addresses.end(),
+                                                            event.trace_code_unit_addresses.begin(),
+                                                            event.trace_code_unit_addresses.end());
+                existing->trace_code_unit_lengths.insert(existing->trace_code_unit_lengths.end(),
+                                                         event.trace_code_unit_lengths.begin(),
+                                                         event.trace_code_unit_lengths.end());
+                existing->trace_point_addresses.insert(existing->trace_point_addresses.end(),
+                                                       event.trace_point_addresses.begin(),
+                                                       event.trace_point_addresses.end());
+                for (auto batch : event.address_batches) {
+                    batch.first_address_index += address_offset;
+                    existing->address_batches.push_back(batch);
+                }
+                for (const AddressRange& range : event.memory_ranges) {
+                    if (std::ranges::find(existing->memory_ranges, range) == existing->memory_ranges.end()) {
+                        existing->memory_ranges.push_back(range);
+                    }
+                }
+                for (const AddressRange& range : event.external_memory_ranges) {
+                    if (std::ranges::find(existing->external_memory_ranges, range) ==
+                        existing->external_memory_ranges.end()) {
+                        existing->external_memory_ranges.push_back(range);
+                    }
+                }
+                existing->source_event_count += event.source_event_count;
+                if (existing->last_sequence != 0U && event.last_sequence != 0U) {
+                    existing->last_sequence = std::max(existing->last_sequence, event.last_sequence);
+                } else {
+                    existing->last_sequence = 0U;
+                }
+                existing->reanalyze_all_scope = existing->reanalyze_all_scope || event.reanalyze_all_scope;
+            }
+        };
+        const auto merge_ranges = [](std::vector<AddressRange>& destination,
+                                    std::span<const AddressRange> source) {
+            const auto is_covered = [](const std::vector<AddressRange>& ranges, const AddressRange& candidate) {
+                const auto containing = std::lower_bound(
+                    ranges.begin(), ranges.end(), candidate.start,
+                    [](const AddressRange& range, Address start) { return range.end < start; });
+                return containing != ranges.end() && containing->start <= candidate.start &&
+                       candidate.end <= containing->end;
+            };
+            if (std::ranges::all_of(source, [&](const AddressRange& range) {
+                    return range.start > range.end || is_covered(destination, range);
+                })) {
+                return;
+            }
+            destination.insert(destination.end(), source.begin(), source.end());
+            std::ranges::sort(destination, [](const AddressRange& left, const AddressRange& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            std::vector<AddressRange> merged;
+            merged.reserve(destination.size());
+            for (const AddressRange& range : destination) {
+                if (range.start > range.end) {
+                    continue;
+                }
+                if (merged.empty()) {
+                    merged.push_back(range);
+                    continue;
+                }
+                AddressRange& previous = merged.back();
+                const bool touches = range.start <= previous.end ||
+                                     (previous.end != std::numeric_limits<Address>::max() &&
+                                      range.start == previous.end + 1U);
+                if (touches) {
+                    previous.end = std::max(previous.end, range.end);
+                } else {
+                    merged.push_back(range);
                 }
             }
-            for (const AddressRange& range : source.external_memory_ranges) {
-                if (std::ranges::find(destination.external_memory_ranges, range) ==
-                    destination.external_memory_ranges.end()) {
-                    destination.external_memory_ranges.push_back(range);
-                }
-            }
+            destination = std::move(merged);
+        };
+        const auto merge_memory_ranges = [&](AnalysisEvent& destination, const AnalysisEvent& source) {
+            merge_ranges(destination.memory_ranges, source.memory_ranges);
+            merge_ranges(destination.external_memory_ranges, source.external_memory_ranges);
         };
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
+                // Ghidra's AutoAnalysisManager schedules instruction/data callbacks for CODE_ADDED only. Code deletion
+                // is not sent through Analyzer.changed(); function removal has its own FunctionTaskList notification.
+                if (event.removed && event.kind != EventKind::function_changed) {
+                    continue;
+                }
                 const std::size_t maximum_events = context_.options().maximum_events;
                 const std::size_t remaining_events = dispatched_events < maximum_events
                                                          ? maximum_events - dispatched_events
@@ -1001,6 +1125,10 @@ public:
                 AnalysisEvent accepted_event = event;
                 if (accepted_source_events < event.source_event_count) {
                     accepted_event.addresses.resize(accepted_source_events);
+                    if (!accepted_event.trace_code_unit_lengths.empty()) {
+                        accepted_event.trace_code_unit_lengths.resize(
+                            std::min(accepted_event.trace_code_unit_lengths.size(), accepted_source_events));
+                    }
                     std::erase_if(accepted_event.address_batches, [&](AnalysisEventAddressBatch& batch) {
                         if (batch.first_address_index >= accepted_source_events) {
                             return true;
@@ -1031,6 +1159,39 @@ public:
                 }
                 for (const std::size_t index : analyzers_by_event_kind[event_kind_index]) {
                     const auto& descriptor = descriptors[index];
+                    AnalysisEvent callback_event = accepted_event;
+                    if (const auto alias = descriptor.callback_event_aliases.find(callback_event.kind);
+                        alias != descriptor.callback_event_aliases.end()) {
+                        callback_event.kind = alias->second;
+                    }
+                    if (jsonl_trace && callback_event.kind == EventKind::code_added) {
+                        if (accepted_event.kind == EventKind::code_added) {
+                            callback_event.trace_code_unit_addresses = callback_event.addresses;
+                            callback_event.trace_code_unit_lengths = accepted_event.trace_code_unit_lengths;
+                        } else if (accepted_event.kind == EventKind::flow_changed) {
+                            callback_event.trace_point_addresses = callback_event.addresses;
+                        }
+                    }
+                    // AutoAnalysisManager does not forward an external Function to functionDefined(). The native
+                    // context records external locations in a separate address space, so remove those points from
+                    // this descriptor's callback while preserving unrelated local functions in the same batch.
+                    if (callback_event.kind == EventKind::function_added ||
+                        callback_event.kind == EventKind::function_body_changed) {
+                        const auto is_external_address = [&](Address address) {
+                            return std::ranges::any_of(callback_event.external_memory_ranges,
+                                                       [address](const AddressRange& range) {
+                                                           return range.contains(address);
+                                                       });
+                        };
+                        std::erase_if(callback_event.addresses, is_external_address);
+                        callback_event.external_memory_ranges.clear();
+                        if (callback_event.addresses.empty()) {
+                            continue;
+                        }
+                        callback_event.source_event_count = std::min<std::uint64_t>(
+                            callback_event.source_event_count,
+                            static_cast<std::uint64_t>(callback_event.addresses.size()));
+                    }
                     // Ghidra does not queue a disabled analyzer callback. The phase-cache mode is the sole
                     // exception: it may explicitly select disabled no-op callbacks so the saved phase boundary
                     // remains stable for profiles that intentionally include the complete callback set.
@@ -1048,34 +1209,34 @@ public:
                     triggered_dispatches += accepted_source_events;
                     auto& target = pending[index];
                     auto existing = std::find_if(target.begin(), target.end(), [&](const AnalysisEvent& queued) {
-                        return queued.kind == accepted_event.kind && queued.removed == accepted_event.removed;
+                        return queued.kind == callback_event.kind && queued.removed == callback_event.removed;
                     });
                     if (existing == target.end()) {
-                        if (accepted_event.kind != EventKind::code_added) {
-                            auto& indexed_addresses = pending_address_index[index][{accepted_event.kind,
-                                                                                   accepted_event.removed}];
+                        if (callback_event.kind != EventKind::code_added) {
+                            auto& indexed_addresses = pending_address_index[index][{callback_event.kind,
+                                                                                   callback_event.removed}];
                             // The unbatched scheduler discarded repeated addresses after the first source event.
-                            if (accepted_event.address_batches.empty()) {
+                            if (callback_event.address_batches.empty()) {
                                 std::size_t unique_address_count{};
-                                for (const Address address : accepted_event.addresses) {
+                                for (const Address address : callback_event.addresses) {
                                     if (!indexed_addresses.insert(address).second) {
                                         continue;
                                     }
-                                    accepted_event.addresses[unique_address_count++] = address;
+                                    callback_event.addresses[unique_address_count++] = address;
                                 }
-                                accepted_event.addresses.resize(unique_address_count);
+                                callback_event.addresses.resize(unique_address_count);
                             } else {
                                 std::vector<Address> unique_addresses;
                                 std::vector<AnalysisEventAddressBatch> unique_batches;
-                                unique_addresses.reserve(accepted_event.addresses.size());
-                                unique_batches.reserve(accepted_event.address_batches.size());
-                                for (const auto& batch : accepted_event.address_batches) {
+                                unique_addresses.reserve(callback_event.addresses.size());
+                                unique_batches.reserve(callback_event.address_batches.size());
+                                for (const auto& batch : callback_event.address_batches) {
                                     const std::size_t batch_end =
-                                        std::min(accepted_event.addresses.size(),
+                                        std::min(callback_event.addresses.size(),
                                                  batch.first_address_index + batch.address_count);
                                     for (std::size_t address_index = batch.first_address_index;
                                          address_index < batch_end; ++address_index) {
-                                        const Address address = accepted_event.addresses[address_index];
+                                        const Address address = callback_event.addresses[address_index];
                                         if (!indexed_addresses.insert(address).second) {
                                             continue;
                                         }
@@ -1093,42 +1254,65 @@ public:
                                             batch.last_sequence == 0U ? 0U : source_sequence});
                                     }
                                 }
-                                accepted_event.addresses = std::move(unique_addresses);
-                                accepted_event.address_batches = std::move(unique_batches);
+                                callback_event.addresses = std::move(unique_addresses);
+                                callback_event.address_batches = std::move(unique_batches);
                             }
                         }
-                        target.push_back(accepted_event);
+                        target.push_back(callback_event);
                         coalesced_events += accepted_source_events - 1U;
                     } else {
                         coalesced_events += accepted_source_events;
-                        existing->source_event_count += accepted_source_events;
-                        if (accepted_event.kind == EventKind::code_added) {
+                        if (callback_event.kind == EventKind::code_added) {
                             // Code-unit creation is unique by address; appending keeps the source's discovery order.
                             const std::size_t address_offset = existing->addresses.size();
-                            existing->addresses.insert(existing->addresses.end(), accepted_event.addresses.begin(),
-                                                       accepted_event.addresses.end());
-                            for (auto batch : accepted_event.address_batches) {
+                            existing->addresses.insert(existing->addresses.end(), callback_event.addresses.begin(),
+                                                       callback_event.addresses.end());
+                            existing->trace_code_unit_addresses.insert(existing->trace_code_unit_addresses.end(),
+                                                                        callback_event.trace_code_unit_addresses.begin(),
+                                                                        callback_event.trace_code_unit_addresses.end());
+                            existing->trace_code_unit_lengths.insert(existing->trace_code_unit_lengths.end(),
+                                                                      callback_event.trace_code_unit_lengths.begin(),
+                                                                      callback_event.trace_code_unit_lengths.end());
+                            existing->trace_point_addresses.insert(existing->trace_point_addresses.end(),
+                                                                    callback_event.trace_point_addresses.begin(),
+                                                                    callback_event.trace_point_addresses.end());
+                            for (auto batch : callback_event.address_batches) {
                                 batch.first_address_index += address_offset;
                                 existing->address_batches.push_back(batch);
                             }
                         } else {
                             auto& indexed_addresses =
-                                pending_address_index[index][{accepted_event.kind, accepted_event.removed}];
-                            if (accepted_event.address_batches.empty()) {
-                                for (const Address address : accepted_event.addresses) {
+                                pending_address_index[index][{callback_event.kind, callback_event.removed}];
+                            const bool has_full_reanalysis_scope = existing->reanalyze_all_scope;
+                            if (callback_event.address_batches.empty()) {
+                                for (const Address address : callback_event.addresses) {
+                                    if (has_full_reanalysis_scope &&
+                                        std::ranges::any_of(existing->memory_ranges,
+                                                            [address](const AddressRange& range) {
+                                                                return range.contains(address);
+                                                            })) {
+                                        continue;
+                                    }
                                     if (!indexed_addresses.insert(address).second) {
                                         continue;
                                     }
                                     existing->addresses.push_back(address);
                                 }
                             } else {
-                                for (const auto& batch : accepted_event.address_batches) {
+                                for (const auto& batch : callback_event.address_batches) {
                                     const std::size_t batch_end =
-                                        std::min(accepted_event.addresses.size(),
+                                        std::min(callback_event.addresses.size(),
                                                  batch.first_address_index + batch.address_count);
                                     for (std::size_t address_index = batch.first_address_index;
                                          address_index < batch_end; ++address_index) {
-                                        const Address address = accepted_event.addresses[address_index];
+                                        const Address address = callback_event.addresses[address_index];
+                                        if (has_full_reanalysis_scope &&
+                                            std::ranges::any_of(existing->memory_ranges,
+                                                                [address](const AddressRange& range) {
+                                                                    return range.contains(address);
+                                                                })) {
+                                            continue;
+                                        }
                                         if (!indexed_addresses.insert(address).second) {
                                             continue;
                                         }
@@ -1148,13 +1332,27 @@ public:
                                 }
                             }
                         }
-                        merge_memory_ranges(*existing, accepted_event);
-                        existing->sequence = std::min(existing->sequence, accepted_event.sequence);
+                        merge_memory_ranges(*existing, callback_event);
+                        if (callback_event.reanalyze_all_scope) {
+                            existing->reanalyze_all_scope = true;
+                            existing->source_event_count = 1U;
+                            // A full initial AddressSet subsumes any points queued before the synthetic callback.
+                            existing->addresses = callback_event.addresses;
+                            existing->address_batches = callback_event.address_batches;
+                            existing->memory_ranges = callback_event.memory_ranges;
+                            existing->external_memory_ranges = callback_event.external_memory_ranges;
+                            existing->trace_code_unit_addresses = callback_event.trace_code_unit_addresses;
+                            existing->trace_code_unit_lengths = callback_event.trace_code_unit_lengths;
+                            existing->trace_point_addresses = callback_event.trace_point_addresses;
+                        } else if (!existing->reanalyze_all_scope) {
+                            existing->source_event_count += callback_event.source_event_count;
+                        }
+                        existing->sequence = std::min(existing->sequence, callback_event.sequence);
                         // A merged scheduler batch is safely stale only when both complete source ranges have known
                         // endpoints. Keep zero as the conservative unknown marker after any partial/legacy input.
-                        existing->last_sequence = existing->last_sequence == 0U || accepted_event.last_sequence == 0U
+                        existing->last_sequence = existing->last_sequence == 0U || callback_event.last_sequence == 0U
                                                       ? 0U
-                                                      : std::max(existing->last_sequence, accepted_event.last_sequence);
+                                                      : std::max(existing->last_sequence, callback_event.last_sequence);
                     }
                     if (scheduled.insert(index).second) {
                         PendingTask scheduled_task{index, descriptor.priority, descriptor.name, schedule_sequence++};
@@ -1164,7 +1362,10 @@ public:
                             queue.push(std::move(scheduled_task));
                         }
                         ++scheduled_analyzers;
-                        maximum_queue_depth = std::max(maximum_queue_depth, queue.size() + cache_queue.size());
+                        maximum_queue_depth = std::max(
+                            maximum_queue_depth, queue.size() + cache_queue.size() +
+                                                    disassembly_command_queue.size() +
+                                                    function_creation_command_queue.size());
                     }
                 }
                 if (limit_exceeded_after_batch) {
@@ -1175,13 +1376,231 @@ public:
             }
         };
         /// Transfers analyzer-requested commands to the manager queue after the analyzer's mutation batch closes.
-        auto collect_disassembly_commands = [&] {
+        auto collect_disassembly_commands = [&](std::uint64_t parent_invocation_id) {
             for (auto& request : context_.take_pending_disassembly_commands()) {
                 disassembly_command_queue.push(PendingDisassemblyCommand{
                     request.priority, schedule_sequence++, std::move(request.targets)});
             }
+            for (auto& request : context_.take_pending_function_creations()) {
+                const std::uint64_t command_id = schedule_sequence++;
+                const auto before_command = artifact_counts(context_);
+                const auto trace_counts_before = trace_artifact_counts(before_command);
+                if (jsonl_trace) {
+                    jsonl_trace->begin_deferred_function_creation(
+                        command_id, parent_invocation_id, request.priority, request.producer,
+                        request.repair_placeholders, request.entries, trace_counts_before);
+                }
+                function_creation_command_queue.push(PendingFunctionCreationCommand{
+                    request.priority, command_id, std::move(request.entries), std::move(request.producer),
+                    request.repair_placeholders, parent_invocation_id});
+            }
             maximum_queue_depth = std::max(maximum_queue_depth,
-                                           queue.size() + cache_queue.size() + disassembly_command_queue.size());
+                                           queue.size() + cache_queue.size() + disassembly_command_queue.size() +
+                                               function_creation_command_queue.size());
+        };
+        const auto run_priority_reentry_task = [&](const PendingTask& task, bool cache_preferred_task) {
+            scheduled.erase(task.index);
+            auto events = std::move(pending[task.index]);
+            pending.erase(task.index);
+            pending_address_index.erase(task.index);
+            const AnalyzerDescriptor& descriptor = descriptors[task.index];
+            const auto progress_entry = std::ranges::find(analyzer_progress, task.name,
+                                                          &AnalyzerProgressEntry::id);
+            if (progress_entry != analyzer_progress.end()) {
+                ++progress_entry->invocation_count;
+                if (progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::running;
+                    progress_entry->detail.clear();
+                    publish_progress(AnalysisProgressPhase::running, "running_analyzers",
+                                     "Yielding to " + task.name, task.name);
+                }
+            }
+
+            std::unordered_set<Address> input_addresses;
+            for (const AnalysisEvent& event : events) {
+                input_addresses.insert(event.addresses.begin(), event.addresses.end());
+            }
+            const ArtifactCounts artifacts_before = artifact_counts(context_);
+            const auto trace_counts_before = trace_artifact_counts(artifacts_before);
+            std::vector<EventKind> triggers(descriptor.triggers.begin(), descriptor.triggers.end());
+            std::vector<std::string_view> callback_methods;
+            if (std::ranges::any_of(events, [](const AnalysisEvent& event) { return !event.removed; })) {
+                callback_methods.emplace_back("analyze");
+            }
+            if (std::ranges::any_of(events, [](const AnalysisEvent& event) { return event.removed; })) {
+                callback_methods.emplace_back("removed");
+            }
+
+            std::uint64_t invocation_id{};
+            std::vector<AnalysisEvent> yielded_output_events;
+            std::vector<AnalysisEvent>* const previous_output_capture = active_yielded_output_events;
+            active_yielded_output_events = &yielded_output_events;
+            const std::string previous_analyzer_name = context_.active_analyzer_name_;
+            const std::int32_t previous_analyzer_priority = context_.active_analyzer_priority_;
+            const std::int32_t previous_priority_floor = context_.pending_event_priority_floor_;
+            const auto mutations_before = context_.mutation_counts_;
+            const auto callback_started = std::chrono::steady_clock::now();
+            std::string outcome = "completed_no_changes";
+            std::string error_message;
+            context_.active_analyzer_name_ = task.name;
+            context_.active_analyzer_priority_ = descriptor.priority;
+            // A yielded callback becomes the active Ghidra task; its output priority is not inherited from its parent.
+            context_.pending_event_priority_floor_ = descriptor.priority;
+            if (jsonl_trace) {
+                invocation_id = jsonl_trace->begin_invocation(task.name, descriptor.priority, triggers,
+                                                              callback_methods, events, trace_counts_before,
+                                                              cache_preferred_task, &context_);
+            }
+            try {
+                std::vector<AnalysisEvent> added;
+                std::vector<AnalysisEvent> removed;
+                added.reserve(events.size());
+                removed.reserve(events.size());
+                for (const AnalysisEvent& event : events) {
+                    (event.removed ? removed : added).push_back(event);
+                }
+                if (!added.empty()) {
+                    registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
+                }
+                if (!removed.empty()) {
+                    registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
+                }
+                collect_disassembly_commands(invocation_id);
+                if (descriptor.one_time && !cancellation_.is_cancelled()) {
+                    completed_one_time_analyzers_.insert(task.name);
+                }
+                result.executed_analyzers.push_back(task.name);
+                const ArtifactCounts artifacts_after = artifact_counts(context_);
+                const bool mutation_counts_changed = [&] {
+                    if (context_.mutation_counts_.size() != mutations_before.size()) {
+                        return true;
+                    }
+                    for (const auto& [family, counts] : context_.mutation_counts_) {
+                        const auto previous = mutations_before.find(family);
+                        if (previous == mutations_before.end() || counts.attempted != previous->second.attempted ||
+                            counts.applied != previous->second.applied || counts.merged != previous->second.merged ||
+                            counts.duplicate_noop != previous->second.duplicate_noop ||
+                            counts.superseded_by_priority != previous->second.superseded_by_priority ||
+                            counts.overlap_rejected != previous->second.overlap_rejected ||
+                            counts.rejected != previous->second.rejected) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }();
+                const bool changed = artifacts_after.instructions != artifacts_before.instructions ||
+                                     artifacts_after.functions != artifacts_before.functions ||
+                                     artifacts_after.references != artifacts_before.references ||
+                                     artifacts_after.data != artifacts_before.data ||
+                                     artifacts_after.symbols != artifacts_before.symbols ||
+                                     artifacts_after.stack_facts != artifacts_before.stack_facts ||
+                                     artifacts_after.constants != artifacts_before.constants ||
+                                     artifacts_after.bookmarks != artifacts_before.bookmarks ||
+                                     artifacts_after.address_tables != artifacts_before.address_tables ||
+                                     artifacts_after.embedded_media != artifacts_before.embedded_media ||
+                                     artifacts_after.pdb_symbols != artifacts_before.pdb_symbols ||
+                                     artifacts_after.pdb_types != artifacts_before.pdb_types ||
+                                     artifacts_after.archives != artifacts_before.archives ||
+                                     artifacts_after.external_entries != artifacts_before.external_entries ||
+                                     artifacts_after.strings != artifacts_before.strings ||
+                                     artifacts_after.candidate_starts != artifacts_before.candidate_starts ||
+                                     artifacts_after.named_functions != artifacts_before.named_functions ||
+                                     artifacts_after.committed_signatures != artifacts_before.committed_signatures ||
+                                     artifacts_after.no_return_functions != artifacts_before.no_return_functions ||
+                                     artifacts_after.thunk_functions != artifacts_before.thunk_functions ||
+                                     artifacts_after.functions_with_stack_frames !=
+                                         artifacts_before.functions_with_stack_frames ||
+                                     artifacts_after.flow_overrides != artifacts_before.flow_overrides ||
+                                     artifacts_after.external_no_return_symbols !=
+                                         artifacts_before.external_no_return_symbols ||
+                                     mutation_counts_changed;
+                outcome = cancellation_.is_cancelled() ? "cancelled"
+                         : changed ? "completed_with_changes"
+                                   : "completed_no_changes";
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::completed;
+                    completed_analyzers.insert(task.name);
+                    last_completed_analyzer = task.name;
+                    record_progress_metrics(*progress_entry,
+                                            std::chrono::steady_clock::now() - callback_started, events.size(),
+                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            artifacts_after);
+                }
+            } catch (const std::exception& error) {
+                outcome = "failed";
+                error_message = error.what();
+                result.errors.push_back(task.name + ": " + error_message);
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                }
+            } catch (...) {
+                outcome = "failed";
+                error_message = "unknown exception";
+                result.errors.push_back(task.name + ": unknown exception");
+                if (progress_entry != analyzer_progress.end() &&
+                    progress_entry->state != AnalyzerProgressState::disabled) {
+                    progress_entry->state = AnalyzerProgressState::failed;
+                    progress_entry->detail = "Analyzer failed; see the analysis error details.";
+                }
+            }
+
+            append_output_events(yielded_output_events, context_.pending_events_);
+            if (jsonl_trace && invocation_id != 0U) {
+                const ArtifactCounts artifacts_after = artifact_counts(context_);
+                const auto trace_counts_after = trace_artifact_counts(artifacts_after);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - callback_started)
+                                         .count();
+                jsonl_trace->finish_invocation(yielded_output_events, trace_counts_after,
+                                               static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed)),
+                                               outcome, error_message);
+            }
+            context_.active_analyzer_name_ = previous_analyzer_name;
+            context_.active_analyzer_priority_ = previous_analyzer_priority;
+            context_.pending_event_priority_floor_ = previous_priority_floor;
+            active_yielded_output_events = previous_output_capture;
+            dispatch(context_.take_pending_events());
+        };
+        const auto yield_to_queued_analyzers = [&](std::int32_t active_priority) {
+            const auto pending_events = context_.take_pending_events();
+            if (active_yielded_output_events != nullptr) {
+                append_output_events(*active_yielded_output_events, pending_events);
+            }
+            dispatch(pending_events);
+            while (!cancellation_.is_cancelled() && !event_limit_reached) {
+                const bool use_cache_queue = cache_phase_open && !cache_queue.empty();
+                if (cache_phase_open && !use_cache_queue) {
+                    // Keep the opt-in cache phase's one-way boundary owned by the normal scheduler loop.
+                    break;
+                }
+                auto& ready_queue = use_cache_queue ? cache_queue : queue;
+                if (ready_queue.empty() || ready_queue.top().priority >= active_priority) {
+                    break;
+                }
+                // Deferred commands have their own ordered execution and trace records. Leave the yield intact when
+                // one precedes the next callback; the outer scheduler will resume it after the active analyzer.
+                if (!use_cache_queue && !disassembly_command_queue.empty() &&
+                    (disassembly_command_queue.top().priority < ready_queue.top().priority ||
+                     (disassembly_command_queue.top().priority == ready_queue.top().priority &&
+                      disassembly_command_queue.top().sequence < ready_queue.top().sequence))) {
+                    break;
+                }
+                if (!use_cache_queue && !function_creation_command_queue.empty() &&
+                    (function_creation_command_queue.top().priority < ready_queue.top().priority ||
+                     (function_creation_command_queue.top().priority == ready_queue.top().priority &&
+                      function_creation_command_queue.top().sequence < ready_queue.top().sequence))) {
+                    break;
+                }
+                const PendingTask task = ready_queue.top();
+                ready_queue.pop();
+                if (use_cache_queue) {
+                    ++cache_phase_invocation_count;
+                }
+                run_priority_reentry_task(task, use_cache_queue);
+            }
         };
         const auto task_from_checkpoint = [&](const AnalyzerPhaseCacheTask& saved_task) {
             const auto descriptor = std::ranges::find(descriptors, saved_task.name, &AnalyzerDescriptor::name);
@@ -1214,6 +1633,18 @@ public:
             for (const auto& saved_command : snapshot.deferred_disassembly_commands) {
                 disassembly_command_queue.push(PendingDisassemblyCommand{
                     saved_command.priority, saved_command.sequence, saved_command.targets});
+            }
+            for (const auto& saved_command : snapshot.deferred_function_creations) {
+                const auto before_command = artifact_counts(context_);
+                const auto trace_counts_before = trace_artifact_counts(before_command);
+                if (jsonl_trace) {
+                    jsonl_trace->begin_deferred_function_creation(
+                        saved_command.sequence, 0U, saved_command.priority, saved_command.producer,
+                        saved_command.repair_placeholders, saved_command.entries, trace_counts_before);
+                }
+                function_creation_command_queue.push(PendingFunctionCreationCommand{
+                    saved_command.priority, saved_command.sequence, saved_command.entries, saved_command.producer,
+                    saved_command.repair_placeholders, 0U});
             }
         };
         const auto cache_manifest_matches = [&]() {
@@ -1363,6 +1794,14 @@ public:
                 snapshot.deferred_disassembly_commands.push_back(AnalyzerPhaseCacheDisassembly{
                     command.priority, command.sequence, command.targets});
             }
+            auto deferred_function_creations = function_creation_command_queue;
+            while (!deferred_function_creations.empty()) {
+                const PendingFunctionCreationCommand command = deferred_function_creations.top();
+                deferred_function_creations.pop();
+                snapshot.deferred_function_creations.push_back(AnalyzerPhaseCacheFunctionCreation{
+                    command.priority, command.sequence, command.entries, command.producer,
+                    command.repair_placeholders});
+            }
 
             telemetry::Span cache_write_span{"analysis.analyzer_cache.store", telemetry::current_operation_id(),
                                              telemetry::SpanKind::internal, "analyzer"};
@@ -1371,6 +1810,8 @@ public:
                                        static_cast<std::int64_t>(snapshot.deferred_tasks.size()));
             cache_write_span.attribute("recode.analysis.phase_cache.deferred_disassembly_command_count",
                                        static_cast<std::int64_t>(snapshot.deferred_disassembly_commands.size()));
+            cache_write_span.attribute("recode.analysis.phase_cache.deferred_function_creation_count",
+                                       static_cast<std::int64_t>(snapshot.deferred_function_creations.size()));
             publish_progress(AnalysisProgressPhase::running, "writing_analyzer_cache",
                              "Serializing the drained preferred phase before deferred analyzers start");
             const auto write_started = std::chrono::steady_clock::now();
@@ -1416,6 +1857,17 @@ public:
                              "Analyzer phase checkpoint stored; continuing with deferred callbacks");
         };
 
+        struct YieldHandlerRestore final {
+            AnalysisContext& context;
+            AnalysisPriorityYieldHandler previous_handler;
+            ~YieldHandlerRestore() {
+                static_cast<void>(context.exchange_analysis_priority_yield_handler(std::move(previous_handler)));
+            }
+        };
+        YieldHandlerRestore yield_handler_restore{
+            context_, context_.exchange_analysis_priority_yield_handler(
+                          [&](std::int32_t active_priority) { yield_to_queued_analyzers(active_priority); })};
+
         if (!cache_hit) {
             if (context_.options().seed_provider_functions) {
                 // PE unwind functions already belong to the imported program before Ghidra starts byte analysis.
@@ -1433,8 +1885,29 @@ public:
                 }
             }
             dispatch(context_.take_pending_events());
+            // Ghidra's AutoAnalysisPlugin calls reAnalyzeAll(selection) after queuing the initial memory set. This
+            // schedules full-set callbacks for selected analyzer families; lower-priority memory/code work remains
+            // ahead of them in the same priority queue, and later point events merge into the full-set task.
+            for (std::size_t index = 0U; imported_memory_set && index < descriptors.size(); ++index) {
+                if (!descriptors[index].initial_reanalysis_event) {
+                    continue;
+                }
+                AnalysisEvent initial_reanalysis;
+                initial_reanalysis.kind = *descriptors[index].initial_reanalysis_event;
+                initial_reanalysis.addresses.reserve(memory_ranges.size());
+                for (const AddressRange& range : memory_ranges) {
+                    initial_reanalysis.addresses.push_back(range.start);
+                }
+                initial_reanalysis.memory_ranges.assign(memory_ranges.begin(), memory_ranges.end());
+                initial_reanalysis.source_event_count = 1U;
+                initial_reanalysis.reanalyze_all_scope = true;
+                std::vector<AnalysisEvent> initial_event;
+                initial_event.push_back(std::move(initial_reanalysis));
+                dispatch(initial_event);
+            }
         }
-        while (!queue.empty() || !cache_queue.empty() || !disassembly_command_queue.empty()) {
+        while (!queue.empty() || !cache_queue.empty() || !disassembly_command_queue.empty() ||
+               !function_creation_command_queue.empty()) {
             if (++processed_events > context_.options().maximum_events) {
                 result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
                 event_limit_reached = true;
@@ -1460,6 +1933,118 @@ public:
                 (queue.empty() || disassembly_command_queue.top().priority < queue.top().priority ||
                  (disassembly_command_queue.top().priority == queue.top().priority &&
                   disassembly_command_queue.top().sequence < queue.top().sequence));
+            const bool function_creation_command_ready =
+                !cache_preferred_task && !function_creation_command_queue.empty() &&
+                (queue.empty() || function_creation_command_queue.top().priority < queue.top().priority ||
+                 (function_creation_command_queue.top().priority == queue.top().priority &&
+                  function_creation_command_queue.top().sequence < queue.top().sequence));
+            const bool function_creation_command_precedes_disassembly =
+                function_creation_command_ready &&
+                (!disassembly_command_ready ||
+                 function_creation_command_queue.top().priority < disassembly_command_queue.top().priority ||
+                 (function_creation_command_queue.top().priority == disassembly_command_queue.top().priority &&
+                  function_creation_command_queue.top().sequence < disassembly_command_queue.top().sequence));
+            if (function_creation_command_precedes_disassembly) {
+                const PendingFunctionCreationCommand command = function_creation_command_queue.top();
+                function_creation_command_queue.pop();
+                const auto command_started = std::chrono::steady_clock::now();
+                telemetry::Span command_span{"analysis.deferred_function_creation",
+                                             telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                             "analyzer"};
+                command_span.attribute("recode.analysis.command.priority",
+                                       static_cast<std::int64_t>(command.priority));
+                command_span.attribute("recode.analysis.command.entry_count",
+                                       static_cast<std::int64_t>(command.entries.size()));
+                if (!command.entries.empty()) {
+                    command_span.attribute("recode.analysis.command.first_entry",
+                                           static_cast<std::int64_t>(command.entries.front()));
+                }
+                command_span.attribute("recode.analysis.command.producer", command.producer);
+                command_span.attribute("recode.analysis.command.repair_placeholders", command.repair_placeholders);
+                std::size_t targets_created{};
+                std::size_t placeholders_repaired{};
+                std::size_t targets_already_present{};
+                std::size_t targets_rejected{};
+                std::size_t targets_cancelled{};
+                for (std::size_t entry_index = 0U; entry_index < command.entries.size(); ++entry_index) {
+                    const Address entry = command.entries[entry_index];
+                    if (cancellation_.is_cancelled()) {
+                        result.cancelled = true;
+                        for (std::size_t pending_index = entry_index; pending_index < command.entries.size();
+                             ++pending_index) {
+                            if (jsonl_trace) {
+                                jsonl_trace->record_deferred_function_creation_target(
+                                    command.sequence, command.parent_invocation_id, command.entries[pending_index],
+                                    "cancelled");
+                            }
+                            ++targets_cancelled;
+                        }
+                        break;
+                    }
+                    const bool target_preexisted = context_.function_at(entry) != nullptr;
+                    if (target_preexisted) {
+                        targets_already_present++;
+                        if (command.repair_placeholders && context_.repair_function_placeholder(entry)) {
+                            placeholders_repaired++;
+                            if (jsonl_trace) {
+                                jsonl_trace->record_deferred_function_creation_target(
+                                    command.sequence, command.parent_invocation_id, entry, "repaired");
+                            }
+                        } else {
+                            if (jsonl_trace) {
+                                jsonl_trace->record_deferred_function_creation_target(
+                                    command.sequence, command.parent_invocation_id, entry, "already_present");
+                            }
+                        }
+                    } else if (context_.create_function(entry, {}, command.producer)) {
+                        targets_created++;
+                        if (jsonl_trace) {
+                            jsonl_trace->record_deferred_function_creation_target(
+                                command.sequence, command.parent_invocation_id, entry, "created");
+                        }
+                    } else {
+                        targets_rejected++;
+                        if (jsonl_trace) {
+                            jsonl_trace->record_deferred_function_creation_target(
+                                command.sequence, command.parent_invocation_id, entry, "rejected");
+                        }
+                    }
+                }
+                const auto command_events = context_.take_pending_events();
+                const auto command_artifacts_after = artifact_counts(context_);
+                const auto command_trace_counts_after = trace_artifact_counts(command_artifacts_after);
+                const auto command_elapsed_microseconds = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                                  std::chrono::steady_clock::now() - command_started)
+                                                  .count()));
+                const std::string_view command_outcome =
+                    targets_created != 0U || placeholders_repaired != 0U
+                        ? "created_or_repaired"
+                        : targets_rejected != 0U ? "partially_or_fully_rejected"
+                                                 : targets_already_present != 0U ? "already_present"
+                                                                                 : result.cancelled ? "cancelled" : "empty";
+                if (jsonl_trace) {
+                    jsonl_trace->finish_deferred_function_creation(
+                        command.sequence, command.parent_invocation_id, command_events,
+                        command_trace_counts_after, command_elapsed_microseconds, command_outcome, targets_created,
+                        placeholders_repaired, targets_already_present, targets_rejected, targets_cancelled);
+                }
+                command_span.attribute("recode.analysis.command.output_event_count",
+                                       static_cast<std::int64_t>(command_events.size()));
+                command_span.attribute("recode.analysis.command.targets_created",
+                                       static_cast<std::int64_t>(targets_created));
+                command_span.attribute("recode.analysis.command.placeholders_repaired",
+                                       static_cast<std::int64_t>(placeholders_repaired));
+                command_span.attribute("recode.analysis.command.targets_already_present",
+                                       static_cast<std::int64_t>(targets_already_present));
+                command_span.attribute("recode.analysis.command.targets_rejected",
+                                       static_cast<std::int64_t>(targets_rejected));
+                command_span.attribute("recode.analysis.command.elapsed_microseconds",
+                                       static_cast<std::int64_t>(command_elapsed_microseconds));
+                command_span.result(command_outcome);
+                dispatch(command_events);
+                continue;
+            }
             if (disassembly_command_ready) {
                 PendingDisassemblyCommand command = disassembly_command_queue.top();
                 disassembly_command_queue.pop();
@@ -1645,11 +2230,20 @@ public:
                                     options.demangler_error_on_remaining_chars);
             // Proposal attribution must name the analyzer that observed the candidate before legacy carving.
             context_.active_analyzer_name_ = task.name;
+            context_.active_analyzer_priority_ = descriptor.priority;
+            std::vector<AnalysisEvent> yielded_output_events;
+            std::vector<AnalysisEvent>* const previous_output_capture = active_yielded_output_events;
+            active_yielded_output_events = &yielded_output_events;
             auto analyzer_callback_started = std::chrono::steady_clock::now();
             std::uint64_t jsonl_invocation_id{};
             bool jsonl_invocation_finished{};
             std::vector<AnalysisEvent> added;
             std::vector<AnalysisEvent> removed;
+            const auto collect_output_events = [&] {
+                std::vector<AnalysisEvent> output_events = yielded_output_events;
+                append_output_events(output_events, context_.pending_events_);
+                return output_events;
+            };
             const auto finish_jsonl_invocation = [&](std::string_view outcome, std::string_view error = {}) {
                 if (!jsonl_trace || jsonl_invocation_id == 0U || jsonl_invocation_finished) {
                     return;
@@ -1659,7 +2253,8 @@ public:
                 const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                          std::chrono::steady_clock::now() - analyzer_callback_started)
                                          .count();
-                jsonl_trace->finish_invocation(context_.pending_events_, trace_counts,
+                const auto output_events = collect_output_events();
+                jsonl_trace->finish_invocation(output_events, trace_counts,
                                                static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed)),
                                                outcome, error);
                 jsonl_invocation_finished = true;
@@ -1681,10 +2276,10 @@ public:
                     const auto trace_counts = trace_artifact_counts(artifacts_before);
                     jsonl_invocation_id = jsonl_trace->begin_invocation(
                         task.name, descriptor.priority, triggers, callback_methods, events, trace_counts,
-                        cache_preferred_task);
+                        cache_preferred_task, &context_);
                 }
                 const std::int32_t previous_priority_floor = context_.pending_event_priority_floor_;
-                context_.pending_event_priority_floor_ = std::max(previous_priority_floor, descriptor.priority);
+                context_.pending_event_priority_floor_ = descriptor.priority;
                 try {
                     if (!added.empty()) {
                         registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
@@ -1692,7 +2287,7 @@ public:
                     if (!removed.empty()) {
                         registry_.analyzers()[task.index]->removed(context_, removed, cancellation_);
                     }
-                    collect_disassembly_commands();
+                    collect_disassembly_commands(jsonl_invocation_id);
                 } catch (...) {
                     context_.pending_event_priority_floor_ = previous_priority_floor;
                     throw;
@@ -1714,10 +2309,11 @@ public:
                 analyzer_span.attribute("recode.analysis.removed_event_count",
                                         static_cast<std::int64_t>(removed.size()));
                 const auto artifacts_after = artifact_counts(context_);
+                const auto output_events = collect_output_events();
                 if (progress_entry != analyzer_progress.end() &&
                     progress_entry->state != AnalyzerProgressState::disabled) {
                     record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
-                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            input_addresses.size(), output_events, artifacts_before,
                                             artifacts_after);
                 }
                 record_artifact_counts(analyzer_span, artifacts_after, "output_delta", &artifacts_before);
@@ -1725,7 +2321,7 @@ public:
                     record_mutation_deltas(analyzer_span, mutations_before, context_.mutation_counts_);
                 std::map<EventKind, std::int64_t> output_event_counts;
                 std::map<EventKind, std::int64_t> output_removed_event_counts;
-                for (const auto& event : context_.pending_events_) {
+                for (const auto& event : output_events) {
                     (event.removed ? output_removed_event_counts : output_event_counts)[event.kind] +=
                         static_cast<std::int64_t>(event.source_event_count);
                 }
@@ -1791,8 +2387,9 @@ public:
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer failed; see the analysis error details.";
                     const auto artifacts_after = artifact_counts(context_);
+                    const auto output_events = collect_output_events();
                     record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
-                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            input_addresses.size(), output_events, artifacts_before,
                                             artifacts_after);
                 }
                 analyzer_span.fail("Legacy analyzer threw an exception");
@@ -1811,8 +2408,9 @@ public:
                     progress_entry->state = AnalyzerProgressState::failed;
                     progress_entry->detail = "Analyzer failed; see the analysis error details.";
                     const auto artifacts_after = artifact_counts(context_);
+                    const auto output_events = collect_output_events();
                     record_progress_metrics(*progress_entry, analyzer_callback_elapsed, events.size(),
-                                            input_addresses.size(), context_.pending_events_, artifacts_before,
+                                            input_addresses.size(), output_events, artifacts_before,
                                             artifacts_after);
                 }
                 analyzer_span.fail("Legacy analyzer failed with an unknown exception");
@@ -1826,6 +2424,8 @@ public:
                                  "Failed " + task.name);
             }
             context_.active_analyzer_name_.clear();
+            context_.active_analyzer_priority_ = 0;
+            active_yielded_output_events = previous_output_capture;
             dispatch(context_.take_pending_events());
         }
         if (phase_cache_enabled && cache_phase_open && !result.cancelled && !event_limit_reached) {
@@ -1840,6 +2440,12 @@ public:
             scheduled.clear();
             while (!queue.empty()) {
                 queue.pop();
+            }
+            while (!disassembly_command_queue.empty()) {
+                disassembly_command_queue.pop();
+            }
+            while (!function_creation_command_queue.empty()) {
+                function_creation_command_queue.pop();
             }
             context_.clear_pending_events();
         }

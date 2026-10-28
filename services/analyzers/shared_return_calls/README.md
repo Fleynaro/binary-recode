@@ -68,23 +68,24 @@ mutations. The shared context also retains a bounded cache of stable decoded
 instruction iterators during this analyzer's contiguous-target pass; progress
 checkpoints show scanned interval instructions, cache hits, and uncached target
 lookups.
-The native descriptor combines Ghidra's two same-name analyzer registrations:
+The built-in registry preserves Ghidra's two same-name registrations as two
+scheduler instances behind the single `Shared Return Calls` option:
 `SharedReturnAnalyzer` receives function-added and function-body-changed
 callbacks because `AutoAnalysisManager` routes both through `functionDefined()`;
-`SharedReturnJumpAnalyzer` receives newly disassembled code. The event kinds
-remain distinct in the native event batch. If both scopes arrive together, the
-analyzer resolves their target functions separately, builds independent scan
-sets, and starts a fresh boundary cache for each scope. Reference-only and
-mapped-memory events do not widen either scope. Mapped memory is not a
-Shared Return trigger. The callback sequence boundary applies both when the
-instruction callback selects known functions and when it processes incoming
-jump edges: a reference published later cannot select a neighboring scan range
-or gain `CALL_RETURN` from the earlier callback. A statically decoded flow edge
-remains visible with its code-added instruction even though the native event
-sequence records the edge insertion immediately afterward.
-The native priority-398 callback re-enters for both `function_added` and late
-`code_added` events, matching the two Java analyzer categories when later
-priorities create a function or decode a jump source.
+`SharedReturnJumpAnalyzer` receives newly disassembled code. The function
+instance also receives the initial full-address-set reanalysis callback that
+Ghidra schedules after program import. The standalone combined descriptor
+remains available to direct analyzer tests. Reference-only and mapped-memory
+events do not widen either scope. Mapped memory is not a Shared Return trigger.
+The callback sequence boundary applies both when the instruction callback
+selects known functions and when it processes incoming jump edges: a reference
+published later cannot select a neighboring scan range or gain `CALL_RETURN`
+from the earlier callback. A statically decoded flow edge remains visible with
+its code-added instruction even though the native event sequence records the
+edge insertion immediately afterward. The two built-in priority-398 instances
+re-enter independently for later function and code events, matching the Java
+analyzer categories when later priorities create a function or decode a jump
+source.
 Explicit full-context calls without scheduler events inspect all current
 references. The Ghidra fixture separately calls
 `SharedReturnJumpAnalyzer.added()` with a code-added jump to an existing

@@ -34,11 +34,23 @@ public:
 namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 
+/// Maps a native call-reference kind to Ghidra's ReferenceType.toString() spelling.
+[[nodiscard]] std::string_view function_analyzer_reference_type(ReferenceKind kind) noexcept {
+    switch (kind) {
+        case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+        case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+        case ReferenceKind::computed_call: return "COMPUTED_CALL";
+        case ReferenceKind::external: return "EXTERNAL";
+        default: return "UNKNOWN";
+    }
+}
+
 /// Returns the Subroutine References priority and its source-change event subscriptions.
 /// @return Descriptor with the stable analyzer name, priority 399, and triggers for code, reference, and flow changes.
 AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {
     AnalyzerDescriptor descriptor{"Subroutine References", 399,
-                                  {EventKind::code_added, EventKind::reference_added, EventKind::flow_changed}, {}};
+                                  {EventKind::code_added, EventKind::flow_changed}, {}};
+    descriptor.callback_event_aliases.emplace(EventKind::flow_changed, EventKind::code_added);
     // Ghidra revisits instruction analyzers when a later-priority analysis discovers more code. Function Start Search
     // can decode call sources after this analyzer's priority has passed; replaying those code-added events is needed
     // to create the corresponding callees without rescanning unrelated references.
@@ -50,8 +62,8 @@ AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {
 /// @param context Mutable program analysis state; function creation and output mutations are delegated to this object.
 /// @param events Scheduler notifications whose code or reference addresses select eligible reference sources.
 /// @param cancellation Token polled while collecting references and processing target entries.
-/// @remarks Records aggregate span/log counters and may synchronously create functions or repair placeholders. It does
-/// not return a value; the manager observes mutations and cancellation through the shared context and token.
+/// @remarks Records aggregate span/log counters and schedules one compound function-creation command for accepted
+/// targets, matching Ghidra's AutoAnalysisManager priority boundary. It does not return a value.
 void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                            CancellationToken& cancellation) {
     // Ported from Ghidra:
@@ -70,12 +82,12 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
     std::size_t non_call_references{};
     std::size_t fallthrough_self_references{};
     std::size_t unique_call_targets{};
-    std::size_t placeholder_repairs{};
+    std::size_t placeholder_repairs_scheduled{};
     std::size_t thunk_only_exclusions{};
     std::size_t undecoded_target_exclusions{};
     std::size_t thunk_target_instruction_unavailable_count{};
     std::size_t ordinary_thunk_candidate_count{};
-    std::size_t functions_created{};
+    std::size_t function_creations_scheduled{};
     bool cancelled = false;
     if (!context.options().subroutine_references) {
         span.result("disabled");
@@ -122,6 +134,20 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             return;
         }
         ++call_instructions;
+        const auto report_call_candidate = [&](std::string_view outcome, std::string_view reason) {
+            if (!context.has_function_candidate_decision_facts_handler()) {
+                context.report_function_candidate_decision(reference.target, "Subroutine References", outcome, reason);
+                return;
+            }
+            // Preserve the call source in the differential record so repeated references to the same entry remain
+            // distinguishable. Build facts only when the opt-in detailed trace observer is installed.
+            const FunctionCandidateDecisionFacts facts{
+                {"source_address", std::format("{:x}", reference.source)},
+                {"reference_type", std::string{function_analyzer_reference_type(reference.kind)}},
+            };
+            context.report_function_candidate_decision_with_facts(reference.target, "Subroutine References", outcome,
+                                                                   reason, facts);
+        };
         if (reference.kind != ReferenceKind::unconditional_call && reference.kind != ReferenceKind::conditional_call &&
             reference.kind != ReferenceKind::computed_call && reference.kind != ReferenceKind::external) {
             ++non_call_references;
@@ -133,11 +159,11 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         // address.  A missing fall-through is not address zero and must not be
         // converted into a synthetic comparison value.
         if (!reference.fallthrough || reference.target != *reference.fallthrough) {
+            report_call_candidate("observed", "direct_call_reference_targets_entry");
             targets.insert(reference.target);
         } else {
             ++fallthrough_self_references;
-            context.report_function_candidate_decision(reference.target, "Subroutine References", "rejected",
-                                                        "call_target_equals_fallthrough_address");
+            report_call_candidate("rejected", "call_target_is_call_fallthrough");
         }
     };
     if (changed_sources.empty()) {
@@ -150,45 +176,72 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         // Event-driven callbacks inspect only indexed outgoing edges from changed sources. A global scan here would
         // make each late CALL_RETURN update cost O(total references), even though the event names one source.
         for (const Address source : changed_sources) {
-            if (const auto* indices = context.reference_indices_from(source)) {
-                for (const std::size_t index : *indices) {
-                    inspect_reference(references[index]);
-                    if (cancelled)
-                        break;
+            const auto* indices = context.reference_indices_from(source);
+            if (indices == nullptr || indices->empty()) {
+                if (context.has_function_candidate_decision_facts_handler()) {
+                    const bool instruction_available = context.instructions().contains(source);
+                    const FunctionCandidateDecisionFacts facts{
+                        {"source_address", std::format("{:x}", source)},
+                        {"instruction_available", instruction_available ? "true" : "false"},
+                        {"outgoing_reference_count", std::to_string(indices == nullptr ? 0U : indices->size())},
+                    };
+                    context.report_function_candidate_decision_with_facts(
+                        source, "Subroutine References", "rejected", "changed_source_has_no_outgoing_references",
+                        facts);
                 }
+                continue;
+            }
+            for (const std::size_t index : *indices) {
+                inspect_reference(references[index]);
+                if (cancelled)
+                    break;
             }
             if (cancelled)
                 break;
         }
     }
     unique_call_targets = targets.size();
-    const auto functions_before = context.functions().size();
+    std::vector<Address> function_creation_entries;
+    function_creation_entries.reserve(targets.size());
+    std::vector<Address> thunk_filter_candidates;
+    thunk_filter_candidates.reserve(targets.size());
+    // FunctionAnalyzer removes all existing non-placeholder function entries from funcStarts before the optional
+    // CreateThunkAnalyzer filter runs. Preserve that phase boundary: emitting a missing non-thunk rejection while
+    // still iterating the target set would interleave it ahead of higher-address existing-function rejections.
     for (const Address target : targets) {
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
         }
         if (const auto existing = context.function_at(target); existing) {
-            context.report_function_candidate_decision(target, "Subroutine References", "observed",
-                                                        "call_target_already_has_function_entry");
             // FunctionAnalyzer repairs importer-created one-instruction
             // placeholders when a real call reference supplies the target.
             const auto target_instruction = context.instructions().find(target);
             // Benchmark contexts may omit expanded bytes, so the exact one-byte range is an equivalent placeholder
             // signal when normalized body ranges are available.
-            const bool has_one_byte_body = existing->body.size() == 1U ||
-                                           (existing->body_ranges.size() == 1U &&
-                                            existing->body_ranges.front().start == existing->body_ranges.front().end);
+            const bool has_one_byte_body = existing->body_ranges.size() == 1U &&
+                                           existing->body_ranges.front().start == existing->body_ranges.front().end;
             if (has_one_byte_body && target_instruction != context.instructions().end() &&
                 (target_instruction->second.instruction.length > 1U ||
                  !target_instruction->second.instruction.flow.terminal)) {
-                // This is FunctionAnalyzer's precise one-address placeholder
-                // predicate, not a blanket rewrite of real one-byte returns.
-                static_cast<void>(context.disassemble_flow(target));
-                static_cast<void>(context.rebuild_function_body(target));
-                ++placeholder_repairs;
+                // FunctionAnalyzer leaves repairable placeholders in funcStarts; the later compound
+                // CreateFunctionCmd repairs them at the same priority boundary as new entries.
+                context.report_function_candidate_decision(
+                    target, "Subroutine References", "scheduled", "existing_placeholder_function_body_needs_repair");
+                thunk_filter_candidates.push_back(target);
+                ++placeholder_repairs_scheduled;
+            } else {
+                context.report_function_candidate_decision(target, "Subroutine References", "rejected",
+                                                            "exact_function_entry_already_exists");
             }
             continue;
+        }
+        thunk_filter_candidates.push_back(target);
+    }
+    for (const Address target : thunk_filter_candidates) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
         }
         if (context.options().create_only_thunks && !context.is_thunk_candidate(target)) {
             // FunctionAnalyzer.createOnlyThunks performs this filter after
@@ -198,7 +251,7 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             // concrete thunk destination.
             ++thunk_only_exclusions;
             context.report_function_candidate_decision(target, "Subroutine References", "rejected",
-                                                        "create_only_thunks_target_is_not_a_thunk");
+                                                        "create_only_thunks_rejected_non_thunk_target");
             continue;
         }
         // FunctionAnalyzer trusts an existing Listing instruction without checking its block's execute bit; direct
@@ -212,19 +265,24 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             // Ghidra can only recurse through a thunk destination when Listing already contains its instruction;
             // count this state at the analyzer boundary to explain ordinary wrapper fallbacks without per-item logs.
             thunk_target_instruction_unavailable_count += thunk_destination_is_unavailable ? 1U : 0U;
-            if (context.create_function(target)) {
-                ++functions_created;
-                const auto* created_function = context.function_at(target);
-                if (thunk_target && !context.is_external_iat_address(*thunk_target) && created_function != nullptr &&
-                    !created_function->thunk) {
-                    ++ordinary_thunk_candidate_count;
-                }
+            if (thunk_target && !context.is_external_iat_address(*thunk_target) &&
+                (!context.function_at(*thunk_target) || !context.instructions().contains(*thunk_target))) {
+                ++ordinary_thunk_candidate_count;
             }
+            context.report_function_candidate_decision(
+                target, "Subroutine References", "scheduled", "subroutine_call_target_queued_for_function_creation");
+            function_creation_entries.push_back(target);
         } else {
             ++undecoded_target_exclusions;
             context.report_function_candidate_decision(
                 target, "Subroutine References", "rejected", "call_target_has_no_decoded_instruction");
         }
+    }
+    if (!function_creation_entries.empty()) {
+        // Ghidra submits the complete funcStarts AddressSet as one CreateFunctionCmd. The manager must finish this
+        // batch at priority 398 before dispatching its mutations to later analyzer callbacks.
+        context.schedule_function_creations(function_creation_entries, "Subroutine References", true);
+        function_creations_scheduled = function_creation_entries.size();
     }
     span.attribute("recode.analyzer.changed_source_count", static_cast<std::int64_t>(changed_source_count));
     span.attribute("recode.analyzer.references_inspected", static_cast<std::int64_t>(references_inspected));
@@ -234,30 +292,32 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
     span.attribute("recode.analyzer.non_call_references", static_cast<std::int64_t>(non_call_references));
     span.attribute("recode.analyzer.fallthrough_self_references", static_cast<std::int64_t>(fallthrough_self_references));
     span.attribute("recode.analyzer.unique_call_targets", static_cast<std::int64_t>(unique_call_targets));
-    span.attribute("recode.analyzer.placeholder_repairs", static_cast<std::int64_t>(placeholder_repairs));
+    span.attribute("recode.analyzer.placeholder_repairs_scheduled",
+                   static_cast<std::int64_t>(placeholder_repairs_scheduled));
     span.attribute("recode.analyzer.thunk_only_exclusions", static_cast<std::int64_t>(thunk_only_exclusions));
     span.attribute("recode.analyzer.undecoded_target_exclusions", static_cast<std::int64_t>(undecoded_target_exclusions));
     span.attribute("recode.analyzer.thunk_target_instruction_unavailable_count",
                    static_cast<std::int64_t>(thunk_target_instruction_unavailable_count));
     span.attribute("recode.analyzer.ordinary_thunk_candidate_count",
                    static_cast<std::int64_t>(ordinary_thunk_candidate_count));
-    span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
+    span.attribute("recode.analyzer.function_creations_scheduled",
+                   static_cast<std::int64_t>(function_creations_scheduled));
     span.attribute("recode.analyzer.cancelled", cancelled);
-    const auto outcome = cancelled ? "cancelled" : functions_created != 0U || placeholder_repairs != 0U
-                                                       ? "targets_materialized_or_repaired"
+    const auto outcome = cancelled ? "cancelled" : function_creations_scheduled != 0U
+                                                       ? "function_creation_command_scheduled"
                                                        : "no_target_changes";
     span.result(outcome);
     telemetry::log(cancelled ? telemetry::Severity::warning
-                             : functions_created != 0U || placeholder_repairs != 0U ? telemetry::Severity::info
-                                                                                   : telemetry::Severity::debug,
-                   "analyzer", "Subroutine reference analysis completed",
+                             : function_creations_scheduled != 0U ? telemetry::Severity::info
+                                                                  : telemetry::Severity::debug,
+                   "analyzer", "Subroutine reference function creation command scheduled",
                    std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
                               telemetry::Field{"recode.analyzer.unique_call_targets",
                                                static_cast<std::int64_t>(unique_call_targets)},
-                              telemetry::Field{"recode.analyzer.functions_created",
-                                               static_cast<std::int64_t>(functions_created)},
-                              telemetry::Field{"recode.analyzer.placeholder_repairs",
-                                               static_cast<std::int64_t>(placeholder_repairs)},
+                              telemetry::Field{"recode.analyzer.function_creations_scheduled",
+                                               static_cast<std::int64_t>(function_creations_scheduled)},
+                              telemetry::Field{"recode.analyzer.placeholder_repairs_scheduled",
+                                               static_cast<std::int64_t>(placeholder_repairs_scheduled)},
                               telemetry::Field{"recode.analyzer.thunk_target_instruction_unavailable_count",
                                                static_cast<std::int64_t>(thunk_target_instruction_unavailable_count)},
                               telemetry::Field{"recode.analyzer.ordinary_thunk_candidate_count",

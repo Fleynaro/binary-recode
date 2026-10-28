@@ -28,9 +28,21 @@ class AnalysisContext;
 /// @remarks Observers run before the manager dispatches queued work. An exception propagates to the active analyzer
 /// callback so diagnostic tools can stop the current run when an invariant fails.
 using AnalysisMutationObserver = std::function<void(const AnalysisContext&, const AnalysisMutation&)>;
+/// Yields from an active analyzer to queued callbacks with numerically lower priority.
+using AnalysisPriorityYieldHandler = std::function<void(std::int32_t)>;
 /// Receives function creation decisions without taking ownership of diagnostic storage.
 using FunctionCandidateDecisionHandler =
     std::function<void(Address, std::string_view, std::string_view, std::string_view, std::optional<Address>)>;
+/// Optional causal facts that make a candidate decision reproducible in differential traces.
+using FunctionCandidateDecisionFacts = std::map<std::string, std::string, std::less<>>;
+/// Receives a function-candidate decision together with analyzer-specific causal facts such as its source reference.
+using FunctionCandidateDecisionFactsHandler =
+    std::function<void(Address, std::string_view, std::string_view, std::string_view, std::optional<Address>,
+                       const FunctionCandidateDecisionFacts&)>;
+/// Receives one entry-point seed-set decision with its stage and optional symbol or decode facts.
+using EntryPointSeedDecisionHandler =
+    std::function<void(Address, std::string_view, std::string_view, std::string_view,
+                       const FunctionCandidateDecisionFacts&)>;
 
 /// Observes committed function insertion, body-change, and removal events while a body-dependent index is active.
 /// @param context Read-only analysis state after the function mutation has been applied.
@@ -2224,6 +2236,42 @@ private:
         return std::nullopt;
     }
 
+    /// Resolves Ghidra's dynamically inherited name for a thunk whose own symbol still has its default source.
+    /// @param function Function whose thunk destination has just been resolved or refreshed.
+    /// @return True when its stored display name changed; the source remains default so target naming stays authoritative.
+    /// @remarks `FunctionSymbol.doGetName()` uses the imported target name directly, or prefixes `thunk_` when the
+    /// target is a default-named local non-thunk function. Explicitly named wrapper symbols keep their own labels.
+    [[nodiscard]] bool refresh_default_thunk_name(Function& function) const {
+        if (!function.thunk || !function.thunk_target || function.name_source != SymbolSource::default_source ||
+            function.name != address_name(function.entry)) {
+            return false;
+        }
+
+        std::optional<std::string> target_name;
+        if (const auto local_target = functions_.find(*function.thunk_target); local_target != functions_.end()) {
+            const Function& target = local_target->second;
+            if (target.name_source == SymbolSource::default_source && !target.thunk &&
+                target.name == address_name(target.entry)) {
+                target_name = "thunk_" + target.name;
+            } else if (!target.name.empty()) {
+                target_name = target.name;
+            }
+        } else {
+            const auto imported_target = std::find_if(
+                external_symbols_.begin(), external_symbols_.end(), [&function](const ExternalSymbol& symbol) {
+                    return symbol.iat_address == *function.thunk_target;
+                });
+            if (imported_target != external_symbols_.end() && !imported_target->name.empty()) {
+                target_name = imported_target->name;
+            }
+        }
+        if (!target_name || target_name->empty() || function.name == *target_name) {
+            return false;
+        }
+        function.name = std::move(*target_name);
+        return true;
+    }
+
     /// Records a mutation for the manager while notifying validators about the single original mutation.
     /// @param kind State family that changed and may schedule dependent analyzers.
     /// @param address Address associated with this mutation; manager batches preserve first-seen order.
@@ -2236,8 +2284,10 @@ private:
     void emit(EventKind kind, Address address, bool removed = false,
               std::optional<AddressRange> memory_range = std::nullopt, bool external_space_address = false,
               const Reference* reference_details = nullptr, std::optional<Address> address_end = std::nullopt,
-              std::optional<std::string_view> external_function_name = std::nullopt) {
+              std::optional<std::string_view> external_function_name = std::nullopt,
+              bool scheduler_notification = false) {
         AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
+        mutation.scheduler_notification = scheduler_notification;
         mutation.address_end = address_end;
         mutation.external_space_address = external_space_address;
         if (external_function_name) {
@@ -2254,6 +2304,13 @@ private:
             auto& batch = pending_events_[pending->second];
             const auto address_index = batch.addresses.size();
             batch.addresses.push_back(address);
+            if (trace_callback_ranges_enabled_ && kind == EventKind::code_added && !removed) {
+                const std::uint64_t length = address_end && *address_end >= address ? *address_end - address + 1U : 0U;
+                batch.trace_code_unit_lengths.push_back(
+                    length > 0U && length <= std::numeric_limits<std::uint8_t>::max()
+                        ? static_cast<std::uint8_t>(length)
+                        : std::uint8_t{});
+            }
             if (kind == EventKind::address_table_added) {
                 // Every accepted CTA table is a Java `codeDefined(tableRange)` callback boundary.
                 batch.address_batches.push_back(AnalysisEventAddressBatch{address_index, 1U, mutation.sequence,
@@ -2287,6 +2344,13 @@ private:
             const auto index = pending_events_.size();
             AnalysisEvent batch{kind, {address}, mutation.sequence, removed};
             batch.minimum_analyzer_priority = pending_event_priority_floor_;
+            if (trace_callback_ranges_enabled_ && kind == EventKind::code_added && !removed) {
+                const std::uint64_t length = address_end && *address_end >= address ? *address_end - address + 1U : 0U;
+                batch.trace_code_unit_lengths.push_back(
+                    length > 0U && length <= std::numeric_limits<std::uint8_t>::max()
+                        ? static_cast<std::uint8_t>(length)
+                        : std::uint8_t{});
+            }
             if (kind == EventKind::address_table_added || kind == EventKind::code_added) {
                 // The first entry starts a source-callback slice; later adjacent code mutations extend it above.
                 batch.address_batches.push_back(
@@ -2340,6 +2404,31 @@ private:
             }
         }
         return next_address;
+    }
+
+    /// Promotes a parsed PE import location to an external function once a local thunk resolves to it.
+    /// @param iat_address Imported function's local IAT slot.
+    /// @return True when this call changed an external label into a function.
+    /// @remarks Ghidra's CreateThunkFunctionCmd calls ExternalLocation.createFunction() when resolving an imported
+    /// target. The address-to-row index is bounded by PE import metadata and avoids scanning that table per thunk.
+    /// @sideeffects Marks the imported symbol as a function and emits symbol replacement plus function-added events
+    /// in Ghidra's External address space before the local thunk is committed.
+    [[nodiscard]] bool materialize_external_function_for_iat(Address iat_address) {
+        const auto indexed = external_symbol_indices_by_iat_.find(iat_address);
+        if (indexed == external_symbol_indices_by_iat_.end() || indexed->second >= external_symbols_.size()) {
+            return false;
+        }
+        auto& symbol = external_symbols_[indexed->second];
+        if (symbol.function || symbol.external_space_address == 0U) {
+            return false;
+        }
+        symbol.function = true;
+        const Address external_address = symbol.external_space_address;
+        emit(EventKind::symbol_added, external_address, true, std::nullopt, true);
+        emit(EventKind::symbol_added, external_address, false, std::nullopt, true);
+        emit(EventKind::function_added, external_address, false, std::nullopt, true, nullptr, std::nullopt,
+             symbol.name);
+        return true;
     }
 
     /// Queues one bulk memory-add event for an imported address set.
@@ -2410,6 +2499,8 @@ private:
         std::vector<AnalysisEvent>{}.swap(pending_events_);
         pending_event_index_.clear();
         last_pending_event_key_.reset();
+        std::vector<AnalysisDeferredDisassembly>{}.swap(pending_disassembly_commands_);
+        std::vector<AnalysisDeferredFunctionCreation>{}.swap(pending_function_creations_);
     }
 
     /// Transfers queued commands to AutoAnalysisManager after one analyzer callback completes.
@@ -2418,6 +2509,14 @@ private:
     [[nodiscard]] std::vector<AnalysisDeferredDisassembly> take_pending_disassembly_commands() {
         std::vector<AnalysisDeferredDisassembly> commands;
         commands.swap(pending_disassembly_commands_);
+        return commands;
+    }
+
+    /// Transfers queued function-creation requests to AutoAnalysisManager after one analyzer callback completes.
+    /// @return Requests in scheduling order, retaining the caller's analyzer provenance.
+    [[nodiscard]] std::vector<AnalysisDeferredFunctionCreation> take_pending_function_creations() {
+        std::vector<AnalysisDeferredFunctionCreation> commands;
+        commands.swap(pending_function_creations_);
         return commands;
     }
 
@@ -2485,14 +2584,18 @@ private:
                 provider != provider_end_by_root.end()) {
                 provider_end = provider->second;
             }
-            Function function{runtime.begin_va,
-                              address_name(runtime.begin_va),
-                              {runtime.begin_va},
-                              {},
-                              {},
-                              false,
-                              false,
+            std::string function_name = address_name(runtime.begin_va);
+            SymbolSource function_name_source = SymbolSource::default_source;
+            if (const auto exported = exported_function_name_indices_.find(runtime.begin_va);
+                exported != exported_function_name_indices_.end()) {
+                const auto& symbol = image_.exported_symbols()[exported->second];
+                function_name = symbol.name.value_or("Ordinal_" + std::to_string(symbol.ordinal));
+                function_name_source = SymbolSource::imported;
+                ++artifact_statistics_.named_functions;
+            }
+            Function function{runtime.begin_va, std::move(function_name), {runtime.begin_va}, {}, {}, false, false,
                               provider_end};
+            function.name_source = function_name_source;
             function.body_ranges = {AddressRange{runtime.begin_va, runtime.begin_va}};
             // The one-byte provider body establishes initial ownership only; Listing instruction evidence is added
             // later when a disassembler actually accepts an instruction at this address.
@@ -2523,8 +2626,16 @@ private:
     bool materialize_function_body_bytes_{true};
     /// Optional synchronous observer used by diagnostic tools to verify mutations before later dispatch.
     AnalysisMutationObserver event_observer_;
+    /// Temporary manager callback used by Ghidra commands that synchronously yield to earlier-priority analyzers.
+    AnalysisPriorityYieldHandler analysis_priority_yield_handler_;
+    /// Optional compact capture of historical code-unit extents needed to project exact Ghidra callback AddressSets.
+    bool trace_callback_ranges_enabled_{};
     /// Optional decision observer used by the differential CLI to preserve rejected-candidate provenance.
     FunctionCandidateDecisionHandler function_candidate_decision_handler_;
+    FunctionCandidateDecisionFactsHandler function_candidate_decision_facts_handler_;
+    EntryPointSeedDecisionHandler entry_point_seed_decision_handler_;
+    /// Optional observer used by differential traces to preserve successful instruction-decode order.
+    DisassemblyFlowInstructionHandler disassembly_instruction_trace_handler_;
     /// Optional synchronous observer used by temporary indexes that track function-body ownership mutations.
     FunctionBodyMutationObserver function_body_observer_;
     /// Optional bounded callback used by CLI and benchmark adapters to expose active flow work.
@@ -2611,6 +2722,8 @@ private:
     std::unordered_multimap<std::size_t, std::size_t> constant_fact_identity_index_;
     /// Hash index of normal and delay-loaded import slots so indirect flow never decodes them as local code.
     std::unordered_set<Address> external_iat_addresses_;
+    /// Resolves an IAT address to its retained import row so thunk creation promotes it in constant time.
+    std::unordered_map<Address, std::size_t> external_symbol_indices_by_iat_;
     std::vector<ExternalSymbol> external_symbols_;
     std::vector<StringRecord> strings_;
     std::vector<SymbolRecord> symbols_;
@@ -2620,6 +2733,8 @@ private:
     std::vector<PdbSymbolRecord> pdb_symbols_;
     std::vector<PdbTypeRecord> pdb_types_;
     std::set<Address> external_entries_;
+    /// Maps non-forwarded PE export entry addresses to names without copying loader-owned strings.
+    std::unordered_map<Address, std::size_t> exported_function_name_indices_;
     std::map<Address, std::size_t> potential_function_starts_;
     std::map<Address, FunctionStartProperties> potential_function_properties_;
     /// Candidate proposals retained before the legacy function map rejects duplicates or carves overlaps.
@@ -2637,11 +2752,15 @@ private:
     std::map<std::string, std::unordered_set<Address>, std::less<>> transient_candidate_entries_by_producer_;
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
+    /// Priority of the currently executing analyzer callback, used to mirror AutoAnalysisManager command priority.
+    std::int32_t active_analyzer_priority_{};
     /// Nonzero generation identifying the current AutoAnalysisManager run for source-callback provenance.
     std::uint8_t analysis_run_generation_{};
     std::vector<AnalysisEvent> pending_events_;
     /// Commands deferred by analyzers until the manager reaches their requested analysis priority.
     std::vector<AnalysisDeferredDisassembly> pending_disassembly_commands_;
+    /// Function creation requested by analyzers that must wait for the manager's priority queue.
+    std::vector<AnalysisDeferredFunctionCreation> pending_function_creations_;
     /// Maps each event family to its batch while preserving first-seen family order in `pending_events_`.
     std::map<std::tuple<EventKind, bool, std::int32_t>, std::size_t> pending_event_index_;
     /// Tracks adjacent event families so code additions can retain callback runs without per-instruction sequences.
@@ -3299,8 +3418,10 @@ private:
         pending_event_index_.clear();
         last_pending_event_key_.reset();
         pending_disassembly_commands_.clear();
+        pending_function_creations_.clear();
         pending_event_priority_floor_ = 0;
         active_analyzer_name_.clear();
+        active_analyzer_priority_ = 0;
     }
 
     /// Seeds synchronous diagnostics from a restored final-state checkpoint without rescheduling analyzer work.
@@ -3373,6 +3494,70 @@ public:
             AnalysisDeferredDisassembly{priority, std::vector<Address>{targets.begin(), targets.end()}});
     }
 
+    /// Repairs an existing one-byte placeholder when an analyzer's queued CreateFunctionCmd accepts its entry.
+    /// @param entry Existing function entry selected for repair.
+    /// @return True only when the Listing has a one-byte body and decoded instructions can rebuild that body.
+    /// @sideeffects May decode flow and update the existing function body before the next analyzer callback.
+    [[nodiscard]] bool repair_function_placeholder(Address entry) {
+        const Function* existing = function_at(entry);
+        if (existing == nullptr || existing->body_ranges.size() != 1U ||
+            existing->body_ranges.front().start != existing->body_ranges.front().end) {
+            return false;
+        }
+        const auto target_instruction = instructions_.find(entry);
+        if (target_instruction == instructions_.end() ||
+            (target_instruction->second.instruction.length <= 1U &&
+             target_instruction->second.instruction.flow.terminal)) {
+            return false;
+        }
+        static_cast<void>(disassemble_flow(entry));
+        return rebuild_function_body(entry);
+    }
+
+    /// Schedules one CreateFunctionCmd-equivalent command for an ordered set of entries.
+    /// @param entries Function entries the analyzer has accepted for deferred creation.
+    /// @param producer Analyzer name retained for candidate provenance and diagnostics; empty uses the active name.
+    /// @param repair_placeholders True when one-byte existing entries should be repaired by this command.
+    /// @return No direct value; the manager executes the complete entry set at the active task's priority minus one.
+    /// @sideeffects Copies one bounded command batch into the transient scheduler queue; direct analyzer unit calls run it inline.
+    void schedule_function_creations(std::span<const Address> entries, std::string producer = {},
+                                     bool repair_placeholders = false) {
+        if (entries.empty()) {
+            return;
+        }
+        if (active_analyzer_name_.empty()) {
+            // Direct analyzer unit calls have no manager queue to honor the requested phase boundary.
+            for (const Address entry : entries) {
+                if (repair_placeholders && repair_function_placeholder(entry)) {
+                    continue;
+                }
+                static_cast<void>(create_function(entry, {}, producer));
+            }
+            return;
+        }
+        if (producer.empty()) {
+            producer = active_analyzer_name_;
+        }
+        pending_function_creations_.push_back(AnalysisDeferredFunctionCreation{
+            active_analyzer_priority_ - 1, std::vector<Address>{entries.begin(), entries.end()}, std::move(producer),
+            repair_placeholders});
+    }
+
+    /// Schedules a single-entry function command while preserving the existing analyzer API.
+    /// @param entry Function entry that the analyzer wants the manager to create.
+    /// @return No direct value; a manager callback executes the command at the active task's priority minus one.
+    /// @sideeffects Adds a single-entry command to the transient scheduler queue.
+    void schedule_function_creation(Address entry) {
+        schedule_function_creations(std::span<const Address>{&entry, 1U});
+    }
+
+    /// Requeues function analyzers for an existing function whose pattern action added a label.
+    /// @param entry Existing function entry whose newly assigned label changes analyzer-visible function state.
+    /// @sideeffects Queues the Ghidra `functionDefined(entry)` callback notification without changing the function body.
+    void notify_function_defined(Address entry) {
+        emit(EventKind::function_added, entry, false, std::nullopt, false, nullptr, std::nullopt, std::nullopt, true);
+    }
+
     /// Decodes one flow seed while retaining historical priority metadata for trace/cache consumers.
     /// @param seed Address at which flow disassembly begins.
     /// @param minimum_analyzer_priority Legacy annotation value; it does not suppress subscribed callbacks.
@@ -3437,8 +3622,10 @@ public:
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
                 ExternalSymbol imported{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, false};
                 imported.external_space_address = external_space_address_for_import(descriptor.dll_name, name);
+                const std::size_t external_symbol_index = external_symbols_.size();
                 external_symbols_.push_back(std::move(imported));
                 external_iat_addresses_.insert(symbol.iat_slot_va);
+                external_symbol_indices_by_iat_.try_emplace(symbol.iat_slot_va, external_symbol_index);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
         }
@@ -3448,16 +3635,26 @@ public:
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
                 ExternalSymbol imported{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, true};
                 imported.external_space_address = external_space_address_for_import(descriptor.dll_name, name);
+                const std::size_t external_symbol_index = external_symbols_.size();
                 external_symbols_.push_back(std::move(imported));
                 external_iat_addresses_.insert(symbol.iat_slot_va);
+                external_symbol_indices_by_iat_.try_emplace(symbol.iat_slot_va, external_symbol_index);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
         }
         // PE exports are the native equivalent of Ghidra's external-entry
         // symbols: they are callable entry points outside the current local
         // call graph and are eligible for ExternalEntryFunctionAnalyzer.
-        for (const auto& symbol : image_.exported_symbols()) {
+        const auto& exported_symbols = image_.exported_symbols();
+        exported_function_name_indices_.reserve(exported_symbols.size());
+        for (std::size_t index = 0U; index < exported_symbols.size(); ++index) {
+            const auto& symbol = exported_symbols[index];
             external_entries_.insert(symbol.address_va);
+            if (!symbol.forwarded && (symbol.name.has_value() || symbol.ordinal != 0U)) {
+                // CreateFunctionCmd adopts the primary imported PE export label at an otherwise unnamed entry.
+                // Store positions into the already-owned export vector rather than duplicating all export strings.
+                exported_function_name_indices_.try_emplace(symbol.address_va, index);
+            }
         }
         import_pe_header_listing();
         import_pe_export_string_listing();
@@ -3501,6 +3698,35 @@ public:
     /// only; throwing aborts the current analyzer invocation and is reported by AutoAnalysisManager.
     void set_event_observer(AnalysisMutationObserver observer) {
         event_observer_ = std::move(observer);
+    }
+
+    /// Runs queued analyzer callbacks with numerically lower priority than the currently active callback.
+    /// @remarks Ghidra commands such as ClearFlowAndRepairCmd call AutoAnalysisManager.startAnalysis() while an
+    /// analyzer is active. The manager installs a temporary handler which yields to those higher-priority tasks.
+    /// Calls outside an active manager run are safe no-ops.
+    void yield_to_higher_priority_analyzers() {
+        if (analysis_priority_yield_handler_ && active_analyzer_priority_ > 0) {
+            analysis_priority_yield_handler_(active_analyzer_priority_);
+        }
+    }
+
+    /// Exchanges the manager-owned priority-yield handler for one analysis run.
+    /// @param handler Callback that drains ready analyzer work above the supplied priority.
+    /// @return The previously installed handler so an outer manager scope can restore it.
+    [[nodiscard]] AnalysisPriorityYieldHandler exchange_analysis_priority_yield_handler(
+        AnalysisPriorityYieldHandler handler) {
+        AnalysisPriorityYieldHandler previous = std::move(analysis_priority_yield_handler_);
+        analysis_priority_yield_handler_ = std::move(handler);
+        return previous;
+    }
+
+    /// Toggles compact CodeUnit-length capture for JSONL callback-input reconstruction.
+    /// @param enabled True only while analyzer execution tracing needs historical code ranges.
+    /// @return The previous setting, which the tracing scope restores on destruction.
+    [[nodiscard]] bool exchange_trace_callback_ranges_enabled(bool enabled) noexcept {
+        const bool previous = trace_callback_ranges_enabled_;
+        trace_callback_ranges_enabled_ = enabled;
+        return previous;
     }
 
     /// Temporarily replaces the synchronous observer for committed context mutations.
@@ -3552,6 +3778,50 @@ public:
         return previous;
     }
 
+    /// Temporarily installs an observer for candidate decisions with causal facts.
+    /// @param handler Detailed observer, or empty to disable detailed decision tracing.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] FunctionCandidateDecisionFactsHandler
+    exchange_function_candidate_decision_facts_handler(FunctionCandidateDecisionFactsHandler handler) {
+        FunctionCandidateDecisionFactsHandler previous = std::move(function_candidate_decision_facts_handler_);
+        function_candidate_decision_facts_handler_ = std::move(handler);
+        return previous;
+    }
+
+    /// Temporarily installs an observer for EntryPointAnalyzer seed discovery and validation decisions.
+    /// @param handler Receives the affected address, stage, outcome, reason, and bounded causal facts.
+    /// @return The seed-decision observer that was previously installed.
+    [[nodiscard]] EntryPointSeedDecisionHandler
+    exchange_entry_point_seed_decision_handler(EntryPointSeedDecisionHandler handler) {
+        EntryPointSeedDecisionHandler previous = std::move(entry_point_seed_decision_handler_);
+        entry_point_seed_decision_handler_ = std::move(handler);
+        return previous;
+    }
+
+    /// Reports one seed-set discovery or validation decision without changing analyzer behavior.
+    /// @param entry Candidate address considered by the entry-point analyzer.
+    /// @param stage Stable phase name such as discovery, validation, or do_later_validation.
+    /// @param outcome Stable result such as added_to_do_now, accepted, skipped, deferred, or rejected.
+    /// @param reason Machine-readable explanation for the decision.
+    /// @param facts Optional bounded symbol and pseudo-disassembly facts.
+    void report_entry_point_seed_decision(Address entry, std::string_view stage, std::string_view outcome,
+                                          std::string_view reason,
+                                          const FunctionCandidateDecisionFacts& facts = {}) const noexcept {
+        if (!entry_point_seed_decision_handler_) {
+            return;
+        }
+        try {
+            entry_point_seed_decision_handler_(entry, stage, outcome, reason, facts);
+        } catch (...) {
+            // Differential tracing is observational and must never alter candidate flow or acceptance.
+        }
+    }
+
+    /// Returns whether analyzer-specific decision facts are currently being observed.
+    [[nodiscard]] bool has_function_candidate_decision_facts_handler() const noexcept {
+        return static_cast<bool>(function_candidate_decision_facts_handler_);
+    }
+
     /// Reports one function candidate decision while keeping diagnostic failures outside analysis semantics.
     /// @param entry Candidate entry address evaluated by CreateFunctionCmd-compatible logic.
     /// @param producer Analyzer identity responsible for the candidate, or a direct-creation label.
@@ -3561,13 +3831,34 @@ public:
     void report_function_candidate_decision(Address entry, std::string_view producer, std::string_view outcome,
                                             std::string_view reason,
                                             std::optional<Address> conflicting_owner = std::nullopt) const noexcept {
-        if (!function_candidate_decision_handler_) {
-            return;
+        static const FunctionCandidateDecisionFacts no_facts;
+        report_function_candidate_decision_with_facts(entry, producer, outcome, reason, no_facts, conflicting_owner);
+    }
+
+    /// Reports one candidate decision and carries optional causal facts to detailed trace observers.
+    /// @param entry Candidate entry address evaluated by CreateFunctionCmd-compatible logic.
+    /// @param producer Analyzer identity responsible for the candidate.
+    /// @param outcome Stable decision category such as observed, rejected, or accepted.
+    /// @param reason Concise machine-readable explanation of the decision.
+    /// @param facts Analyzer-specific causal facts, such as the call instruction that produced this entry.
+    /// @param conflicting_owner Existing function entry that blocked the candidate, when known.
+    void report_function_candidate_decision_with_facts(
+        Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+        const FunctionCandidateDecisionFacts& facts,
+        std::optional<Address> conflicting_owner = std::nullopt) const noexcept {
+        if (function_candidate_decision_handler_) {
+            try {
+                function_candidate_decision_handler_(entry, producer, outcome, reason, conflicting_owner);
+            } catch (...) {
+                // Differential tracing is observational and must never alter a candidate's acceptance result.
+            }
         }
-        try {
-            function_candidate_decision_handler_(entry, producer, outcome, reason, conflicting_owner);
-        } catch (...) {
-            // Differential tracing is observational and must never alter a candidate's acceptance result.
+        if (function_candidate_decision_facts_handler_) {
+            try {
+                function_candidate_decision_facts_handler_(entry, producer, outcome, reason, conflicting_owner, facts);
+            } catch (...) {
+                // Detailed diagnostic observers must never alter a candidate's acceptance result.
+            }
         }
     }
 
@@ -3601,6 +3892,31 @@ public:
         AnalyzerWorkProgressHandler previous = std::move(analyzer_work_progress_handler_);
         analyzer_work_progress_handler_ = std::move(handler);
         return previous;
+    }
+
+    /// Temporarily replaces the observer for instructions committed by a disassembly flow walk.
+    /// @param handler Callback receiving the decoded instruction start and length, or empty to disable tracing.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] DisassemblyFlowInstructionHandler
+    exchange_disassembly_instruction_trace_handler(DisassemblyFlowInstructionHandler handler) {
+        DisassemblyFlowInstructionHandler previous = std::move(disassembly_instruction_trace_handler_);
+        disassembly_instruction_trace_handler_ = std::move(handler);
+        return previous;
+    }
+
+    /// Publishes one successful instruction decode to the opt-in analyzer trace observer.
+    /// @param address Newly decoded instruction start address.
+    /// @param length Instruction length committed to the listing.
+    /// @sideeffects Invokes the diagnostic observer when one is installed; observer failures are ignored.
+    void report_disassembly_instruction_trace(Address address, std::uint32_t length) const noexcept {
+        if (!disassembly_instruction_trace_handler_) {
+            return;
+        }
+        try {
+            disassembly_instruction_trace_handler_(address, length);
+        } catch (...) {
+            // Differential trace failures must never change instruction decoding or listing state.
+        }
     }
 
     /// Replaces the optional address filter used by analyzers to publish targeted decision diagnostics.
@@ -3686,6 +4002,23 @@ public:
             return previous_end && *previous_end >= start;
         }
         return false;
+    }
+
+    /// Returns the ordinary function name Ghidra compares against a thunk symbol before it creates the thunk record.
+    /// @param target_entry Local function entry or imported IAT slot resolved from the thunk instruction.
+    /// @return The referenced function's current name when the target is known.
+    [[nodiscard]] std::optional<std::string_view> thunk_target_function_name(Address target_entry) const {
+        if (const auto local_target = functions_.find(target_entry); local_target != functions_.end()) {
+            return local_target->second.name;
+        }
+        const auto imported_target = std::find_if(
+            external_symbols_.begin(), external_symbols_.end(), [target_entry](const ExternalSymbol& symbol) {
+                return symbol.iat_address == target_entry;
+            });
+        if (imported_target != external_symbols_.end()) {
+            return imported_target->name;
+        }
+        return std::nullopt;
     }
 
     /// Publishes one analyzer-level progress update without allowing reporting failures to change analysis results.
@@ -3841,9 +4174,10 @@ public:
     /// @param instruction_handler Optional observer called once for each newly inserted instruction in this traversal.
     /// @return Number of instructions newly decoded by this seed before completion, cancellation, or the work limit.
     /// @remarks The instruction observer runs synchronously after the committed `code_added` mutation and before the
-    /// traversal follows that instruction's outgoing edges. Direct call targets are sorted and deferred until the
-    /// current non-call worklist is empty, matching Ghidra's ordered call-seed phase. Observer exceptions propagate;
-    /// already committed code remains in the context while provisional flow-expansion marks are rolled back.
+    /// traversal follows that instruction's outgoing edges. Non-call branch destinations are drained in address
+    /// order before deferred call fall-throughs and call targets, matching Ghidra's ordered flow queues. Observer
+    /// exceptions propagate; already committed code remains in the context while provisional flow-expansion marks
+    /// are rolled back.
     [[nodiscard]] std::size_t disassemble_flow(Address seed, CancellationToken* cancellation = nullptr,
                                                const DisassemblyFlowProgressHandler& progress_handler = {},
                                                const DisassemblyFlowInstructionHandler& instruction_handler = {}) {
@@ -3858,9 +4192,11 @@ public:
             return 0U;
         }
         std::deque<Address> work{seed};
-        // Ghidra defers CALL flows into an ordered seed queue until the current branch/fall-through work is drained.
-        // Keeping a sorted set here mirrors that phase boundary and prevents call targets from stealing bytes before
-        // the caller's return sites have been decoded.
+        // Ghidra's DisassemblerQueue orders flow types as PRIORITY, BRANCH, CALL_FALLTHROUGH, then CALL, sorting
+        // addresses inside each tier. Process linear fall-through work first, then drain these ordered tiers. The
+        // queue avoids an address sort on the sequential instruction path and stays bounded to discovered flow edges.
+        std::set<Address> deferred_branch_targets;
+        std::set<Address> deferred_call_fallthroughs;
         std::set<Address> deferred_call_targets;
         std::unordered_set<Address> rejected_addresses;
         std::vector<Address> expanded_addresses;
@@ -3887,8 +4223,10 @@ public:
             }
             try {
                 progress_handler(DisassemblyFlowProgress{addresses_examined, decoded_count,
-                                                         work.size() + deferred_call_targets.size(), finished,
-                                                         cancelled});
+                                                         work.size() + deferred_branch_targets.size() +
+                                                             deferred_call_fallthroughs.size() +
+                                                             deferred_call_targets.size(),
+                                                         finished, cancelled});
                 last_progress_report = std::chrono::steady_clock::now();
             } catch (...) {
                 progress_handler_available = false;
@@ -3896,16 +4234,25 @@ public:
         };
 
         try {
-            while ((!work.empty() || !deferred_call_targets.empty()) &&
+            while ((!work.empty() || !deferred_branch_targets.empty() || !deferred_call_fallthroughs.empty() ||
+                    !deferred_call_targets.empty()) &&
                    decoded_count < options_.maximum_disassembly_instructions) {
                 if (cancellation != nullptr && (addresses_examined % 256U) == 0U && cancellation->is_cancelled()) {
                     cancellation_requested = true;
                     break;
                 }
                 if (work.empty()) {
-                    // Drain all non-call branch and fall-through paths before starting the next Ghidra-style call seed.
-                    work.push_back(*deferred_call_targets.begin());
-                    deferred_call_targets.erase(deferred_call_targets.begin());
+                    // Ghidra processes direct BRANCH flows before CALL_FALLTHROUGH and direct CALL flow seeds.
+                    if (!deferred_branch_targets.empty()) {
+                        work.push_back(*deferred_branch_targets.begin());
+                        deferred_branch_targets.erase(deferred_branch_targets.begin());
+                    } else if (!deferred_call_fallthroughs.empty()) {
+                        work.push_back(*deferred_call_fallthroughs.begin());
+                        deferred_call_fallthroughs.erase(deferred_call_fallthroughs.begin());
+                    } else {
+                        work.push_back(*deferred_call_targets.begin());
+                        deferred_call_targets.erase(deferred_call_targets.begin());
+                    }
                 }
                 const Address address = work.front();
                 work.pop_front();
@@ -3943,9 +4290,13 @@ public:
                 if (!was_present && disassemble(address)) {
                     ++decoded_count;
                     ++total_disassembled_;
+                    const auto inserted_instruction = instructions_.find(address);
+                    if (inserted_instruction != instructions_.end()) {
+                        report_disassembly_instruction_trace(address,
+                                                             inserted_instruction->second.instruction.length);
+                    }
                     if (instruction_handler) {
                         // The observer keeps analyzer-local listing indexes current without rescanning the global map.
-                        const auto inserted_instruction = instructions_.find(address);
                         if (inserted_instruction != instructions_.end()) {
                             instruction_handler(address, inserted_instruction->second.instruction.length);
                         }
@@ -3964,23 +4315,29 @@ public:
                 expanded_addresses.push_back(address);
                 instruction->second.flow_expanded = true;
                 const auto& flow = instruction->second.instruction.flow;
+                const auto outgoing_kind = reference_kind(flow.kind);
+                const bool is_call_flow = outgoing_kind && is_call_reference(*outgoing_kind);
                 if (has_concrete_decoded_flow_target(instruction->second)) {
                     const auto target = concrete_target(*this, flow.target);
                     if (target && !is_external_iat_address(*target)) {
-                        const auto outgoing_kind = reference_kind(flow.kind);
-                        if (outgoing_kind && is_call_reference(*outgoing_kind)) {
-                            // Ghidra treats calls as ordered seeds so they cannot preempt caller branch/fall-through work.
+                        if (is_call_flow) {
+                            // Ghidra places direct calls in the final ordered-seed tier.
                             deferred_call_targets.insert(*target);
                         } else {
-                            // The queue visit performs the single permission check needed for an existing record or decode.
-                            work.push_back(*target);
+                            // Ghidra drains non-call branch destinations in address order before call fall-throughs.
+                            deferred_branch_targets.insert(*target);
                         }
                     }
                 }
                 if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
                     if (const auto next = checked_add(address, instruction->second.instruction.length); next) {
-                        // Deferring the region check avoids repeating it both at enqueue and at dequeue for each edge.
-                        work.push_back(*next);
+                        if (is_call_flow) {
+                            // Ghidra defers the return site behind all non-call branch flows.
+                            deferred_call_fallthroughs.insert(*next);
+                        } else {
+                            // The queue visit performs the single permission check needed for an existing record or decode.
+                            work.push_back(*next);
+                        }
                     }
                 }
             }
@@ -3994,6 +4351,7 @@ public:
             throw;
         }
         const bool incomplete = cancellation_requested || work_limit_reached || !work.empty() ||
+                                !deferred_branch_targets.empty() || !deferred_call_fallthroughs.empty() ||
                                 !deferred_call_targets.empty();
         if (incomplete) {
             // Roll back only this seed's provisional marks so a later resumed pass can revisit queued successors.
@@ -4253,6 +4611,14 @@ public:
                                        std::vector<Address> referring_thunk_addresses = {},
                                        SymbolSource name_source = SymbolSource::default_source) {
         MutationScope mutation{*this, "function"};
+        if (name.empty()) {
+            if (const auto exported = exported_function_name_indices_.find(entry);
+                exported != exported_function_name_indices_.end()) {
+                const auto& symbol = image_.exported_symbols()[exported->second];
+                name = symbol.name.value_or("Ordinal_" + std::to_string(symbol.ordinal));
+                name_source = SymbolSource::imported;
+            }
+        }
         const auto candidate_started = std::chrono::steady_clock::now();
         const std::string_view decision_producer =
             !producer.empty() ? std::string_view{producer}
@@ -4874,10 +5240,27 @@ public:
         } else {
             assign_body_from_starts(*this, function, std::move(new_starts));
         }
+        bool thunk_record_created{};
         if (thunk_target && *thunk_target != entry &&
             (thunk_target_is_import || functions_.contains(*thunk_target))) {
             function.thunk = true;
             function.thunk_target = thunk_target;
+            thunk_record_created = true;
+            if (thunk_target_is_import) {
+                static_cast<void>(materialize_external_function_for_iat(*thunk_target));
+            }
+            // FunctionManagerDB.createFunction() drops the supplied source/name when the new thunk label matches its
+            // referenced function. The new symbol then starts at FUN_<entry>, and creating the thunk record changes
+            // its dynamic display name to the target name; preserve both the source transition and rename event.
+            const auto referenced_function_name = thunk_target_function_name(*thunk_target);
+            if (referenced_function_name && function.name == *referenced_function_name) {
+                if (function.name_source != SymbolSource::default_source) {
+                    --artifact_statistics_.named_functions;
+                }
+                function.name_source = SymbolSource::default_source;
+                function.name = address_name(entry);
+            }
+            static_cast<void>(refresh_default_thunk_name(function));
         }
         // Function creation checks the exact entry before planning owner edits; std::map nodes then remain stable as
         // more functions are inserted, allowing the side index to return this exact node directly.
@@ -4888,11 +5271,19 @@ public:
         function_entry_index_.emplace(entry, &inserted_function->second);
         add_function_body_index(entry, function_body_index_pages(functions_.at(entry)));
         add_function_body_extension_targets(inserted_function->second);
+        // FunctionManagerDB.createFunction() promotes/removes the dynamic label, creates the function symbol, then
+        // publishes SYMBOL_RENAMED after creating every thunk record, even when an explicit wrapper label keeps the
+        // same display name, before publishing FUNCTION_ADDED. Preserve this callback contract for the scheduler.
+        emit(EventKind::symbol_added, entry, true);
+        emit(EventKind::symbol_added, entry);
+        if (thunk_record_created) {
+            emit(EventKind::function_name_changed, entry);
+        }
         emit(EventKind::function_added, entry);
         for (const auto& edit : planned_body_edits) {
             // CreateFunctionCmd records the already-carved body change; rebuilding from flow could reclaim shared
-            // interior code that now belongs to the newly created function.
-            emit(EventKind::function_changed, edit.entry);
+            // interior code that now belongs to the newly created function. FUNCTION_BODY_CHANGED is the Ghidra
+            // program-change callback for this edit; a separate FUNCTION_CHANGED record is not emitted for a body.
             emit(EventKind::function_body_changed, edit.entry);
         }
         // `discovered` already supplied the flow walk, while `new_starts` survived exact overlap carving. Build only
@@ -5094,17 +5485,22 @@ public:
                 (is_external_iat_address(*target) || functions_.contains(*target))) {
                 function->second.thunk = true;
                 function->second.thunk_target = target;
+                if (is_external_iat_address(*target)) {
+                    static_cast<void>(materialize_external_function_for_iat(*target));
+                }
                 if (!old_thunk) {
                     ++artifact_statistics_.thunk_functions;
                 }
             }
         }
+        const bool thunk_name_changed = refresh_default_thunk_name(function->second);
+        const bool thunk_state_changed = old_thunk != function->second.thunk ||
+                                         old_thunk_target != function->second.thunk_target;
         const bool changed = !planned_owner_edits.empty() || old_body != function->second.body ||
                              old_ranges != function->second.body_ranges ||
                              old_instruction_starts != function->second.instruction_starts ||
-                             old_blocks != function->second.blocks ||
-                             old_simple_blocks != function->second.simple_blocks || old_thunk != function->second.thunk ||
-                             old_thunk_target != function->second.thunk_target;
+                             old_blocks != function->second.blocks || old_simple_blocks != function->second.simple_blocks ||
+                             thunk_state_changed || thunk_name_changed;
         if (changed) {
             // Ghidra's FUNCTION_BODY_CHANGED describes the function address set, not the native byte-set materialization
             // or decoded-instruction index. Range-only contexts intentionally clear the expanded byte set when a
@@ -5123,7 +5519,12 @@ public:
                     update_function_body_page_overlap_cache(std::addressof(function->second), new_pages, true);
                 }
             }
-            emit(EventKind::function_changed, entry);
+            if (thunk_name_changed) {
+                emit(EventKind::function_name_changed, entry);
+            }
+            if (thunk_state_changed || thunk_name_changed) {
+                emit(EventKind::function_changed, entry);
+            }
             if (body_changed) {
                 // Ghidra's AutoAnalysisManager routes FUNCTION_BODY_CHANGED to function analyzers separately from
                 // signature and modifier notifications; keep that scheduler scope explicit in the native model.
@@ -5131,7 +5532,6 @@ public:
             }
             for (const auto& edit : planned_owner_edits) {
                 // Publish owner changes only after both the carved owners and rebuilt candidate have committed.
-                emit(EventKind::function_changed, edit.entry);
                 emit(EventKind::function_body_changed, edit.entry);
             }
             mutation.finish("applied");
@@ -5169,8 +5569,10 @@ public:
 
     /// Builds CFG metadata for a newly inserted function without walking flow or re-materializing its byte body.
     /// @param entry Entry of the new function whose exact carved instruction starts are already stored in the context.
-    /// @return True when a non-empty graph was created and a function-changed event was published.
+    /// @return True when a non-empty graph was created.
     /// @remarks Creation already did the flow walk and byte-body construction; only CFG splitting and edges remain.
+    /// The caller has already emitted FUNCTION_ADDED, so CFG bookkeeping does not publish a redundant generic
+    /// FUNCTION_CHANGED notification.
     [[nodiscard]] bool build_function_control_flow_graph_for_new_function(Address entry) {
         MutationScope mutation{*this, "function_body"};
         auto function = functions_.find(entry);
@@ -5182,8 +5584,7 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
-        // Newly created functions start with empty block vectors, so the first graph publication is a real state change.
-        emit(EventKind::function_changed, entry);
+        // Newly created functions already published FUNCTION_ADDED, which exposes the completed initial body and CFG.
         mutation.finish("applied");
         return true;
     }
@@ -6074,10 +6475,13 @@ public:
     /// @param name New nonempty primary name to apply.
     /// @param source Provenance whose priority is compared with the existing name.
     /// @param namespace_name Optional namespace path to store with the name; omitted preserves the current path.
+    /// @param emit_function_changed Whether to also emit a broad function-state event; false models a primary-symbol
+    /// rename that Ghidra reports only as SYMBOL_RENAMED.
     /// @return True when the name, namespace, or source priority changes.
     [[nodiscard]] bool set_function_name(Address entry, std::string name,
                                          SymbolSource source = SymbolSource::analysis,
-                                         std::optional<std::string> namespace_name = std::nullopt) {
+                                         std::optional<std::string> namespace_name = std::nullopt,
+                                         bool emit_function_changed = true) {
         MutationScope mutation{*this, "function_name"};
         auto function = functions_.find(entry);
         if (function == functions_.end() || name.empty()) {
@@ -6108,7 +6512,9 @@ public:
         }
         if (namespace_name)
             function->second.namespace_name = std::move(*namespace_name);
-        emit(EventKind::function_changed, entry);
+        if (emit_function_changed || !name_changed) {
+            emit(EventKind::function_changed, entry);
+        }
         if (name_changed) {
             // Keep name-dependent analyzers off the much noisier generic function_changed stream, which also carries
             // body, signature, calling-convention, and no-return updates for every analyzed function.
@@ -6345,11 +6751,15 @@ public:
                  reference.flow_original_kind) &&
                 reference.flow_override != override_kind) {
                 if (override_kind == FlowOverride::none && reference.flow_original_kind) {
+                    const Reference previous_reference = reference;
+                    emit(EventKind::reference_added, previous_reference.source, true, std::nullopt, false,
+                         &previous_reference);
                     replace_reference_kind(reference_index, *reference.flow_original_kind);
                     reference.fallthrough = reference.flow_original_fallthrough;
                     reference.flow_original_kind.reset();
                     reference.flow_original_fallthrough.reset();
                     reference.flow_override = FlowOverride::none;
+                    emit(EventKind::reference_added, reference.source, false, std::nullopt, false, &reference);
                     --artifact_statistics_.flow_overrides;
                     changed = true;
                     continue;
@@ -6362,6 +6772,9 @@ public:
                     // the call-like reference kind keeps CFG and flow-override consumers synchronized.
                     reference.flow_original_kind = reference.kind;
                     reference.flow_original_fallthrough = reference.fallthrough;
+                    const Reference previous_reference = reference;
+                    emit(EventKind::reference_added, previous_reference.source, true, std::nullopt, false,
+                         &previous_reference);
                     const ReferenceKind call_kind = reference.kind == ReferenceKind::conditional_jump
                                                          ? ReferenceKind::conditional_call
                                                      : reference.kind == ReferenceKind::computed_jump
@@ -6369,8 +6782,16 @@ public:
                                                          : ReferenceKind::unconditional_call;
                     replace_reference_kind(reference_index, call_kind);
                     if (const auto instruction = instructions_.find(source); instruction != instructions_.end()) {
-                        reference.fallthrough = checked_add(source, instruction->second.instruction.length);
+                        // Match Ghidra's effective Instruction.getFallThrough(): an unconditional JMP converted to
+                        // CALL_RETURN remains a CALL_TERMINATOR and has no fallthrough. Only instructions whose
+                        // decoded flow supports fallthrough acquire the next-instruction address. The old code
+                        // invented one for every override, causing Subroutine References to reject a valid call
+                        // candidate when its destination happened to equal the JMP's end address.
+                        reference.fallthrough = instruction->second.instruction.flow.has_fallthrough
+                                                    ? checked_add(source, instruction->second.instruction.length)
+                                                    : std::nullopt;
                     }
+                    emit(EventKind::reference_added, reference.source, false, std::nullopt, false, &reference);
                 }
                 if (reference.flow_override == FlowOverride::none && override_kind != FlowOverride::none) {
                     ++artifact_statistics_.flow_overrides;
@@ -6802,8 +7223,16 @@ public:
             instruction_overlap_indexed_interval_count_ = 0U;
         }
 
-        for (const Address source : removed_reference_sources) {
-            emit(EventKind::reference_added, source, true);
+        if (removed_references != nullptr) {
+            // Preserve the removed edge endpoints in synchronous trace observers. The discovered no-return
+            // analyzer already requests these snapshots for rollback, so emitting from them adds no second copy.
+            for (const Reference& reference : *removed_references) {
+                emit(EventKind::reference_added, reference.source, true, std::nullopt, false, &reference);
+            }
+        } else {
+            for (const Address source : removed_reference_sources) {
+                emit(EventKind::reference_added, source, true);
+            }
         }
         for (const auto& [address, end] : removed_code_ranges) {
             emit(EventKind::code_added, address, true, std::nullopt, false, nullptr, end);
@@ -6951,12 +7380,8 @@ public:
             symbol->no_return = no_return;
         }
         if (create_external_function) {
-            symbol->function = true;
             // ExternalManagerDB replaces the external label with a function at the same external-space location.
-            emit(EventKind::symbol_added, external_address, true, std::nullopt, true);
-            emit(EventKind::symbol_added, external_address, false, std::nullopt, true);
-            emit(EventKind::function_added, external_address, false, std::nullopt, true, nullptr, std::nullopt,
-                 symbol->name);
+            static_cast<void>(materialize_external_function_for_iat(iat_address));
         }
         if (no_return_changed) {
             emit(EventKind::function_changed, external_address, false, std::nullopt, true, nullptr, std::nullopt,
@@ -7067,6 +7492,16 @@ public:
         potential_function_properties_.emplace(address, std::move(properties));
         mutation.finish("applied");
         return true;
+    }
+
+    /// Tracks Ghidra's pre-function-match breadcrumb for a candidate awaiting an exact function entry.
+    /// @param address Retained pattern candidate whose validcode="function" prerequisite may be rechecked later.
+    /// @param pending True only when the earlier pattern action failed because no function entry existed.
+    void set_potential_function_start_pending_existing_function_match(Address address, bool pending) {
+        const auto properties = potential_function_properties_.find(address);
+        if (properties != potential_function_properties_.end()) {
+            properties->second.pending_existing_function_match = pending;
+        }
     }
 
     /// Returns decoded instructions in deterministic address order.

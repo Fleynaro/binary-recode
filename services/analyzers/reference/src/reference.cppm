@@ -56,6 +56,18 @@ struct ReferencedStringResult final {
     bool added{};
 };
 
+/// Result of the side-effect-free bounded pseudo-subroutine flow proof shared by code-discovery analyzers.
+struct PseudoSubroutineValidationResult final {
+    /// Whether the target passed the decoded-flow and body-overlap checks.
+    bool valid{};
+    /// Whether cancellation interrupted validation before a verdict was available.
+    bool cancelled{};
+    /// Number of unique instruction starts visited by the temporary proof.
+    std::size_t instruction_count{};
+    /// Stable reason for the first rejected proof gate, or "accepted".
+    std::string_view reason{"accepted"};
+};
+
 /// Applies Ghidra's inherited ASCII-then-Unicode string rules to a reference destination.
 /// @param context Analysis listing, mapped image bytes, references, and nested Reference options.
 /// @param target Mapped address reached by an operand or data-origin memory reference.
@@ -63,6 +75,15 @@ struct ReferencedStringResult final {
 [[nodiscard]] ReferencedStringResult probe_referenced_string(
     AnalysisContext& context, Address target,
     std::uint64_t reference_sequence_cutoff = std::numeric_limits<std::uint64_t>::max());
+
+/// Runs the Reference module's temporary Ghidra-style subroutine proof without changing the Listing.
+/// @param context Listing, image, references, and decoder used to validate the candidate flow.
+/// @param target Candidate entry whose flow is checked before ordinary disassembly.
+/// @param cancellation Cooperative stop signal polled by the bounded instruction walk.
+/// @return Validity, visited instruction count, and a reason suitable for differential tracing.
+[[nodiscard]] PseudoSubroutineValidationResult validate_pseudo_subroutine(const AnalysisContext& context,
+                                                                          Address target,
+                                                                          CancellationToken& cancellation);
 
 /// Applies Reference's bounded Ghidra-style pseudo-disassembly proof to one code address reached from a data unit.
 /// @param context Listing, ownership, incoming-reference, memory, and Sleigh state used by the proof.
@@ -936,6 +957,18 @@ struct ReferenceCodeProof final {
 }
 
 } // namespace
+
+/// Runs the Reference module's bounded side-effect-free subroutine proof for analyzer reuse.
+PseudoSubroutineValidationResult validate_pseudo_subroutine(const AnalysisContext& context, Address target,
+                                                            CancellationToken& cancellation) {
+    const auto proof = prove_reference_subroutine(context, target, cancellation);
+    return PseudoSubroutineValidationResult{
+        .valid = proof.valid,
+        .cancelled = proof.cancelled,
+        .instruction_count = proof.instruction_count,
+        .reason = proof.rejection_reason,
+    };
+}
 
 /// Applies the shared Ghidra-compatible string probe to references owned by code or data CodeUnits.
 /// @param context Analysis listing, mapped image bytes, references, and nested Reference options.

@@ -35,6 +35,7 @@ set(ANALYZER_NAMES
     decompiler_parameter_id
     decompiler_switch_analysis
     demangler_microsoft
+    reference
     disassemble_entry_points
     embedded_media
     external_entry_references
@@ -44,7 +45,6 @@ set(ANALYZER_NAMES
     non_returning_functions_known
     pdb_msdia
     pdb_universal
-    reference
     scalar_operand_references
     shared_return_calls
     stack

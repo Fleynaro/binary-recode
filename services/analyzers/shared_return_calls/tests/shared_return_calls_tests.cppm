@@ -18,6 +18,39 @@ import std;
 namespace recode::analyzer::tests {
 namespace {
 
+class ScopedAnalyzerJsonlTraceRoot final {
+public:
+    explicit ScopedAnalyzerJsonlTraceRoot(std::filesystem::path root) : root_(std::move(root)) {
+        if (const char* previous = std::getenv("RECODE_ANALYZER_JSONL_TRACE_DIR"); previous != nullptr) {
+            previous_ = previous;
+        }
+        static_cast<void>(_putenv_s("RECODE_ANALYZER_JSONL_TRACE_DIR", root_.string().c_str()));
+    }
+
+    ~ScopedAnalyzerJsonlTraceRoot() {
+        static_cast<void>(_putenv_s("RECODE_ANALYZER_JSONL_TRACE_DIR", previous_ ? previous_->c_str() : ""));
+        std::error_code ignored;
+        std::filesystem::remove_all(root_, ignored);
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return root_; }
+
+private:
+    std::filesystem::path root_;
+    std::optional<std::string> previous_;
+};
+
+[[nodiscard]] std::vector<std::string> read_jsonl_lines(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(input, line)) {
+        lines.push_back(std::move(line));
+        line.clear();
+    }
+    return lines;
+}
+
 /// Builds the one-byte synthetic instructions used to isolate SharedReturnAnalysisCmd flow rules.
 [[nodiscard]] sleigh_runtime::Instruction synthetic_instruction(Address address, sleigh_runtime::FlowKind kind,
                                                                 std::optional<Address> target, bool fallthrough,
@@ -222,11 +255,21 @@ TEST(SharedReturnCallsIntegrationTest, EmitsAddressScopedCallbackAndCandidateTra
     const std::array<Address, 2U> trace_addresses{jump_source, jump_target};
     context.set_diagnostic_trace_addresses(trace_addresses);
     std::vector<std::string> trace_phases;
+    std::vector<std::tuple<Address, std::string, std::string, std::string, FunctionCandidateDecisionFacts>>
+        candidate_decisions;
     context.set_analyzer_work_progress_handler([&trace_phases](const AnalyzerWorkProgressSnapshot& progress) {
         if (progress.phase.starts_with("TRACE ")) {
             trace_phases.push_back(progress.phase);
         }
     });
+    static_cast<void>(context.exchange_function_candidate_decision_facts_handler(
+        [&candidate_decisions](Address entry, std::string_view producer, std::string_view outcome,
+                              std::string_view reason, std::optional<Address> conflicting_owner,
+                              const FunctionCandidateDecisionFacts& facts) {
+            static_cast<void>(conflicting_owner);
+            candidate_decisions.emplace_back(entry, std::string{producer}, std::string{outcome},
+                                             std::string{reason}, facts);
+        }));
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
@@ -250,6 +293,13 @@ TEST(SharedReturnCallsIntegrationTest, EmitsAddressScopedCallbackAndCandidateTra
                phase.find("decision=accepted_deferred_function_creation") != std::string::npos &&
                phase.find("next-updated-by=0x140001110") != std::string::npos;
     })) << "Trace should record the boundary decision and the source that primed the cache.\n" << trace_summary;
+    EXPECT_TRUE(std::ranges::any_of(candidate_decisions, [](const auto& decision) {
+        const auto& [entry, producer, outcome, reason, facts] = decision;
+        const auto source = facts.find("source_address");
+        return entry == 0x140001300ULL && producer == "Shared Return Calls" && outcome == "scheduled" &&
+               reason == "shared_return_contiguous_target_queued_for_function_creation" &&
+               source != facts.end() && source->second == "140001110";
+    })) << "JSONL decision trace should mirror Ghidra's queued function candidate with its source address.";
 }
 
 /// Verifies Shared Return Calls is rescheduled when a later-priority analyzer creates a function.
@@ -2908,9 +2958,15 @@ TEST(SharedReturnCallsIntegrationTest, ReusesEarlierContiguousTargetForLaterJump
     const auto second_owner_body = context.functions().at(second_owner).body;
     const auto second_owner_ranges = context.functions().at(second_owner).body_ranges;
 
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    ScopedAnalyzerJsonlTraceRoot trace_root{
+        std::filesystem::temp_directory_path() / std::format("recode-shared-return-duplicate-target-{}", token)};
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
-    ASSERT_TRUE(manager.analyze().completed);
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
 
     ASSERT_NE(context.function_at(shared_target), nullptr);
     EXPECT_EQ(context.functions().at(first_owner).body, first_owner_body);
@@ -2924,6 +2980,19 @@ TEST(SharedReturnCallsIntegrationTest, ReusesEarlierContiguousTargetForLaterJump
         EXPECT_EQ(jump->kind, ReferenceKind::unconditional_call);
         EXPECT_EQ(jump->flow_override, FlowOverride::call_return);
     }
+
+    ASSERT_FALSE(result.jsonl_trace_directory.empty());
+    const auto command_lines = read_jsonl_lines(
+        std::filesystem::path{result.jsonl_trace_directory} / "deferred-function-creations.jsonl");
+    const std::string target_entry = std::format("\"entries\":[\"0x{:X}\"]", shared_target);
+    EXPECT_EQ(std::ranges::count_if(command_lines, [&](const std::string& line) {
+                  return line.find("\"record_type\":\"function_creation_command_started\"") !=
+                             std::string::npos &&
+                         line.find("\"producer\":\"Shared Return Calls\"") != std::string::npos &&
+                         line.find(target_entry) != std::string::npos;
+              }),
+              2)
+        << "Ghidra queues one CreateFunctionCmd for each eligible gap jump, even if both commands target one entry";
 }
 
 } // namespace

@@ -466,6 +466,48 @@ TEST(AnalyzerManagerSchedulingTest, KeepsExistingCallbackBeforeEqualPriorityDisa
     EXPECT_TRUE(context.instructions().contains(entry));
 }
 
+/// Verifies createFunction-style work waits behind callbacks whose priority precedes its queued command.
+TEST(AnalyzerManagerSchedulingTest, DefersFunctionCreationUntilItsManagerPriority) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    const Address entry = context.image().optional_header().image_base +
+                          context.image().optional_header().address_of_entry_point + 0x40U;
+    ASSERT_EQ(context.function_at(entry), nullptr);
+
+    std::vector<std::string> order;
+    bool higher_priority_observer_saw_no_function{};
+    bool producer_callback_completed{};
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Deferred Function Producer", 398, {EventKind::memory_added}, {}}, order,
+        [entry, &producer_callback_completed](AnalysisContext& state, std::span<const AnalysisEvent>) {
+            state.schedule_function_creation(entry);
+            EXPECT_TRUE(state.add_reference(Reference{entry + 0x100U, entry + 0x200U, ReferenceKind::data,
+                                                      std::nullopt, std::nullopt, FlowOverride::none, true}));
+            producer_callback_completed = true;
+        }));
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        AnalyzerDescriptor{"Earlier Function Observer", 302, {EventKind::reference_added}, {}}, order,
+        [entry, &producer_callback_completed, &higher_priority_observer_saw_no_function](
+            AnalysisContext& state, std::span<const AnalysisEvent>) {
+            if (producer_callback_completed && state.function_at(entry) == nullptr) {
+                higher_priority_observer_saw_no_function = true;
+            }
+        }));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    const auto producer_position = std::ranges::find(order, "Deferred Function Producer");
+    ASSERT_NE(producer_position, order.end());
+    const auto observer_position = std::ranges::find(std::next(producer_position), order.end(),
+                                                     "Earlier Function Observer");
+    EXPECT_NE(observer_position, order.end());
+    EXPECT_TRUE(higher_priority_observer_saw_no_function);
+    EXPECT_NE(context.function_at(entry), nullptr);
+}
+
 /// Commands queued inside a callback precede equally prioritized analyzers queued by that callback's later event flush.
 TEST(AnalyzerManagerSchedulingTest, KeepsEarlierDisassemblyBeforeNewEqualPriorityCallback) {
     auto context = load_shared_fixture("function_body");
@@ -523,6 +565,36 @@ TEST(AnalyzerManagerInitialInputTest, CoalescesImportedMemoryAndKeepsProviderFun
         if (index > 0U) {
             EXPECT_LT(initial_memory.memory_ranges[index - 1U].end, initial_memory.memory_ranges[index].start);
         }
+    }
+}
+
+/// Queues one full-range callback for analyzer families that Ghidra seeds through initial reAnalyzeAll().
+TEST(AnalyzerManagerInitialInputTest, SchedulesOptedInInitialFullAddressSetCallback) {
+    auto context = load_shared_fixture("body_ranges");
+    context.options().seed_provider_functions = false;
+    ScopedEnvironmentValue phase_cache{"RECODE_ANALYZER_PHASE_CACHE", std::string{"0"}};
+    std::vector<AnalysisEvent> received;
+    std::vector<std::string> order;
+    AnalyzerDescriptor descriptor{"Initial Function Scope Probe", 500, {EventKind::function_added}, {}};
+    descriptor.initial_reanalysis_event = EventKind::function_added;
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<SchedulerProbeAnalyzer>(
+        descriptor, order,
+        [&received](AnalysisContext&, std::span<const AnalysisEvent> events) {
+            received.assign(events.begin(), events.end());
+        }));
+
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_EQ(received.size(), 1U);
+    EXPECT_EQ(received.front().kind, EventKind::function_added);
+    EXPECT_TRUE(received.front().reanalyze_all_scope);
+    ASSERT_FALSE(received.front().memory_ranges.empty());
+    ASSERT_EQ(received.front().addresses.size(), received.front().memory_ranges.size());
+    for (std::size_t index = 0; index < received.front().memory_ranges.size(); ++index) {
+        EXPECT_EQ(received.front().addresses[index], received.front().memory_ranges[index].start);
     }
 }
 
@@ -726,6 +798,42 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     EXPECT_EQ(context.functions().at(0x140002200ULL).body_ranges,
               (std::vector<AddressRange>{{0x140002200ULL, 0x14000244BULL}, {0x140002450ULL, 0x140002597ULL}}));
     EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
+}
+
+/// Uses the PE export label as the primary function name when a caller creates that local entry.
+TEST(AnalysisContextFunctionCreationTest, UsesExecutableExportNameForNewFunction) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "body_root";
+    });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.create_function(exported->address_va));
+
+    const auto* function = context.function_at(exported->address_va);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "body_root");
+    EXPECT_EQ(function->name_source, SymbolSource::imported);
+}
+
+/// Verifies unwind-seeded entries inherit PE export labels before analyzer callbacks start.
+TEST(AnalysisContextFunctionCreationTest, SeedsProviderFunctionNamesFromPeExports) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    const auto exported = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "abort_path_one";
+    });
+    ASSERT_NE(exported, context.image().exported_symbols().end());
+
+    AutoAnalysisManager manager{context};
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    const Function* function = context.function_at(exported->address_va);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "abort_path_one");
+    EXPECT_EQ(function->name_source, SymbolSource::imported);
 }
 
 /// Verifies an explicit branch can extend a provider-seeded function body into code beyond its .pdata unwind row.
@@ -1426,6 +1534,42 @@ TEST(AnalysisContextFunctionCreationTest, DoesNotReportPlaceholderBodyChangeWhen
     EXPECT_EQ(std::count(observed_events.begin(), observed_events.end(), EventKind::function_body_changed), 0);
 }
 
+/// Ghidra reports a changed address set through FUNCTION_BODY_CHANGED without also fabricating FUNCTION_CHANGED.
+TEST(AnalysisContextFunctionCreationTest, RebuildReportsBodyChangeWithoutGenericFunctionChange) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) {
+                                             return region.executable && region.size >= 0x200U;
+                                         });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address entry = executable->start + 0xC0U;
+    ASSERT_TRUE(context.create_function_placeholder(entry, "body_event_fixture"));
+    std::vector<EventKind> events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry) {
+            events.push_back(mutation.kind);
+        }
+    });
+
+    sleigh_runtime::Instruction nop;
+    nop.address = entry;
+    nop.length = 1U;
+    nop.bytes = {0x90U};
+    nop.flow = {sleigh_runtime::FlowKind::none, std::nullopt, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(nop)));
+    sleigh_runtime::Instruction ret;
+    ret.address = entry + 1U;
+    ret.length = 1U;
+    ret.bytes = {0xC3U};
+    ret.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(ret)));
+
+    ASSERT_TRUE(context.rebuild_function_body(entry));
+    EXPECT_EQ(std::count(events.begin(), events.end(), EventKind::function_body_changed), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), EventKind::function_changed), 0);
+}
+
 /// Verifies recursive thunk creation does not reject the thunk's own entry as a referring wrapper.
 /// The outer provider placeholder supplies the referral chain; Ghidra resolves the nested thunk before checking a
 /// normal function body for reclaimed referring entries, so both wrappers must remain separate from the final target.
@@ -1824,17 +1968,180 @@ TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
                                 [&](const ExternalSymbol& symbol) {
                                     return symbol.name == name.substr(std::string_view{"__acrt_"}.size());
                                 })) << name;
+        std::vector<std::pair<EventKind, bool>> function_symbol_events;
+        context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+            if (mutation.address == entry &&
+                (mutation.kind == EventKind::symbol_added || mutation.kind == EventKind::function_added)) {
+                function_symbol_events.emplace_back(mutation.kind, mutation.removed);
+            }
+        });
         ASSERT_TRUE(context.create_function(entry, std::string{name})) << name;
+        context.set_event_observer({});
+        EXPECT_EQ(function_symbol_events,
+                  (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
+                                                           {EventKind::symbol_added, false},
+                                                           {EventKind::function_added, false}})) << name;
         const auto* function = context.function_at(entry);
         ASSERT_NE(function, nullptr) << name;
         EXPECT_EQ(function->name, name);
         EXPECT_TRUE(function->thunk) << name;
         EXPECT_TRUE(function->thunk_target.has_value()) << name;
         EXPECT_TRUE(context.is_external_iat_address(*function->thunk_target)) << name;
+        const auto external_function = std::ranges::find_if(
+            context.external_symbols(), [&](const ExternalSymbol& symbol) {
+                return symbol.iat_address == *function->thunk_target;
+            });
+        ASSERT_NE(external_function, context.external_symbols().end()) << name;
+        EXPECT_TRUE(external_function->function) << name;
+        EXPECT_NE(external_function->external_space_address, 0U) << name;
         EXPECT_EQ(function->instruction_starts.size(), 1U) << name;
         ASSERT_EQ(function->body_ranges.size(), 1U) << name;
         EXPECT_EQ(function->body_ranges.front(), (AddressRange{entry, entry + 6U})) << name;
     }
+}
+
+/// Matches Ghidra's function-symbol and thunk-rename mutation order for an unnamed imported jump stub.
+TEST(AnalysisContextFunctionCreationTest, PublishesThunkNameChangeBetweenSymbolAndFunctionCreation) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    constexpr Address entry = 0x140003C8CULL;
+    std::vector<std::pair<EventKind, bool>> function_symbol_events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry &&
+            (mutation.kind == EventKind::symbol_added || mutation.kind == EventKind::function_name_changed ||
+             mutation.kind == EventKind::function_added)) {
+            function_symbol_events.emplace_back(mutation.kind, mutation.removed);
+        }
+    });
+
+    ASSERT_TRUE(context.create_function(entry));
+    context.set_event_observer({});
+    EXPECT_EQ(function_symbol_events,
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
+                                                       {EventKind::symbol_added, false},
+                                                       {EventKind::function_name_changed, false},
+                                                       {EventKind::function_added, false}}));
+    const Function* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(function->thunk);
+    EXPECT_EQ(function->name, "FlsGetValue");
+}
+
+/// Matches Ghidra's unconditional SYMBOL_RENAMED callback for a thunk whose explicit export name stays unchanged.
+TEST(AnalysisContextFunctionCreationTest, PublishesThunkRenameEventForUnchangedExportName) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    constexpr Address entry = 0x1400015C0ULL;
+    const std::size_t named_functions_before = context.artifact_statistics().named_functions;
+    std::vector<std::pair<EventKind, bool>> function_symbol_events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry &&
+            (mutation.kind == EventKind::symbol_added || mutation.kind == EventKind::function_name_changed ||
+             mutation.kind == EventKind::function_added)) {
+            function_symbol_events.emplace_back(mutation.kind, mutation.removed);
+        }
+    });
+
+    ASSERT_TRUE(context.create_function(entry));
+    context.set_event_observer({});
+
+    EXPECT_EQ(function_symbol_events,
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
+                                                       {EventKind::symbol_added, false},
+                                                       {EventKind::function_name_changed, false},
+                                                       {EventKind::function_added, false}}));
+    const Function* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(function->thunk);
+    EXPECT_EQ(function->name, "snapshot_kernel_api_tail");
+    EXPECT_EQ(function->name_source, SymbolSource::imported);
+    ASSERT_TRUE(function->thunk_target.has_value());
+    EXPECT_TRUE(context.is_external_iat_address(*function->thunk_target));
+    EXPECT_EQ(context.artifact_statistics().named_functions, named_functions_before + 1U);
+}
+
+/// Reproduces the Subroutine References trace mismatch at 0x1400015C0: Ghidra clears an imported thunk label when it
+/// is identical to the referenced function name, then publishes the dynamic default-name transition.
+TEST(AnalysisContextFunctionCreationTest, ClearsImportedThunkNameWhenItMatchesItsTarget) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    constexpr Address entry = 0x1400015C0ULL;
+    ASSERT_GT(context.disassemble_flow(entry), 0U);
+    const auto target = context.thunk_target(entry);
+    ASSERT_TRUE(target.has_value());
+    const auto imported_function = std::ranges::find_if(
+        context.external_symbols(), [target](const ExternalSymbol& symbol) {
+            return symbol.iat_address == *target;
+        });
+    ASSERT_NE(imported_function, context.external_symbols().end());
+    ASSERT_FALSE(imported_function->name.empty());
+
+    const std::size_t named_functions_before = context.artifact_statistics().named_functions;
+    std::vector<std::pair<EventKind, bool>> function_symbol_events;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.address == entry &&
+            (mutation.kind == EventKind::symbol_added || mutation.kind == EventKind::function_name_changed ||
+             mutation.kind == EventKind::function_added)) {
+            function_symbol_events.emplace_back(mutation.kind, mutation.removed);
+        }
+    });
+
+    ASSERT_TRUE(context.create_function(entry, imported_function->name, "test-matching-thunk-name", 0U, 0U, {},
+                                        SymbolSource::imported));
+    context.set_event_observer({});
+
+    EXPECT_EQ(function_symbol_events,
+              (std::vector<std::pair<EventKind, bool>>{{EventKind::symbol_added, true},
+                                                       {EventKind::symbol_added, false},
+                                                       {EventKind::function_name_changed, false},
+                                                       {EventKind::function_added, false}}));
+    const Function* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_TRUE(function->thunk);
+    EXPECT_EQ(function->name, imported_function->name);
+    EXPECT_EQ(function->name_source, SymbolSource::default_source);
+    EXPECT_EQ(context.artifact_statistics().named_functions, named_functions_before);
+}
+
+/// Verifies body repair gives a default-named thunk the imported target name that Ghidra exposes dynamically.
+TEST(AnalysisContextFunctionCreationTest, RenamesDefaultThunkToImportedFunctionNameAfterBodyRepair) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+
+    // In the Ghidra 12.3 integration trace, EntryPointAnalyzer repairs this loader placeholder and resolves its IAT
+    // jump to the imported `_guard_dispatch_icall` function. FunctionSymbol.doGetName() then exposes that target name.
+    constexpr Address wrapper_entry = 0x14000B3E0ULL;
+    constexpr Address imported_function_entry = 0x14000B400ULL;
+    const Function* imported = context.function_at(imported_function_entry);
+    ASSERT_NE(imported, nullptr);
+    EXPECT_EQ(imported->name, "_guard_dispatch_icall");
+    EXPECT_EQ(imported->name_source, SymbolSource::imported);
+    ASSERT_TRUE(context.create_function_placeholder(wrapper_entry));
+
+    ASSERT_GT(context.disassemble_flow(wrapper_entry), 0U);
+    static_cast<void>(context.rebuild_function_body(wrapper_entry));
+
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{imported_function_entry});
+    EXPECT_EQ(wrapper->name, imported->name);
+    EXPECT_EQ(wrapper->name_source, SymbolSource::default_source);
 }
 
 /// Verifies that executable-section IAT slots remain undecoded while an indirect call retains its default memory ref.
@@ -1981,8 +2288,19 @@ TEST(AnalysisContextReferenceTest, ReindexesReferenceIdentityAcrossFlowOverride)
     const Reference jump{source, target, ReferenceKind::unconditional_jump, std::nullopt, std::nullopt,
                          FlowOverride::none, false};
     ASSERT_TRUE(context.add_reference(jump));
+    std::vector<AnalysisMutation> mutations;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        mutations.push_back(mutation);
+    });
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
+    ASSERT_EQ(mutations.size(), 3U);
+    EXPECT_EQ(mutations[0].kind, EventKind::reference_added);
+    EXPECT_TRUE(mutations[0].removed);
+    EXPECT_EQ(mutations[1].kind, EventKind::reference_added);
+    EXPECT_FALSE(mutations[1].removed);
+    EXPECT_EQ(mutations[2].kind, EventKind::flow_changed);
+    EXPECT_FALSE(mutations[2].removed);
     ASSERT_EQ(context.references().size(), loader_reference_count + 1U);
     EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_call);
     EXPECT_FALSE(context.add_reference(
@@ -1990,9 +2308,70 @@ TEST(AnalysisContextReferenceTest, ReindexesReferenceIdentityAcrossFlowOverride)
                   FlowOverride::none, false}));
 
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
+    ASSERT_EQ(mutations.size(), 6U);
+    EXPECT_EQ(mutations[3].kind, EventKind::reference_added);
+    EXPECT_TRUE(mutations[3].removed);
+    EXPECT_EQ(mutations[4].kind, EventKind::reference_added);
+    EXPECT_FALSE(mutations[4].removed);
+    EXPECT_EQ(mutations[5].kind, EventKind::flow_changed);
+    EXPECT_FALSE(mutations[5].removed);
     EXPECT_EQ(context.references()[loader_reference_count].kind, ReferenceKind::unconditional_jump);
     EXPECT_FALSE(context.add_reference(jump));
     EXPECT_EQ(context.references().size(), loader_reference_count + 1U);
+}
+
+/// Verifies no-return flow repair traces carry the exact edge that was removed, not only its source address.
+TEST(AnalysisContextReferenceTest, PreservesRemovedReferenceMetadataDuringNoReturnRepair) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address call_source = executable->start + 0x600U;
+    const Address fallthrough = call_source + 1U;
+    const Address callee = call_source + 0x40U;
+    const Address jump_target = call_source + 0x80U;
+
+    sleigh_runtime::Instruction call;
+    call.address = call_source;
+    call.length = 1U;
+    call.flow = {sleigh_runtime::FlowKind::call, sleigh_runtime::Varnode{"ram", callee, 8U}, true, false};
+    sleigh_runtime::Instruction terminal_jump;
+    terminal_jump.address = fallthrough;
+    terminal_jump.length = 1U;
+    terminal_jump.flow = {sleigh_runtime::FlowKind::none, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(call)));
+    ASSERT_TRUE(context.define_instruction(std::move(terminal_jump)));
+    ASSERT_TRUE(context.add_reference(Reference{call_source, callee, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::call_return, false}));
+    ASSERT_TRUE(context.add_reference(Reference{fallthrough, jump_target, ReferenceKind::unconditional_jump,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+
+    std::vector<AnalysisMutation> mutations;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        mutations.push_back(mutation);
+    });
+    const std::array repaired_fallthroughs{std::pair{call_source, fallthrough}};
+    std::vector<Reference> removed_references;
+    EXPECT_EQ(context.clear_unreferenced_call_fallthrough_instructions(repaired_fallthroughs, nullptr,
+                                                                       &removed_references),
+              1U);
+    EXPECT_FALSE(context.instructions().contains(fallthrough));
+
+    const auto removed_jump = std::find_if(removed_references.begin(), removed_references.end(),
+                                           [&](const Reference& reference) {
+                                               return reference.source == fallthrough &&
+                                                      reference.target == jump_target &&
+                                                      reference.kind == ReferenceKind::unconditional_jump;
+                                           });
+    ASSERT_NE(removed_jump, removed_references.end());
+    const auto traced_jump = std::find_if(mutations.begin(), mutations.end(), [&](const AnalysisMutation& mutation) {
+        return mutation.kind == EventKind::reference_added && mutation.removed &&
+               mutation.address == fallthrough && mutation.reference_target == jump_target &&
+               mutation.reference_kind == ReferenceKind::unconditional_jump;
+    });
+    EXPECT_NE(traced_jump, mutations.end());
 }
 
 /// Verifies computed jump identities map to computed calls and restore the exact original kind on reset.

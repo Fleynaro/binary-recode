@@ -58,6 +58,11 @@ public:
         if (!invocation_stream_) {
             throw std::runtime_error("Cannot open analyzer JSONL invocation stream.");
         }
+        command_stream_.open(run_directory_ / "deferred-function-creations.jsonl",
+                             std::ios::binary | std::ios::trunc);
+        if (!command_stream_) {
+            throw std::runtime_error("Cannot open analyzer JSONL deferred-command stream.");
+        }
     }
 
     AnalyzerJsonlTrace(const AnalyzerJsonlTrace&) = delete;
@@ -90,102 +95,117 @@ public:
                                    std::span<const std::string_view> callback_methods,
                                    std::span<const AnalysisEvent> input_events,
                                    std::span<const AnalyzerTraceArtifactCount> artifacts_before,
-                                   bool cache_preferred) {
-        if (failure_ || active_invocation_id_ != 0U) {
-            if (!failure_) {
-                fail("Nested analyzer trace invocations are not supported.");
-            }
+                                   bool cache_preferred, const AnalysisContext* context = nullptr) {
+        if (failure_) {
             return 0U;
         }
 
-        active_invocation_id_ = next_invocation_id_++;
-        active_analyzer_.assign(analyzer);
-        detail_sequence_ = 0U;
-        mutation_counts_.clear();
-        active_detail_name_ = std::format("details/{:08}_{}.jsonl", active_invocation_id_, filename_slug(analyzer));
-        active_detail_stream_.open(run_directory_ / active_detail_name_, std::ios::binary | std::ios::trunc);
-        if (!active_detail_stream_) {
+        ActiveInvocation invocation;
+        invocation.id = next_invocation_id_++;
+        invocation.analyzer.assign(analyzer);
+        invocation.detail_name = std::format("details/{:08}_{}.jsonl", invocation.id, filename_slug(analyzer));
+        invocation.detail_stream.open(run_directory_ / invocation.detail_name, std::ios::binary | std::ios::trunc);
+        if (!invocation.detail_stream) {
             fail("Cannot open an analyzer invocation detail file.");
-            active_invocation_id_ = 0U;
             return 0U;
         }
+        active_invocations_.push_back(std::move(invocation));
 
-        const std::uint64_t input_address_count = address_set_cardinality(input_events);
+        std::vector<AnalysisEvent> oracle_input_events;
+        oracle_input_events.reserve(input_events.size());
+        for (const AnalysisEvent& event : input_events) {
+            oracle_input_events.push_back(oracle_address_set_event(event, priority, context));
+        }
+        const std::uint64_t input_address_count = address_set_cardinality(oracle_input_events);
         write_detail_record("invocation_started", [&](std::ostream& output) {
             output << ",\"analyzer\":";
             write_string(output, analyzer);
             output << ",\"priority\":" << priority << ",\"callback_methods\":";
             write_string_array(output, callback_methods);
-            output << ",\"input_event_count\":" << input_events.size()
+            output << ",\"input_event_count\":" << oracle_input_events.size()
                    << ",\"input_address_count\":" << input_address_count
                    << ",\"cache_preferred\":" << (cache_preferred ? "true" : "false")
                    << ",\"artifacts_before\":";
             write_counts(output, artifacts_before);
         });
         if (!failure_) {
-            write_invocation_start(analyzer, priority, triggers, callback_methods, input_events, input_address_count,
+            write_invocation_start(analyzer, priority, triggers, callback_methods, oracle_input_events, input_address_count,
                                    artifacts_before, cache_preferred);
         }
         if (failure_) {
-            active_detail_stream_.close();
-            active_invocation_id_ = 0U;
+            active_invocations_.back().detail_stream.close();
+            active_invocations_.pop_back();
             return 0U;
         }
         ++invocation_count_;
-        return active_invocation_id_;
+        return active_invocations_.back().id;
     }
 
     /// Records one committed context mutation while an analyzer callback is active.
     void record_mutation(const AnalysisContext& context, const AnalysisMutation& mutation) noexcept {
-        if (!is_active()) {
+        // FUNCTION_MODIFIERS is a scheduler-only native subtype. Ghidra's ProgramChangeRecord listener exposes the
+        // corresponding committed change once as FUNCTION_CHANGED, which the context also emits above it.
+        if (!is_active() || mutation.kind == EventKind::function_modifier_changed) {
             return;
         }
-        ++mutation_counts_[std::string{event_kind_name(mutation.kind)}];
-        write_detail_record("mutation", [&](std::ostream& output) {
-            output << ",\"event_kind\":";
-            write_string(output, event_kind_name(mutation.kind));
-            output << ",\"address\":";
-            write_address(output, mutation.address);
-            output << ",\"sequence\":" << mutation.sequence << ",\"removed\":"
-                   << (mutation.removed ? "true" : "false");
-            if (mutation.external_space_address) {
-                output << ",\"address_space\":\"EXTERNAL\"";
-            }
-            if (mutation.kind == EventKind::function_added || mutation.kind == EventKind::function_changed) {
-                if (const Function* function = context.function_at(mutation.address); function != nullptr) {
-                    output << ",\"function_name\":";
-                    write_string(output, function->name);
-                    output << ",\"is_external\":" << (function->external ? "true" : "false");
-                } else if (mutation.external_space_address && mutation.external_function_name) {
-                    output << ",\"function_name\":";
-                    write_string(output, *mutation.external_function_name);
-                    output << ",\"is_external\":true";
+        if (!mutation.scheduler_notification) {
+            ++active_invocations_.back().mutation_counts[std::string{event_kind_name(mutation.kind)}];
+        }
+        write_detail_record(mutation.scheduler_notification ? "scheduler_notification" : "mutation",
+                            [&](std::ostream& output) {
+                                output << ",\"event_kind\":";
+                                write_string(output, event_kind_name(mutation.kind));
+                                output << ",\"address\":";
+                                write_address(output, mutation.address);
+                                output << ",\"sequence\":" << mutation.sequence << ",\"removed\":"
+                                       << (mutation.removed ? "true" : "false");
+                                if (mutation.scheduler_notification) {
+                                    output << ",\"notification\":\"function_defined\"";
+                                }
+                                if (mutation.external_space_address) {
+                                    output << ",\"address_space\":\"EXTERNAL\"";
+                                }
+                                if (!mutation.scheduler_notification &&
+                                    (mutation.kind == EventKind::function_added ||
+                                     mutation.kind == EventKind::function_body_changed ||
+                                     mutation.kind == EventKind::function_changed)) {
+                                    if (const Function* function = context.function_at(mutation.address);
+                                        function != nullptr) {
+                                        output << ",\"function_name\":";
+                                        write_string(output, function->name);
+                                        output << ",\"is_external\":"
+                                               << (function->external ? "true" : "false");
+                                    } else if (mutation.external_space_address && mutation.external_function_name) {
+                                        output << ",\"function_name\":";
+                                        write_string(output, *mutation.external_function_name);
+                                        output << ",\"is_external\":true";
+                                    }
                 }
-            }
-            if (mutation.address_end) {
-                output << ",\"address_end\":";
-                write_address(output, *mutation.address_end);
-            }
-            if (mutation.reference_target) {
-                output << ",\"target\":";
-                write_address(output, *mutation.reference_target);
-                output << ",\"reference_kind\":";
-                write_string(output, reference_kind_name(*mutation.reference_kind));
-                output << ",\"operand_index\":";
-                if (mutation.reference_operand_index) {
-                    output << *mutation.reference_operand_index;
-                } else {
-                    output << "null";
+                                if (mutation.address_end) {
+                                    output << ",\"address_end\":";
+                                    write_address(output, *mutation.address_end);
+                                }
+                                if (mutation.reference_target) {
+                                    output << ",\"target\":";
+                                    write_address(output, *mutation.reference_target);
+                                    output << ",\"reference_kind\":";
+                                    write_string(output, reference_kind_name(*mutation.reference_kind));
+                                    output << ",\"operand_index\":";
+                                    if (mutation.reference_operand_index) {
+                                        output << *mutation.reference_operand_index;
+                                    } else {
+                                        output << "null";
+                                    }
+                                    output << ",\"access\":";
+                                    write_string(output, reference_access_name(*mutation.reference_access));
                 }
-                output << ",\"access\":";
-                write_string(output, reference_access_name(*mutation.reference_access));
-            }
-        });
+                            });
     }
 
     /// Records one function-candidate acceptance, rejection, or deferral decision.
     void record_candidate_decision(Address entry, std::string_view producer, std::string_view outcome,
-                                   std::string_view reason, std::optional<Address> conflicting_owner) noexcept {
+                                   std::string_view reason, std::optional<Address> conflicting_owner,
+                                   const FunctionCandidateDecisionFacts& facts) noexcept {
         if (!is_active()) {
             return;
         }
@@ -203,6 +223,37 @@ public:
                 write_address(output, *conflicting_owner);
             } else {
                 output << "null";
+            }
+            for (const auto& [key, value] : facts) {
+                output << ',';
+                write_string(output, key);
+                output << ':';
+                write_string(output, value);
+            }
+        });
+    }
+
+    /// Records one EntryPointAnalyzer seed discovery or validation decision.
+    void record_entry_point_seed_decision(Address entry, std::string_view stage, std::string_view outcome,
+                                          std::string_view reason,
+                                          const FunctionCandidateDecisionFacts& facts) noexcept {
+        if (!is_active()) {
+            return;
+        }
+        write_detail_record("entry_point_seed_decision", [&](std::ostream& output) {
+            output << ",\"entry\":";
+            write_address(output, entry);
+            output << ",\"stage\":";
+            write_string(output, stage);
+            output << ",\"outcome\":";
+            write_string(output, outcome);
+            output << ",\"reason\":";
+            write_string(output, reason);
+            for (const auto& [key, value] : facts) {
+                output << ',';
+                write_string(output, key);
+                output << ':';
+                write_string(output, value);
             }
         });
     }
@@ -225,6 +276,20 @@ public:
         });
     }
 
+    /// Records the address-order in which Disassemble Entry Points commits decoded instructions.
+    /// @param address Start address of the newly committed instruction.
+    /// @param length Instruction size in bytes.
+    void record_disassembly_instruction(Address address, std::uint32_t length) noexcept {
+        if (!is_active()) {
+            return;
+        }
+        write_detail_record("disassembly_instruction", [&](std::ostream& output) {
+            output << ",\"address\":";
+            write_address(output, address);
+            output << ",\"length\":" << length;
+        });
+    }
+
     /// Completes the detail file and publishes exact outputs to the shared invocation stream.
     /// @param output_events Events queued by this callback before the next manager dispatch.
     /// @param artifacts_after Context artifact counts sampled after the callback.
@@ -238,20 +303,21 @@ public:
         if (!is_active()) {
             return;
         }
-        const std::string_view detail_name = active_detail_name_;
+        ActiveInvocation& invocation = active_invocations_.back();
+        const std::string_view detail_name = invocation.detail_name;
         write_detail_record("invocation_finished", [&](std::ostream& output) {
             output << ",\"outcome\":";
             write_string(output, outcome);
             output << ",\"elapsed_microseconds\":" << elapsed_microseconds << ",\"output_event_count\":"
-                   << output_events.size() << ",\"artifacts_after\":";
+                   << visible_event_count(output_events) << ",\"artifacts_after\":";
             write_counts(output, artifacts_after);
             if (!error.empty()) {
                 output << ",\"error\":";
                 write_string(output, error);
             }
         });
-        active_detail_stream_.close();
-        if (active_detail_stream_.fail() && !failure_) {
+        invocation.detail_stream.close();
+        if (invocation.detail_stream.fail() && !failure_) {
             fail("Failed to close an analyzer invocation detail file.");
         }
         if (!failure_) {
@@ -262,10 +328,86 @@ public:
                 fail("Failed while flushing the analyzer invocation stream.");
             }
         }
-        active_invocation_id_ = 0U;
-        active_analyzer_.clear();
-        active_detail_name_.clear();
-        mutation_counts_.clear();
+        active_invocations_.pop_back();
+    }
+
+    /// Records the input boundary for a deferred function-creation command.
+    /// @param command_id Manager-wide scheduler sequence assigned when the request was queued.
+    /// @param parent_invocation_id Analyzer invocation that submitted the command, or zero for restored work.
+    /// @param priority Scheduler priority at which the command executes.
+    /// @param producer Analyzer name retained for candidate provenance.
+    /// @param repair_placeholders True when one-byte existing bodies may be replaced.
+    /// @param entries Ordered addresses submitted to the command.
+    /// @param artifacts_before Artifact counts immediately before command execution.
+    void begin_deferred_function_creation(std::uint64_t command_id, std::uint64_t parent_invocation_id,
+                                          std::int32_t priority, std::string_view producer,
+                                          bool repair_placeholders, std::span<const Address> entries,
+                                          std::span<const AnalyzerTraceArtifactCount> artifacts_before) noexcept {
+        write_command_record([&](std::ostream& output) {
+            output << ",\"record_type\":\"function_creation_command_started\",\"command_id\":"
+                   << command_id << ",\"parent_invocation_id\":" << parent_invocation_id
+                   << ",\"priority\":" << priority << ",\"producer\":";
+            write_string(output, producer);
+            output << ",\"repair_placeholders\":" << (repair_placeholders ? "true" : "false")
+                   << ",\"entry_count\":" << entries.size() << ",\"entries\":[";
+            for (std::size_t index = 0U; index < entries.size(); ++index) {
+                if (index != 0U) {
+                    output.put(',');
+                }
+                write_address(output, entries[index]);
+            }
+            output << "],\"artifacts_before\":";
+            write_counts(output, artifacts_before);
+        });
+    }
+
+    /// Records one result while applying a deferred function-creation command.
+    /// @param command_id Manager-wide scheduler sequence assigned when the request was queued.
+    /// @param parent_invocation_id Analyzer invocation that submitted the command, or zero for restored work.
+    /// @param entry Target address processed by the command.
+    /// @param outcome Stable outcome: `created`, `repaired`, `already_present`, `rejected`, or `cancelled`.
+    void record_deferred_function_creation_target(std::uint64_t command_id, std::uint64_t parent_invocation_id,
+                                                   Address entry, std::string_view outcome) noexcept {
+        write_command_record([&](std::ostream& output) {
+            output << ",\"record_type\":\"function_creation_command_target\",\"command_id\":"
+                   << command_id << ",\"parent_invocation_id\":" << parent_invocation_id << ",\"entry\":";
+            write_address(output, entry);
+            output << ",\"outcome\":";
+            write_string(output, outcome);
+        });
+    }
+
+    /// Records the committed output of a deferred function-creation command.
+    /// @param command_id Manager-wide scheduler sequence assigned when the request was queued.
+    /// @param parent_invocation_id Analyzer invocation that submitted the command, or zero for restored work.
+    /// @param outcomes Per-entry creation results in execution order.
+    /// @param output_events Aggregate context events emitted while applying the command.
+    /// @param artifacts_after Artifact counts after command execution.
+    /// @param elapsed_microseconds Command execution wall duration.
+    /// @param outcome Stable command result label.
+    void finish_deferred_function_creation(
+        std::uint64_t command_id, std::uint64_t parent_invocation_id,
+        std::span<const AnalysisEvent> output_events,
+        std::span<const AnalyzerTraceArtifactCount> artifacts_after,
+        std::uint64_t elapsed_microseconds, std::string_view outcome,
+        std::uint64_t targets_created, std::uint64_t placeholders_repaired,
+        std::uint64_t targets_already_present, std::uint64_t targets_rejected,
+        std::uint64_t targets_cancelled) noexcept {
+        write_command_record([&](std::ostream& output) {
+            output << ",\"record_type\":\"function_creation_command_finished\",\"command_id\":"
+                   << command_id << ",\"parent_invocation_id\":" << parent_invocation_id
+                   << ",\"elapsed_microseconds\":" << elapsed_microseconds << ",\"outcome\":";
+            write_string(output, outcome);
+            output << ",\"target_outcome_counts\":{\"created\":" << targets_created
+                   << ",\"repaired\":" << placeholders_repaired
+                   << ",\"already_present\":" << targets_already_present
+                   << ",\"rejected\":" << targets_rejected
+                   << ",\"cancelled\":" << targets_cancelled << '}';
+            output << ",\"output_events\":";
+            write_event_array(output, output_events);
+            output << ",\"artifacts_after\":";
+            write_counts(output, artifacts_after);
+        });
     }
 
     /// Returns the absolute directory containing this run's shared and detail files.
@@ -371,8 +513,134 @@ private:
         return cardinality;
     }
 
+    /// Projects native scheduler events to the AddressSet payload Ghidra supplies to one analyzer callback.
+    /// Native instruction notifications carry instruction starts for efficient analyzer work; Ghidra's callback
+    /// receives the complete byte ranges of the newly created code units. The optional context recovers these
+    /// inclusive instruction ranges for tracing without changing the manager's point-based working set.
+    [[nodiscard]] static AnalysisEvent oracle_address_set_event(const AnalysisEvent& source, std::int32_t priority,
+                                                                const AnalysisContext* context) {
+        AnalysisEvent result = source;
+        std::vector<AddressRange> memory_ranges = source.memory_ranges;
+        std::vector<AddressRange> external_ranges = source.external_memory_ranges;
+        if (source.kind == EventKind::code_added) {
+            memory_ranges.clear();
+            external_ranges.clear();
+            const auto append_code_unit_range = [&](Address address) {
+                if (context == nullptr) {
+                    memory_ranges.push_back(AddressRange{address, address});
+                    return;
+                }
+                const auto instruction = context->instructions().find(address);
+                if (instruction == context->instructions().end() || instruction->second.instruction.length == 0U ||
+                    static_cast<Address>(instruction->second.instruction.length - 1U) >
+                        std::numeric_limits<Address>::max() - address) {
+                    memory_ranges.push_back(AddressRange{address, address});
+                    return;
+                }
+                memory_ranges.push_back(AddressRange{
+                    address, address + static_cast<Address>(instruction->second.instruction.length - 1U)});
+            };
+            if (!source.trace_code_unit_addresses.empty() || !source.trace_point_addresses.empty()) {
+                for (std::size_t index = 0U; index < source.trace_code_unit_addresses.size(); ++index) {
+                    const Address address = source.trace_code_unit_addresses[index];
+                    const std::uint8_t length = index < source.trace_code_unit_lengths.size()
+                                                    ? source.trace_code_unit_lengths[index]
+                                                    : std::uint8_t{};
+                    if (length == 0U || static_cast<Address>(length - 1U) >
+                                            std::numeric_limits<Address>::max() - address) {
+                        append_code_unit_range(address);
+                    } else {
+                        memory_ranges.push_back(
+                            AddressRange{address, address + static_cast<Address>(length - 1U)});
+                    }
+                }
+                for (const Address address : source.trace_point_addresses) {
+                    memory_ranges.push_back(AddressRange{address, address});
+                }
+            } else {
+                for (const Address address : source.addresses) {
+                    append_code_unit_range(address);
+                }
+            }
+        } else if ((source.kind == EventKind::function_added || source.kind == EventKind::function_body_changed ||
+                    source.kind == EventKind::function_changed) &&
+                   !source.reanalyze_all_scope) {
+            // Ghidra's functionDefined()/functionSignatureChanged() callback receives an AddressSet containing the
+            // entry point only; a changed body is not a callback range.
+            memory_ranges.clear();
+            external_ranges.clear();
+            for (const Address address : source.addresses) {
+                memory_ranges.push_back(AddressRange{address, address});
+            }
+        }
+        const auto merge = [](std::vector<AddressRange>& ranges) {
+            std::erase_if(ranges, [](const AddressRange& range) { return range.start > range.end; });
+            std::ranges::sort(ranges, [](const AddressRange& left, const AddressRange& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            std::vector<AddressRange> merged;
+            merged.reserve(ranges.size());
+            for (const AddressRange& range : ranges) {
+                if (merged.empty()) {
+                    merged.push_back(range);
+                    continue;
+                }
+                AddressRange& previous = merged.back();
+                const bool touches = range.start <= previous.end ||
+                                     (previous.end != std::numeric_limits<Address>::max() &&
+                                      range.start == previous.end + 1U);
+                if (touches) {
+                    previous.end = std::max(previous.end, range.end);
+                } else {
+                    merged.push_back(range);
+                }
+            }
+            ranges = std::move(merged);
+        };
+        merge(memory_ranges);
+        merge(external_ranges);
+        const auto contains = [](std::span<const AddressRange> ranges, Address address) {
+            const auto after = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                                [](Address value, const AddressRange& range) {
+                                                    return value < range.start;
+                                                });
+            return after != ranges.begin() && address <= std::prev(after)->end;
+        };
+        for (const Address address : source.addresses) {
+            if (contains(memory_ranges, address) || contains(external_ranges, address)) {
+                continue;
+            }
+            memory_ranges.push_back(AddressRange{address, address});
+        }
+        merge(memory_ranges);
+        result.addresses.clear();
+        result.addresses.reserve(external_ranges.size() + memory_ranges.size());
+        for (const AddressRange& range : external_ranges) {
+            result.addresses.push_back(range.start);
+        }
+        for (const AddressRange& range : memory_ranges) {
+            result.addresses.push_back(range.start);
+        }
+        result.memory_ranges = std::move(memory_ranges);
+        result.external_memory_ranges = std::move(external_ranges);
+        result.address_batches.clear();
+        result.source_event_count = 1U;
+        result.last_sequence = result.sequence;
+        result.minimum_analyzer_priority = priority;
+        return result;
+    }
+
+    struct ActiveInvocation {
+        std::uint64_t id{};
+        std::uint64_t detail_sequence{};
+        std::string analyzer;
+        std::string detail_name;
+        std::ofstream detail_stream;
+        std::map<std::string, std::uint64_t, std::less<>> mutation_counts;
+    };
+
     [[nodiscard]] bool is_active() const noexcept {
-        return active_invocation_id_ != 0U && active_detail_stream_.is_open() && !failure_;
+        return !active_invocations_.empty() && active_invocations_.back().detail_stream.is_open() && !failure_;
     }
 
     static void write_string(std::ostream& output, std::string_view value) {
@@ -482,13 +750,24 @@ private:
 
     static void write_event_array(std::ostream& output, std::span<const AnalysisEvent> events) {
         output.put('[');
-        for (std::size_t index = 0U; index < events.size(); ++index) {
-            if (index != 0U) {
+        bool first = true;
+        for (const AnalysisEvent& event : events) {
+            if (event.kind == EventKind::function_modifier_changed) {
+                continue;
+            }
+            if (!first) {
                 output.put(',');
             }
-            write_event(output, events[index]);
+            first = false;
+            write_event(output, event);
         }
         output.put(']');
+    }
+
+    [[nodiscard]] static std::size_t visible_event_count(std::span<const AnalysisEvent> events) noexcept {
+        return static_cast<std::size_t>(std::ranges::count_if(events, [](const AnalysisEvent& event) {
+            return event.kind != EventKind::function_modifier_changed;
+        }));
     }
 
     static void write_kind_count_object(std::ostream& output,
@@ -579,15 +858,16 @@ private:
 
     template <typename Writer>
     void write_detail_record(std::string_view record_type, Writer&& writer) noexcept {
-        if (failure_ || !active_detail_stream_.is_open()) {
+        if (!is_active()) {
             return;
         }
         try {
-            auto& output = active_detail_stream_;
+            ActiveInvocation& invocation = active_invocations_.back();
+            auto& output = invocation.detail_stream;
             output << "{\"schema_version\":1,\"run_id\":";
             write_string(output, run_id_);
-            output << ",\"invocation_id\":" << active_invocation_id_ << ",\"sequence\":"
-                   << ++detail_sequence_ << ",\"record_type\":";
+            output << ",\"invocation_id\":" << invocation.id << ",\"sequence\":"
+                   << ++invocation.detail_sequence << ",\"record_type\":";
             write_string(output, record_type);
             writer(output);
             output << "}\n";
@@ -622,7 +902,7 @@ private:
             write_string_array(output, callback_methods);
             output << ",\"cache_preferred\":" << (cache_preferred ? "true" : "false")
                    << ",\"detail_file\":";
-            write_string(output, active_detail_name_);
+            write_string(output, active_invocations_.back().detail_name);
             output << ",\"input_address_count\":" << input_address_count << ",\"input_events\":";
             write_event_array(output, input_events);
             output << ",\"artifacts_before\":";
@@ -636,7 +916,7 @@ private:
                                  std::string_view error) noexcept {
         write_invocation_row([&](std::ostream& output) {
             output << ",\"record_type\":\"analyzer_invocation_finished\",\"analyzer\":";
-            write_string(output, active_analyzer_);
+            write_string(output, active_invocations_.back().analyzer);
             output << ",\"detail_file\":";
             write_string(output, detail_name);
             output << ",\"outcome\":";
@@ -648,12 +928,12 @@ private:
             write_counts(output, artifacts_after);
             output << ",\"mutation_count\":";
             std::uint64_t mutation_count{};
-            for (const auto& [kind, count] : mutation_counts_) {
+            for (const auto& [kind, count] : active_invocations_.back().mutation_counts) {
                 static_cast<void>(kind);
                 mutation_count += count;
             }
             output << mutation_count << ",\"mutation_counts_by_kind\":";
-            write_kind_count_object(output, mutation_counts_);
+            write_kind_count_object(output, active_invocations_.back().mutation_counts);
             if (!error.empty()) {
                 output << ",\"error\":";
                 write_string(output, error);
@@ -670,7 +950,7 @@ private:
             auto& output = invocation_stream_;
             output << "{\"schema_version\":1,\"run_id\":";
             write_string(output, run_id_);
-            output << ",\"invocation_id\":" << active_invocation_id_;
+            output << ",\"invocation_id\":" << active_invocations_.back().id;
             writer(output);
             output << "}\n";
             if (!output) {
@@ -683,27 +963,49 @@ private:
         }
     }
 
+    template <typename Writer>
+    void write_command_record(Writer&& writer) noexcept {
+        if (failure_ || !command_stream_.is_open()) {
+            return;
+        }
+        try {
+            auto& output = command_stream_;
+            output << "{\"schema_version\":1,\"run_id\":";
+            write_string(output, run_id_);
+            writer(output);
+            output << "}\n";
+            if (!output) {
+                fail("Failed while writing an analyzer deferred-command record.");
+            }
+        } catch (const std::exception& error) {
+            fail(std::string{"Failed while writing an analyzer deferred-command record: "} + error.what());
+        } catch (...) {
+            fail("Failed while writing an analyzer deferred-command record.");
+        }
+    }
+
     void fail(std::string message) noexcept {
         if (!failure_) {
             failure_ = std::move(message);
         }
-        if (active_detail_stream_.is_open()) {
-            active_detail_stream_.close();
+        for (auto& invocation : active_invocations_) {
+            if (invocation.detail_stream.is_open()) {
+                invocation.detail_stream.close();
+            }
+        }
+        if (command_stream_.is_open()) {
+            command_stream_.close();
         }
     }
 
     std::filesystem::path root_;
     std::filesystem::path run_directory_;
     std::ofstream invocation_stream_;
-    std::ofstream active_detail_stream_;
+    std::ofstream command_stream_;
     std::string run_id_;
-    std::string active_analyzer_;
-    std::string active_detail_name_;
     std::uint64_t next_invocation_id_{1U};
-    std::uint64_t active_invocation_id_{};
-    std::uint64_t detail_sequence_{};
+    std::vector<ActiveInvocation> active_invocations_;
     std::size_t invocation_count_{};
-    std::map<std::string, std::uint64_t, std::less<>> mutation_counts_;
     std::optional<std::string> failure_;
 };
 
@@ -713,6 +1015,7 @@ public:
     /// Installs trace observers without replacing callbacks already owned by the analysis caller.
     AnalyzerJsonlTraceObserverScope(AnalysisContext& context, AnalyzerJsonlTrace& trace)
         : context_(context), trace_(trace) {
+        previous_trace_callback_ranges_enabled_ = context_.exchange_trace_callback_ranges_enabled(true);
         previous_mutation_observer_ = context_.exchange_event_observer(
             [this](const AnalysisContext&, const AnalysisMutation& mutation) {
                 trace_.record_mutation(context_, mutation);
@@ -720,19 +1023,30 @@ public:
                     previous_mutation_observer_(context_, mutation);
                 }
             });
-        previous_candidate_handler_ = context_.exchange_function_candidate_decision_handler(
+        previous_candidate_facts_handler_ = context_.exchange_function_candidate_decision_facts_handler(
             [this](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
-                   std::optional<Address> owner) {
-                trace_.record_candidate_decision(entry, producer, outcome, reason, owner);
-                if (previous_candidate_handler_) {
-                    previous_candidate_handler_(entry, producer, outcome, reason, owner);
-                }
+                   std::optional<Address> owner, const FunctionCandidateDecisionFacts& facts) {
+                trace_.record_candidate_decision(entry, producer, outcome, reason, owner, facts);
+            });
+        previous_seed_decision_handler_ = context_.exchange_entry_point_seed_decision_handler(
+            [this](Address entry, std::string_view stage, std::string_view outcome, std::string_view reason,
+                   const FunctionCandidateDecisionFacts& facts) {
+                trace_.record_entry_point_seed_decision(entry, stage, outcome, reason, facts);
             });
         previous_work_progress_handler_ = context_.exchange_analyzer_work_progress_handler(
             [this](const AnalyzerWorkProgressSnapshot& progress) {
                 trace_.record_work_progress(progress);
                 if (previous_work_progress_handler_) {
                     previous_work_progress_handler_(progress);
+                }
+            });
+        previous_disassembly_instruction_handler_ = context_.exchange_disassembly_instruction_trace_handler(
+            [this](Address address, std::uint32_t length) {
+                if (context_.active_analyzer_name() == "Disassemble Entry Points") {
+                    trace_.record_disassembly_instruction(address, length);
+                }
+                if (previous_disassembly_instruction_handler_) {
+                    previous_disassembly_instruction_handler_(address, length);
                 }
             });
     }
@@ -742,17 +1056,25 @@ public:
 
     /// Restores the context callbacks that were installed before tracing started.
     ~AnalyzerJsonlTraceObserverScope() {
+        static_cast<void>(context_.exchange_trace_callback_ranges_enabled(previous_trace_callback_ranges_enabled_));
         static_cast<void>(context_.exchange_event_observer(std::move(previous_mutation_observer_)));
-        static_cast<void>(context_.exchange_function_candidate_decision_handler(std::move(previous_candidate_handler_)));
+        static_cast<void>(context_.exchange_function_candidate_decision_facts_handler(
+            std::move(previous_candidate_facts_handler_)));
+        static_cast<void>(context_.exchange_entry_point_seed_decision_handler(std::move(previous_seed_decision_handler_)));
         static_cast<void>(context_.exchange_analyzer_work_progress_handler(std::move(previous_work_progress_handler_)));
+        static_cast<void>(context_.exchange_disassembly_instruction_trace_handler(
+            std::move(previous_disassembly_instruction_handler_)));
     }
 
 private:
     AnalysisContext& context_;
     AnalyzerJsonlTrace& trace_;
     AnalysisMutationObserver previous_mutation_observer_;
-    FunctionCandidateDecisionHandler previous_candidate_handler_;
+    FunctionCandidateDecisionFactsHandler previous_candidate_facts_handler_;
+    EntryPointSeedDecisionHandler previous_seed_decision_handler_;
     AnalyzerWorkProgressHandler previous_work_progress_handler_;
+    DisassemblyFlowInstructionHandler previous_disassembly_instruction_handler_;
+    bool previous_trace_callback_ranges_enabled_{};
 };
 
 } // namespace recode::analyzer

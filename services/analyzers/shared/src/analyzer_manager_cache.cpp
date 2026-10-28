@@ -25,7 +25,7 @@ AnalyzerPhaseCacheSchedulerState AutoAnalysisManager::read_phase_cache_scheduler
         throw std::runtime_error("Unable to read analyzer phase-cache scheduler: " +
                                  glz::format_error(read_error, buffer));
     }
-    if (state.schema_version != 6U || state.cache_key != expected_key) {
+    if (state.schema_version != 9U || state.cache_key != expected_key) {
         throw std::runtime_error("Analyzer phase-cache scheduler schema or key does not match.");
     }
     return state;

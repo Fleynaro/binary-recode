@@ -35,10 +35,19 @@ functions. Candidates are restricted to executable memory, rejected when
 already functions, and materialized through the same flow-based function
 creation path. Pattern indexes are retained in bookmark comments. The compiled
 provider profiles currently limit execution to architectures for which an SLA
-is available.
+is available. For the ordinary search callback, each byte-pattern hit and its
+candidate action are traced together in address order, matching Ghidra's
+per-match action loop; the matched pattern index remains a separate JSONL fact.
+The function-constrained phase retains a pre-match breadcrumb only when a
+`validcode="function"` action previously failed because its exact function entry
+did not yet exist. It rechecks those candidates after function creation and
+does not replay actions that already targeted an existing function.
 When a valid pattern mark starts a decoded instruction whose extent would cross
 an existing Listing instruction, the analyzer preserves Ghidra's one-byte
 function boundary without publishing the overlapping instruction.
+When a named pattern labels an existing function, it also requeues function
+analyzers at that address, matching Ghidra's `functionDefined()` call after the
+label is added.
 
 Golden evidence: [`tests/data/`](tests/data/).
 

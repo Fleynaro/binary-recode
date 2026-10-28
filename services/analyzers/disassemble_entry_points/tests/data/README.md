@@ -35,7 +35,7 @@ PE import behavior can seed an initial entry function and affect before/after st
 
 - [`test_disassemble_entry_points.cpp`](test_disassemble_entry_points.cpp) defines four exported code entry points with distinct flow shapes and one exported data marker.
 - [`build.bat`](build.bat) builds the deterministic CRT-free MSVC x64 PE.
-- [`test_external_entry_boundary.asm`](test_external_entry_boundary.asm) and the same build script produce a second PE with two adjacent exported code entries. It exercises batch selection and body carving when the earlier entry's fall-through reaches the later export.
+- [`test_external_entry_boundary.asm`](test_external_entry_boundary.asm) and the same build script produce a small CRT-free PE with adjacent exported entries plus a branch-queue case. It exercises batch selection/body carving and verifies that two pending branch destinations are processed in address order before deferred call work.
 - [`run_ghidra.py`](run_ghidra.py) deliberately avoids pre-disassembly, resolves the decorated C++ data symbol, enables Disassemble Entry Points, and compares selected symbol state.
 - `test_disassemble_entry_points.exe` and `test_disassemble_entry_points.md` are generated artifacts when the required tools exist.
 - [`../README.md`](../README.md) is the analyzer fixture collection guide.

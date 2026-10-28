@@ -5,6 +5,7 @@
 export module analyzer_disassemble_entry_points;
 
 import analyzer;
+import analyzer_reference;
 import recode.observability.telemetry;
 import std;
 
@@ -31,28 +32,388 @@ namespace {
 /// @remarks PE uses Ghidra's generic `ram` space (`"ram".hashCode() ^ TYPE_RAM == 0x1b81f`). The mirrored hash
 ///           and power-of-two table sizing match `GenericAddress`, `HashMap.hash()`, and the default HashSet load
 ///           factor; reproducing this order preserves which overlapping provider body wins during repair.
+/// Reconstructs Java HashSet iteration for Ghidra's Address keys, including table growth and tree-bin splitting.
+/// @param insertion_order Unique or repeated RAM addresses in the order they were added to the Java set.
+/// @return Addresses in the final HashMap bucket and TreeNode linked-list traversal order.
+/// @remarks GenericAddress.hashCode(), HashMap.hash(), the 0.75 load factor, treeification, and resize splitting are
+///          modeled because Ghidra iterates these sets directly when disassembling and repairing functions.
+class JavaAddressHashSetOrder final {
+    static constexpr std::size_t no_node = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t treeify_threshold = 8U;
+    static constexpr std::size_t untreeify_threshold = 6U;
+    static constexpr std::size_t minimum_treeify_capacity = 64U;
+
+    struct Node final {
+        Address address{};
+        std::uint32_t hash{};
+        std::size_t parent{no_node};
+        std::size_t left{no_node};
+        std::size_t right{no_node};
+        std::size_t previous{no_node};
+        std::size_t next{no_node};
+        bool red{};
+    };
+
+    struct Chain final {
+        std::size_t head{no_node};
+        std::size_t tail{no_node};
+        std::size_t count{};
+    };
+
+public:
+    /// Simulates insertion and returns the table's bucket/list walk.
+    [[nodiscard]] std::vector<Address> order(std::span<const Address> insertion_order) {
+        nodes_.reserve(insertion_order.size());
+        for (const Address address : insertion_order) {
+            insert(address);
+        }
+
+        std::vector<Address> result;
+        result.reserve(nodes_.size());
+        for (std::size_t bucket = 0U; bucket < table_.size(); ++bucket) {
+            std::size_t visited{};
+            for (std::size_t node = table_[bucket]; node != no_node && visited < nodes_.size();
+                 node = nodes_[node].next, ++visited) {
+                result.push_back(nodes_[node].address);
+            }
+        }
+        // Keep analysis bounded if a future JDK behavior change invalidates this simulator's linked-list model.
+        // Missing entries retain insertion order so a simulator regression cannot turn into an unbounded walk.
+        if (result.size() != nodes_.size()) {
+            std::unordered_set<Address> emitted(result.begin(), result.end());
+            for (const Node& node : nodes_) {
+                if (emitted.insert(node.address).second) {
+                    result.push_back(node.address);
+                }
+            }
+        }
+        return result;
+    }
+
+private:
+    [[nodiscard]] static std::uint32_t address_hash(Address address) noexcept {
+        const auto low = static_cast<std::uint32_t>(address);
+        const auto high = static_cast<std::uint32_t>(address >> 32U);
+        // GenericAddress: ("ram".hashCode() ^ TYPE_RAM) << 16 ^ (offsetHigh ^ offsetLow).
+        const std::uint32_t raw_hash = 0xB81F0000U ^ high ^ low;
+        // HashMap.hash(): h ^ (h >>> 16).
+        return raw_hash ^ (raw_hash >> 16U);
+    }
+
+    [[nodiscard]] int compare(std::size_t left, std::size_t right) const noexcept {
+        // TreeNode compares hashes as signed Java ints, then Comparable Address keys within equal hashes.
+        const std::uint32_t left_signed_order = nodes_[left].hash ^ 0x80000000U;
+        const std::uint32_t right_signed_order = nodes_[right].hash ^ 0x80000000U;
+        if (left_signed_order != right_signed_order) {
+            return left_signed_order < right_signed_order ? -1 : 1;
+        }
+        return nodes_[left].address < nodes_[right].address ? -1
+             : nodes_[left].address > nodes_[right].address ? 1
+                                                            : 0;
+    }
+
+    [[nodiscard]] std::size_t rotate_left(std::size_t root, std::size_t pivot) noexcept {
+        const std::size_t right = nodes_[pivot].right;
+        nodes_[pivot].right = nodes_[right].left;
+        if (nodes_[right].left != no_node) {
+            nodes_[nodes_[right].left].parent = pivot;
+        }
+        nodes_[right].parent = nodes_[pivot].parent;
+        if (nodes_[pivot].parent == no_node) {
+            root = right;
+        } else if (pivot == nodes_[nodes_[pivot].parent].left) {
+            nodes_[nodes_[pivot].parent].left = right;
+        } else {
+            nodes_[nodes_[pivot].parent].right = right;
+        }
+        nodes_[right].left = pivot;
+        nodes_[pivot].parent = right;
+        return root;
+    }
+
+    [[nodiscard]] std::size_t rotate_right(std::size_t root, std::size_t pivot) noexcept {
+        const std::size_t left = nodes_[pivot].left;
+        nodes_[pivot].left = nodes_[left].right;
+        if (nodes_[left].right != no_node) {
+            nodes_[nodes_[left].right].parent = pivot;
+        }
+        nodes_[left].parent = nodes_[pivot].parent;
+        if (nodes_[pivot].parent == no_node) {
+            root = left;
+        } else if (pivot == nodes_[nodes_[pivot].parent].right) {
+            nodes_[nodes_[pivot].parent].right = left;
+        } else {
+            nodes_[nodes_[pivot].parent].left = left;
+        }
+        nodes_[left].right = pivot;
+        nodes_[pivot].parent = left;
+        return root;
+    }
+
+    [[nodiscard]] std::size_t balance_insertion(std::size_t root, std::size_t node) noexcept {
+        nodes_[node].red = true;
+        while (node != root && nodes_[node].parent != no_node && nodes_[nodes_[node].parent].red) {
+            const std::size_t parent = nodes_[node].parent;
+            const std::size_t grandparent = nodes_[parent].parent;
+            if (grandparent == no_node) {
+                break;
+            }
+            if (parent == nodes_[grandparent].left) {
+                const std::size_t uncle = nodes_[grandparent].right;
+                if (uncle != no_node && nodes_[uncle].red) {
+                    nodes_[parent].red = false;
+                    nodes_[uncle].red = false;
+                    nodes_[grandparent].red = true;
+                    node = grandparent;
+                } else {
+                    if (node == nodes_[parent].right) {
+                        node = parent;
+                        root = rotate_left(root, node);
+                    }
+                    const std::size_t current_parent = nodes_[node].parent;
+                    const std::size_t current_grandparent = nodes_[current_parent].parent;
+                    nodes_[current_parent].red = false;
+                    nodes_[current_grandparent].red = true;
+                    root = rotate_right(root, current_grandparent);
+                }
+            } else {
+                const std::size_t uncle = nodes_[grandparent].left;
+                if (uncle != no_node && nodes_[uncle].red) {
+                    nodes_[parent].red = false;
+                    nodes_[uncle].red = false;
+                    nodes_[grandparent].red = true;
+                    node = grandparent;
+                } else {
+                    if (node == nodes_[parent].left) {
+                        node = parent;
+                        root = rotate_right(root, node);
+                    }
+                    const std::size_t current_parent = nodes_[node].parent;
+                    const std::size_t current_grandparent = nodes_[current_parent].parent;
+                    nodes_[current_parent].red = false;
+                    nodes_[current_grandparent].red = true;
+                    root = rotate_left(root, current_grandparent);
+                }
+            }
+        }
+        nodes_[root].red = false;
+        return root;
+    }
+
+    [[nodiscard]] std::size_t insert_tree_node(std::size_t root, std::size_t node, bool link_after_parent) {
+        if (root == no_node) {
+            nodes_[node].parent = no_node;
+            nodes_[node].red = false;
+            return node;
+        }
+        std::size_t parent = root;
+        for (std::size_t depth = 0U; depth < nodes_.size(); ++depth) {
+            const int order = compare(node, parent);
+            if (order == 0) {
+                return root;
+            }
+            const bool insert_left = order < 0;
+            const std::size_t child = insert_left ? nodes_[parent].left : nodes_[parent].right;
+            if (child == no_node) {
+                nodes_[node].parent = parent;
+                if (insert_left) {
+                    nodes_[parent].left = node;
+                } else {
+                    nodes_[parent].right = node;
+                }
+                if (link_after_parent) {
+                    nodes_[node].previous = parent;
+                    nodes_[node].next = nodes_[parent].next;
+                    if (nodes_[parent].next != no_node) {
+                        nodes_[nodes_[parent].next].previous = node;
+                    }
+                    nodes_[parent].next = node;
+                }
+                return balance_insertion(root, node);
+            }
+            parent = child;
+        }
+        return root;
+    }
+
+    [[nodiscard]] std::size_t move_root_to_front(std::size_t root, std::size_t head) noexcept {
+        if (root == no_node || root == head) {
+            return head;
+        }
+        const std::size_t previous = nodes_[root].previous;
+        const std::size_t next = nodes_[root].next;
+        if (next != no_node) {
+            nodes_[next].previous = previous;
+        }
+        if (previous != no_node) {
+            nodes_[previous].next = next;
+        }
+        nodes_[root].previous = no_node;
+        nodes_[root].next = head;
+        if (head != no_node) {
+            nodes_[head].previous = root;
+        }
+        return root;
+    }
+
+    void rebuild_tree_bin(std::size_t bucket) {
+        std::size_t root = no_node;
+        std::size_t node = table_[bucket];
+        for (std::size_t visited = 0U; node != no_node && visited < nodes_.size(); ++visited) {
+            const std::size_t next = nodes_[node].next;
+            nodes_[node].parent = no_node;
+            nodes_[node].left = no_node;
+            nodes_[node].right = no_node;
+            nodes_[node].red = false;
+            root = insert_tree_node(root, node, false);
+            node = next;
+        }
+        table_[bucket] = move_root_to_front(root, table_[bucket]);
+        tree_bins_[bucket] = true;
+    }
+
+    void clear_tree_bin(std::size_t bucket) noexcept {
+        std::size_t node = table_[bucket];
+        for (std::size_t visited = 0U; node != no_node && visited < nodes_.size(); ++visited) {
+            const std::size_t next = nodes_[node].next;
+            nodes_[node].parent = no_node;
+            nodes_[node].left = no_node;
+            nodes_[node].right = no_node;
+            nodes_[node].red = false;
+            node = next;
+        }
+        tree_bins_[bucket] = false;
+    }
+
+    [[nodiscard]] std::pair<Chain, Chain> split_chain(std::size_t head, std::size_t bit) noexcept {
+        Chain low;
+        Chain high;
+        std::size_t node = head;
+        for (std::size_t visited = 0U; node != no_node && visited < nodes_.size(); ++visited) {
+            const std::size_t next = nodes_[node].next;
+            Chain& chain = (nodes_[node].hash & bit) != 0U ? high : low;
+            nodes_[node].previous = chain.tail;
+            nodes_[node].next = no_node;
+            if (chain.tail != no_node) {
+                nodes_[chain.tail].next = node;
+            } else {
+                chain.head = node;
+            }
+            chain.tail = node;
+            ++chain.count;
+            node = next;
+        }
+        return {low, high};
+    }
+
+    void set_split_chain(std::size_t bucket, const Chain& chain, bool tree) noexcept {
+        table_[bucket] = chain.head;
+        tree_bins_[bucket] = tree;
+    }
+
+    void resize_table() {
+        constexpr std::size_t maximum_capacity = std::size_t{1U} << 30U;
+        if (table_.size() >= maximum_capacity) {
+            threshold_ = std::numeric_limits<std::size_t>::max();
+            return;
+        }
+        const std::size_t old_capacity = table_.size();
+        const std::size_t new_capacity = old_capacity == 0U ? 16U : old_capacity << 1U;
+        std::vector<std::size_t> old_table = std::move(table_);
+        std::vector<bool> old_tree_bins = std::move(tree_bins_);
+        table_.assign(new_capacity, no_node);
+        tree_bins_.assign(new_capacity, false);
+        threshold_ = new_capacity - new_capacity / 4U;
+        if (old_capacity == 0U) {
+            return;
+        }
+
+        for (std::size_t bucket = 0U; bucket < old_capacity; ++bucket) {
+            const std::size_t head = old_table[bucket];
+            if (head == no_node) {
+                continue;
+            }
+            const auto [low, high] = split_chain(head, static_cast<std::uint32_t>(old_capacity));
+            const std::size_t high_bucket = bucket + old_capacity;
+            if (!old_tree_bins[bucket]) {
+                set_split_chain(bucket, low, false);
+                set_split_chain(high_bucket, high, false);
+                continue;
+            }
+
+            if (low.count == 0U || high.count == 0U) {
+                const Chain& only = low.count == 0U ? high : low;
+                const std::size_t only_bucket = low.count == 0U ? high_bucket : bucket;
+                set_split_chain(only_bucket, only, true);
+                continue;
+            }
+
+            set_split_chain(bucket, low, low.count > untreeify_threshold);
+            set_split_chain(high_bucket, high, high.count > untreeify_threshold);
+            if (low.count > untreeify_threshold) {
+                rebuild_tree_bin(bucket);
+            } else {
+                clear_tree_bin(bucket);
+            }
+            if (high.count > untreeify_threshold) {
+                rebuild_tree_bin(high_bucket);
+            } else {
+                clear_tree_bin(high_bucket);
+            }
+        }
+    }
+
+    void insert(Address address) {
+        if (table_.empty()) {
+            resize_table();
+        }
+        const std::uint32_t hash = address_hash(address);
+        const std::size_t bucket = hash & (table_.size() - 1U);
+        const std::size_t node = nodes_.size();
+        nodes_.push_back(Node{.address = address, .hash = hash});
+
+        if (table_[bucket] == no_node) {
+            table_[bucket] = node;
+        } else if (tree_bins_[bucket]) {
+            std::size_t root = insert_tree_node(table_[bucket], node, true);
+            table_[bucket] = move_root_to_front(root, table_[bucket]);
+        } else {
+            std::size_t tail = table_[bucket];
+            std::size_t bin_count = 1U;
+            while (nodes_[tail].next != no_node && bin_count <= nodes_.size()) {
+                tail = nodes_[tail].next;
+                ++bin_count;
+            }
+            nodes_[tail].next = node;
+            nodes_[node].previous = tail;
+            if (bin_count >= treeify_threshold) {
+                if (table_.size() < minimum_treeify_capacity) {
+                    resize_table();
+                } else {
+                    rebuild_tree_bin(bucket);
+                }
+            }
+        }
+
+        ++size_;
+        if (size_ > threshold_) {
+            resize_table();
+        }
+    }
+
+    std::vector<Node> nodes_;
+    std::vector<std::size_t> table_;
+    std::vector<bool> tree_bins_;
+    std::size_t size_{};
+    std::size_t threshold_{};
+};
+
+/// Reorders a set's insertion sequence using the Ghidra/JDK HashSet iteration model.
 [[nodiscard]] std::vector<Address> ghidra_address_set_iteration_order(std::vector<Address> insertion_order) {
     std::unordered_set<Address> seen;
     seen.reserve(insertion_order.size());
     std::erase_if(insertion_order, [&seen](Address address) { return !seen.insert(address).second; });
-
-    std::size_t capacity = 16U;
-    while (insertion_order.size() > capacity - capacity / 4U && capacity < (std::size_t{1U} << 30U)) {
-        capacity <<= 1U;
-    }
-    const std::uint32_t bucket_mask = static_cast<std::uint32_t>(capacity - 1U);
-    const auto bucket_for = [bucket_mask](Address address) {
-        const auto low = static_cast<std::uint32_t>(address);
-        const auto high = static_cast<std::uint32_t>(address >> 32U);
-        // GenericAddress computes (spaceHash << 16) ^ (offsetHigh ^ offsetLow), then HashMap spreads that value.
-        const std::uint32_t address_hash = 0xB81F0000U ^ high ^ low;
-        const std::uint32_t spread_hash = address_hash ^ (address_hash >> 16U);
-        return spread_hash & bucket_mask;
-    };
-    std::ranges::stable_sort(insertion_order, [&bucket_for](Address left, Address right) {
-        return bucket_for(left) < bucket_for(right);
-    });
-    return insertion_order;
+    return JavaAddressHashSetOrder{}.order(insertion_order);
 }
 
 /// Identifies reference types for which Ghidra's `ReferenceType.isJump()` returns true.
@@ -79,11 +440,41 @@ namespace {
     return names;
 }
 
+/// Records the same post-disassembly entry classification that Ghidra emits for each seed phase.
+void report_disassembly_candidate(AnalysisContext& context, Address entry, std::string_view phase) {
+    const bool instruction_decoded = context.instructions().contains(entry);
+    const bool external_entry = context.external_entries().contains(entry);
+    const Function* const owner = context.function_containing(entry);
+    const std::string owner_entry = owner == nullptr ? std::string{} : std::format("{:x}", owner->entry);
+
+    std::string_view outcome = "rejected";
+    std::string_view reason = "entry_instruction_missing_after_disassembly";
+    if (instruction_decoded) {
+        if (!external_entry) {
+            reason = "entry_is_not_external";
+        } else if (owner != nullptr) {
+            reason = "entry_already_owned_by_function";
+        } else {
+            outcome = "scheduled";
+            reason = "decoded_external_entry_not_owned_by_function";
+        }
+    }
+
+    const FunctionCandidateDecisionFacts facts{
+        {"phase", std::string{phase}},
+        {"instruction_decoded", instruction_decoded ? "true" : "false"},
+        {"external_entry", external_entry ? "true" : "false"},
+        {"owner_entry", owner_entry},
+    };
+    context.report_function_candidate_decision_with_facts(entry, "Disassemble Entry Points", outcome, reason,
+                                                          facts);
+}
+
 } // namespace
 
 /// Returns the EntryPointAnalyzer name and its byte-analysis priority.
 AnalyzerDescriptor DisassembleEntryPointsAnalyzer::descriptor() const {
-    return {"Disassemble Entry Points", 200, {EventKind::memory_added, EventKind::external_entry_added}, {}};
+    return {"Disassemble Entry Points", 200, {EventKind::memory_added}, {}};
 }
 
 /// Disassembles newly covered seeds and promotes decoded external entries into functions.
@@ -105,6 +496,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
     std::size_t memory_events{};
     std::size_t memory_range_count{};
+    std::size_t code_map_seed_count{};
+    std::size_t code_map_instructions_decoded{};
     std::size_t range_covered_placeholder_count{};
     std::size_t requested_seed_addresses{};
     std::size_t duplicate_seed_addresses{};
@@ -173,10 +566,14 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         memory_range_count += event.memory_ranges.size();
         for (const Address address : event.addresses) {
             const bool memory_range_anchor = std::ranges::any_of(
-                event.memory_ranges, [address](const AddressRange& range) { return range.start == address; });
+                                            event.memory_ranges,
+                                            [address](const AddressRange& range) { return range.start == address; }) ||
+                                        std::ranges::any_of(
+                                            event.external_memory_ranges,
+                                            [address](const AddressRange& range) { return range.start == address; });
             if (memory_range_anchor && !is_preserved_metadata_seed(address)) {
-                // Range starts announce newly mapped blocks; they are not entry seeds unless PE metadata also names
-                // that exact address. Other addresses in a coalesced event remain explicit point seeds.
+                // Range starts announce newly mapped blocks in either address space; they are not PE code seeds
+                // unless image metadata also names that exact address. Other event points remain explicit seeds.
                 continue;
             }
             const auto old_size = seeds.size();
@@ -184,6 +581,41 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             duplicate_seed_addresses += seeds.size() == old_size ? 1U : 0U;
         }
     }
+
+    // Ghidra's PE loader marks the image entry point in Program.CODE_MAP_NAME. EntryPointAnalyzer decodes that
+    // importer-provided code map before it scans placeholders or processes ordinary code symbols. The native PE
+    // image currently exposes the same marker as entry_point_va(), so preserve the phase boundary explicitly.
+    if (const auto code_map_entry = context.image().entry_point_va(); code_map_entry.has_value()) {
+        ++code_map_seed_count;
+        if (context.can_disassemble_entry_seed(*code_map_entry)) {
+            ++executable_seeds;
+            ++flow_attempts;
+            const auto existing = context.instructions().find(*code_map_entry);
+            reused_seed_flows += existing != context.instructions().end() && existing->second.flow_expanded ? 1U : 0U;
+            const auto decoded = context.disassemble_flow(
+                *code_map_entry, &cancellation,
+                [&context, &flow_addresses_examined](const DisassemblyFlowProgress& progress) {
+                    flow_addresses_examined = progress.addresses_examined;
+                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                        .analyzer = "Disassemble Entry Points",
+                        .phase = "disassembling PE CodeMap entry",
+                        .completed = progress.addresses_examined,
+                        .total = 0U,
+                        .instructions_examined = progress.instructions_decoded,
+                        .references_examined = 0U,
+                        .functions_examined = 0U,
+                        .is_final = progress.finished || progress.cancelled,
+                    });
+                });
+            code_map_instructions_decoded += decoded;
+            seeds_with_new_instructions += decoded > 0U ? 1U : 0U;
+            cancelled = cancellation.is_cancelled();
+        } else {
+            ++non_disassemblable_seeds;
+        }
+        report_disassembly_candidate(context, *code_map_entry, "code_map");
+    }
+
     placeholder_candidates.insert(seeds.begin(), seeds.end());
     const auto has_single_byte_function_body = [](const Function& function) {
         return function.body_ranges.size() == 1U && function.body_ranges.front().start == function.entry &&
@@ -253,6 +685,16 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         }
     }
 
+    // Ghidra's dummy set contains the one-byte provider functions whose entry instruction was not defined when this
+    // callback reached findDummyFunctions. Preserve that phase input before the following flows decode any entries.
+    std::vector<Address> dummy_placeholder_entries;
+    for (const Address entry : placeholder_function_entries) {
+        if (!context.instructions().contains(entry)) {
+            dummy_placeholder_entries.push_back(entry);
+        }
+    }
+    const auto dummy_placeholder_decision_order = ghidra_address_set_iteration_order(dummy_placeholder_entries);
+
     // Ghidra fully disassembles its dummy-function set before it gathers and validates code-label seeds. Preserve
     // that phase boundary so an export reached from an existing placeholder flow is not promoted as a fresh entry.
     std::vector<Address> ordered_seeds;
@@ -277,6 +719,61 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             }
         }
     };
+    const std::vector<Address> external_validation_order = ghidra_address_set_iteration_order(
+        std::vector<Address>(external_entry_candidates.begin(), external_entry_candidates.end()));
+    std::unordered_map<Address, std::string_view> exported_names;
+    if (!external_entry_candidates.empty()) {
+        exported_names = exported_function_names(context);
+    }
+    std::set<Address> pseudo_validated_external_entries;
+    bool external_seed_validation_completed = false;
+    const auto validate_external_entry_seeds = [&]() {
+        if (cancelled || external_seed_validation_completed) {
+            return;
+        }
+        for (const Address entry : external_entry_candidates) {
+            const FunctionCandidateDecisionFacts facts{
+                {"primary_symbol_source", "IMPORTED"},
+                {"primary_symbol_type", context.function_at(entry) == nullptr ? "Label" : "Function"},
+                {"primary_symbol_external_entry", "true"},
+            };
+            context.report_entry_point_seed_decision(entry, "discovery", "added_to_do_now",
+                                                     "code_label_in_new_memory", facts);
+        }
+        for (const Address entry : external_validation_order) {
+            const bool already_defined = predecoded_external_entries.contains(entry) ||
+                                        context.instructions().contains(entry) || context.data().contains(entry);
+            if (already_defined) {
+                const FunctionCandidateDecisionFacts facts{
+                    {"primary_symbol_source", "IMPORTED"},
+                    {"primary_symbol_type", context.function_at(entry) == nullptr ? "Label" : "Function"},
+                    {"primary_symbol_external_entry", "true"},
+                };
+                context.report_entry_point_seed_decision(entry, "validation", "skipped",
+                                                         "entry_already_defined_before_seed_disassembly", facts);
+                continue;
+            }
+
+            const auto proof = validate_pseudo_subroutine(context, entry, cancellation);
+            if (proof.cancelled) {
+                cancelled = true;
+                break;
+            }
+            const FunctionCandidateDecisionFacts facts{
+                {"primary_symbol_source", "IMPORTED"},
+                {"primary_symbol_type", "Label"},
+                {"primary_symbol_external_entry", "true"},
+                {"pseudo_valid_instruction_count", std::to_string(proof.instruction_count)},
+            };
+            context.report_entry_point_seed_decision(
+                entry, "validation", proof.valid ? "accepted" : "deferred",
+                proof.valid ? "pseudo_subroutine_valid" : "pseudo_subroutine_invalid", facts);
+            if (proof.valid) {
+                pseudo_validated_external_entries.insert(entry);
+            }
+        }
+        external_seed_validation_completed = true;
+    };
     bool predecoded_entries_captured = false;
     std::vector<Address> completed_placeholder_flow_entries;
     completed_placeholder_flow_entries.reserve(placeholder_function_entries.size());
@@ -285,6 +782,9 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         if (!predecoded_entries_captured && seed_position == placeholder_seed_count) {
             capture_predecoded_external_entries();
             predecoded_entries_captured = true;
+        }
+        if (seed_position >= placeholder_seed_count) {
+            validate_external_entry_seeds();
         }
         const Address seed = ordered_seeds[seed_position];
         const std::size_t seed_index = seeds_completed;
@@ -295,8 +795,6 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         if (seed_position >= placeholder_seed_count && external_entry_candidates.contains(seed) &&
             predecoded_external_entries.contains(seed)) {
             // EntryPointAnalyzer.moveSuspectSymbolsToDoLaterSet removes a label whose instruction is already defined.
-            context.report_function_candidate_decision(seed, "Disassemble Entry Points", "rejected",
-                                                       "entry_already_defined_before_seed_disassembly");
             ++seeds_completed;
             const auto now = std::chrono::steady_clock::now();
             if ((seeds_completed % 512U) == 0U || seed_position + 1U == ordered_seeds.size() ||
@@ -315,6 +813,12 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 last_progress_update = now;
                 ++progress_checkpoint_count;
             }
+            continue;
+        }
+        if (seed_position >= placeholder_seed_count && external_entry_candidates.contains(seed) &&
+            !pseudo_validated_external_entries.contains(seed)) {
+            // Ghidra moves a failed pseudo-subroutine proof to doLaterSet instead of decoding it immediately.
+            ++seeds_completed;
             continue;
         }
         bool seed_progress_published{};
@@ -413,14 +917,17 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     }
     if (!predecoded_entries_captured) {
         capture_predecoded_external_entries();
+        predecoded_entries_captured = true;
+    }
+    validate_external_entry_seeds();
+    if (!cancelled) {
+        for (const Address entry : dummy_placeholder_decision_order) {
+            report_disassembly_candidate(context, entry, "placeholder");
+        }
     }
     if (!cancelled) {
         // Ghidra's SymbolTable gives an exported label to the promoted Function. Keep the lookup linear in the number
         // of PE exports rather than rescanning the export table for every entry candidate.
-        std::unordered_map<Address, std::string_view> exported_names;
-        if (!external_entry_candidates.empty()) {
-            exported_names = exported_function_names(context);
-        }
         const auto apply_exported_name = [&context, &exported_names](Address entry) {
             const auto exported_name = exported_names.find(entry);
             return exported_name != exported_names.end() &&
@@ -430,8 +937,6 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         entries_to_create.reserve(external_entry_candidates.size());
         for (const Address entry : external_entry_candidates) {
             if (predecoded_external_entries.contains(entry) && exported_names.contains(entry)) {
-                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
-                                                           "entry_already_defined_before_seed_disassembly");
                 continue;
             }
             // Ghidra promotes only an exact decoded external entry that no current function body owns.
@@ -458,13 +963,40 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             // CreateFunctionCmd.subtractBodyFromExisting() can carve its entry back out of that body.
             entries_to_create.push_back(entry);
         }
+        // Ghidra's doNowSet was sized while it still held all discovered labels. Removing already-defined seeds does
+        // not shrink HashSet's table or rebuild a treeified collision bin, so traverse the original set and then keep
+        // only the still-eligible entries. Reconstructing a smaller set changes both bucket and tree-bin order.
+        auto do_now_decision_order = ghidra_address_set_iteration_order(
+            std::vector<Address>(external_entry_candidates.begin(), external_entry_candidates.end()));
+        std::erase_if(do_now_decision_order, [&entries_to_create](Address entry) {
+            return !std::binary_search(entries_to_create.begin(), entries_to_create.end(), entry);
+        });
+        for (const Address entry : do_now_decision_order) {
+            report_disassembly_candidate(context, entry, "do_now");
+        }
         for (const Address entry : entries_to_create) {
             // EntryPointAnalyzer creates a function only after disassembly produced an instruction at the export.
             const auto exported_name = exported_names.find(entry);
             const bool has_exported_name = exported_name != exported_names.end();
-            if (context.create_function(entry, has_exported_name ? std::string{exported_name->second} : std::string{},
-                                        {}, 0U, 0U, {},
-                                        has_exported_name ? SymbolSource::imported : SymbolSource::default_source)) {
+            const bool created = context.create_function(
+                entry, has_exported_name ? std::string{exported_name->second} : std::string{}, {}, 0U, 0U, {},
+                has_exported_name ? SymbolSource::imported : SymbolSource::default_source);
+            const auto created_function = context.functions().find(entry);
+            std::uint64_t body_address_count{};
+            if (created && created_function != context.functions().end()) {
+                for (const AddressRange& range : created_function->second.body_ranges) {
+                    body_address_count += range.end - range.start + 1U;
+                }
+            }
+            const FunctionCandidateDecisionFacts creation_facts{
+                {"phase", "do_now"},
+                {"body_address_count", std::to_string(body_address_count)},
+            };
+            context.report_function_candidate_decision_with_facts(
+                entry, "Disassemble Entry Points", created ? "creation_observed" : "creation_failed",
+                created ? "create_function_command_found_entry" : "create_function_command_did_not_create_entry",
+                creation_facts);
+            if (created) {
                 external_entry_function_names_applied += has_exported_name ? 1U : 0U;
                 ++external_entry_functions_created;
             }
@@ -567,15 +1099,38 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             if (!is_placeholder) {
                 ++function_body_recreate_additional_candidates;
             }
-            if (context.rebuild_function_body(entry)) {
+            const auto before_rebuild = context.functions().find(entry);
+            const std::vector<AddressRange> old_body_ranges =
+                before_rebuild == context.functions().end() ? std::vector<AddressRange>{}
+                                                            : before_rebuild->second.body_ranges;
+            const bool old_thunk = before_rebuild != context.functions().end() && before_rebuild->second.thunk;
+            const std::optional<Address> old_thunk_target =
+                before_rebuild == context.functions().end() ? std::nullopt : before_rebuild->second.thunk_target;
+            static_cast<void>(context.rebuild_function_body(entry));
+            const auto after_rebuild = context.functions().find(entry);
+            // Ghidra's fixupFunctionBody returns false when getFunctionBody() is equal to the existing Listing body.
+            // The native body rebuild also refreshes cached CFG blocks, so its return value can be true when only
+            // those internal caches changed. Classify the comparable decision by Listing body membership (or a newly
+            // resolved thunk), rather than by that broader native cache-change result.
+            const bool body_membership_changed =
+                after_rebuild != context.functions().end() && old_body_ranges != after_rebuild->second.body_ranges;
+            const bool thunk_resolution_changed = after_rebuild != context.functions().end() &&
+                                                  (old_thunk != after_rebuild->second.thunk ||
+                                                   old_thunk_target != after_rebuild->second.thunk_target);
+            const bool body_repaired = body_membership_changed || thunk_resolution_changed;
+            if (body_repaired) {
                 ++function_bodies_repaired;
-                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "accepted",
-                                                           is_placeholder ? "provider_placeholder_body_rebuilt"
-                                                                          : "referenced_function_body_rebuilt");
+                const FunctionCandidateDecisionFacts facts{{"phase", "fix_dummy_function_bodies"}};
+                context.report_function_candidate_decision_with_facts(
+                    entry, "Disassemble Entry Points", "accepted",
+                    is_placeholder ? "provider_placeholder_body_rebuilt" : "referenced_function_body_rebuilt", facts);
             } else {
-                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
-                                                           is_placeholder ? "provider_placeholder_body_rebuild_failed"
-                                                                          : "referenced_function_body_rebuild_failed");
+                const FunctionCandidateDecisionFacts facts{{"phase", "fix_dummy_function_bodies"}};
+                context.report_function_candidate_decision_with_facts(
+                    entry, "Disassemble Entry Points", "rejected",
+                    is_placeholder ? "provider_placeholder_body_rebuild_failed"
+                                   : "referenced_function_body_rebuild_failed",
+                    facts);
             }
         }
     }
@@ -586,6 +1141,9 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     const auto body_overlap_owner_edits = context.rebuilt_body_overlap_owner_edit_count() - body_overlap_edits_before;
     span.attribute("recode.analyzer.memory_event_count", static_cast<std::int64_t>(memory_events));
     span.attribute("recode.analyzer.memory_range_count", static_cast<std::int64_t>(memory_range_count));
+    span.attribute("recode.analyzer.code_map_seed_count", static_cast<std::int64_t>(code_map_seed_count));
+    span.attribute("recode.analyzer.code_map_instructions_decoded",
+                   static_cast<std::int64_t>(code_map_instructions_decoded));
     span.attribute("recode.analyzer.range_covered_placeholder_count",
                    static_cast<std::int64_t>(range_covered_placeholder_count));
     span.attribute("recode.analyzer.function_body_overlap_owner_edit_count",

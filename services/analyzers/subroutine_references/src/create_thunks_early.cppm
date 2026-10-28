@@ -35,6 +35,7 @@ namespace telemetry = recode::observability::telemetry;
 AnalyzerDescriptor CreateThunksEarlyAnalyzer::descriptor() const {
     AnalyzerDescriptor descriptor{"Create Thunks Early", 202,
                                   {EventKind::code_added, EventKind::flow_changed}, {}};
+    descriptor.callback_event_aliases.emplace(EventKind::flow_changed, EventKind::code_added);
     // Ghidra requeues CreateThunkAnalyzer when later analysis adds code or changes effective flow. FSS and flow repair
     // can expose a thunk call source after priority 202, so replay those changed sources without rescanning prior ones.
     descriptor.priority_reentry_triggers = {EventKind::code_added, EventKind::flow_changed};
@@ -60,17 +61,40 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
         return;
     }
 
-    // A vector avoids one tree node per instruction source on the 10-million-instruction planning corpus. Duplicate
-    // source notifications are harmless; targets are sorted and uniqued before function creation.
-    std::vector<Address> thunk_candidates;
+    // A vector avoids one tree node per instruction source on the 10-million-instruction planning corpus. Match
+    // FunctionAnalyzer.addedCore(): retain the direct-call target set first, remove existing function entries, and
+    // only then run the thunk-only filter. This also keeps candidate-decision traces at the same decision boundary.
+    std::vector<Address> call_targets;
     std::size_t source_addresses_visited{};
     std::size_t references_inspected{};
     std::size_t rejected_non_call_references{};
     std::size_t rejected_fallthrough_calls{};
     std::size_t rejected_non_thunks{};
-    std::size_t functions_created{};
-    std::size_t placeholder_repairs{};
+    std::size_t function_creations_scheduled{};
     bool cancelled = false;
+
+    const auto report_reference_candidate = [&](const Reference& reference, std::string_view outcome,
+                                                std::string_view reason) {
+        if (!context.has_function_candidate_decision_facts_handler()) {
+            context.report_function_candidate_decision(reference.target, "Subroutine References", outcome, reason);
+            return;
+        }
+        std::ostringstream source_address;
+        source_address << std::hex << reference.source;
+        const auto reference_type = [&]() -> std::string_view {
+            switch (reference.kind) {
+                case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+                case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+                case ReferenceKind::computed_call: return "COMPUTED_CALL";
+                case ReferenceKind::external: return "EXTERNAL";
+                default: return "UNKNOWN";
+            }
+        }();
+        const FunctionCandidateDecisionFacts facts{{"source_address", source_address.str()},
+                                                    {"reference_type", std::string(reference_type)}};
+        context.report_function_candidate_decision_with_facts(reference.target, "Subroutine References", outcome,
+                                                               reason, facts);
+    };
 
     const auto inspect_call_source = [&](Address source) {
         if (cancellation.is_cancelled()) {
@@ -107,13 +131,11 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
             // Ghidra FunctionAnalyzer rejects a call target equal to the instruction's actual fall-through address.
             if (reference.fallthrough && reference.target == *reference.fallthrough) {
                 ++rejected_fallthrough_calls;
+                report_reference_candidate(reference, "rejected", "call_target_is_call_fallthrough");
                 continue;
             }
-            if (!context.is_thunk_candidate(reference.target)) {
-                ++rejected_non_thunks;
-                continue;
-            }
-            thunk_candidates.push_back(reference.target);
+            report_reference_candidate(reference, "observed", "direct_call_reference_targets_entry");
+            call_targets.push_back(reference.target);
         }
     };
 
@@ -143,19 +165,23 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
         }
     } else {
         bool relevant_events_found = false;
+        // FunctionAnalyzer obtains a ReferenceSourceIterator over an AddressSetView, which visits each reference
+        // source once in ascending address order. Native callbacks retain code-discovery order and can contain the
+        // same source in adjacent events, so collect only decoded reference-bearing sources and restore that order.
+        // This working set is bounded by reference sources (at most the reference count), rather than all code bytes.
+        std::vector<Address> changed_reference_sources;
         for (const AnalysisEvent& event : events) {
             if (event.kind != EventKind::code_added && event.kind != EventKind::flow_changed) {
                 continue;
             }
             relevant_events_found = true;
             for (const Address source : event.addresses) {
-                inspect_call_source(source);
-                if (cancelled) {
-                    break;
+                if (context.instructions().contains(source)) {
+                    const auto* indices = context.reference_indices_from(source);
+                    if (indices != nullptr && !indices->empty()) {
+                        changed_reference_sources.push_back(source);
+                    }
                 }
-            }
-            if (cancelled) {
-                break;
             }
         }
         if (!relevant_events_found) {
@@ -163,39 +189,86 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
             span.result("no_relevant_event");
             return;
         }
+        std::ranges::sort(changed_reference_sources);
+        changed_reference_sources.erase(std::unique(changed_reference_sources.begin(), changed_reference_sources.end()),
+                                        changed_reference_sources.end());
+        for (const Address source : changed_reference_sources) {
+            inspect_call_source(source);
+            if (cancelled) {
+                break;
+            }
+        }
     }
 
-    std::ranges::sort(thunk_candidates);
-    thunk_candidates.erase(std::unique(thunk_candidates.begin(), thunk_candidates.end()), thunk_candidates.end());
+    std::ranges::sort(call_targets);
+    call_targets.erase(std::unique(call_targets.begin(), call_targets.end()), call_targets.end());
 
+    // FunctionAnalyzer first removes every exact function entry from funcStarts, then applies CreateThunkAnalyzer's
+    // thunk-only predicate to the remaining AddressSet. Keep these as separate passes so both outcome order and the
+    // first observed decision match Ghidra when an ordinary missing target sorts before an existing function target.
+    std::vector<Address> thunk_filter_candidates;
+    thunk_filter_candidates.reserve(call_targets.size());
+    for (const Address target : call_targets) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+
+        if (const Function* existing = context.function_at(target); existing != nullptr) {
+            const auto target_instruction = context.instructions().find(target);
+            const bool has_one_byte_body = existing->body_ranges.size() == 1U &&
+                                           existing->body_ranges.front().start == existing->body_ranges.front().end;
+            const bool repairable_placeholder = has_one_byte_body && target_instruction != context.instructions().end() &&
+                                                (target_instruction->second.instruction.length > 1U ||
+                                                 !target_instruction->second.instruction.flow.terminal);
+            if (!repairable_placeholder) {
+                context.report_function_candidate_decision(target, "Subroutine References", "rejected",
+                                                            "exact_function_entry_already_exists");
+                continue;
+            }
+            context.report_function_candidate_decision(target, "Subroutine References", "scheduled",
+                                                        "existing_placeholder_function_body_needs_repair");
+        }
+        thunk_filter_candidates.push_back(target);
+    }
+
+    std::vector<Address> thunk_candidates;
+    thunk_candidates.reserve(thunk_filter_candidates.size());
+    for (const Address target : thunk_filter_candidates) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        if (!context.is_thunk_candidate(target)) {
+            ++rejected_non_thunks;
+            context.report_function_candidate_decision(target, "Subroutine References", "rejected",
+                                                        "create_only_thunks_rejected_non_thunk_target");
+            continue;
+        }
+        // Ghidra's getThunkedAddr() returns Address.NO_ADDRESS for a valid but unresolved register-indirect thunk.
+        // The default-on CreateThunkAnalyzer still queues that entry; native's equivalent is is_thunk_candidate()==true
+        // even though thunk_target() has no concrete destination.
+        context.report_function_candidate_decision(target, "Subroutine References", "scheduled",
+                                                    "thunk_target_resolved");
+        thunk_candidates.push_back(target);
+    }
+
+    std::vector<Address> queued_targets;
+    queued_targets.reserve(thunk_candidates.size());
     for (const Address target : thunk_candidates) {
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
         }
-        context.report_function_candidate_decision(target, "Create Thunks Early", "observed",
-                                                    "resolved_thunk_target");
-        if (const Function* existing = context.function_at(target); existing != nullptr) {
-            context.report_function_candidate_decision(target, "Create Thunks Early", "observed",
-                                                        "exact_function_entry_already_exists");
-            const auto target_instruction = context.instructions().find(target);
-            const bool has_one_byte_body = existing->body.size() == 1U ||
-                                           (existing->body_ranges.size() == 1U &&
-                                            existing->body_ranges.front().start == existing->body_ranges.front().end);
-            // FunctionAnalyzer retries importer-created one-byte placeholders when a decoded call supplies a real
-            // entry, but it leaves genuine one-byte terminal instructions intact.
-            if (has_one_byte_body && target_instruction != context.instructions().end() &&
-                (target_instruction->second.instruction.length > 1U ||
-                 !target_instruction->second.instruction.flow.terminal)) {
-                static_cast<void>(context.disassemble_flow(target));
-                static_cast<void>(context.rebuild_function_body(target));
-                ++placeholder_repairs;
-            }
-            continue;
-        }
-        if (context.create_function(target, {}, "Create Thunks Early")) {
-            ++functions_created;
-        }
+        context.report_function_candidate_decision(target, "Subroutine References", "scheduled",
+                                                    "subroutine_call_target_queued_for_function_creation");
+        queued_targets.push_back(target);
+    }
+    if (!queued_targets.empty()) {
+        // Ghidra queues one CreateFunctionCmd over the accepted AddressSet. Keep that boundary intact so all
+        // targets are processed as a single priority-201 command before queued analyzer callbacks run.
+        context.schedule_function_creations(std::span<const Address>{queued_targets}, "Subroutine References", true);
+        function_creations_scheduled = queued_targets.size();
     }
 
     span.attribute("recode.analyzer.source_addresses_visited", static_cast<std::int64_t>(source_addresses_visited));
@@ -205,24 +278,22 @@ void CreateThunksEarlyAnalyzer::analyze(AnalysisContext& context, std::span<cons
                    static_cast<std::int64_t>(rejected_non_call_references));
     span.attribute("recode.analyzer.rejected_fallthrough_calls", static_cast<std::int64_t>(rejected_fallthrough_calls));
     span.attribute("recode.analyzer.rejected_non_thunks", static_cast<std::int64_t>(rejected_non_thunks));
-    span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
-    span.attribute("recode.analyzer.placeholder_repairs", static_cast<std::int64_t>(placeholder_repairs));
+    span.attribute("recode.analyzer.function_creations_scheduled",
+                   static_cast<std::int64_t>(function_creations_scheduled));
     span.attribute("recode.analyzer.cancelled", cancelled);
-    const auto outcome = cancelled ? "cancelled" : functions_created != 0U || placeholder_repairs != 0U
-                                                       ? "thunks_materialized_or_repaired"
+    const auto outcome = cancelled ? "cancelled" : function_creations_scheduled != 0U
+                                                       ? "thunk_function_creations_scheduled"
                                                        : "no_thunk_changes";
     span.result(outcome);
     telemetry::log(cancelled ? telemetry::Severity::warning
-                             : functions_created != 0U || placeholder_repairs != 0U ? telemetry::Severity::info
-                                                                                   : telemetry::Severity::debug,
-                   "analyzer", "Early thunk analysis completed",
+                             : function_creations_scheduled != 0U ? telemetry::Severity::info
+                                                                   : telemetry::Severity::debug,
+                   "analyzer", "Early thunk function creation requests scheduled",
                    std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
                               telemetry::Field{"recode.analyzer.references_inspected",
                                                static_cast<std::int64_t>(references_inspected)},
-                              telemetry::Field{"recode.analyzer.functions_created",
-                                               static_cast<std::int64_t>(functions_created)},
-                              telemetry::Field{"recode.analyzer.placeholder_repairs",
-                                               static_cast<std::int64_t>(placeholder_repairs)}});
+                              telemetry::Field{"recode.analyzer.function_creations_scheduled",
+                                               static_cast<std::int64_t>(function_creations_scheduled)}});
 }
 
 } // namespace recode::analyzer

@@ -11,8 +11,21 @@ import std;
 
 /// Owns the Shared Return Calls analyzer declaration and implementation.
 export namespace recode::analyzer {
+enum class SharedReturnCallbackMode : std::uint8_t {
+    combined,
+    function,
+    instruction,
+};
+
 class SharedReturnCallsAnalyzer final : public Analyzer {
 public:
+    /// Creates the legacy combined form used by focused direct-analyzer tests.
+    SharedReturnCallsAnalyzer() = default;
+
+    /// Creates one Ghidra queue-family instance while preserving the single Shared Return option.
+    /// @param mode Function, instruction, or combined callback behavior.
+    explicit SharedReturnCallsAnalyzer(SharedReturnCallbackMode mode) : mode_(mode) {}
+
     /// Returns the shared-return analyzer priority and event contract.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
@@ -23,6 +36,10 @@ public:
     /// @return No direct value; flow overrides, discovered functions, and analyzer progress are written to context.
     void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                  CancellationToken& cancellation) override;
+
+private:
+    /// Ghidra registers distinct function and instruction analyzers under one visible option.
+    SharedReturnCallbackMode mode_{SharedReturnCallbackMode::combined};
 };
 } // namespace recode::analyzer
 
@@ -676,7 +693,6 @@ struct DeferredFunctionTarget final {
 /// @param pending_control_flow_rebuilds Output set collecting owners whose CFG can be rebuilt after the candidate batch.
 /// @param cancellation Cooperative stop signal checked while indexing and processing candidate jumps.
 /// @param deferred_function_targets Accepted targets paired with their source and Java boundary-cache witness.
-/// @param deferred_target_set Shared deduplication set preventing duplicate queued creations across analyzer scopes.
 /// @param reused_existing_targets Output count of candidates whose target was created by an earlier candidate.
 /// @param computed_jump_overrides_added Output count of computed jump relations converted to call relations.
 /// @param caller_cfg_rebuilds_skipped Output count of external call-return overrides that cannot change caller CFGs.
@@ -690,7 +706,6 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                                 bool instruction_scope,
                                 std::unordered_set<Address>& pending_control_flow_rebuilds,
                                 std::vector<DeferredFunctionTarget>& deferred_function_targets,
-                                std::unordered_set<Address>& deferred_target_set,
                                 CancellationToken& cancellation, std::size_t& reused_existing_targets,
                                 std::size_t& computed_jump_overrides_added,
                                 std::size_t& caller_cfg_rebuilds_skipped,
@@ -790,8 +805,27 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
     std::size_t candidate_index{};
 
     JavaFunctionBoundaryCache boundary_cache;
-    deferred_target_set.reserve(deferred_target_set.size() + candidates.size());
     const auto report_candidate_trace = [&](const Reference& jump, std::string_view decision) {
+        // Ghidra records the three outcomes emitted from SharedReturnAnalysisCmd.createFunction() as function
+        // candidate decisions. Keep these in the shared JSONL decision stream even when address-scoped progress
+        // tracing is disabled; otherwise the native and oracle runs make the same decisions but appear to diverge.
+        FunctionCandidateDecisionFacts candidate_facts{
+            {"source_address", std::format("{:x}", jump.source)},
+        };
+        if (decision == "accepted_existing_target_process_incoming_jumps") {
+            context.report_function_candidate_decision_with_facts(
+                jump.target, "Shared Return Calls", "observed", "shared_return_target_function_already_exists",
+                candidate_facts);
+        } else if (decision == "accepted_deferred_function_creation") {
+            context.report_function_candidate_decision_with_facts(
+                jump.target, "Shared Return Calls", "scheduled",
+                "shared_return_contiguous_target_queued_for_function_creation", candidate_facts);
+        } else if (decision == "rejected_target_possible_fallthrough") {
+            context.report_function_candidate_decision_with_facts(
+                jump.target, "Shared Return Calls", "rejected", "shared_return_target_may_be_reached_by_fallthrough",
+                candidate_facts);
+        }
+
         if (!context.is_diagnostic_trace_address(jump.source) &&
             !context.is_diagnostic_trace_address(jump.target)) {
             return;
@@ -948,25 +982,21 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             const std::optional<Address> selected_function_after =
                 selected_after == selected_entries.end() ? std::nullopt
                                                          : std::optional<Address>{*selected_after};
-            // Ghidra queues CreateFunctionCmd through AutoAnalysisManager, so accepted targets must not alter
-            // neighbor lookups while this candidate snapshot is still being evaluated. Materialize each target once
-            // after the scan; the resulting function-added event revisits incoming jumps in a later pass.
-            if (deferred_target_set.insert(jump.target).second) {
-                report_candidate_trace(jump, "accepted_deferred_function_creation");
-                deferred_function_targets.push_back(DeferredFunctionTarget{
-                    .target = jump.target,
-                    .source = jump.source,
-                    .forward_jump = jump.source < jump.target,
-                    .instruction_scope = instruction_scope,
-                    .boundary_cache = boundary_cache,
-                    .selected_function_count = selected_entries.size(),
-                    .selected_scan_range_count = scan_ranges.size(),
-                    .selected_function_before = selected_function_before,
-                    .selected_function_after = selected_function_after,
-                });
-            } else {
-                report_candidate_trace(jump, "accepted_target_already_deferred");
-            }
+            // Ghidra queues a separate CreateFunctionCmd for every eligible jump. Keep duplicate targets in source
+            // order: later commands run after the first and observe the newly created function as already present.
+            // Deferring all requests also preserves the neighbor-function snapshot used by this candidate scan.
+            report_candidate_trace(jump, "accepted_deferred_function_creation");
+            deferred_function_targets.push_back(DeferredFunctionTarget{
+                .target = jump.target,
+                .source = jump.source,
+                .forward_jump = jump.source < jump.target,
+                .instruction_scope = instruction_scope,
+                .boundary_cache = boundary_cache,
+                .selected_function_count = selected_entries.size(),
+                .selected_scan_range_count = scan_ranges.size(),
+                .selected_function_before = selected_function_before,
+                .selected_function_after = selected_function_after,
+            });
         } else {
             ++filter_counts.accepted_candidates;
             report_candidate_trace(jump, "accepted_existing_target_process_incoming_jumps");
@@ -1013,11 +1043,24 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
 
 /// Returns the Shared Return Calls priority and its Java-compatible code, function-added, and body-changed event contract.
 AnalyzerDescriptor SharedReturnCallsAnalyzer::descriptor() const {
-    AnalyzerDescriptor descriptor{"Shared Return Calls",
-                                  398,
+    if (mode_ == SharedReturnCallbackMode::function) {
+        AnalyzerDescriptor descriptor{"Shared Return Calls - Function", 398,
+                                      {EventKind::function_added, EventKind::function_body_changed}, {}};
+        descriptor.initial_reanalysis_event = EventKind::function_added;
+        descriptor.callback_event_aliases.emplace(EventKind::function_body_changed, EventKind::function_added);
+        descriptor.priority_reentry_triggers = {EventKind::function_added};
+        return descriptor;
+    }
+    if (mode_ == SharedReturnCallbackMode::instruction) {
+        AnalyzerDescriptor descriptor{"Shared Return Calls - Instruction", 398,
+                                      {EventKind::code_added, EventKind::flow_changed}, {}};
+        descriptor.callback_event_aliases.emplace(EventKind::flow_changed, EventKind::code_added);
+        descriptor.priority_reentry_triggers = {EventKind::code_added};
+        return descriptor;
+    }
+    AnalyzerDescriptor descriptor{"Shared Return Calls", 398,
                                   {EventKind::code_added, EventKind::function_added,
-                                   EventKind::function_body_changed},
-                                  {}};
+                                   EventKind::function_body_changed}, {}};
     // Ghidra's category-specific scheduler may revisit this lower-priority analyzer after later
     // analyzers create entries. In particular, Shared Return must see functions discovered at
     // priority 399 so it can process their boundary flow and contiguous return-call candidates.
@@ -1153,6 +1196,20 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                     function_scan_entries.insert(address);
                 }
             }
+            if (event.reanalyze_all_scope) {
+                // AutoAnalysisPlugin's initial reAnalyzeAll() gives Ghidra's FUNCTION_ANALYZER the whole loaded
+                // address set. Resolve the functions inside those ranges at callback time so functions created by
+                // earlier-priority analyzers are visible to this same initial pass.
+                for (const AddressRange& range : event.memory_ranges) {
+                    auto function = context.functions().lower_bound(range.start);
+                    while (function != context.functions().end() && function->first <= range.end) {
+                        selected_target_functions.insert(function->first);
+                        function_scope_target_functions.insert(function->first);
+                        function_scan_entries.insert(function->first);
+                        ++function;
+                    }
+                }
+            }
         }
         if (event.kind != EventKind::code_added) {
             continue;
@@ -1254,7 +1311,6 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
     std::unordered_set<Address> pending_control_flow_rebuilds;
     // Keep the first sorted-scan candidate and cache state for each target so live oracle failures expose its decision.
     std::vector<DeferredFunctionTarget> deferred_function_targets;
-    std::unordered_set<Address> deferred_target_set;
     /// Reconstructs the newest mutation represented by a Java-style analyzer callback.
     /// @param event_kinds Event families whose ordered callback scope is being measured.
     /// @return The last known source mutation sequence, or no limit when the event boundary is unavailable.
@@ -1506,7 +1562,7 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
         discover_contiguous_targets(context, function_owners, scan_ranges, selected_entries, maximum_callback_sequence,
                                     instruction_scope,
                                     pending_control_flow_rebuilds, deferred_function_targets,
-                                    deferred_target_set, cancellation, reused_existing_targets,
+                                    cancellation, reused_existing_targets,
                                     computed_jump_overrides_added, caller_cfg_rebuilds_skipped,
                                     contiguous_filter_counts, jumps_inspected);
         contiguous_span.attribute("recode.analyzer.scope", instruction_scope ? "instruction" : "function");
@@ -1575,13 +1631,13 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
         telemetry::Span deferred_creation_span{"analyzer.shared_return_calls.deferred_targets",
                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                                "analyzer"};
-        std::size_t created_targets{};
+        std::size_t scheduled_targets{};
         for (std::size_t index = 0U; index < deferred_function_targets.size(); ++index) {
             // Carry the exact boundary state into progress so an oracle failure can be traced back to its decision.
             const auto& candidate = deferred_function_targets[index];
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                 .analyzer = "Shared Return Calls",
-                .phase = std::format("materializing target 0x{:X} from {}-scope {} jump 0x{:X}; cached previous={} (updated by {}), next={} (updated by {}); selected functions={} ranges={} neighbors before={} after={}",
+                .phase = std::format("scheduling target 0x{:X} from {}-scope {} jump 0x{:X}; cached previous={} (updated by {}), next={} (updated by {}); selected functions={} ranges={} neighbors before={} after={}",
                                      candidate.target,
                                      candidate.instruction_scope ? "instruction" : "function",
                                      candidate.forward_jump ? "forward" : "backward",
@@ -1603,25 +1659,24 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                 cancelled = true;
                 break;
             }
-            // Earlier body expansion may have claimed a queued entry before its own creation turn arrives.
+            // Ghidra's AutoAnalysisManager.createFunction() queues a command at the active task priority minus one.
+            // Do not mutate the function map inside this callback: lower-priority analyzer callbacks must first see
+            // the same pre-command state and may create or reject the entry themselves.
             const bool target_preexisted = context.function_at(candidate.target) != nullptr;
-            const bool target_created =
-                !target_preexisted && context.create_function(candidate.target, {}, {}, index + 1U,
-                                                              deferred_function_targets.size());
-            if (target_created) {
-                ++created_targets;
+            if (!target_preexisted) {
+                context.schedule_function_creation(candidate.target);
+                ++scheduled_targets;
             }
             if (context.is_diagnostic_trace_address(candidate.source) ||
                 context.is_diagnostic_trace_address(candidate.target)) {
                 context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                     .analyzer = "Shared Return Calls",
                     .phase = std::format(
-                        "TRACE materialize source=0x{:X} target=0x{:X} scope={} result={} preexisting={} "
+                        "TRACE schedule source=0x{:X} target=0x{:X} scope={} result={} preexisting={} "
                         "target-owner={}",
                         candidate.source, candidate.target,
                         candidate.instruction_scope ? "instruction" : "function",
-                        target_preexisted ? "already-present"
-                                          : target_created ? "created" : "creation-rejected",
+                        target_preexisted ? "already-present" : "queued-for-manager-priority",
                         target_preexisted,
                         context.function_containing(candidate.target) == nullptr
                             ? "none"
@@ -1634,8 +1689,8 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
         }
         deferred_creation_span.attribute("recode.analyzer.deferred_target_count",
                                          static_cast<std::int64_t>(deferred_function_targets.size()));
-        deferred_creation_span.attribute("recode.analyzer.created_target_count",
-                                         static_cast<std::int64_t>(created_targets));
+        deferred_creation_span.attribute("recode.analyzer.scheduled_target_count",
+                                         static_cast<std::int64_t>(scheduled_targets));
         deferred_creation_span.attribute("recode.analyzer.cancelled", cancelled);
         deferred_creation_span.result(cancelled ? "cancelled" : "materialized");
     }

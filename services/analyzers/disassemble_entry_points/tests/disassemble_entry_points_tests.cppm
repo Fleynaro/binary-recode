@@ -14,11 +14,10 @@ namespace recode::analyzer::tests {
 namespace {
 
 /// Verifies ordinary external namespace changes do not schedule an analyzer that only scans executable memory.
-TEST(DisassembleEntryPointsAnalyzerTest, TriggersOnlyOnMemoryAndExternalEntryChanges) {
+TEST(DisassembleEntryPointsAnalyzerTest, TriggersOnlyOnMemoryChanges) {
     const auto descriptor = DisassembleEntryPointsAnalyzer{}.descriptor();
 
-    EXPECT_EQ(descriptor.triggers,
-              (std::set<EventKind>{EventKind::memory_added, EventKind::external_entry_added}));
+    EXPECT_EQ(descriptor.triggers, (std::set<EventKind>{EventKind::memory_added}));
 }
 
 /// Verifies that registry insertion rejects duplicate analyzer identities.
@@ -146,15 +145,24 @@ TEST(AutoAnalysisManagerTest, CompletesLifecycleForInvalidPrerequisites) {
 
 /// Verifies removed events and analysis-ended lifecycle callbacks are delivered.
 TEST(AutoAnalysisManagerTest, DispatchesRemovalAndEndLifecycle) {
-    auto context = load_fixture("disassemble_entry_points");
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     context.options() = {};
-    const auto executable =
-        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
-                     [](const pe::MemoryRegion& region) { return region.executable; });
-    ASSERT_NE(executable, context.image().memory_regions().end());
-    ASSERT_TRUE(context.disassemble_flow(executable->start) > 0);
-    ASSERT_TRUE(context.create_function(executable->start));
-    ASSERT_TRUE(context.remove_function(executable->start));
+    context.options().seed_provider_functions = false;
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) {
+                                return symbol.name && *symbol.name == name;
+                            });
+    };
+    const auto removed_entry = find_export("branch_queue_entry");
+    const auto surviving_entry = find_export("__security_check_cookie");
+    ASSERT_NE(removed_entry, context.image().exported_symbols().end());
+    ASSERT_NE(surviving_entry, context.image().exported_symbols().end());
+    for (const auto* exported : {&*removed_entry, &*surviving_entry}) {
+        ASSERT_GT(context.disassemble_flow(exported->address_va), 0U);
+        ASSERT_TRUE(context.create_function(exported->address_va));
+    }
+    ASSERT_TRUE(context.remove_function(removed_entry->address_va));
     auto lifecycle = std::make_unique<LifecycleAnalyzer>();
     auto* observer = lifecycle.get();
     AutoAnalysisManager manager(context);
@@ -168,7 +176,8 @@ TEST(AutoAnalysisManagerTest, DispatchesRemovalAndEndLifecycle) {
 
 /// Verifies the entry-point pipeline promotes decoded external entries without inventing functions at ordinary seeds.
 TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
-    auto context = load_fixture("disassemble_entry_points");
+    // This tiny PE keeps code-map entry flow separate from the exported entry labels under test.
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     auto& options = context.options();
     options.seed_provider_functions = false;
     options.function_start_search = false;
@@ -183,11 +192,13 @@ TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
-    EXPECT_TRUE(context.instructions().contains(0x140001000));
-    EXPECT_TRUE(context.instructions().contains(0x140001014));
-    EXPECT_TRUE(context.instructions().contains(0x140001028));
-    EXPECT_TRUE(context.instructions().contains(0x14000106C));
-    EXPECT_FALSE(context.instructions().contains(0x140002000));
+    const auto branch_entry = std::find_if(context.image().exported_symbols().begin(),
+                                           context.image().exported_symbols().end(),
+                                           [](const pe::ExportedSymbol& symbol) {
+                                               return symbol.name && *symbol.name == "branch_queue_entry";
+                                           });
+    ASSERT_NE(branch_entry, context.image().exported_symbols().end());
+    EXPECT_TRUE(context.instructions().contains(branch_entry->address_va));
     ASSERT_FALSE(context.functions().empty());
     EXPECT_TRUE(std::ranges::all_of(context.functions(), [&context](const auto& item) {
         return context.external_entries().contains(item.first);
@@ -274,9 +285,15 @@ TEST(AnalyzerPipelineTest, DoesNotDecodeUnseededSharedReturnTargetPrefix) {
 }
 /// Verifies an external-entry event disassembles its address and creates the function Ghidra's analyzer publishes.
 TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
-    auto context = load_fixture("disassemble_entry_points");
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     context.options().seed_provider_functions = false;
-    constexpr Address entry = 0x140001000ULL;
+    const auto exported_entry = std::find_if(context.image().exported_symbols().begin(),
+                                             context.image().exported_symbols().end(),
+                                             [](const pe::ExportedSymbol& symbol) {
+                                                 return symbol.name && *symbol.name == "branch_queue_entry";
+                                             });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+    const Address entry = exported_entry->address_va;
     ASSERT_TRUE(context.external_entries().contains(entry));
     ASSERT_EQ(context.function_at(entry), nullptr);
 
@@ -289,6 +306,39 @@ TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
     EXPECT_FALSE(function->body_ranges.empty());
+}
+
+/// Verifies the PE CodeMap entry is decoded before an ordinary external-entry seed, as in Ghidra's first phase.
+TEST(AnalyzerPipelineTest, DecodesPeCodeMapEntryBeforeOrdinaryEntrySeeds) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    const auto code_map_entry = context.image().entry_point_va();
+    ASSERT_TRUE(code_map_entry.has_value());
+    ASSERT_TRUE(context.can_disassemble_entry_seed(*code_map_entry));
+
+    const auto ordinary_seed = std::find_if(
+        context.external_entries().begin(), context.external_entries().end(), [&context, code_map_entry](Address entry) {
+            return entry != *code_map_entry && context.image().is_executable(entry);
+        });
+    ASSERT_NE(ordinary_seed, context.external_entries().end())
+        << "The fixture needs an executable external entry distinct from the PE image entry point";
+
+    std::optional<Address> first_decoded_address;
+    context.set_event_observer([&first_decoded_address](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (!first_decoded_address && mutation.kind == EventKind::code_added) {
+            first_decoded_address = mutation.address;
+        }
+    });
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{AnalysisEvent{.kind = EventKind::external_entry_added, .addresses = {*ordinary_seed}}};
+    analyzer.analyze(context, events, cancellation);
+
+    ASSERT_TRUE(first_decoded_address.has_value());
+    EXPECT_EQ(*first_decoded_address, *code_map_entry)
+        << "EntryPointAnalyzer disassembles PE CODE_MAP_NAME markers before ordinary symbol seeds";
+    EXPECT_TRUE(context.instructions().contains(*ordinary_seed));
 }
 
 /// Verifies Ghidra skips an external code label already decoded during placeholder handling.
@@ -316,12 +366,13 @@ TEST(AnalyzerPipelineTest, DoesNotPromoteAnExternalEntryAlreadyDecodedBeforeItsS
 
 /// Verifies a decoded PE export keeps its imported symbol name so name-based analyzers can match compiler rules.
 TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
-    auto context = load_fixture("call_fixup_installer");
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     context.options().seed_provider_functions = false;
-    const auto exported = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
-                                       [](const pe::ExportedSymbol& symbol) {
-                                           return symbol.name && *symbol.name == "__security_check_cookie";
-                                       });
+    const auto exported = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) {
+            return symbol.name && *symbol.name == "__security_check_cookie";
+        });
     ASSERT_NE(exported, context.image().exported_symbols().end());
     ASSERT_EQ(context.function_at(exported->address_va), nullptr);
     const auto named_functions_before = context.artifact_statistics().named_functions;
@@ -389,11 +440,48 @@ TEST(AnalysisContextTest, DefersCallTargetsUntilCallerFallthroughIsDecoded) {
     EXPECT_GT(call_index, return_index);
 }
 
+/// Verifies Ghidra's ordered branch queue prefers the lower branch destination within a split control-flow fixture.
+TEST(AnalysisContextTest, ProcessesQueuedBranchDestinationsInAddressOrder) {
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
+    const auto exported_entry = std::find_if(context.image().exported_symbols().begin(),
+                                             context.image().exported_symbols().end(),
+                                             [](const pe::ExportedSymbol& symbol) {
+                                                 return symbol.name && *symbol.name == "branch_queue_entry";
+                                             });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+
+    std::vector<Address> decode_order;
+    const auto decoded = context.disassemble_flow(
+        exported_entry->address_va, nullptr, {}, [&decode_order](Address address, std::uint64_t) {
+            decode_order.push_back(address);
+        });
+    ASSERT_GT(decoded, 0U);
+
+    std::vector<Address> call_sites_to_shared_target;
+    for (const Address address : decode_order) {
+        const auto instruction = context.instructions().find(address);
+        ASSERT_NE(instruction, context.instructions().end());
+        const auto& flow = instruction->second.instruction.flow;
+        if (flow.kind == sleigh_runtime::FlowKind::call && flow.target) {
+            call_sites_to_shared_target.push_back(address);
+        }
+    }
+    ASSERT_EQ(call_sites_to_shared_target.size(), 2U);
+    EXPECT_LT(call_sites_to_shared_target[0], call_sites_to_shared_target[1])
+        << "Ghidra's DisassemblerQueue orders pending branch destinations before adding the call references";
+}
+
 /// Verifies bulk memory coverage discovers an export omitted from the event's point seeds and promotes its function.
 TEST(AnalyzerPipelineTest, CreatesFunctionsForExternalEntriesInsideAddedMemoryRange) {
-    auto context = load_fixture("disassemble_entry_points");
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     context.options().seed_provider_functions = false;
-    constexpr Address entry = 0x140001014ULL;
+    const auto exported_entry = std::find_if(context.image().exported_symbols().begin(),
+                                             context.image().exported_symbols().end(),
+                                             [](const pe::ExportedSymbol& symbol) {
+                                                 return symbol.name && *symbol.name == "branch_queue_entry";
+                                             });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+    const Address entry = exported_entry->address_va;
     const auto region = context.executable_region(entry);
     ASSERT_TRUE(region.has_value());
     ASSERT_TRUE(context.external_entries().contains(entry));
@@ -411,6 +499,27 @@ TEST(AnalyzerPipelineTest, CreatesFunctionsForExternalEntriesInsideAddedMemoryRa
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
     EXPECT_FALSE(function->body_ranges.empty());
+}
+
+/// Verifies an EXTERNAL AddressSet range boundary is not treated as a local PE code seed.
+TEST(AnalyzerPipelineTest, IgnoresExternalMemoryRangeAnchorAsCodeSeed) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+
+    std::vector<Address> candidate_entries;
+    context.set_function_candidate_decision_handler(
+        [&candidate_entries](Address entry, std::string_view, std::string_view, std::string_view,
+                             std::optional<Address>) { candidate_entries.push_back(entry); });
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {0x0U},
+                                          .external_memory_ranges = {{0x0U, 0xFFFFFFFFU}}}};
+    analyzer.analyze(context, events, cancellation);
+
+    EXPECT_EQ(std::ranges::find(candidate_entries, Address{0U}), candidate_entries.end());
+    EXPECT_FALSE(context.instructions().contains(0x0U));
 }
 
 /// Verifies a disconnected PE provider entry is promoted from its one-byte loader placeholder after its code is
@@ -442,6 +551,47 @@ TEST(AnalyzerPipelineTest, RepairsUnreferencedProviderPlaceholderAfterDisassembl
     ASSERT_TRUE(context.instructions().contains(entry));
     ASSERT_EQ(context.functions().at(entry).body_ranges.size(), 1U);
     EXPECT_EQ(context.functions().at(entry).body_ranges.front(), (AddressRange{entry, entry + 0xFU}));
+}
+
+/// Verifies CFG-cache refreshes are not reported as Listing-body repairs when Ghidra's fixupFunctionBody would no-op.
+TEST(AnalyzerPipelineTest, ReportsUnchangedProviderPlaceholderBodyAsUnrepaired) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    constexpr std::array<Address, 2> entries{0x140007200ULL, 0x140007210ULL};
+    for (const Address entry : entries) {
+        const auto runtime = std::find_if(context.image().exception_functions().begin(),
+                                          context.image().exception_functions().end(),
+                                          [entry](const pe::RuntimeFunction& function) {
+                                              return function.begin_va == entry;
+                                          });
+        ASSERT_NE(runtime, context.image().exception_functions().end());
+        EXPECT_FALSE(context.instructions().contains(entry));
+    }
+
+    std::map<Address, std::pair<std::string, std::string>> placeholder_decisions;
+    context.set_function_candidate_decision_handler(
+        [&placeholder_decisions](Address entry, std::string_view, std::string_view outcome, std::string_view reason,
+                                 std::optional<Address>) {
+            if (entry == 0x140007200ULL || entry == 0x140007210ULL) {
+                placeholder_decisions[entry] = {std::string{outcome}, std::string{reason}};
+            }
+        });
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_EQ(placeholder_decisions.size(), entries.size());
+    for (const Address entry : entries) {
+        EXPECT_EQ(placeholder_decisions.at(entry),
+                  (std::pair<std::string, std::string>{"rejected", "provider_placeholder_body_rebuild_failed"}));
+        ASSERT_EQ(context.functions().at(entry).body_ranges, (std::vector<AddressRange>{{entry, entry}}));
+    }
 }
 
 /// Verifies EntryPointAnalyzer follows an unowned cold block beyond a provider row while retaining the unwind end as

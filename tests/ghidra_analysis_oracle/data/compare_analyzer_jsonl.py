@@ -28,7 +28,34 @@ IGNORED_FIELDS = {
     "started_at",
     "finished_at",
     "timestamp",
+    # Ghidra's ProgramChangeRecord exposes address-space and symbol-table details that the native context does not
+    # model as independent reference fields. The common reference kind/target/access tuple is compared below.
+    "ghidra_reference_kind",
+    "reference_source",
+    "is_primary",
+    "is_external_reference",
 }
+
+# Native emits these as extra explanations for changed sources that cannot produce a candidate or references that
+# Ghidra's FunctionAnalyzer silently ignores. Keep them in the JSONL and report their counts, but do not compare them
+# as candidate decisions that the Ghidra callback never exposes.
+NATIVE_ONLY_CANDIDATE_DIAGNOSTICS = {
+    "call_instruction_reference_kind_is_not_call",
+    "call_target_is_call_fallthrough",
+    "changed_source_has_no_outgoing_references",
+    # Generic native context lifecycle hooks remain in JSONL; phase-aligned analyzer rows are the comparable steps.
+    "function_creation_requested",
+    "function_body_committed",
+    # Ghidra records the failed new-function boundary at the existing body; native also explains that the pattern's
+    # independent name/no-return/thunk action was applied to the existing function, already visible in mutations.
+    "pattern_action_targets_existing_function",
+}
+CANDIDATE_DECISION_LIMIT = 100_000
+OTHER_MUTATION_LIMIT = 100_000
+# These mutation families have dedicated semantic comparisons over the detailed trace. Their summary row counts and
+# address lists describe different storage shapes in the two runtimes: native records decoded instruction addresses
+# and implicit fall-through edges, while Ghidra reports disassembly memory ranges and explicit references.
+DETAIL_COMPARED_OUTPUT_KINDS = {"code_added", "reference_added"}
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -80,13 +107,51 @@ def parse_arguments() -> argparse.Namespace:
         metavar="COUNT",
         help="Maximum code mutation ranges retained per callback and side for --code-range-diff (default: 100000).",
     )
+    parser.add_argument(
+        "--all-divergences",
+        action="store_true",
+        help="Continue to later callbacks after a mismatch and report each callback's first divergence.",
+    )
     return parser.parse_args()
 
 
 def normalized(value: Any) -> Any:
     """Drop run identity and telemetry-only fields while preserving semantic order and values."""
     if isinstance(value, dict):
-        return {key: normalized(child) for key, child in value.items() if key not in IGNORED_FIELDS}
+        result = {key: normalized(child) for key, child in value.items() if key not in IGNORED_FIELDS}
+        if result.get("record_type") in {"invocation_finished", "analyzer_invocation_finished"}:
+            # Ghidra's Analyzer.added() boolean is an analysis-success signal, not a mutation count. For example,
+            # FunctionAnalyzer returns true even when it found no function to create. Native has no corresponding
+            # callback boolean, so compare the actual published output mutations as the shared completion contract.
+            output_count = result.get("output_event_count", result.get("mutation_count"))
+            if output_count is None and isinstance(result.get("output_events"), list):
+                output_count = sum(
+                    int(event.get("address_count", 0))
+                    for event in result["output_events"]
+                    if isinstance(event, dict)
+                )
+            if isinstance(output_count, int) and result.get("outcome") in {
+                "completed_with_changes",
+                "completed_no_changes",
+            }:
+                result["outcome"] = "completed_with_changes" if output_count > 0 else "completed_no_changes"
+        if result.get("event_kind") == "reference_added":
+            # Ghidra's ProgramChangeRecord omits access for flow references; native's model records the equivalent
+            # default explicitly. Canonicalize the two representations before comparing the edge mutation itself.
+            result.setdefault("access", "unspecified")
+            if result.get("reference_kind") in {
+                "FALL_THROUGH",
+                "CONDITIONAL_CALL",
+                "UNCONDITIONAL_CALL",
+                "COMPUTED_CALL",
+                "CONDITIONAL_JUMP",
+                "UNCONDITIONAL_JUMP",
+                "COMPUTED_JUMP",
+            }:
+                # Flow references are attached to the instruction's flow operand by Ghidra; native stores flow
+                # destinations separately from explicit operand indexes. Keep operand indexes for data relations.
+                result["operand_index"] = None
+        return result
     if isinstance(value, list):
         return [normalized(child) for child in value]
     return value
@@ -182,10 +247,11 @@ def invocation_pairs(
         if start.get("callback_methods") == ["analysis_ended"]:
             continue
         analyzer = start.get("analyzer")
+        canonical_analyzer = normalized_invocation(start).get("analyzer")
         if side == "native" and analyzer in skipped_native_names:
             print(f"SKIPPED native-only phase: {analyzer} (invocation {invocation_id})")
             continue
-        if selected_analyzer_names and analyzer not in selected_analyzer_names:
+        if selected_analyzer_names and analyzer not in selected_analyzer_names and canonical_analyzer not in selected_analyzer_names:
             continue
         yield start, finish
 
@@ -199,6 +265,9 @@ def normalized_invocation(row: dict[str, Any]) -> dict[str, Any]:
         value["analyzer"] = "Subroutine References"
     elif name == "Function Start Search In Functions" and priority == 498:
         value["analyzer"] = "Function Start Search"
+    elif name in {"Shared Return Calls - Function", "Shared Return Calls - Instruction"} and priority == 398:
+        # Ghidra registers these as two AnalyzerType instances under one user-visible name.
+        value["analyzer"] = "Shared Return Calls"
     return normalized(value)
 
 
@@ -213,7 +282,254 @@ def detail_rows(path: Path, include_progress: bool) -> Iterator[dict[str, Any]]:
                 raise ValueError(f"Expected a JSON object in {path}:{line_number}")
             if not include_progress and row.get("record_type") == "work_progress":
                 continue
+            # Candidate and entry-point seed decisions have dedicated diagnostic comparisons. Keep them out of the
+            # lifecycle zipper so diagnostic rows do not shift event-to-event alignment.
+            if row.get("record_type") in {"function_candidate_decision", "entry_point_seed_decision"}:
+                continue
+            # Disassembly decode order is compared in its own streaming pass so large traces stay bounded.
+            if row.get("record_type") == "disassembly_instruction":
+                continue
+            # Mutation families have dedicated comparisons below (ordered candidate decisions, non-code mutation
+            # multisets, explicit reference edges, and code-byte coverage). Zipping their raw rows falsely reports
+            # a divergence when one runtime batches a range and the other emits one row per instruction.
+            if row.get("record_type") == "mutation":
+                continue
             yield row
+
+
+def mutation_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Yield mutation rows for their set/range comparisons without zipping representation-dependent batches."""
+    with path.open("r", encoding="utf-8") as stream:
+        line_number = 0
+        while True:
+            line_number += 1
+            row = read_json_line(stream, path, line_number)
+            if row is None:
+                break
+            if row.get("record_type") == "mutation":
+                yield row
+
+
+def decoded_instruction_key(row: dict[str, Any]) -> tuple[Any, Any]:
+    address = row.get("address")
+    try:
+        normalized_address: Any = int(str(address), 0)
+    except (TypeError, ValueError):
+        normalized_address = str(address).lower()
+    return normalized_address, row.get("length")
+
+
+def compare_disassembly_instruction_order(native_path: Path, ghidra_path: Path) -> bool:
+    """Compare decoded instruction address/length streams without retaining the full binary trace in memory."""
+
+    def decoded_instructions(path: Path) -> Iterator[tuple[Any, Any]]:
+        with path.open("r", encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, start=1):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"Invalid JSON in {path}:{line_number}: {error}") from error
+                if not isinstance(row, dict):
+                    raise ValueError(f"Expected a JSON object in {path}:{line_number}")
+                if row.get("record_type") == "disassembly_instruction":
+                    yield decoded_instruction_key(row)
+
+    native_count = 0
+    ghidra_count = 0
+    first_mismatch: tuple[int, tuple[Any, Any] | None, tuple[Any, Any] | None] | None = None
+    for index, (native_instruction, ghidra_instruction) in enumerate(
+        zip_longest(decoded_instructions(native_path), decoded_instructions(ghidra_path)),
+    ):
+        if native_instruction is not None:
+            native_count += 1
+        if ghidra_instruction is not None:
+            ghidra_count += 1
+        if native_instruction != ghidra_instruction and first_mismatch is None:
+            first_mismatch = (index, native_instruction, ghidra_instruction)
+
+    if native_count == 0 and ghidra_count == 0:
+        print("DISASSEMBLY DECODE ORDER: unavailable in both traces")
+        return True
+
+    matches = first_mismatch is None
+    print("DISASSEMBLY DECODE ORDER (successful instruction parse order):")
+    print(f"  instructions: native={native_count} Ghidra={ghidra_count}; match={str(matches).lower()}")
+    if first_mismatch is not None:
+        index, native_instruction, ghidra_instruction = first_mismatch
+        print(f"  first mismatch at index {index}: native={native_instruction} Ghidra={ghidra_instruction}")
+    return matches
+
+
+def candidate_decision_summary(path: Path) -> tuple[Counter[tuple[Any, ...]], list[tuple[Any, ...]], Counter[str], bool]:
+    """Collect comparable candidate decisions while bounding retained data for large traces."""
+    decisions: Counter[tuple[Any, ...]] = Counter()
+    ordered: list[tuple[Any, ...]] = []
+    native_only_diagnostics: Counter[str] = Counter()
+    overflowed = False
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in {path}:{line_number}: {error}") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected a JSON object in {path}:{line_number}")
+            if row.get("record_type") != "function_candidate_decision":
+                continue
+            reason = str(row.get("reason", ""))
+            if reason in NATIVE_ONLY_CANDIDATE_DIAGNOSTICS:
+                native_only_diagnostics[reason] += 1
+                continue
+            key = (
+                row.get("producer"), row.get("entry"), row.get("outcome"), reason,
+                row.get("conflicting_owner"), row.get("phase"), row.get("source_address"),
+                row.get("reference_type"),
+            )
+            if len(ordered) >= CANDIDATE_DECISION_LIMIT:
+                overflowed = True
+                continue
+            decisions[key] += 1
+            ordered.append(key)
+    return decisions, ordered, native_only_diagnostics, overflowed
+
+
+def entry_point_seed_decision_summary(path: Path) -> tuple[Counter[tuple[Any, ...]], list[tuple[Any, ...]], bool]:
+    """Collect bounded EntryPointAnalyzer seed discovery and validation steps in their recorded order."""
+    decisions: Counter[tuple[Any, ...]] = Counter()
+    ordered: list[tuple[Any, ...]] = []
+    overflowed = False
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in {path}:{line_number}: {error}") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected a JSON object in {path}:{line_number}")
+            if row.get("record_type") != "entry_point_seed_decision":
+                continue
+            key = (row.get("entry"), row.get("stage"), row.get("outcome"), row.get("reason"))
+            if len(ordered) >= CANDIDATE_DECISION_LIMIT:
+                overflowed = True
+                continue
+            decisions[key] += 1
+            ordered.append(key)
+    return decisions, ordered, overflowed
+
+
+def compare_entry_point_seed_decisions(native_path: Path, ghidra_path: Path) -> bool:
+    """Compare EntryPointAnalyzer seed discovery and validation steps independently of mutations."""
+    native_counts, native_order, native_overflow = entry_point_seed_decision_summary(native_path)
+    ghidra_counts, ghidra_order, ghidra_overflow = entry_point_seed_decision_summary(ghidra_path)
+    multiset_match = native_counts == ghidra_counts and not native_overflow and not ghidra_overflow
+    order_match = native_order == ghidra_order and not native_overflow and not ghidra_overflow
+    print("ENTRY-POINT SEED DISCOVERY / VALIDATION:")
+    print(f"  decisions: native={sum(native_counts.values())} Ghidra={sum(ghidra_counts.values())}; "
+          f"multiset_match={str(multiset_match).lower()} ordered_match={str(order_match).lower()}")
+    if native_overflow or ghidra_overflow:
+        print(f"  comparison truncated at {CANDIDATE_DECISION_LIMIT}: "
+              f"native_overflow={native_overflow} Ghidra_overflow={ghidra_overflow}")
+    native_only = native_counts - ghidra_counts
+    ghidra_only = ghidra_counts - native_counts
+    for label, differences in (("native only", native_only), ("Ghidra only", ghidra_only)):
+        for key, count in differences.most_common(6):
+            entry, stage, outcome, reason = key
+            print(f"  {label}: count={count} entry={entry} stage={stage} outcome={outcome} reason={reason}")
+    return multiset_match and order_match
+
+
+def comparable_other_mutation_key(row: dict[str, Any]) -> str | None:
+    """Return an order-independent key for mutation families compared outside raw row alignment."""
+    if row.get("record_type") != "mutation" or row.get("event_kind") in {"code_added", "reference_added"}:
+        return None
+    return json.dumps(normalized(row), sort_keys=True, separators=(",", ":"))
+
+
+def other_mutation_summary(path: Path) -> tuple[Counter[str], bool]:
+    """Collect bounded multisets for function, symbol, flow, data, and other non-code/reference mutations."""
+    counts: Counter[str] = Counter()
+    overflowed = False
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in {path}:{line_number}: {error}") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected a JSON object in {path}:{line_number}")
+            key = comparable_other_mutation_key(row)
+            if key is None:
+                continue
+            if key not in counts and len(counts) >= OTHER_MUTATION_LIMIT:
+                overflowed = True
+                continue
+            counts[key] += 1
+    return counts, overflowed
+
+
+def compare_other_mutations(native_path: Path, ghidra_path: Path) -> bool:
+    """Compare non-code/reference analyzer outputs as a multiset, independent of event delivery order."""
+    native_counts, native_overflow = other_mutation_summary(native_path)
+    ghidra_counts, ghidra_overflow = other_mutation_summary(ghidra_path)
+    native_only = native_counts - ghidra_counts
+    ghidra_only = ghidra_counts - native_counts
+    matches = not (native_only or ghidra_only or native_overflow or ghidra_overflow)
+    print("OTHER MUTATION MULTISET (row order ignored; code and references compared separately):")
+    print(f"  native={sum(native_counts.values())} Ghidra={sum(ghidra_counts.values())}; "
+          f"distinct={len(native_counts)}/{len(ghidra_counts)}; limit={OTHER_MUTATION_LIMIT}; "
+          f"match={str(matches).lower()}")
+    if native_overflow or ghidra_overflow:
+        print(f"  incomplete due to distinct-mutation cap: native={native_overflow} Ghidra={ghidra_overflow}")
+    for label, differences in (("native only", native_only), ("Ghidra only", ghidra_only)):
+        for key, count in differences.most_common(6):
+            row = json.loads(key)
+            details = {
+                field: value
+                for field, value in row.items()
+                if field not in {"record_type", "event_kind", "address", "removed"}
+            }
+            print(f"  {label}: count={count} kind={row.get('event_kind')} address={row.get('address')} "
+                  f"details={display(details)}")
+    return matches
+
+
+def compare_candidate_decisions(native_path: Path, ghidra_path: Path) -> bool:
+    """Compare analyzer candidate decisions separately from committed program mutations."""
+    native_counts, native_order, native_diagnostics, native_overflow = candidate_decision_summary(native_path)
+    ghidra_counts, ghidra_order, ghidra_diagnostics, ghidra_overflow = candidate_decision_summary(ghidra_path)
+    multiset_match = native_counts == ghidra_counts and not native_overflow and not ghidra_overflow
+    order_match = native_order == ghidra_order and not native_overflow and not ghidra_overflow
+    print("FUNCTION CANDIDATE DECISIONS (diagnostics separated from mutations):")
+    print(f"  comparable decisions: native={sum(native_counts.values())} Ghidra={sum(ghidra_counts.values())}; "
+          f"multiset_match={str(multiset_match).lower()} ordered_match={str(order_match).lower()}")
+    if native_overflow or ghidra_overflow:
+        print(f"  comparison truncated at {CANDIDATE_DECISION_LIMIT}: "
+              f"native_overflow={native_overflow} Ghidra_overflow={ghidra_overflow}")
+    native_only = native_counts - ghidra_counts
+    ghidra_only = ghidra_counts - native_counts
+    if native_only or ghidra_only:
+        for label, differences in (("native only", native_only), ("Ghidra only", ghidra_only)):
+            for key, count in differences.most_common(8):
+                producer, entry, outcome, reason, conflicting_owner, phase, *causal_facts = key
+                source_address = causal_facts[0] if causal_facts else None
+                reference_type = causal_facts[1] if len(causal_facts) > 1 else None
+                print(f"  {label}: count={count} producer={producer} entry={entry} "
+                      f"phase={phase} outcome={outcome} reason={reason} conflicting_owner={conflicting_owner} "
+                      f"source_address={source_address} reference_type={reference_type}")
+    if not order_match and native_order and ghidra_order:
+        first = next((index for index, (left, right) in enumerate(zip_longest(native_order, ghidra_order), start=1)
+                      if left != right), None)
+        if first is not None:
+            left = native_order[first - 1] if first <= len(native_order) else None
+            right = ghidra_order[first - 1] if first <= len(ghidra_order) else None
+            print(f"  first order difference at decision #{first}: native={display(left)} Ghidra={display(right)}")
+    if native_diagnostics:
+        print("  native-only explanatory diagnostics: " + ", ".join(
+            f"{reason}={count}" for reason, count in sorted(native_diagnostics.items())))
+    if ghidra_diagnostics:
+        print("  Ghidra-only explanatory diagnostics: " + ", ".join(
+            f"{reason}={count}" for reason, count in sorted(ghidra_diagnostics.items())))
+    return multiset_match and order_match
 
 
 def compare_detail_file(
@@ -233,8 +549,19 @@ def compare_detail_file(
         print(f"FIRST DIVERGENCE in detail file availability: native={native_path.is_file()} Ghidra={ghidra_path.is_file()}")
         return False
 
+    candidate_matches = compare_candidate_decisions(native_path, ghidra_path)
+    seed_decisions_match = compare_entry_point_seed_decisions(native_path, ghidra_path)
+    other_mutations_match = compare_other_mutations(native_path, ghidra_path)
+
+    decode_order_match = True
+    if (native_start.get("analyzer") == "Disassemble Entry Points" or
+            ghidra_start.get("analyzer") == "Disassemble Entry Points"):
+        # Keep this scan bounded in RAM even when a full-binary disassembly produces millions of rows.
+        decode_order_match = compare_disassembly_instruction_order(native_path, ghidra_path)
+
     native_rows = detail_rows(native_path, include_progress)
     ghidra_rows = detail_rows(ghidra_path, include_progress)
+
     native_edges: Counter[tuple[Any, ...]] = Counter()
     ghidra_edges: Counter[tuple[Any, ...]] = Counter()
     native_fallthrough_rows = 0
@@ -305,21 +632,29 @@ def compare_detail_file(
                 merged[-1] = (previous_start, max(previous_end, end))
         return merged
 
+    # Mutation records are excluded from the ordered detail zipper above because native and Ghidra batch them
+    # differently. Read those same records independently for the semantic edge and code-coverage comparisons.
+    if compare_reference_edges or compare_code_ranges:
+        for row in mutation_rows(native_path):
+            native_edge_overflow = add_reference_edge(
+                row, native_edges, native_edge_overflow, is_native=True,
+            )
+            native_code_overflow = add_code_range(row, native_code_ranges, native_code_overflow)
+        for row in mutation_rows(ghidra_path):
+            ghidra_edge_overflow = add_reference_edge(
+                row, ghidra_edges, ghidra_edge_overflow, is_native=False,
+            )
+            ghidra_code_overflow = add_code_range(row, ghidra_code_ranges, ghidra_code_overflow)
+
     for line_number, (native_row, ghidra_row) in enumerate(zip_longest(native_rows, ghidra_rows), start=1):
-        native_edge_overflow = add_reference_edge(
-            native_row, native_edges, native_edge_overflow, is_native=True,
-        )
-        ghidra_edge_overflow = add_reference_edge(
-            ghidra_row, ghidra_edges, ghidra_edge_overflow, is_native=False,
-        )
-        native_code_overflow = add_code_range(native_row, native_code_ranges, native_code_overflow)
-        ghidra_code_overflow = add_code_range(ghidra_row, ghidra_code_ranges, ghidra_code_overflow)
         if native_row is None or ghidra_row is None:
             if first_raw_difference is None:
                 first_raw_difference = (line_number, native_row, ghidra_row,
                                         ("$", row_label(native_row), row_label(ghidra_row)))
             continue
-        difference = first_difference(normalized(native_row), normalized(ghidra_row))
+        native_comparable = normalized_invocation(native_row) if native_row.get("record_type") == "invocation_started" else native_row
+        ghidra_comparable = normalized_invocation(ghidra_row) if ghidra_row.get("record_type") == "invocation_started" else ghidra_row
+        difference = first_difference(normalized(native_comparable), normalized(ghidra_comparable))
         if difference is not None and first_raw_difference is None:
             first_raw_difference = (line_number, native_row, ghidra_row, difference)
 
@@ -380,18 +715,25 @@ def compare_detail_file(
                     print(f"    native-only ranges: {native_only[:8]}")
                 if ghidra_only:
                     print(f"    Ghidra-only ranges: {ghidra_only[:8]}")
-    return first_raw_difference is None and edge_match and code_match
+    return (first_raw_difference is None and edge_match and code_match and candidate_matches and seed_decisions_match and
+            decode_order_match and other_mutations_match)
 
 
-def output_event_counts(row: dict[str, Any]) -> dict[tuple[str, bool], int]:
+def output_event_counts(
+    row: dict[str, Any], *, excluded_kinds: set[str] | None = None,
+) -> dict[tuple[str, bool], int]:
     counts: dict[tuple[str, bool], int] = {}
     for event in row.get("output_events", []):
+        if event.get("kind") in (excluded_kinds or set()):
+            continue
         key = (str(event.get("kind", "?")), bool(event.get("removed", False)))
         counts[key] = counts.get(key, 0) + int(event.get("source_event_count", 0))
     return counts
 
 
-def output_event_addresses(row: dict[str, Any], kind: str) -> set[str]:
+def output_event_addresses(row: dict[str, Any], kind: str, *, excluded_kinds: set[str] | None = None) -> set[str]:
+    if kind in (excluded_kinds or set()):
+        return set()
     return {
         str(address)
         for event in row.get("output_events", [])
@@ -407,8 +749,10 @@ def compare_callback_outputs(
     ghidra_finish: dict[str, Any],
 ) -> bool:
     """Compare mutation families and state counts, reporting differences in a compact actionable form."""
-    native_counts = output_event_counts(native_finish)
-    ghidra_counts = output_event_counts(ghidra_finish)
+    # Code and reference events are compared from detailed records, where ranges and explicit edges can be
+    # canonicalized. Summary counts are representation-dependent (for example, native includes fall-through refs).
+    native_counts = output_event_counts(native_finish, excluded_kinds=DETAIL_COMPARED_OUTPUT_KINDS)
+    ghidra_counts = output_event_counts(ghidra_finish, excluded_kinds=DETAIL_COMPARED_OUTPUT_KINDS)
     count_differences = [
         (kind, removed, native_counts.get((kind, removed), 0), ghidra_counts.get((kind, removed), 0))
         for kind, removed in sorted(set(native_counts) | set(ghidra_counts))
@@ -417,8 +761,12 @@ def compare_callback_outputs(
     kinds = sorted({kind for kind, _ in set(native_counts) | set(ghidra_counts)})
     address_differences = []
     for kind in kinds:
-        native_addresses = output_event_addresses(native_finish, kind)
-        ghidra_addresses = output_event_addresses(ghidra_finish, kind)
+        native_addresses = output_event_addresses(
+            native_finish, kind, excluded_kinds=DETAIL_COMPARED_OUTPUT_KINDS,
+        )
+        ghidra_addresses = output_event_addresses(
+            ghidra_finish, kind, excluded_kinds=DETAIL_COMPARED_OUTPUT_KINDS,
+        )
         if native_addresses != ghidra_addresses:
             address_differences.append(
                 (kind, len(native_addresses), len(ghidra_addresses), sorted(native_addresses - ghidra_addresses)[:6],
@@ -437,7 +785,7 @@ def compare_callback_outputs(
     if not (count_differences or address_differences or artifact_differences):
         return True
 
-    print("FIRST DIVERGENCE in callback output:")
+    print("FIRST DIVERGENCE in callback output summary (code/reference events are compared in detail):")
     for kind, removed, native_count, ghidra_count in count_differences:
         print(f"  {kind} removed={str(removed).lower()}: native={native_count} Ghidra={ghidra_count}")
     for kind, native_count, ghidra_count, native_only, ghidra_only in address_differences:
@@ -449,6 +797,171 @@ def compare_callback_outputs(
     for key, native_value, ghidra_value in artifact_differences:
         print(f"  artifact delta.{key}: native={native_value} Ghidra={ghidra_value}")
     return False
+
+
+def canonical_producer(value: Any) -> Any:
+    """Map native scheduler phase labels to the Ghidra analyzer which owns the equivalent command."""
+    if value == "Create Thunks Early":
+        return "Subroutine References"
+    if value in {"Shared Return Calls - Function", "Shared Return Calls - Instruction"}:
+        return "Shared Return Calls"
+    return value
+
+
+def deferred_commands(run: Path) -> list[dict[str, Any]]:
+    """Read command inputs and outcomes while validating each command's lifecycle rows."""
+    path = run / "deferred-function-creations.jsonl"
+    if not path.is_file():
+        raise ValueError(f"Run directory does not contain deferred-function-creations.jsonl: {run}")
+    commands: dict[int, dict[str, Any]] = {}
+    order: list[int] = []
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in {path}:{line_number}: {error}") from error
+            record_type = row.get("record_type")
+            command_id = row.get("command_id")
+            if not isinstance(command_id, int):
+                raise ValueError(f"Missing numeric command_id in {path}:{line_number}")
+            if record_type == "function_creation_command_started":
+                if command_id in commands:
+                    raise ValueError(f"Duplicate function-creation command start #{command_id} in {path}:{line_number}")
+                commands[command_id] = {"start": row, "targets": [], "finish": None}
+                order.append(command_id)
+            elif record_type == "function_creation_command_target":
+                if command_id not in commands:
+                    raise ValueError(f"Target row precedes command start #{command_id} in {path}:{line_number}")
+                commands[command_id]["targets"].append(row)
+            elif record_type == "function_creation_command_finished":
+                if command_id not in commands or commands[command_id]["finish"] is not None:
+                    raise ValueError(f"Unmatched or duplicate function-creation command finish #{command_id} in {path}:{line_number}")
+                commands[command_id]["finish"] = row
+            else:
+                raise ValueError(f"Unexpected deferred function-creation record in {path}:{line_number}: {record_type}")
+    incomplete = [command_id for command_id in order if commands[command_id]["finish"] is None]
+    if incomplete:
+        raise ValueError(f"Unfinished function-creation commands in {path}: {incomplete[:8]}")
+    return [commands[command_id] for command_id in order]
+
+
+def deferred_command_output_summary(finish: dict[str, Any]) -> Counter[tuple[str, bool, str]]:
+    """Expand command output address batches into order-independent semantic mutations."""
+    mutations: Counter[tuple[str, bool, str]] = Counter()
+    for event in finish.get("output_events", []):
+        kind = str(event.get("kind", "?"))
+        removed = bool(event.get("removed", False))
+        addresses = event.get("addresses", [])
+        if addresses:
+            for address in addresses:
+                try:
+                    address_key = f"0x{int(str(address), 0):X}"
+                except (TypeError, ValueError):
+                    address_key = str(address).lower()
+                mutations[(kind, removed, address_key)] += 1
+            continue
+        ranges = event.get("memory_ranges", [])
+        if ranges:
+            for address_range in ranges:
+                try:
+                    start = int(str(address_range["start"]), 0)
+                    end = int(str(address_range["end"]), 0)
+                    range_key = f"0x{start:X}-0x{end:X}"
+                except (KeyError, TypeError, ValueError):
+                    range_key = json.dumps(address_range, sort_keys=True, separators=(",", ":"))
+                mutations[(kind, removed, range_key)] += 1
+            continue
+        count = int(event.get("source_event_count", 0))
+        if count:
+            mutations[(kind, removed, "<address-unavailable>")] += count
+    return mutations
+
+
+def compare_deferred_function_creations(native_run: Path, ghidra_run: Path) -> bool:
+    """Compare queued function-creation command order, inputs, per-entry results, and command outcomes."""
+    native_commands = deferred_commands(native_run)
+    ghidra_commands = deferred_commands(ghidra_run)
+    print(f"DEFERRED FUNCTION-CREATION COMMANDS: native={len(native_commands)} Ghidra={len(ghidra_commands)}")
+    policy_pairs: set[tuple[Any, ...]] = set()
+    for position, (native, ghidra) in enumerate(zip_longest(native_commands, ghidra_commands), start=1):
+        if native is None or ghidra is None:
+            print(f"FIRST DIVERGENCE in deferred function-creation command sequence at position {position}:")
+            print(f"  native: {display(native['start']) if native else '<end of run>'}")
+            print(f"  Ghidra: {display(ghidra['start']) if ghidra else '<end of run>'}")
+            return False
+        native_start = native["start"]
+        ghidra_start = ghidra["start"]
+        native_input = {
+            "parent_invocation_id": native_start.get("parent_invocation_id"),
+            "priority": native_start.get("priority"),
+            "producer": canonical_producer(native_start.get("producer")),
+            "entries": native_start.get("entries"),
+        }
+        ghidra_input = {
+            "parent_invocation_id": ghidra_start.get("parent_invocation_id"),
+            "priority": ghidra_start.get("priority"),
+            "producer": canonical_producer(ghidra_start.get("producer")),
+            "entries": ghidra_start.get("entries"),
+        }
+        difference = first_difference(native_input, ghidra_input)
+        if difference is not None:
+            path, native_value, ghidra_value = difference
+            print(f"FIRST DIVERGENCE in deferred command input at position {position}:")
+            print(f"  native: #{native_start.get('command_id')} {native_start.get('producer')} parent={native_start.get('parent_invocation_id')}")
+            print(f"  Ghidra: #{ghidra_start.get('command_id')} {ghidra_start.get('producer')} parent={ghidra_start.get('parent_invocation_id')}")
+            print(f"  field:  {path}")
+            print(f"  native: {display(native_value)}")
+            print(f"  Ghidra: {display(ghidra_value)}")
+            return False
+
+        native_targets = [(row.get("entry"), row.get("outcome")) for row in native["targets"]]
+        ghidra_targets = [(row.get("entry"), row.get("outcome")) for row in ghidra["targets"]]
+        difference = first_difference(native_targets, ghidra_targets)
+        if difference is not None:
+            path, native_value, ghidra_value = difference
+            print(f"FIRST DIVERGENCE in deferred command target results at command position {position}:")
+            print(f"  parent={native_start.get('parent_invocation_id')} producer={native_start.get('producer')}")
+            print(f"  field:  {path}")
+            print(f"  native: {display(native_value)}")
+            print(f"  Ghidra: {display(ghidra_value)}")
+            return False
+
+        native_finish = native["finish"]
+        ghidra_finish = ghidra["finish"]
+        native_counts = {key: count for key, count in native_finish.get("target_outcome_counts", {}).items() if count}
+        ghidra_counts = {key: count for key, count in ghidra_finish.get("target_outcome_counts", {}).items() if count}
+        native_output = (native_finish.get("outcome"), native_counts)
+        ghidra_output = (ghidra_finish.get("outcome"), ghidra_counts)
+        difference = first_difference(native_output, ghidra_output)
+        if difference is not None:
+            path, native_value, ghidra_value = difference
+            print(f"FIRST DIVERGENCE in deferred command output at command position {position}:")
+            print(f"  parent={native_start.get('parent_invocation_id')} producer={native_start.get('producer')}")
+            print(f"  field:  {path}")
+            print(f"  native: {display(native_value)}")
+            print(f"  Ghidra: {display(ghidra_value)}")
+            return False
+
+        native_mutations = deferred_command_output_summary(native_finish)
+        ghidra_mutations = deferred_command_output_summary(ghidra_finish)
+        if native_mutations != ghidra_mutations:
+            print(f"FIRST DIVERGENCE in deferred command output mutations at command position {position}:")
+            print(f"  parent={native_start.get('parent_invocation_id')} producer={native_start.get('producer')}")
+            for label, differences in (("native only", native_mutations - ghidra_mutations),
+                                       ("Ghidra only", ghidra_mutations - native_mutations)):
+                for (kind, removed, address), count in differences.most_common(12):
+                    print(f"  {label}: count={count} kind={kind} removed={str(removed).lower()} address={address}")
+            return False
+        # These are different API controls: keep their values for diagnosis, not as parity keys.
+        policy_pairs.add((native_start.get("repair_placeholders"), ghidra_start.get("find_entry_point"),
+                          ghidra_start.get("recreate_function")))
+    for native_repair, ghidra_find_entry, ghidra_recreate in sorted(policy_pairs, key=str):
+        print(f"  command policy metadata (different API fields, not compared): native repair_placeholders="
+              f"{native_repair}; Ghidra find_entry_point={ghidra_find_entry} recreate_function={ghidra_recreate}")
+    if len(native_commands) == len(ghidra_commands):
+        print(f"NO DIVERGENCE FOUND across {len(native_commands)} deferred function-creation commands.")
+    return True
 
 
 def display(value: Any) -> str:
@@ -474,6 +987,7 @@ def compare_run(
     reference_edge_limit: int,
     compare_code_ranges: bool,
     code_range_limit: int,
+    all_divergences: bool,
 ) -> bool:
     for run in (native_run, ghidra_run):
         if not (run / "analyzer-invocations.jsonl").is_file():
@@ -489,6 +1003,7 @@ def compare_run(
             )
         print("SELECTED ANALYZERS: " + ", ".join(sorted(selected_analyzer_names)))
     compared = 0
+    all_match = True
     for position, pair in enumerate(zip_longest(native_pairs, ghidra_pairs), start=1):
         native_pair, ghidra_pair = pair
         if native_pair is None or ghidra_pair is None:
@@ -502,6 +1017,7 @@ def compare_run(
 
         difference = first_difference(normalized_invocation(native_start), normalized_invocation(ghidra_start))
         if difference is not None:
+            all_match = False
             field, native_value, ghidra_value = difference
             print(f"FIRST DIVERGENCE in callback input at position {position}:")
             print(f"  native: {row_label(native_start)} priority={native_start.get('priority')}")
@@ -509,27 +1025,36 @@ def compare_run(
             print(f"  field:  {field}")
             print(f"  native: {display(native_value)}")
             print(f"  Ghidra: {display(ghidra_value)}")
-            return False
+            if not all_divergences:
+                return False
+            continue
 
         outputs_match = compare_callback_outputs(native_start, native_finish, ghidra_start, ghidra_finish)
         if not outputs_match:
             print(f"  invocation: native #{native_start.get('invocation_id')} {native_start.get('analyzer')} | "
                   f"Ghidra #{ghidra_start.get('invocation_id')} {ghidra_start.get('analyzer')}")
-        if not compare_detail_file(
+        detail_matches = compare_detail_file(
             native_run, ghidra_run, native_start, ghidra_start, include_progress,
             compare_reference_edges, reference_edge_limit, compare_code_ranges, code_range_limit,
-        ):
+        )
+        if not detail_matches:
+            all_match = False
             print(f"Invocation position: {position}")
             print(f"Native analyzer: {native_start.get('analyzer')} (priority {native_start.get('priority')})")
             print(f"Ghidra analyzer: {ghidra_start.get('analyzer')} (priority {ghidra_start.get('priority')})")
-            return False
         if not outputs_match:
+            all_match = False
+        if not all_divergences and not all_match:
             return False
 
-    print(f"NO DIVERGENCE FOUND across {compared} comparable analyzer callbacks.")
+    all_match = compare_deferred_function_creations(native_run, ghidra_run) and all_match
+    if all_match:
+        print(f"NO DIVERGENCE FOUND across {compared} comparable analyzer callbacks.")
+    else:
+        print(f"DIVERGENCES FOUND across {compared} comparable analyzer callbacks.")
     print(f"  native: {native_run}")
     print(f"  Ghidra: {ghidra_run}")
-    return True
+    return all_match
 
 
 def main() -> int:
@@ -553,6 +1078,7 @@ def main() -> int:
             arguments.reference_edge_limit,
             arguments.code_range_diff,
             arguments.code_range_limit,
+            arguments.all_divergences,
         ) else 1
     except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

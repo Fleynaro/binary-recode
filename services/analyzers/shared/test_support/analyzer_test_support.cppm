@@ -143,9 +143,9 @@ public:
 /// Observes add/remove lifecycle dispatch and the manager end callback.
 class LifecycleAnalyzer final : public Analyzer {
 public:
-    /// Returns a function-change-triggered lifecycle descriptor.
+    /// Returns a function-add/change descriptor so lifecycle tests observe both entity creation and later edits.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override {
-        return {"lifecycle", 100, {EventKind::function_changed}, {}};
+        return {"lifecycle", 100, {EventKind::function_added, EventKind::function_changed}, {}};
     }
 
     /// Records ordinary changed-state delivery.

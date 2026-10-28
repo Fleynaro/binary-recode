@@ -642,6 +642,9 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
     }
 
     std::vector<Address> repair_seeds;
+    std::vector<Address> caller_entries_to_rebuild;
+    // Ghidra's ReferenceDBManager returns the target RefList iterator in insertion order. Preserve the order of
+    // reference indices built from the native event stream; address sorting changes observable flow_changed order.
     for (const std::size_t reference_index : incoming->second) {
         if (cancellation.is_cancelled()) {
             break;
@@ -664,11 +667,21 @@ void append_reference_indexes(AnalysisContext& context, CancellationToken& cance
                 repair_seeds.push_back(*reference.fallthrough);
             }
             if (const auto caller = context.function_containing(reference.source)) {
-                // Rebuild immediately after each override to preserve the original mutation and oracle callback
-                // ordering; the per-target index avoids scanning unrelated references before reaching this site.
-                static_cast<void>(context.rebuild_function_body(caller->entry));
+                caller_entries_to_rebuild.push_back(caller->entry);
             }
         }
+    }
+    // FindNoReturnFunctionsAnalyzer.setNoFallThru() applies CALL_RETURN to every call to one target before
+    // fixCallingFunctionBody() recomputes any caller. Preserve that two-phase order so a caller with several calls to
+    // the same target receives one rebuild from the complete override set, rather than a series of partial bodies.
+    std::ranges::sort(caller_entries_to_rebuild);
+    caller_entries_to_rebuild.erase(std::unique(caller_entries_to_rebuild.begin(), caller_entries_to_rebuild.end()),
+                                    caller_entries_to_rebuild.end());
+    for (const Address caller_entry : caller_entries_to_rebuild) {
+        if (cancellation.is_cancelled()) {
+            break;
+        }
+        static_cast<void>(context.rebuild_function_body(caller_entry));
     }
     if (!repair_flow_damage || !context.options().non_returning_repair_flow_damage || cancellation.is_cancelled()) {
         return 0U;

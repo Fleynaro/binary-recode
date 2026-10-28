@@ -101,8 +101,9 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   and code-added jump targets build independent Java-compatible scan sets and
   receive fresh boundary caches. These scan sets are built after the selected
   known-target flow repairs, because those repairs can change function bodies.
-- Analysis is idempotent and preserves the two Java callback contracts in one
-  native descriptor. `SharedReturnAnalyzer` is a `FUNCTION_ANALYZER`; Ghidra's
+- Analysis is idempotent and preserves the two Java callback contracts as two
+  built-in native scheduler instances behind the same user option.
+  `SharedReturnAnalyzer` is a `FUNCTION_ANALYZER`; Ghidra's
   `AutoAnalysisManager.handleFunctionAddedOrBodyChanged()` schedules it for
   both newly added functions and changed function bodies. This repeat pass is
   required because expanding a body can expose newly owned jump-source ranges
@@ -110,8 +111,11 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   `INSTRUCTION_ANALYZER`, receives newly added code, examines references whose
   sources are in that code set, and passes matching existing function entries
   to the command. Reference-only and mapped-memory events do not schedule
-  either Java analyzer. The native port selects exact entries for function and
-  body-change events, plus jump destinations for code events, then scans
+  either Java analyzer. Its initial imported-program reanalysis is represented
+  by a full-address-set function callback, matching Ghidra's
+  `AutoAnalysisPlugin.reAnalyzeAll(selection)` scheduling. The native function
+  instance selects exact entries for ordinary function and body-change events,
+  plus jump destinations in the separate instruction instance for code events, then scans
   instruction starts only within the reconstructed selected-function
   intervals rather than rescanning every reference in the program. The focused
   regression

@@ -6,18 +6,21 @@ Ports the entry-seeding and disassembly work of Ghidra's `EntryPointAnalyzer` fr
 ## Role and contract
 
 - Required state: PE executable regions and entry metadata.
-- Consumes: `memory_added` and `external_entry_added` events. `external_added` remains declared for scheduler compatibility, but imported IAT symbols do not seed code.
+- Consumes: `memory_added` events. PE external-entry symbols are discovered from the symbol set inside the affected memory range, matching Ghidra's `EntryPointAnalyzer`; symbol-only changes do not independently schedule this byte analyzer. `external_added` remains declared for scheduler compatibility, but imported IAT symbols do not seed code.
 - Produces: decoded instructions, direct flow references, `code_added` events, and functions at decoded external entries.
 - Priority: `200`.
 - Consumers: function discovery, reference, scalar, propagation, and no-return analyzers.
 
 `AutoAnalysisManager` converts image entry metadata, exports, TLS callbacks, and provider-function entries into the
-initial memory events. Full image analysis also carries inclusive initialized-memory ranges with those events. This
-analyzer sorts and deduplicates point seeds, then finds one-byte placeholder functions without a decoded entry
-instruction inside bulk ranges and decodes their reachable flow. Provider rows remain metadata rather than initial
+initial memory events. Full image analysis also carries inclusive initialized-memory ranges with those events. Following
+Ghidra's `EntryPointAnalyzer.addedCore()` order, this analyzer first decodes the PE loader's `CodeMap` entry point, then
+finds one-byte placeholder functions without a decoded entry instruction inside bulk ranges and decodes their
+reachable flow before ordinary point seeds. It sorts and deduplicates the remaining seeds. Provider rows remain metadata rather than initial
 body ownership, so an export inside a row can still be promoted. Like Ghidra's `FollowFlow`, traversal stops at exact
 function entries; PE unwind-row interiors do not stop a reachable path. After complete placeholder walks, the shared
 context applies Ghidra's directional owner carving to overlapping bodies, assigning shared code to one function.
+External address-space range starts are boundaries rather than PE code seeds; the analyzer skips them unless PE entry
+metadata names that exact address.
 Flow following includes concrete call destinations as Ghidra's
 `Disassembler.disassemble(..., true)` does; branch and fall-through work is exhausted before sorted direct call targets
 are visited, following Ghidra's deferred ordered-seed phase, and the call instruction still emits a call reference.
@@ -36,6 +39,11 @@ Block-added entry seeds obey `Respect Execute Flag`, but direct flow uses the se
 restriction. Ghidra defaults that restriction to false, so a direct call or jump can decode initialized bytes in a
 non-executable section; `Subroutine References` can then promote an existing instruction at a call target. Arbitrary
 non-export labels are not promoted by this analyzer.
+
+When `RECODE_ANALYZER_JSONL_TRACE_DIR` is set, the callback records successful decode order, Entry Point seed
+discovery/validation, and phase-tagged candidate decisions for CodeMap, placeholder, do-now, and body-repair work.
+These rows support fixture-level comparison with the matching Ghidra trace; they are diagnostics and do not persist
+analysis entities.
 
 Completed instruction-flow expansion is cached on each `InstructionRecord`. Overlapping seeds therefore reuse outgoing
 edges already explored by an earlier seed instead of walking the same call graph repeatedly. Incomplete walks roll

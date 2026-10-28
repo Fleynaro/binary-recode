@@ -92,9 +92,11 @@ Long entry-point and no-return scans poll cancellation inside their work loops.
 ## Native analyzer JSONL traces
 
 Set `RECODE_ANALYZER_JSONL_TRACE_DIR` to opt in. Each analysis pass creates a unique `run-*` folder containing the shared
-`analyzer-invocations.jsonl` start/finish stream and one detail JSONL file for every scheduler and `analysis_ended`
-callback. The final `summary.json` records each trace directory and total invocation count; the CLI prints these paths
-at completion. Unset the environment variable to keep tracing disabled.
+`analyzer-invocations.jsonl` start/finish stream, `deferred-function-creations.jsonl`, and one detail JSONL file for
+every scheduler and `analysis_ended` callback. The deferred-command stream links each function-creation request and its
+per-target result back to the analyzer invocation that queued it, including the output events and artifact counts after
+the manager executes it. The final `summary.json` records each trace directory and total invocation count; the CLI
+prints these paths at completion. Unset the environment variable to keep tracing disabled.
 
 ~~~powershell
 $env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'build\analyzer-traces'

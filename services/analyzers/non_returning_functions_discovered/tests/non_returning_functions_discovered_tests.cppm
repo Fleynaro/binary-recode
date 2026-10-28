@@ -11,6 +11,7 @@ import analyzer_disassemble_entry_points;
 import analyzer_call_fixup_installer;
 import analyzer_cancellation_token;
 import analyzer_non_returning_functions_discovered;
+import analyzer_non_returning_support;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -116,6 +117,135 @@ private:
     Address target_{};
     bool changed_{};
 };
+
+/// Observes a direct call whose source lies at a newly terminalized call's fall-through.
+class FlowChangedCallVisibilityAnalyzer final : public Analyzer {
+public:
+    /// Creates an observer for one call source and target.
+    FlowChangedCallVisibilityAnalyzer(Address source, Address target) : source_(source), target_(target) {}
+
+    /// Runs at the earlier call-reference priority when no-return flow changes requeue the source.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        AnalyzerDescriptor descriptor{"Flow-Changed Call Visibility Fixture", 202, {EventKind::flow_changed}, {}};
+        descriptor.priority_reentry_triggers = {EventKind::flow_changed};
+        return descriptor;
+    }
+
+    /// Records whether the candidate call still exists when the earlier-priority callback receives the change.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        if (cancellation.is_cancelled() ||
+            std::none_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
+                return event.kind == EventKind::flow_changed &&
+                       std::find(event.addresses.begin(), event.addresses.end(), source_) != event.addresses.end();
+            })) {
+            return;
+        }
+        if (invoked_) {
+            return;
+        }
+        invoked_ = true;
+        instruction_present_ = context.instructions().contains(source_);
+        call_reference_present_ = std::any_of(context.references().begin(), context.references().end(),
+                                              [&](const Reference& reference) {
+            return reference.source == source_ && reference.target == target_ &&
+                   reference.kind == ReferenceKind::unconditional_call;
+        });
+    }
+
+    /// Reports whether the expected callback event arrived.
+    [[nodiscard]] bool invoked() const noexcept { return invoked_; }
+    /// Reports whether Listing still contained the candidate source during that callback.
+    [[nodiscard]] bool instruction_present() const noexcept { return instruction_present_; }
+    /// Reports whether the direct call edge still existed during that callback.
+    [[nodiscard]] bool call_reference_present() const noexcept { return call_reference_present_; }
+
+private:
+    Address source_{};
+    Address target_{};
+    bool invoked_{};
+    bool instruction_present_{};
+    bool call_reference_present_{};
+};
+
+/// Verifies that registration matches Ghidra's instruction-analysis scheduling contract.
+TEST(DiscoveredNoReturnSchedulingTest, UsesGhidraInstructionAnalyzerEventContract) {
+    const DiscoveredNoReturnFunctionsAnalyzer analyzer;
+    const auto descriptor = analyzer.descriptor();
+
+    EXPECT_EQ(descriptor.priority, 302);
+    EXPECT_EQ(descriptor.triggers, (std::set<EventKind>{EventKind::code_added, EventKind::flow_changed}));
+    EXPECT_EQ(descriptor.priority_reentry_triggers,
+              (std::set<EventKind>{EventKind::code_added, EventKind::flow_changed}));
+}
+
+/// Verifies target references are repaired in ReferenceManager insertion order before rebuilding a caller once.
+TEST(DiscoveredNoReturnSchedulingTest, AppliesAllTargetCallOverridesBeforeRebuildingCaller) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().seed_provider_functions = false;
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address entry = region->start + 0x180U;
+    const Address first_call = entry + 1U;
+    const Address first_return = entry + 2U;
+    const Address second_call = entry + 0x10U;
+    const Address second_return = second_call + 1U;
+    const Address target = entry + 0x20U;
+
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        entry, sleigh_runtime::FlowKind::conditional_branch, second_call, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(first_call, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(first_return, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(second_call, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(second_return, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.add_reference(Reference{second_call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                second_return, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{first_call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                first_return, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(entry, "multi_call_no_return_caller"));
+    ASSERT_TRUE(context.functions().at(entry).instruction_starts.contains(first_return));
+    ASSERT_TRUE(context.functions().at(entry).instruction_starts.contains(second_return));
+
+    non_returning_support::ReferenceIndicesByTarget references_by_target;
+    for (std::size_t index = 0U; index < context.references().size(); ++index) {
+        const Reference& reference = context.references()[index];
+        if (reference.target == target && reference.kind == ReferenceKind::unconditional_call) {
+            references_by_target[target].push_back(index);
+        }
+    }
+    ASSERT_EQ(references_by_target[target].size(), 2U);
+
+    std::vector<Address> body_changes;
+    std::vector<Address> flow_changes;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        if (mutation.kind == EventKind::function_body_changed && !mutation.removed) {
+            body_changes.push_back(mutation.address);
+        } else if (mutation.kind == EventKind::flow_changed && !mutation.removed) {
+            flow_changes.push_back(mutation.address);
+        }
+    });
+    CancellationToken cancellation;
+    EXPECT_EQ(non_returning_support::repair_callers(context, target, references_by_target, cancellation, false), 0U);
+    // The target-reference index preserves add_reference order, matching Ghidra's RefList iterator contract.
+    EXPECT_EQ(flow_changes, (std::vector<Address>{second_call, first_call}));
+    ASSERT_EQ(body_changes, (std::vector<Address>{entry}));
+    ASSERT_EQ(context.functions().at(entry).instruction_starts,
+              (std::set<Address>{entry, first_call, second_call}));
+    for (const Address source : {first_call, second_call}) {
+        const auto reference = std::find_if(context.references().begin(), context.references().end(),
+                                            [&](const Reference& candidate) {
+                                                return candidate.source == source && candidate.target == target &&
+                                                       candidate.kind == ReferenceKind::unconditional_call;
+                                            });
+        ASSERT_NE(reference, context.references().end());
+        EXPECT_EQ(reference->flow_override, FlowOverride::call_return);
+    }
+}
 
 /// Verifies late code evidence requeues the discovered no-return analyzer after priority 302 has passed.
 TEST(DiscoveredNoReturnSchedulingTest, ReentersAfterLaterCallEvidence) {
@@ -749,7 +879,6 @@ TEST(AnalyzerPipelineTest, PdbNoReturnMetadataRepairsCallers) {
                                              [&](const Reference& reference) { return reference.source == call; });
     ASSERT_NE(call_reference, context.references().end());
     EXPECT_EQ(call_reference->flow_override, FlowOverride::call_return);
-    EXPECT_TRUE(analyzer.descriptor().triggers.contains(EventKind::pdb_symbol_added));
 }
 
 /// Verifies discovered evidence follows the decoded fall-through chain beyond the old 256-instruction cutoff.
@@ -1372,5 +1501,147 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
         << "Ghidra repair should clear the whole unreachable linear block, including its return";
     EXPECT_FALSE(context.functions().contains(provider_entry));
 }
+
+/// Verifies the priority-202 callback runs after CALL_RETURN changes but before no-return flow repair clears code.
+TEST(AnalyzerPipelineTest, ReentersAfterCallFlowChangesBeforeNoReturnFlowRepair) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    auto& options = context.options();
+    options.seed_provider_functions = false;
+    options.function_start_search = false;
+    options.known_non_returning_functions = false;
+    options.discovered_non_returning_functions = true;
+    options.non_returning_repair_flow_damage = true;
+    options.non_return_threshold = 1U;
+    options.create_analysis_bookmarks = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address base = region->start + 0x500U;
+    const Address target = base + 0x80U;
+    const Address evidence_call = base + 0x100U;
+    const Address victim_call = base + 0x180U;
+    const Address candidate_call = victim_call + 1U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "fixture_no_return_target"));
+
+    auto evidence = synthetic_instruction(evidence_call, sleigh_runtime::FlowKind::call, target, true, false);
+    evidence.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(evidence)));
+    auto breakpoint = synthetic_instruction(evidence_call + 1U, sleigh_runtime::FlowKind::none, std::nullopt, false,
+                                            true);
+    breakpoint.mnemonic = "INT3";
+    ASSERT_TRUE(context.define_instruction(std::move(breakpoint)));
+    ASSERT_TRUE(context.add_reference(Reference{evidence_call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                evidence_call + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(evidence_call, "fixture_evidence_caller"));
+
+    auto outer = synthetic_instruction(victim_call, sleigh_runtime::FlowKind::call, target, true, false);
+    outer.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(outer)));
+    auto candidate = synthetic_instruction(candidate_call, sleigh_runtime::FlowKind::call, target, true, false);
+    candidate.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(candidate)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(candidate_call + 1U,
+                                                                 sleigh_runtime::FlowKind::return_op,
+                                                                 std::nullopt, false, true)));
+    ASSERT_TRUE(context.add_reference(Reference{victim_call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                candidate_call, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{candidate_call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                candidate_call + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(victim_call, "fixture_victim_caller"));
+
+    AutoAnalysisManager manager(context);
+    auto observer = std::make_unique<FlowChangedCallVisibilityAnalyzer>(candidate_call, target);
+    auto* observer_state = observer.get();
+    manager.register_analyzer(std::move(observer));
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(observer_state->invoked());
+    EXPECT_TRUE(observer_state->instruction_present())
+        << "Ghidra reenters the higher-priority FunctionAnalyzer after call-flow changes, before ClearFlowAndRepairCmd";
+    EXPECT_TRUE(observer_state->call_reference_present());
+    EXPECT_FALSE(context.instructions().contains(candidate_call));
+}
+
+/// Matches Ghidra's per-target clear-and-reenter loop when one call is also another target's fallthrough.
+TEST(AnalyzerPipelineTest, ReentersBetweenNoReturnTargetFlowRepairs) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    auto& options = context.options();
+    options.seed_provider_functions = false;
+    options.function_start_search = false;
+    options.known_non_returning_functions = false;
+    options.discovered_non_returning_functions = true;
+    options.non_returning_repair_flow_damage = true;
+    options.non_return_threshold = 1U;
+    options.create_analysis_bookmarks = false;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address base = region->start + 0x500U;
+    const Address first_target = base + 0x80U;
+    const Address second_target = base + 0xA0U;
+    const Address first_evidence_call = base + 0x100U;
+    const Address second_evidence_call = base + 0x120U;
+    const Address outer_call = base + 0x180U;
+    const Address candidate_call = outer_call + 1U;
+
+    for (const Address target : {first_target, second_target}) {
+        ASSERT_TRUE(context.define_instruction(
+            synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+        ASSERT_TRUE(context.create_function(target, "fixture_no_return_target"));
+    }
+    const auto add_evidence_caller = [&](Address call, Address target) {
+        auto evidence = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+        evidence.mnemonic = "CALL";
+        if (!context.define_instruction(std::move(evidence))) return false;
+        auto breakpoint = synthetic_instruction(call + 1U, sleigh_runtime::FlowKind::none, std::nullopt, false, true);
+        breakpoint.mnemonic = "INT3";
+        breakpoint.assembly = "int3";
+        return context.define_instruction(std::move(breakpoint)) &&
+               context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                               call + 1U, FlowOverride::none, false}) &&
+               context.create_function(call, "fixture_evidence_caller");
+    };
+    ASSERT_TRUE(add_evidence_caller(first_evidence_call, first_target));
+    ASSERT_TRUE(add_evidence_caller(second_evidence_call, second_target));
+
+    auto outer = synthetic_instruction(outer_call, sleigh_runtime::FlowKind::call, second_target, true, false);
+    outer.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(outer)));
+    auto candidate = synthetic_instruction(candidate_call, sleigh_runtime::FlowKind::call, first_target, true, false);
+    candidate.mnemonic = "CALL";
+    ASSERT_TRUE(context.define_instruction(std::move(candidate)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(candidate_call + 1U,
+                                                                 sleigh_runtime::FlowKind::return_op,
+                                                                 std::nullopt, false, true)));
+    ASSERT_TRUE(context.add_reference(Reference{outer_call, second_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, candidate_call, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{candidate_call, first_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, candidate_call + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.create_function(outer_call, "fixture_nested_repair_caller"));
+
+    AutoAnalysisManager manager(context);
+    auto observer = std::make_unique<FlowChangedCallVisibilityAnalyzer>(candidate_call, first_target);
+    auto* observer_state = observer.get();
+    manager.register_analyzer(std::move(observer));
+    manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
+
+    const AnalysisResult result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(observer_state->invoked());
+    EXPECT_TRUE(observer_state->instruction_present())
+        << "The first target's repair should reenter analysis before the later target removes this call site";
+    EXPECT_TRUE(observer_state->call_reference_present());
+    EXPECT_FALSE(context.instructions().contains(candidate_call));
+}
+
 } // namespace
 } // namespace recode::analyzer::tests

@@ -61,9 +61,24 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
 - Candidate validation checks executable memory, parsed post-rule alignment,
   section-name and valid-code constraints, existing-function conditions,
   instruction overlap, and delayed phase eligibility before creating a function.
+- The ordinary memory-search trace reports each byte-pattern match immediately
+  before materializing that address's action, in ascending candidate order.
+  This mirrors `MemoryBytePatternSearcher` invoking `FunctionStartAction` as
+  each match is visited, instead of logging every scan hit before a later batch
+  of actions. The matched pattern index is preserved as a separate JSONL fact.
+  When a decoded instruction already belongs to an exact function entry, the
+  native analyzer now reports the Listing-body rejection before attempting
+  shared function creation; Ghidra's action makes this check in
+  `FunctionStartAction.applyActionToSet()`.
 - Function bodies are materialized through the shared flow-based disassembler
   and `AnalysisContext::create_function()`. Optional analyzer bookmarks retain
   the matched pattern index.
+- When a named `<funcstart validcode="function">` action labels an existing
+  function, the native phase emits the same follow-up `functionDefined(entry)`
+  scheduling notification as Ghidra after the symbol/name update. This matters
+  even when the body is unchanged: Ghidra requeues function analyzers such as
+  Shared Return Calls for that entry. The integration-PE regression asserts
+  the notification follows the name-change event.
 - If a matched candidate decodes across a later existing Listing instruction,
   the shared disassembler refuses that impossible overlapping code unit and
   the analyzer retains a one-byte function placeholder with no instruction.
@@ -106,9 +121,17 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
   its analysis manager. The port represents these stages as ordered native
   analyzer callbacks and retains candidate state in the analysis context.
 - Search-time candidate discovery now respects the current memory callback
-  address set. The separate In Functions/After Code/After Data callbacks still
-  retry the whole retained candidate map; their event-set intersections remain
-  pending coordinator-owned scheduling/context API work.
+  address set. The In Functions phase records the same pre-function-match
+  breadcrumb as Ghidra and rechecks only candidates whose `validcode="function"`
+  prerequisite previously failed because the exact entry did not exist. It
+  still does not intersect that pending set with the current function callback
+  address set; After Code/After Data also retry their retained candidate map.
+- The In Functions phase silently skips retained candidates whose pattern
+  actions do not require an existing function. Ghidra's phase searches only its
+  function-constrained pattern corpus, so these unrelated candidates are not
+  candidate decisions in that callback. Multiple matching actions at the same
+  effective mark are still collapsed into the native address-keyed candidate
+  record, as noted above.
 - Existing behavior outside the bundled x86 PE corpora and the compiled SLA
   architectures remains pending. The port is not claimed equivalent for every
   Ghidra language, compiler spec, or dynamic pattern source.
@@ -118,9 +141,11 @@ fixture tests in [`tests/function_start_search_tests.cppm`](tests/function_start
 The x64 fixture contains two raw byte sequences matching the Ghidra Windows
 function-start corpus and retains ordinary compiler-generated functions as
 negative controls. Focused regressions cover paired fixed-bit thresholds,
-post-bit masks, raw-start alignment, callback-set clipping, and standalone XML
-marks. The pre-existing pipeline assertion still seeds a harmless earlier-phase
-candidate to ensure it does not suppress the ordinary corpus scan. The
-coordinator should validate with the focused filter
-`FunctionStartSearchAnalyzerTest.*:AnalyzerPipelineTest.PatternSearchCreatesPositiveCandidate`;
-no build or test was run during this local implementation.
+post-bit masks, raw-start alignment, callback-set clipping, standalone XML
+marks, duplicate-existing-function rejection, skipping unrelated candidates
+in the function-constrained phase, keeping already-existing matches out of its
+pending breadcrumb, retrying a match after its required function is created,
+and per-address hit/action ordering. The pipeline assertion still seeds a
+harmless earlier-phase candidate to ensure it does not suppress the ordinary
+corpus scan. Latest validation ran the two focused breadcrumb/label tests and
+the complete focused executable; all 10 tests passed.

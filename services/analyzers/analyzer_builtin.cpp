@@ -46,7 +46,7 @@ namespace recode::analyzer {
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     recode::observability::telemetry::Span span{"analysis.legacy_registry", recode::observability::telemetry::current_operation_id(),
                                           recode::observability::telemetry::SpanKind::internal, "analyzer"};
-    constexpr std::int64_t expected_builtin_count = 35;
+    constexpr std::int64_t expected_builtin_count = 36;
     const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
@@ -55,7 +55,8 @@ void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
     manager.register_analyzer(std::make_unique<ExternalEntryReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<DiscoveredNoReturnFunctionsAnalyzer>());
-    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>(SharedReturnCallbackMode::function));
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>(SharedReturnCallbackMode::instruction));
     manager.register_analyzer(std::make_unique<CallFixupInstallerAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<KnownNoReturnFunctionsAnalyzer>());

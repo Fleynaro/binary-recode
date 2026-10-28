@@ -89,6 +89,8 @@ struct AnalysisMutation {
     bool external_space_address{};
     /// Primary name for an external function mutation, which is not stored in the local function map.
     std::optional<std::string> external_function_name;
+    /// True when the event only requeues analyzer work (for example Ghidra's functionDefined callback).
+    bool scheduler_notification{};
 };
 
 /// Describes a consecutive source callback represented inside one coalesced event-family batch.
@@ -123,8 +125,19 @@ struct AnalysisEvent {
     std::vector<AddressRange> external_memory_ranges;
     /// Compact source-callback slices retained for code/table mutations whose order changes analyzer semantics.
     std::vector<AnalysisEventAddressBatch> address_batches;
+    /// True when this event is the synthetic full-address-set callback queued by Ghidra's initial reAnalyzeAll().
+    /// The flag is scheduler state and is intentionally omitted from analyzer JSONL records.
+    bool reanalyze_all_scope{};
     /// Legacy serialized priority annotation retained for trace/cache readers; it no longer restricts dispatch.
     std::int32_t minimum_analyzer_priority{};
+    /// JSONL-only projection of source code-added mutations whose Ghidra callback input contains full CodeUnit bytes.
+    /// These vectors are populated only while analyzer tracing is enabled and keep aliased source kinds distinct.
+    std::vector<Address> trace_code_unit_addresses;
+    /// Inclusive CodeUnit length aligned with `trace_code_unit_addresses`; zero means the trace should query context.
+    std::vector<std::uint8_t> trace_code_unit_lengths;
+    /// JSONL-only projection of source override notifications whose Ghidra callback input contains only the changed
+    /// address point, even when native scheduling aliases the event to `code_added`.
+    std::vector<Address> trace_point_addresses;
 };
 
 /// Represents a priority-ordered disassembly command requested by an analyzer without mutating Listing state inline.
@@ -133,6 +146,18 @@ struct AnalysisDeferredDisassembly final {
     std::int32_t priority{};
     /// Addresses that Ghidra's equivalent compound disassembly command processes in this callback scope.
     std::vector<Address> targets;
+};
+
+/// Represents one Ghidra-style function-creation command, including its ordered entry set, deferred until its priority.
+struct AnalysisDeferredFunctionCreation final {
+    /// Manager priority at which the scheduled function creation becomes eligible; lower values run first.
+    std::int32_t priority{};
+    /// Ordered entries processed by one compound CreateFunctionCmd-equivalent command.
+    std::vector<Address> entries;
+    /// Analyzer that requested this command, retained for candidate provenance and diagnostics.
+    std::string producer;
+    /// Whether existing one-byte placeholder functions should have their bodies repaired by this command.
+    bool repair_placeholders{};
 };
 
 /// Stores one deferred analyzer callback and its fully coalesced input at a phase-cache boundary.
@@ -165,10 +190,24 @@ struct AnalyzerPhaseCacheDisassembly final {
     std::vector<Address> targets;
 };
 
+/// Stores one function-creation command across an analyzer phase-cache boundary.
+struct AnalyzerPhaseCacheFunctionCreation final {
+    /// Manager priority at which the command becomes eligible after restore.
+    std::int32_t priority{};
+    /// Stable insertion order used to break ties between commands with equal priorities.
+    std::uint64_t sequence{};
+    /// Ordered entries processed by one compound CreateFunctionCmd-equivalent command.
+    std::vector<Address> entries;
+    /// Analyzer that requested this command, retained for candidate provenance and diagnostics.
+    std::string producer;
+    /// Whether existing one-byte placeholder functions should have their bodies repaired by this command.
+    bool repair_placeholders{};
+};
+
 /// Stores the portable scheduler continuation paired with an AnalysisContext checkpoint.
 struct AnalyzerPhaseCacheSchedulerState final {
     /// Schema number rejects incompatible queue layouts before any deferred work is resumed.
-    std::uint32_t schema_version{6U};
+    std::uint32_t schema_version{9U};
     /// Digest binding this continuation to executable, profile, analyzer selection, and source implementations.
     std::string cache_key;
     /// Next sequence number assigned to a newly scheduled callback after restore.
@@ -195,6 +234,8 @@ struct AnalyzerPhaseCacheSchedulerState final {
     std::vector<AnalyzerPhaseCacheTask> deferred_tasks;
     /// Delayed commands preserved so cache restore keeps the same scheduler continuation as a cold pass.
     std::vector<AnalyzerPhaseCacheDisassembly> deferred_disassembly_commands;
+    /// Function creation commands preserved so restore cannot move them across analyzer priority boundaries.
+    std::vector<AnalyzerPhaseCacheFunctionCreation> deferred_function_creations;
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -796,6 +837,8 @@ struct FunctionStartProperties {
     std::optional<std::string> section;
     std::optional<std::string> label;
     bool possible{};
+    /// True only after a pattern action failed because its required exact function did not yet exist.
+    bool pending_existing_function_match{};
     bool thunk{};
     bool no_return{};
     std::size_t pattern_mark_offset{};
@@ -828,6 +871,11 @@ struct AnalyzerDescriptor {
     bool one_time{};
     /// Event families that can schedule this implementation.
     std::set<EventKind> triggers;
+    /// Optional analyzer callback family invoked once for the initial loaded address set, like Ghidra reAnalyzeAll().
+    /// This event is synthetic scheduler input and does not represent a program mutation.
+    std::optional<EventKind> initial_reanalysis_event;
+    /// Maps mutation notifications onto the callback family Ghidra's AutoAnalysisManager exposes to analyzers.
+    std::map<EventKind, EventKind> callback_event_aliases;
     /// Analyzer names that must have a strictly higher priority.
     std::vector<std::string> prerequisites;
     /// Source file captured at the descriptor call site for automatic cache invalidation.

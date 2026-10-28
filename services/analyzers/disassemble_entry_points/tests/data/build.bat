@@ -30,7 +30,8 @@ ml64 /nologo /c test_external_entry_boundary.asm /Fo:test_external_entry_boundar
 if errorlevel 1 exit /b 1
 link /nologo test_external_entry_boundary.obj /OUT:test_external_entry_boundary.exe ^
     /SUBSYSTEM:CONSOLE /ENTRY:fixture_entry /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE ^
-    /BASE:0x140000000 /EXPORT:fixture_entry /EXPORT:preceding_entry /EXPORT:later_entry /Brepro
+    /BASE:0x140000000 /EXPORT:fixture_entry /EXPORT:preceding_entry /EXPORT:later_entry ^
+    /EXPORT:branch_queue_entry /EXPORT:__security_check_cookie /Brepro
 if errorlevel 1 exit /b 1
 del /q test_external_entry_boundary.obj test_external_entry_boundary.lib test_external_entry_boundary.exp >nul 2>&1
 echo Built test_external_entry_boundary.exe

@@ -117,6 +117,30 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [second_pattern_mark](const Bookmark& bookmark) {
         return bookmark.address == second_pattern_mark && bookmark.category == "Function Start Search";
     }));
+
+    const auto last_decision_position = [&](Address address, std::string_view outcome,
+                                            std::string_view reason) -> std::size_t {
+        const std::string prefix = std::format("address=0x{:X} producer=Function Start Search outcome={} reason={}",
+                                               address, outcome, reason);
+        for (std::size_t index = candidate_decisions.size(); index > 0U; --index) {
+            if (candidate_decisions[index - 1U].starts_with(prefix)) {
+                return index - 1U;
+            }
+        }
+        return candidate_decisions.size();
+    };
+    const Address earlier_candidate = std::min(first_pattern_mark, second_pattern_mark);
+    const Address later_candidate = std::max(first_pattern_mark, second_pattern_mark);
+    const auto earlier_match = last_decision_position(earlier_candidate, "observed", "byte_pattern_matched");
+    const auto earlier_creation =
+        last_decision_position(earlier_candidate, "observed", "function_creation_requested");
+    const auto later_match = last_decision_position(later_candidate, "observed", "byte_pattern_matched");
+    ASSERT_LT(earlier_match, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
+    ASSERT_LT(earlier_creation, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
+    ASSERT_LT(later_match, candidate_decisions.size()) << ::testing::PrintToString(candidate_decisions);
+    EXPECT_LT(earlier_match, earlier_creation);
+    EXPECT_LT(earlier_creation, later_match)
+        << "Ghidra applies each byte-pattern action as the ordered scan reaches it instead of batching all hits first";
 }
 
 /// Verifies the separately selectable Ghidra pre-disassembly pattern analyzer can be omitted while ordinary
@@ -183,6 +207,99 @@ TEST(FunctionStartSearchAnalyzerTest, KeepsOneBytePlaceholderWhenCandidateDecode
     EXPECT_TRUE(context.instructions().contains(owner_entry));
 }
 
+/// Verifies a pattern candidate at an existing function entry is rejected before requesting duplicate creation.
+/// Ghidra's FunctionStartAction checks Listing ownership in applyActionToSet() and never calls CreateFunctionCmd here.
+TEST(FunctionStartSearchAnalyzerTest, RejectsExistingFunctionEntryBeforeRequestingDuplicateCreation) {
+    auto context = load_fixture("function_start_search");
+    const auto candidate_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "function_start_positive_pattern"; });
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+    const Address candidate = candidate_symbol->address_va + 3U;
+    ASSERT_TRUE(context.create_function(candidate, "existing_pattern_candidate"));
+    ASSERT_TRUE(context.mark_potential_function_start(candidate, 999U));
+
+    std::vector<std::pair<std::string, std::string>> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address, std::string_view, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            decisions.emplace_back(outcome, reason);
+        });
+
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_NE(std::find(decisions.begin(), decisions.end(),
+                        std::pair<std::string, std::string>{"rejected", "instruction_already_in_function_body"}),
+              decisions.end());
+    EXPECT_EQ(std::find(decisions.begin(), decisions.end(),
+                        std::pair<std::string, std::string>{"observed", "function_creation_requested"}),
+              decisions.end());
+    EXPECT_EQ(std::find(decisions.begin(), decisions.end(),
+                        std::pair<std::string, std::string>{"rejected", "entry_already_has_function"}),
+              decisions.end());
+    EXPECT_NE(context.function_at(candidate), nullptr);
+}
+
+/// Verifies the function-constrained phase does not report ordinary candidates as deferred work.
+TEST(FunctionStartSearchAnalyzerTest, SkipsCandidatesWithoutAnExistingFunctionAction) {
+    auto context = load_fixture("function_start_search");
+    const auto candidate_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "function_start_positive_pattern"; });
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+    const Address candidate = candidate_symbol->address_va + 3U;
+    ASSERT_TRUE(context.mark_potential_function_start(candidate, 999U));
+
+    std::vector<std::pair<std::string, std::string>> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address, std::string_view, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            decisions.emplace_back(outcome, reason);
+        });
+
+    FunctionStartFunctionAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(decisions.empty());
+    EXPECT_EQ(context.function_at(candidate), nullptr);
+}
+
+/// Existing functions are processed by the ordinary pattern action, but do not leave Ghidra's pre-function-match
+/// breadcrumb and therefore must not be reconsidered by the function-constrained callback.
+TEST(FunctionStartSearchAnalyzerTest, DoesNotRecheckExistingFunctionCandidateWithoutMissingFunctionBreadcrumb) {
+    auto context = load_fixture("function_start_search");
+    const auto candidate_symbol = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "function_start_positive_pattern"; });
+    ASSERT_NE(candidate_symbol, context.image().exported_symbols().end());
+    const Address candidate = candidate_symbol->address_va + 3U;
+    ASSERT_TRUE(context.create_function(candidate, "existing_pattern_candidate"));
+    FunctionStartProperties properties;
+    properties.valid_code.existing_function = true;
+    ASSERT_TRUE(context.mark_potential_function_start(candidate, 999U, std::move(properties)));
+
+    std::vector<std::pair<std::string, std::string>> decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address, std::string_view, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) { decisions.emplace_back(outcome, reason); });
+
+    CancellationToken cancellation;
+    FunctionStartAnalyzer memory_search;
+    memory_search.analyze(context, {}, cancellation);
+    const auto decision_count_after_memory_search = decisions.size();
+    ASSERT_EQ(decision_count_after_memory_search, 2U)
+        << "The ordinary phase reports the body's rejection and still applies the existing-function action";
+
+    FunctionStartFunctionAnalyzer function_phase;
+    function_phase.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(decisions.size(), decision_count_after_memory_search)
+        << "The function phase should only recheck candidates whose validcode=function prerequisite was missing";
+}
+
 /// Verifies a named `<funcstart validcode="function">` action renames an existing function.
 /// Ghidra's `FunctionStartAnalyzer.FunctionStartAction` promotes the pattern label to the primary symbol even when
 /// the candidate already has a body; this PE carries the Windows cookie pattern used by the default corpus.
@@ -193,24 +310,49 @@ TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
     ASSERT_TRUE(image) << image.error().message;
     AnalysisContext context(std::move(*image), "x86-64.sla");
     constexpr Address entry = 0x14000B440U;
-    ASSERT_TRUE(context.create_function(entry));
-
     FunctionStartProperties properties;
     properties.valid_code.existing_function = true;
     properties.label = "__security_check_cookie";
     ASSERT_TRUE(context.mark_potential_function_start(entry, 22U, std::move(properties)));
 
-    FunctionStartFunctionAnalyzer analyzer;
     CancellationToken cancellation;
+    FunctionStartAnalyzer memory_search;
+    memory_search.analyze(context, {}, cancellation);
+    ASSERT_TRUE(context.potential_function_properties().at(entry).pending_existing_function_match)
+        << "The missing exact function entry should leave Ghidra's pre-function-match breadcrumb";
+    ASSERT_TRUE(context.create_function(entry));
+
+    const std::size_t symbols_before = context.symbols().size();
+    std::vector<AnalysisMutation> emitted_mutations;
+    std::vector<std::pair<std::string, std::string>> candidate_decisions;
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
+        emitted_mutations.push_back(mutation);
+    });
+    context.set_function_candidate_decision_handler(
+        [&](Address, std::string_view, std::string_view outcome, std::string_view reason,
+            std::optional<Address>) {
+            candidate_decisions.emplace_back(outcome, reason);
+        });
+
+    FunctionStartFunctionAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
 
     const auto* function = context.function_at(entry);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "__security_check_cookie");
-    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [entry](const SymbolRecord& symbol) {
-        return symbol.address == entry && symbol.demangled_name == "__security_check_cookie" && symbol.primary &&
-               symbol.source == SymbolSource::analysis;
-    }));
+    EXPECT_EQ(context.symbols().size(), symbols_before)
+        << "An existing function's primary symbol is renamed; a second label is not created";
+    ASSERT_EQ(emitted_mutations.size(), 2U);
+    EXPECT_EQ(emitted_mutations[0].kind, EventKind::function_name_changed);
+    EXPECT_EQ(emitted_mutations[1].kind, EventKind::function_added);
+    EXPECT_TRUE(emitted_mutations[1].scheduler_notification)
+        << "Ghidra calls AutoAnalysisManager.functionDefined() after renaming the primary symbol";
+    EXPECT_NE(std::find(candidate_decisions.begin(), candidate_decisions.end(),
+                        std::pair<std::string, std::string>{"rejected", "instruction_already_in_function_body"}),
+              candidate_decisions.end());
+    EXPECT_NE(std::find(candidate_decisions.begin(), candidate_decisions.end(),
+                        std::pair<std::string, std::string>{"accepted", "pattern_action_targets_existing_function"}),
+              candidate_decisions.end());
 }
 
 /// Verifies paired patterns honor fixed-bit thresholds, nibble masks, alignment, marked starts, and callback bounds.

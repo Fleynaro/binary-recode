@@ -10,6 +10,7 @@ entry-point classification workflow.
 Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/EntryPointAnalyzer.java`
+- `Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/disassemble/Disassembler.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/FlowType.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/GenericAddress.java`
@@ -18,11 +19,22 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 
 ## Behavior transferred
 
-- **Complete for the native entry-seed contract:** the analyzer consumes scheduler point seeds and inclusive
-  initialized-memory ranges carried by `memory_added`, sorts and deduplicates work, and applies
+- **Complete for the native entry-seed contract:** the analyzer subscribes to `memory_added` only, then consumes
+  scheduler point seeds and inclusive initialized-memory ranges carried by that callback, sorts and deduplicates work,
+  and applies
   `EntryPointAnalyzer.Respect Execute Flag` to each seed. Range scans inspect function entries only; they do not decode
-  every byte in a block. Program-level Disassembler permission is independent and defaults to allowing initialized
-  mapped non-executable bytes, matching Ghidra's default `RESTRICT_DISASSEMBLY_TO_EXECUTE_MEMORY_PROPERTY`.
+  every byte in a block. A start address that only delimits an EXTERNAL address-space range is not promoted to a local
+  PE seed; the same numeric address is retained only when explicit PE entry metadata names it. Program-level
+  Disassembler permission is independent and defaults to allowing initialized mapped non-executable bytes, matching
+  Ghidra's default `RESTRICT_DISASSEMBLY_TO_EXECUTE_MEMORY_PROPERTY`. PE external-entry labels are discovered from the
+  symbol table while scanning the affected address range; a symbol-only update does not independently schedule
+  `EntryPointAnalyzer`, so the native descriptor does not subscribe to `external_entry_added`.
+- **Complete for the standard PE CodeMap marker:** Ghidra's `PeLoader.processEntryPoints()` in
+  `GHIDRA_SOURCE_DIR/Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java` marks the PE image
+  entry point in `Program.CODE_MAP_NAME`; `EntryPointAnalyzer.addedCore()` disassembles those
+  markers before placeholders and ordinary code-symbol seeds. The native PE loader exposes this single marker as
+  `PeImage::entry_point_va()`, and this analyzer now decodes it as its own first phase. Other loader-specific CodeMap
+  markers are not currently represented in `PeImage`.
 - **Partial for Ghidra's `doDisassembly`:** concrete control-flow targets and fall-through addresses are decoded by
   [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm). Concrete call destinations are followed
   in entry-point mode, consistent with `EntryPointAnalyzer.doDisassembly()` calling
@@ -61,8 +73,9 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 - `EntryPointAnalyzer`'s do-now/do-later and suspect-symbol heuristics remain **partial**. Range-backed native repair
   covers one-byte functions inside bulk memory events and selected caller refreshes, but does not reconstruct every
   Java symbol-source, reference-based keep/delete, or program-database transition rule.
-- Ghidra's code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, and delayed reanalysis
-  scheduling are **not transferred**. PE export-name transfer is implemented for a unique named export at an address;
+- Ghidra's general code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, and delayed reanalysis
+  scheduling are **not transferred**. The standard PE entry-point CodeMap marker is handled as described above.
+  PE export-name transfer is implemented for a unique named export at an address;
   selecting Ghidra's primary label among multiple export aliases and importing other Java symbol sources remains
   **partial**.
 - The descriptor handles `memory_added` and `external_entry_added`. `external_added` remains declared for scheduler
@@ -71,10 +84,11 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 - Ghidra's `TaskMonitor`, cancellation messages, GUI analysis status, and language-specific disassembler context
   propagation are **replaced** by a native cooperative token and optional CLI progress callbacks. The progress counts
   report worklist addresses examined; they are not a percentage or a count of unique decoded instructions.
-- Ghidra's call-flow scheduling can apply no-return knowledge and flow overrides while disassembling. The native
-  disassembler now keeps direct calls in a sorted deferred-seed set and drains branch/fall-through work first, but it
-  still uses the decoded Sleigh flow target and fall-through metadata available at that point; it does not implement
-  the complete Java instruction-set state machine, all dynamic flow overrides, or processor-specific delay slots.
+- Ghidra's call-flow scheduling can apply no-return knowledge and flow overrides while disassembling. Native flow
+  traversal processes linear fall-through inline, then uses sorted BRANCH, CALL_FALLTHROUGH, and CALL tiers. This
+  approximates the corresponding `DisassemblerQueue` ordering but remains per seed rather than Ghidra's full
+  `InstructionSet` batch state machine. It uses decoded Sleigh flow targets and fall-through metadata available at
+  that point; dynamic overrides and processor-specific delay slots are not all modeled.
 - Flow expansion is cached per decoded instruction because the native `AnalysisContext` keeps instruction flow
   metadata immutable after decode. If a future implementation mutates decoded flow metadata, it must invalidate the
   associated expansion marker before reusing that instruction.
@@ -84,6 +98,7 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 | Ghidra behavior | Native implementation |
 | --- | --- |
 | `EntryPointAnalyzer.added()` receives newly added memory and entry metadata | `AutoAnalysisManager` schedules coalesced `memory_added` point seeds plus bulk initialized-memory ranges; [`DisassembleEntryPointsAnalyzer::analyze`](src/disassemble_entry_points.cppm) finds placeholder entries and PE exports in those ranges |
+| `PeLoader.processEntryPoints()` marks the PE entry point in `Program.CODE_MAP_NAME`, and `EntryPointAnalyzer.addedCore()` disassembles that map before other candidates | Native `PeImage::entry_point_va()` supplies the standard PE marker and `DisassembleEntryPointsAnalyzer::analyze` decodes it before placeholder and ordinary entry seeds |
 | `EntryPointAnalyzer.doDisassembly()` builds an address set and asks the disassembler to follow flow | `std::set<Address>` preserves deterministic ordering; [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm) follows decoded flow and records artifacts |
 | `findDummyFunctions()` marks one-byte bodies; `fixDummyFunctionBodies()` builds `redoFunctionSet` and reference-selected `recreateFunctionSet`, then re-creates their bodies | Native repair mirrors incoming-reference/caller selection and the current Java `HashSet` bucket order for PE `ram` addresses; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) follows exact entry barriers and directionally carves overlapping bodies |
 | `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events, defers direct call targets in a sorted seed set, then visits them only after non-call work drains |
@@ -91,6 +106,24 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 | Ghidra's PE export label is the local Function's primary symbol name | The entry analyzer applies a named PE export to a promoted or exact pre-existing function with `SymbolSource::imported`, enabling name-based compiler-spec matching |
 | `CreateFunctionCmd` excludes call destinations from the caller's body | [`follow_function_body`](../shared/src/analyzer_context.cppm) applies function-body boundaries separately; entry-point disassembly may still decode the callee |
 | `TaskMonitor` cancellation and status | [`CancellationToken`](../shared/src/analyzer_cancellation_token.cppm) plus bounded [`DisassemblyFlowProgress`](../shared/src/analyzer_types.cppm) checkpoints |
+
+## Differential decode-order trace
+
+With analyzer JSONL tracing enabled, the native `Disassemble Entry Points` callback writes one `disassembly_instruction`
+detail row for every instruction it successfully decodes and commits. Each row contains the instruction address and
+length. Ghidra's `EntryPointAnalyzer` installs the corresponding optional listener on its `Disassembler`, which records
+the same fields after a decoded instruction has been processed. These rows let the comparator distinguish flow/decode
+order from `Listing`/`ProgramDB` mutation-notification batching. The listener is opt-in, emits no code bytes, and does
+not affect the decode queue or analyzer results.
+
+The trace also records `entry_point_seed_decision` rows for native discovery/validation and phase-tagged
+`function_candidate_decision` rows for `code_map`, `placeholder`, `do_now`, and `fix_dummy_function_bodies`. On the
+integration PE fixture, the latest paired traces contain the same **443 D.E.P. candidate decisions** as a multiset,
+with the same decoded instruction sequence (**10,977/10,977**) and other mutation multiset (**274/274**). The ordered
+candidate trace still differs inside `do_now`: Java's treeified `HashMap` bucket iteration differs from the current
+native address-set ordering. Six seed-validation rows also expose a remaining algorithm gap: Ghidra accepts them via
+`PseudoDisassembler.isValidSubroutine()`, while native currently reports only that each decoded external entry is
+unowned. The trace makes this difference explicit; it does not claim the validation logic is equivalent.
 
 The expansion marker is valid only after all worklist successors for that instruction were queued. A seed stopped by
 cancellation, the instruction cap, or pending work rolls back marks created by that seed; previously completed marks
@@ -100,11 +133,14 @@ does not emit new instructions or references.
 ## Known limitations and risks
 
 - The entry analyzer's seed sequence is deterministic but does not reproduce Ghidra's do-now/do-later classification.
-  That difference can affect which metadata seeds are accepted or deferred on ambiguous binaries.
+  That difference can affect which metadata seeds are accepted or deferred on ambiguous binaries. In the integration
+  fixture, six external entries currently pass native's decode/ownership gate while Ghidra records a successful
+  pseudo-subroutine proof; the final functions and instruction stream still match for those entries.
 - Java `HashSet` iteration is not a public ordering contract. The native compatibility helper mirrors current JDK
-  `HashMap` hash spreading, default load factor, power-of-two capacity growth, and list-bin traversal for Ghidra's
-  generic `ram` address space. Treeified collision bins, other address spaces, or a future JDK change may produce a
-  different order; the dedicated PE oracle fixture protects the supported path.
+  `HashMap` hash spreading, default load factor, and power-of-two capacity growth for Ghidra's generic `ram` address
+  space. It does not yet reproduce the linked traversal order of treeified collision bins, which accounts for the
+  current `do_now` decision-order difference. Other address spaces or a future JDK change may produce more ordering
+  differences; the dedicated PE oracle fixture exposes the supported-path gap.
 - The shared flow cache assumes one immutable decoded flow graph per `AnalysisContext`. Any future flow-override path
   that changes instruction destinations must explicitly invalidate cached expansion state.
 - Cancellation is cooperative. This analyzer checks inside large flow walks, but a different analyzer that does not
@@ -139,7 +175,8 @@ does not emit new instructions or references.
 
 ## Validation and follow-up
 
-The focused tests `AnalyzerPipelineTest.RepairsUnreferencedProviderPlaceholderAfterDisassembly`,
+The focused tests `AnalyzerPipelineTest.DecodesPeCodeMapEntryBeforeOrdinaryEntrySeeds`,
+`AnalyzerPipelineTest.RepairsUnreferencedProviderPlaceholderAfterDisassembly`,
 `AnalysisContextTest.ReusesCompletedFlowForRepeatedSeeds`, and
 `AnalysisContextTest.DefersCallTargetsUntilCallerFallthroughIsDecoded` cover the oracle-derived unreferenced `.pdata`
 body, flow-cache invariants, and caller-before-callee decode order. The GTA5 CLI pass provides the large-binary timing

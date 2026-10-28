@@ -692,9 +692,11 @@ struct ParsedPatternData {
 /// @param events Memory events used to skip executable regions untouched by the current analyzer invocation.
 /// @param cancellation Cooperative stop signal checked at chunk and byte-window boundaries.
 /// @param pre_patterns Selects the pre-pattern corpus when true and the ordinary corpus otherwise.
-/// @return No direct value; matching candidates and their action properties are retained in the context.
-void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent> events,
-                        CancellationToken& cancellation, bool pre_patterns) {
+/// @param defer_match_decisions Leaves ordinary match rows for materialization so each match and its action stay adjacent.
+/// @return Effective addresses matched during this scan, ordered by address.
+std::set<Address> collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                                     CancellationToken& cancellation, bool pre_patterns,
+                                     bool defer_match_decisions = false) {
     std::vector<AddressRange> search_ranges;
     for (const AnalysisEvent& event : events) {
         // Only memory-added callbacks run this corpus search; unrelated event families cannot authorize byte scans.
@@ -727,7 +729,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     }
     if (merged_search_ranges.empty()) {
         // An empty callback set means no search, not the whole executable image.
-        return;
+        return {};
     }
 
     std::set<Address> candidates;
@@ -827,7 +829,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
             for (const AddressRange& scan_range : region_scan.ranges) {
                 for (Address chunk_start = scan_range.start; chunk_start <= scan_range.end;) {
                     if (cancellation.is_cancelled()) {
-                        return;
+                        return candidates;
                     }
                     const std::uint64_t scan_size = std::min<std::uint64_t>(
                         scan_chunk_size, scan_range.end - chunk_start + 1U);
@@ -841,7 +843,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                     if (chunk) {
                         for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
                             if ((index_in_chunk & 0xffffU) == 0U && cancellation.is_cancelled()) {
-                                return;
+                                return candidates;
                             }
                             const auto address = chunk_start + index_in_chunk;
                             const auto byte_value = (*chunk)[static_cast<std::size_t>(index_in_chunk)];
@@ -875,9 +877,13 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                                 // Retain this match in the trace because delayed action validation can reject it
                                 // without ever reaching the shared function-creation routine.
                                 if (candidates.insert(effective).second) {
-                                    context.report_function_candidate_decision(
-                                        effective, "Function Start Search", "observed",
-                                        "byte_pattern_match:index=" + std::to_string(pattern_index));
+                                    if (!defer_match_decisions) {
+                                        const FunctionCandidateDecisionFacts facts{
+                                            {"pattern_index", std::to_string(pattern_index)}};
+                                        context.report_function_candidate_decision_with_facts(
+                                            effective, "Function Start Search", "observed", "byte_pattern_matched",
+                                            facts);
+                                    }
                                     static_cast<void>(context.mark_potential_function_start(
                                         effective, pattern_index, std::move(properties)));
                                     break;
@@ -888,7 +894,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                         // A malformed or split mapping should preserve the old per-pattern read behavior for this chunk.
                         for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
                             if (cancellation.is_cancelled()) {
-                                return;
+                                return candidates;
                             }
                             const Address address = chunk_start + index_in_chunk;
                             for (const auto pattern_index : patterns_by_first_byte[
@@ -919,9 +925,13 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                                 // Keep the fallback read path's decision evidence aligned with the optimized chunk
                                 // path.
                                 if (candidates.insert(effective).second) {
-                                    context.report_function_candidate_decision(
-                                        effective, "Function Start Search", "observed",
-                                        "byte_pattern_match:index=" + std::to_string(pattern_index));
+                                    if (!defer_match_decisions) {
+                                        const FunctionCandidateDecisionFacts facts{
+                                            {"pattern_index", std::to_string(pattern_index)}};
+                                        context.report_function_candidate_decision_with_facts(
+                                            effective, "Function Start Search", "observed", "byte_pattern_matched",
+                                            facts);
+                                    }
                                     static_cast<void>(context.mark_potential_function_start(
                                         effective, pattern_index, std::move(properties)));
                                     break;
@@ -947,6 +957,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
             }
         }
     }
+    return candidates;
 }
 
 /// Determines whether any retained instruction covers the requested previous byte without a full-map scan.
@@ -1165,7 +1176,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
 /// @param only_existing_function Whether only actions explicitly constrained to existing functions are processed.
 /// @return No direct value; accepted actions are applied through context and candidate progress is reported.
 void materialize_candidates(AnalysisContext& context, CancellationToken& cancellation, bool allow_possible,
-                            bool only_existing_function) {
+                            bool only_existing_function, const std::set<Address>* pattern_hits = nullptr) {
     std::size_t candidate_index{};
     const auto candidate_count = context.potential_function_starts().size();
     for (const auto& [address, pattern_index] : context.potential_function_starts()) {
@@ -1184,6 +1195,11 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
         if (cancellation.is_cancelled()) {
             return;
         }
+        if (pattern_hits != nullptr && pattern_hits->contains(address)) {
+            const FunctionCandidateDecisionFacts facts{{"pattern_index", std::to_string(pattern_index)}};
+            context.report_function_candidate_decision_with_facts(
+                address, "Function Start Search", "observed", "byte_pattern_matched", facts);
+        }
         const auto properties_it = context.potential_function_properties().find(address);
         const FunctionStartProperties properties = properties_it == context.potential_function_properties().end()
                                                        ? FunctionStartProperties{}
@@ -1194,10 +1210,16 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
                                                        "possible_candidate_waits_for_later_validation_phase");
             continue;
         }
-        if (only_existing_function && !properties.valid_code.existing_function) {
-            context.report_function_candidate_decision(address, "Function Start Search", "deferred",
-                                                       "post_function_phase_requires_existing_function_action");
+        if (only_existing_function &&
+            (!properties.valid_code.existing_function || !properties.pending_existing_function_match)) {
+            // Ghidra's FunctionStartFuncAnalyzer searches only patterns with validcode="function"; unrelated
+            // candidates are outside that phase's input set. Ghidra's pre-function match map also retains only
+            // actions that previously failed because the exact function entry did not yet exist.
             continue;
+        }
+        if (only_existing_function && context.function_at(address) != nullptr) {
+            // Ghidra removes the pre-match breadcrumb when this callback reaches a now-defined function.
+            context.set_potential_function_start_pending_existing_function_match(address, false);
         }
         if (const Function* owner = context.function_containing(address);
             owner != nullptr && !context.function_at(address)) {
@@ -1207,21 +1229,34 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
         }
         std::string rejection_reason;
         if (!satisfies_properties(context, address, properties, cancellation, &rejection_reason)) {
+            if (!only_existing_function && properties.valid_code.existing_function &&
+                rejection_reason == "valid_code_requires_existing_function_entry") {
+                // FunctionStartAction records a pre-match breadcrumb only for this failed prerequisite. The
+                // function-constrained analyzer later intersects its callback address set with those breadcrumbs.
+                context.set_potential_function_start_pending_existing_function_match(address, true);
+            }
             context.report_function_candidate_decision(address, "Function Start Search", "rejected",
                                                        "pattern_action_rejected:" + rejection_reason);
             continue;
         }
         if (properties.valid_code.existing_function) {
+            if (context.instructions().contains(address)) {
+                // Ghidra records rejection of a new function boundary at the existing Listing body, then still
+                // applies this pattern's name/no-return/thunk actions to the existing function.
+                context.report_function_candidate_decision(address, "Function Start Search", "rejected",
+                                                           "instruction_already_in_function_body");
+            }
             context.report_function_candidate_decision(address, "Function Start Search", "accepted",
                                                        "pattern_action_targets_existing_function");
             if (properties.label) {
-                // Ghidra's FunctionStartAction promotes named pattern matches to primary labels even when a function
-                // already owns the entry. Keep the function name and symbol table synchronized so name-triggered
-                // analyzers such as Call-Fixup Installer observe the same newly identified function.
-                static_cast<void>(context.add_symbol(SymbolRecord{address, *properties.label, *properties.label, {},
-                                                                  "function", false, true,
-                                                                  SymbolSource::analysis}));
-                static_cast<void>(context.set_function_name(address, *properties.label, SymbolSource::analysis));
+                // Ghidra's FunctionStartAction renames the existing function's primary symbol without creating a
+                // second label or reporting a broad FUNCTION_CHANGED event. Its explicit functionDefined(address)
+                // call separately requeues function analyzers even though the function body did not change.
+                const bool renamed = context.set_function_name(address, *properties.label, SymbolSource::analysis,
+                                                               std::nullopt, false);
+                if (renamed) {
+                    context.notify_function_defined(address);
+                }
             }
             if (properties.no_return && context.set_function_no_return(address, true)) {
                 static_cast<void>(
@@ -1229,6 +1264,14 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
             }
             if (properties.thunk)
                 static_cast<void>(context.set_function_thunk(address, true));
+            continue;
+        }
+        // Ghidra's FunctionStartAction checks the Listing code unit and owning function before requesting creation.
+        // Avoid routing an already-owned instruction through create_function(), which otherwise emits a redundant
+        // creation request and only then rejects the duplicate entry.
+        if (context.function_at(address) != nullptr && context.instructions().contains(address)) {
+            context.report_function_candidate_decision(address, "Function Start Search", "rejected",
+                                                       "instruction_already_in_function_body");
             continue;
         }
         if (!context.instructions().contains(address)) {
@@ -1305,7 +1348,7 @@ void FunctionStartPreAnalyzer::analyze(AnalysisContext& context, std::span<const
     span.attribute("recode.analyzer.enabled", context.options().function_start_search);
     span.attribute("recode.analyzer.event_count", static_cast<std::int64_t>(events.size()));
     if (context.options().function_start_search) {
-        collect_candidates(context, events, cancellation, true);
+        static_cast<void>(collect_candidates(context, events, cancellation, true));
     }
     finish_function_start_phase(span, "pre_function", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());
@@ -1334,15 +1377,20 @@ void FunctionStartAnalyzer::analyze(AnalysisContext& context, std::span<const An
     }
     // Ghidra creates a fresh searcher for this phase even when Pre Search has already retained candidates; both
     // corpora contribute independent matches to the same delayed candidate state.
-    collect_candidates(context, events, cancellation, false);
-    materialize_candidates(context, cancellation, false, false);
+    const auto pattern_hits = collect_candidates(context, events, cancellation, false, true);
+    materialize_candidates(context, cancellation, false, false, &pattern_hits);
     finish_function_start_phase(span, "memory_search", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());
 }
 
 /// Returns the function-constrained Function Start Search contract.
 AnalyzerDescriptor FunctionStartFunctionAnalyzer::descriptor() const {
-    return {"Function Start Search In Functions", 498, {EventKind::function_added}, {"Function Start Search"}};
+    AnalyzerDescriptor descriptor{"Function Start Search In Functions", 498,
+                                  {EventKind::function_added, EventKind::function_body_changed},
+                                  {"Function Start Search"}};
+    descriptor.initial_reanalysis_event = EventKind::function_added;
+    descriptor.callback_event_aliases.emplace(EventKind::function_body_changed, EventKind::function_added);
+    return descriptor;
 }
 
 /// Rechecks candidates after a function exists, matching delayed validFunction rules.
