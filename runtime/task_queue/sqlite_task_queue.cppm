@@ -2025,8 +2025,6 @@ private:
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_lease ON runtime_tasks(status, lease_expires_at_ms);"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_function_history "
                 "ON runtime_tasks(queue_name,function_identity,task_id);"
-                "CREATE INDEX IF NOT EXISTS runtime_tasks_parent_children "
-                "ON runtime_tasks(parent_task_id,status,task_id) WHERE parent_task_id IS NOT NULL;"
                 "CREATE VIRTUAL TABLE IF NOT EXISTS runtime_task_search_fts USING "
                 "fts5(search_text,tokenize='trigram',detail=none);"
                 "CREATE TRIGGER IF NOT EXISTS runtime_task_search_insert AFTER INSERT ON runtime_tasks BEGIN "
@@ -2128,6 +2126,10 @@ private:
                 "CREATE UNIQUE INDEX IF NOT EXISTS runtime_tasks_one_pending_resource "
                 "ON runtime_tasks(queue_name,task_kind,parameters_hash) "
                 "WHERE status='pending' AND paused=0 AND parameters_hash<>'';"
+                // Parent-task columns are added below for existing sidecars. Build this index only after those
+                // ALTER TABLE migrations; otherwise opening an older project fails before its schema can upgrade.
+                "CREATE INDEX IF NOT EXISTS runtime_tasks_parent_children "
+                "ON runtime_tasks(parent_task_id,status,task_id) WHERE parent_task_id IS NOT NULL;"
                 "CREATE INDEX IF NOT EXISTS runtime_tasks_parent_status "
                 "ON runtime_tasks(parent_task_id,status,task_id);"
                 "DROP INDEX IF EXISTS runtime_tasks_retry;"

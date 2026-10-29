@@ -709,6 +709,53 @@ TEST(RuntimeTaskQueue, QueueRevisionMigratesAndTracksTaskTransitions) {
     EXPECT_GT(after_completion->revision, after_claim->revision);
 }
 
+/// Verifies a v4 project sidecar can add task hierarchy columns before creating their dependent indexes.
+TEST(RuntimeTaskQueue, LegacyV4SidecarMigratesTaskHierarchyColumnsInPlace) {
+    ScopedTaskQueueDirectory directory{"legacy-v4-task-hierarchy-migration"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto legacy_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(legacy_connection) << (legacy_connection ? "" : legacy_connection.error().message);
+    ASSERT_TRUE((*legacy_connection)->execute(
+        "CREATE TABLE runtime_schema_versions(component TEXT PRIMARY KEY,version INTEGER NOT NULL);"
+        "INSERT INTO runtime_schema_versions(component,version) VALUES('task_queue',4);"
+        "CREATE TABLE runtime_queues(queue_name TEXT PRIMARY KEY,concurrency_limit INTEGER NOT NULL,enabled INTEGER NOT NULL);"
+        "INSERT INTO runtime_queues(queue_name,concurrency_limit,enabled) VALUES('decompilation',8,1);"
+        "CREATE TABLE queue_batches(batch_id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,"
+        "target_revision INTEGER NOT NULL,state TEXT NOT NULL,created_at_ms INTEGER NOT NULL,released_at_ms INTEGER);"
+        "CREATE TABLE runtime_tasks(task_id INTEGER PRIMARY KEY AUTOINCREMENT,queue_name TEXT NOT NULL,"
+        "task_kind TEXT NOT NULL,deduplication_key TEXT NOT NULL,function_identity TEXT NOT NULL DEFAULT '',"
+        "payload_json TEXT NOT NULL,input_fingerprint TEXT NOT NULL DEFAULT '',requested_revision INTEGER NOT NULL,"
+        "status TEXT NOT NULL,priority INTEGER NOT NULL DEFAULT 100,gate_batch_id INTEGER,attempt_count INTEGER NOT NULL DEFAULT 0,"
+        "lease_owner TEXT,lease_expires_at_ms INTEGER,retry_at_ms INTEGER,created_at_ms INTEGER NOT NULL,"
+        "updated_at_ms INTEGER NOT NULL,started_at_ms INTEGER,completed_at_ms INTEGER,result_key TEXT NOT NULL DEFAULT '',"
+        "last_error TEXT NOT NULL DEFAULT '',operation_id TEXT NOT NULL DEFAULT '',traceparent TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO runtime_tasks(task_id,queue_name,task_kind,deduplication_key,function_identity,payload_json,"
+        "input_fingerprint,requested_revision,status,created_at_ms,updated_at_ms) VALUES"
+        "(41,'decompilation','decompile_function','legacy-function','legacy-function','{}','fingerprint',1,'completed',1,2);"));
+    (*legacy_connection).reset();
+
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    const auto tasks = (*store)->list("decompilation", 0, 10U);
+    ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
+    ASSERT_EQ(tasks->size(), 1U);
+    EXPECT_EQ(tasks->front().task_id, 41);
+    EXPECT_EQ(tasks->front().function_identity, "legacy-function");
+
+    auto migrated_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(migrated_connection) << (migrated_connection ? "" : migrated_connection.error().message);
+    const auto task_columns = (*migrated_connection)->query_text_rows("PRAGMA table_info(runtime_tasks);");
+    ASSERT_TRUE(task_columns) << (task_columns ? "" : task_columns.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*task_columns, [](const auto& column) {
+        return column.size() > 1U && column[1] == "parent_task_id";
+    }));
+    const auto schema_version = (*migrated_connection)->query_text_rows(
+        "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
+    ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
+    ASSERT_EQ(schema_version->size(), 1U);
+    EXPECT_EQ(schema_version->front().front(), "6");
+}
+
 /// Verifies an existing run-history table from before retry deadlines is upgraded in place.
 TEST(RuntimeTaskQueue, MigratesLegacyRunRetryDeadlineColumn) {
     ScopedTaskQueueDirectory directory{"run-retry-column-migration"};
