@@ -18,6 +18,8 @@ struct TaskHandlerResult final {
     std::string result_key;
     /// True when a handler committed task status in the same transaction as its result artifact.
     bool queue_state_recorded{};
+    /// True when a persistent handler durably yielded its current bounded step without ending the task run.
+    bool yielded{};
 };
 
 /// Runs one durable queue lane with configured handler slots, round-robin claims, and a process-local lease owner.
@@ -229,11 +231,15 @@ private:
             }
             if (result) {
                 if (result->queue_state_recorded) {
-                    ++completed_count;
-                    task_span.result(result->result_key == "superseded" ? "superseded" : "completed_atomically");
+                    if (!result->yielded)
+                        ++completed_count;
+                    task_span.result(result->yielded ? "yielded"
+                                                     : result->result_key == "superseded" ? "superseded"
+                                                                                          : "completed_atomically");
                     continue;
                 }
-                const auto completed = queue_->complete(record.task_id, lease_owner_, result->result_key);
+                const auto completed = queue_->complete(record.task_id, record.active_run_id, lease_owner_,
+                                                        result->result_key);
                 if (completed) {
                     ++completed_count;
                     task_span.result("completed");
@@ -252,8 +258,8 @@ private:
                 // retryable while that migration advances instead of terminally dropping a user mutation after five
                 // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
                 const auto maximum_attempts = record.task_kind == "dependency_fanout" ? 1000U : 5U;
-                const auto failed = queue_->fail(record.task_id, lease_owner_, result.error().message, retryable,
-                                                  maximum_attempts, retry_delay);
+                const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_,
+                                                 result.error().message, retryable, maximum_attempts, retry_delay);
                 ++failed_count;
                 if (!failed)
                     task_span.fail(failed.error(), "record_failure");

@@ -300,8 +300,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "must be boolean");
     expect_rpc_error([&] { return service().handle("listing/settings/set", JsonValue{nullptr}); }, -32602,
                      "must be an object");
-    expect_rpc_error([&] { return service().handle("source/tree", object({{"generateAll", "true"}})); }, -32602,
-                     "generateAll must be a boolean");
+    EXPECT_NO_THROW(service().handle("source/tree", object({{"backgroundGeneration", true}})));
 }
 
 /// Verifies queue-owned on-demand source publication, conditional source-selection ranges, and durable source-map resolution.

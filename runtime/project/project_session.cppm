@@ -957,42 +957,141 @@ struct DependencyFanoutTask final {
     DurableTaskOptions options;
     /// Queue priority inherited by every dependent function refresh.
     std::int32_t priority{20};
+    /// Forces dependent task runs when a process-local source overlay changes without advancing project revision.
+    bool restart_existing_tasks{};
+};
+
+/// Stores the bounded cursor and current function page for the persistent project-wide decompilation task.
+struct DecompileAllFunctionsTask final {
+    std::uint64_t project_revision{};
+    std::uint64_t completed_functions{};
+    std::uint64_t total_functions{};
+    std::string cursor;
+    std::string page_start;
+    std::string page_end;
+    std::vector<recode::runtime::decompilation_index::DecompilationFunction> page_functions;
+    bool page_enqueued{};
+    bool force_all{};
 };
 
 /// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
 /// @param options Handler behaviors selected by a typed project API call.
 /// @return Stable versioned JSON consumed by this project-session module after the task is claimed.
-[[nodiscard]] std::string serialize_task_options(DurableTaskOptions options) {
-    if (!options.publish_generated_source)
-        return R"({"schemaVersion":1})";
-    return options.force_native_decompilation
-               ? R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})"
-               : R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})";
+[[nodiscard]] std::string serialize_task_options(DurableTaskOptions options, std::int64_t parent_run_id = 0) {
+    nlohmann::json payload{{"schemaVersion", 1}};
+    if (options.publish_generated_source)
+        payload["publishGeneratedSource"] = true;
+    if (options.force_native_decompilation)
+        payload["forceNativeDecompilation"] = true;
+    if (parent_run_id > 0)
+        payload["parentRunId"] = parent_run_id;
+    return payload.dump();
+}
+
+/// Serializes only the caller-selected function identity for stable task reuse.
+/// Mutable project revision, function fingerprints, and output options are execution inputs, not task parameters.
+[[nodiscard]] std::string serialize_function_task_parameters(std::string_view function_identity) {
+    return nlohmann::json{{"functionIdentity", function_identity}}.dump();
+}
+
+/// Serializes the fixed task parameters that identify one persistent project-wide operation.
+[[nodiscard]] std::string serialize_decompile_all_parameters() {
+    return R"({"scope":"all_internal_functions"})";
+}
+
+/// Serializes bounded execution state separately from the stable task parameters.
+[[nodiscard]] std::string serialize_decompile_all_task(const DecompileAllFunctionsTask& task) {
+    nlohmann::json page = nlohmann::json::array();
+    for (const auto& function : task.page_functions)
+        page.push_back({{"identity", function.function_identity}, {"fingerprint", function.input_fingerprint}});
+    return nlohmann::json{{"schemaVersion", 1},
+                          {"projectRevision", task.project_revision},
+                          {"completedFunctions", task.completed_functions},
+                          {"totalFunctions", task.total_functions},
+                          {"cursor", task.cursor},
+                          {"pageStart", task.page_start},
+                          {"pageEnd", task.page_end},
+                          {"pageFunctions", std::move(page)},
+                          {"pageEnqueued", task.page_enqueued},
+                          {"forceAll", task.force_all}}
+        .dump();
+}
+
+/// Parses a coordinator payload while enforcing a fixed maximum retained function page.
+[[nodiscard]] std::optional<DecompileAllFunctionsTask> parse_decompile_all_task(std::string_view payload_json) {
+    const auto json = nlohmann::json::parse(payload_json, nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1 ||
+        !json.contains("projectRevision") || !json["projectRevision"].is_number_unsigned() ||
+        !json.contains("completedFunctions") || !json["completedFunctions"].is_number_unsigned() ||
+        !json.contains("totalFunctions") || !json["totalFunctions"].is_number_unsigned() ||
+        !json.contains("cursor") || !json["cursor"].is_string() || !json.contains("pageStart") ||
+        !json["pageStart"].is_string() || !json.contains("pageEnd") || !json["pageEnd"].is_string() ||
+        !json.contains("pageFunctions") || !json["pageFunctions"].is_array() ||
+        json["pageFunctions"].size() > 500U || !json.contains("pageEnqueued") ||
+        !json["pageEnqueued"].is_boolean() || !json.contains("forceAll") || !json["forceAll"].is_boolean())
+        return std::nullopt;
+    DecompileAllFunctionsTask task;
+    task.project_revision = json["projectRevision"].get<std::uint64_t>();
+    task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
+    task.total_functions = json["totalFunctions"].get<std::uint64_t>();
+    task.cursor = json["cursor"].get<std::string>();
+    task.page_start = json["pageStart"].get<std::string>();
+    task.page_end = json["pageEnd"].get<std::string>();
+    task.page_enqueued = json["pageEnqueued"].get<bool>();
+    task.force_all = json["forceAll"].get<bool>();
+    task.page_functions.reserve(json["pageFunctions"].size());
+    for (const auto& entry : json["pageFunctions"]) {
+        if (!entry.is_object() || !entry.contains("identity") || !entry["identity"].is_string() ||
+            entry["identity"].get_ref<const std::string&>().empty() ||
+            entry["identity"].get_ref<const std::string&>().size() > 4096U || !entry.contains("fingerprint") ||
+            !entry["fingerprint"].is_string() || entry["fingerprint"].get_ref<const std::string&>().size() > 256U)
+            return std::nullopt;
+        task.page_functions.push_back({entry["identity"].get<std::string>(), entry["fingerprint"].get<std::string>()});
+    }
+    if (task.page_functions.empty() != task.page_end.empty() ||
+        (!task.page_functions.empty() && task.page_end != task.page_functions.back().function_identity) ||
+        (task.page_enqueued && task.page_functions.empty()))
+        return std::nullopt;
+    return task;
 }
 
 /// Parses only the versioned task payloads produced by this project composition root.
 /// @param payload_json Durable handler input stored by the generic task queue.
 /// @return Supported task options, or no value when persisted input is malformed or from an unsupported version.
 [[nodiscard]] std::optional<DurableTaskOptions> parse_task_options(std::string_view payload_json) {
-    if (payload_json == R"({"schemaVersion":1})")
-        return DurableTaskOptions{};
-    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})")
-        return DurableTaskOptions{true, false};
-    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})")
-        return DurableTaskOptions{true, true};
-    return std::nullopt;
+    const auto json = nlohmann::json::parse(payload_json, nullptr, false);
+    if (json.is_discarded() || !json.is_object() || !json.contains("schemaVersion") ||
+        !json["schemaVersion"].is_number_integer() || json["schemaVersion"].get<int>() != 1)
+        return std::nullopt;
+    DurableTaskOptions options;
+    if (json.contains("publishGeneratedSource")) {
+        if (!json["publishGeneratedSource"].is_boolean())
+            return std::nullopt;
+        options.publish_generated_source = json["publishGeneratedSource"].get<bool>();
+    }
+    if (json.contains("forceNativeDecompilation")) {
+        if (!json["forceNativeDecompilation"].is_boolean())
+            return std::nullopt;
+        options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
+    }
+    if (json.contains("parentRunId") &&
+        (!json["parentRunId"].is_number_integer() || json["parentRunId"].get<std::int64_t>() <= 0))
+        return std::nullopt;
+    return options;
 }
 
 /// Serializes one dependency fan-out page without adding an RPC JSON dependency to the project runtime.
 /// @param task Semantic key, continuation cursor, and output behavior for one background fan-out page.
 /// @return Versioned length-prefixed payload safe for arbitrary stable entity IDs and facets.
 [[nodiscard]] std::string serialize_dependency_fanout_task(const DependencyFanoutTask& task) {
-    std::string payload{"dependency-fanout-v1;"};
+    std::string payload{"dependency-fanout-v2;"};
     payload += std::to_string(static_cast<std::uint8_t>(task.key.entity_kind));
     payload += task.options.publish_generated_source ? ";1;" : ";0;";
     payload += task.options.force_native_decompilation ? "1;" : "0;";
     payload += std::to_string(task.priority);
     payload.push_back(';');
+    payload += task.restart_existing_tasks ? "1;" : "0;";
     const auto append_field = [&payload](std::string_view field) {
         payload += std::to_string(field.size());
         payload.push_back(':');
@@ -1008,10 +1107,12 @@ struct DependencyFanoutTask final {
 /// @param payload Durable handler input from one claimed task.
 /// @return Parsed key/cursor/options or no value for malformed or unsupported task data.
 [[nodiscard]] std::optional<DependencyFanoutTask> parse_dependency_fanout_task(std::string_view payload) {
-    constexpr std::string_view prefix{"dependency-fanout-v1;"};
-    if (!payload.starts_with(prefix))
+    constexpr std::string_view legacy_prefix{"dependency-fanout-v1;"};
+    constexpr std::string_view prefix{"dependency-fanout-v2;"};
+    const bool has_restart_flag = payload.starts_with(prefix);
+    if (!has_restart_flag && !payload.starts_with(legacy_prefix))
         return std::nullopt;
-    std::size_t offset = prefix.size();
+    std::size_t offset = has_restart_flag ? prefix.size() : legacy_prefix.size();
     const auto read_number = [&payload, &offset](char delimiter) -> std::optional<std::uint64_t> {
         const auto end = payload.find(delimiter, offset);
         if (end == std::string_view::npos)
@@ -1035,10 +1136,12 @@ struct DependencyFanoutTask final {
     const auto publish_source = read_number(';');
     const auto force_native = read_number(';');
     const auto priority = read_number(';');
+    const auto restart_existing_tasks = has_restart_flag ? read_number(';') : std::optional<std::uint64_t>{0U};
     if (!entity_kind || *entity_kind > static_cast<std::uint8_t>(
                                          recode::runtime::decompilation_index::DependencyEntityKind::other) ||
         !publish_source || *publish_source > 1U || !force_native || *force_native > 1U || !priority ||
-        *priority > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+        *priority > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
+        !restart_existing_tasks || *restart_existing_tasks > 1U)
         return std::nullopt;
     auto entity_id = read_field();
     auto facet = read_field();
@@ -1050,7 +1153,8 @@ struct DependencyFanoutTask final {
                 std::move(*entity_id), std::move(*facet)},
         .cursor = std::move(*cursor),
         .options = DurableTaskOptions{*publish_source != 0U, *force_native != 0U},
-        .priority = static_cast<std::int32_t>(*priority)};
+        .priority = static_cast<std::int32_t>(*priority),
+        .restart_existing_tasks = *restart_existing_tasks != 0U};
 }
 
 /// Derives a compact stable queue key for every continuation of one dependency fan-out chain.
@@ -1797,6 +1901,111 @@ public:
         return task_queue_->counts("decompilation");
     }
 
+    /// Returns O(1) decompilation coverage totals maintained by the dependency index.
+    [[nodiscard]] core::Result<decompilation_index::DecompilationWorkSummary>
+    runtime_decompilation_work_summary() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project decompilation index is unavailable"));
+        return dependency_index_->decompilation_work_summary();
+    }
+
+    /// Resolves the permanent all-internal-functions task by its kind and explicit parameters.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_decompile_all_task() const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->find_task("decompilation", "decompile_all_functions",
+                                      project_session_detail::serialize_decompile_all_parameters(),
+                                      "all_internal_functions");
+    }
+
+    /// Starts or reuses the permanent project-wide task after function indexing is ready.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_decompile_all_functions() {
+        if (!task_queue_ || !dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project task queue or decompilation index is unavailable"));
+        const auto backfill = dependency_index_->backfill_progress();
+        if (!backfill)
+            return std::unexpected(backfill.error());
+        const auto query = projection_->pinned_snapshot();
+        if (!query || !backfill->has_value() || !backfill->value().enumeration_complete ||
+            backfill->value().project_revision != query->current_revision().value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Function indexing is still in progress; retry after project opening"));
+        const auto summary = dependency_index_->decompilation_work_summary();
+        if (!summary)
+            return std::unexpected(summary.error());
+        if (summary->indexed_revision != query->current_revision().value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Decompilation coverage is still catching up with the project"));
+
+        project_session_detail::DecompileAllFunctionsTask initial;
+        initial.project_revision = query->current_revision().value;
+        initial.total_functions = summary->pending_functions;
+        const auto initial_payload = project_session_detail::serialize_decompile_all_task(initial);
+        project_session_detail::DecompileAllFunctionsTask restart;
+        restart.project_revision = query->current_revision().value;
+        restart.total_functions = summary->eligible_functions;
+        restart.force_all = true;
+        const auto restart_payload = project_session_detail::serialize_decompile_all_task(restart);
+        const auto existing = runtime_decompile_all_task();
+        if (!existing)
+            return std::unexpected(existing.error());
+        if (summary->pending_functions == 0U && existing->has_value() &&
+            existing->value().status == "completed")
+            return task_queue::EnqueueResult{existing->value().task_id, true, false};
+
+        const auto current_task = existing->value_or(task_queue::TaskRecord{});
+        const bool terminal = existing->has_value() &&
+                              (current_task.status == "completed" || current_task.status == "failed" ||
+                               current_task.status == "cancelled" || current_task.status == "superseded");
+        const auto revision = query->current_revision().value;
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "decompile_all_functions",
+            .deduplication_key = "all_internal_functions",
+            .payload_json = initial_payload,
+            .input_fingerprint = std::to_string(revision),
+            .requested_revision = revision,
+            .priority = 200,
+            .parameters_json = project_session_detail::serialize_decompile_all_parameters(),
+            .persistent = true,
+            .restart_if_terminal = terminal,
+            .restart_payload_json = restart_payload};
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        return enqueued->front();
+    }
+
+    /// Applies a lifecycle transition to one permanent task and wakes workers after resume or restart.
+    [[nodiscard]] core::Result<task_queue::TaskRecord>
+    control_runtime_task(std::int64_t task_id, task_queue::TaskControlAction action) {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        const auto task = task_queue_->control_task(task_id, action);
+        if (!task)
+            return std::unexpected(task.error());
+        if (action == task_queue::TaskControlAction::resume || action == task_queue::TaskControlAction::restart) {
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+        }
+        return task;
+    }
+
+    /// Reads a bounded execution history for one permanent task.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskRunRecord>>
+    runtime_task_runs(std::int64_t task_id, std::uint32_t limit = 20U) const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->runs(task_id, limit);
+    }
+
     /// Reads the resumable dependency scanner cursor so observers can distinguish an empty queue from unfinished admission.
     /// @return Persistent backfill progress or a storage diagnostic when the dependency index is unavailable.
     [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
@@ -1820,6 +2029,7 @@ public:
     /// @param after_task_id Exclusive descending durable task cursor; zero starts from the newest retained row.
     /// @param limit Maximum queue rows in the page, bounded by the store to 500.
     /// @param status Optional exact task lifecycle state.
+    /// @param task_kind Optional exact handler kind.
     /// @param function_identity Optional literal function identity prefix.
     /// @param search_text Optional literal substring searched by the durable SQLite task-history index.
     /// @return Task lifecycle rows ordered by durable task ID.
@@ -1827,11 +2037,13 @@ public:
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,
-                      std::optional<std::string_view> search_text = std::nullopt) const {
+                      std::optional<std::string_view> search_text = std::nullopt,
+                      std::optional<std::string_view> task_kind = std::nullopt) const {
         if (!task_queue_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project runtime task queue is unavailable"));
-        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity, search_text);
+        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity, search_text,
+                                 task_kind);
     }
 
     /// Reads a durable source/CFG/DFG result only when it matches the current pinned function input identity.
@@ -1930,6 +2142,7 @@ public:
             .requested_revision = query_snapshot->current_revision().value,
             .priority = 0,
             .gate_batch_id = std::nullopt,
+            .parameters_json = project_session_detail::serialize_function_task_parameters(function_identity),
         };
         const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
         if (!enqueued)
@@ -3080,7 +3293,6 @@ private:
         const auto report_error = [&](std::string_view operation, const core::Error& error) {
             telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill", operation, error);
         };
-        std::optional<std::uint64_t> admission_policy_logged_revision;
 
         while (!stop.stop_requested()) {
             if (!activate_decompilation_runtime_if_ready()) {
@@ -3199,36 +3411,8 @@ private:
                     const auto page = snapshot->project_model_function_text_search_page(request);
                     if (!page)
                         throw std::runtime_error(page.error().message);
-                    const auto automatic_admission_slots = remaining_automatic_decompilation_admissions(
-                        config_.automatic_decompilation_function_limit,
-                        progress->value().automatic_admission_count);
-                    const bool automatic_decompilation_admission_allowed = automatic_admission_slots != 0U;
-                    if (!admission_policy_logged_revision || *admission_policy_logged_revision != revision) {
-                        telemetry::log(telemetry::Severity::info, "dependency_backfill",
-                                       automatic_decompilation_admission_allowed
-                                           ? "Initial project decompilation admission is enabled"
-                                           : "Initial project decompilation admission is deferred by the function limit",
-                                       std::array{telemetry::Field{"recode.project.id", config_.id.value()},
-                                                  telemetry::Field{"recode.decompilation.function_count",
-                                                                   static_cast<std::int64_t>(page->total_count)},
-                                                  telemetry::Field{"recode.decompilation.automatic_limit",
-                                                                   static_cast<std::int64_t>(
-                                                                        std::min<std::uint64_t>(
-                                                                            config_.automatic_decompilation_function_limit,
-                                                                            static_cast<std::uint64_t>(
-                                                                                std::numeric_limits<std::int64_t>::max())))},
-                                                   telemetry::Field{"recode.decompilation.automatic_limit_unbounded",
-                                                                    config_.automatic_decompilation_function_limit ==
-                                                                        (std::numeric_limits<std::size_t>::max)()},
-                                                  telemetry::Field{"recode.decompilation.initial_admission_allowed",
-                                                                   automatic_decompilation_admission_allowed}});
-                        admission_policy_logged_revision = revision;
-                    }
-
                     std::vector<std::pair<std::string, std::string>> staged_functions;
                     staged_functions.reserve(page->rows.size());
-                    std::unordered_map<std::string, std::string> fingerprints_by_identity;
-                    fingerprints_by_identity.reserve(page->rows.size());
                     for (const auto& row : page->rows) {
                         if (row.function.external)
                             continue;
@@ -3236,45 +3420,10 @@ private:
                         const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(
                             row.function);
                         staged_functions.emplace_back(identity, fingerprint);
-                        fingerprints_by_identity.emplace(identity, fingerprint);
                     }
                     const auto unresolved = dependency_index_->stage_backfill_functions(lease_owner, staged_functions);
                     if (!unresolved)
                         throw std::runtime_error(unresolved.error().message);
-                    // Count stable local identities against the project cap even if a fast worker completes them
-                    // before cursor advancement. Only unresolved identities inside the admitted prefix need tasks.
-                    std::unordered_set<std::string_view> unresolved_identities;
-                    unresolved_identities.reserve(unresolved->size());
-                    for (const auto& identity : *unresolved)
-                        unresolved_identities.insert(identity);
-                    std::vector<task_queue::TaskRequest> requests;
-                    const auto admitted_this_page = automatic_decompilation_admission_allowed
-                                                        ? std::min(staged_functions.size(), automatic_admission_slots)
-                                                        : 0U;
-                    requests.reserve(std::min(unresolved->size(), admitted_this_page));
-                    for (std::size_t index = 0U; index < admitted_this_page; ++index) {
-                        const auto& identity = staged_functions[index].first;
-                        if (unresolved_identities.contains(identity)) {
-                            requests.push_back(task_queue::TaskRequest{
-                                .queue_name = "decompilation",
-                                .task_kind = "decompile_function",
-                                .deduplication_key = identity,
-                                .function_identity = identity,
-                                .payload_json = project_session_detail::serialize_task_options(
-                                    project_session_detail::DurableTaskOptions{
-                                        config_.publish_decompilation_source_files, false}),
-                                .input_fingerprint = fingerprints_by_identity.at(identity),
-                                .requested_revision = revision,
-                                .priority = 20,
-                                .gate_batch_id = std::nullopt,
-                            });
-                        }
-                    }
-                    if (!requests.empty()) {
-                        const auto enqueued = task_queue_->enqueue_page(requests);
-                        if (!enqueued)
-                            throw std::runtime_error(enqueued.error().message);
-                    }
 
                     const bool enumeration_complete = page->rows.size() < page_size;
                     std::optional<std::uint64_t> cursor_timestamp;
@@ -3284,30 +3433,14 @@ private:
                         cursor_identity = page->rows.back().function.key.entity.value();
                     }
                     if (const auto advanced = dependency_index_->advance_backfill(
-                            lease_owner, cursor_timestamp, cursor_identity, enumeration_complete, admitted_this_page);
+                            lease_owner, cursor_timestamp, cursor_identity, enumeration_complete, 0U);
                         !advanced)
                         throw std::runtime_error(advanced.error().message);
-                    if (!requests.empty() && task_dispatcher_)
-                        task_dispatcher_->wake();
                     page_span.attribute("recode.backfill.page.total_functions",
                                         static_cast<std::int64_t>(page->total_count));
-                    page_span.attribute("recode.backfill.page.automatic_admission_allowed",
-                                        automatic_decompilation_admission_allowed);
-                    page_span.attribute("recode.backfill.page.automatic_admissions_remaining",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            automatic_admission_slots, static_cast<std::uint64_t>(
-                                                                           std::numeric_limits<std::int64_t>::max()))));
-                    page_span.attribute("recode.backfill.page.automatic_admissions_total",
-                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                            progress->value().automatic_admission_count + admitted_this_page,
-                                            static_cast<std::uint64_t>(
-                                                std::numeric_limits<std::int64_t>::max()))));
-                    page_span.attribute("recode.backfill.page.automatic_admissions_selected",
-                                        static_cast<std::int64_t>(admitted_this_page));
+                    page_span.attribute("recode.backfill.page.decompilation_admissions", std::int64_t{0});
                     page_span.attribute("recode.backfill.page.returned_functions",
                                         static_cast<std::int64_t>(page->rows.size()));
-                    page_span.attribute("recode.backfill.page.enqueued_functions",
-                                        static_cast<std::int64_t>(requests.size()));
                     page_span.result(enumeration_complete ? "enumeration_complete" : "advanced");
                     if (enumeration_complete) {
                         static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
@@ -3347,6 +3480,147 @@ private:
                 static_cast<void>(dependency_index_->release_backfill(lease_owner));
             wait_briefly();
         }
+    }
+
+    /// Advances one bounded page of the permanent project-wide internal-function decompilation task.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_decompile_all_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.decompile_all_functions", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.task.run_id", task.active_run_id);
+        constexpr std::uint32_t page_limit{250U};
+        const auto parsed = project_session_detail::parse_decompile_all_task(task.payload_json);
+        if (task.task_kind != "decompile_all_functions" || task.function_identity.size() != 0U || !task.persistent ||
+            !parsed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Project-wide decompilation received an unsupported task payload"));
+        if (!task_queue_ || !dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project decompilation providers are unavailable"));
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Project-wide decompilation stopped before its next bounded page"));
+
+        auto state = *parsed;
+        const auto backfill = dependency_index_->backfill_progress();
+        if (!backfill)
+            return std::unexpected(backfill.error());
+        const auto query = projection_->pinned_snapshot();
+        if (!query || !backfill->has_value() || !backfill->value().enumeration_complete ||
+            backfill->value().project_revision != query->current_revision().value)
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        const auto work = dependency_index_->decompilation_work_summary();
+        if (!work)
+            return std::unexpected(work.error());
+        if (work->indexed_revision != query->current_revision().value)
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+
+        const auto current_revision = query->current_revision().value;
+        if (state.project_revision != current_revision) {
+            // A project mutation invalidates the future scan cursor. Restart from the beginning; the indexed
+            // status filter skips already-current functions, while force-all intentionally redoes every page.
+            state.project_revision = current_revision;
+            state.completed_functions = 0U;
+            state.total_functions = state.force_all ? work->eligible_functions : work->pending_functions;
+            state.cursor.clear();
+            state.page_start.clear();
+            state.page_end.clear();
+            state.page_functions.clear();
+            state.page_enqueued = false;
+        }
+
+        if (state.page_functions.empty()) {
+            const auto page = dependency_index_->decompilation_function_page(state.cursor, page_limit, state.force_all);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->functions.empty()) {
+                state.completed_functions = state.total_functions;
+                span.attribute("recode.task_queue.completed_functions", static_cast<std::int64_t>(state.completed_functions));
+                span.attribute("recode.task_queue.total_functions", static_cast<std::int64_t>(state.total_functions));
+                span.result("complete");
+                return task_queue::TaskHandlerResult{"all_internal_functions_materialized", false};
+            }
+            state.page_start = state.cursor;
+            state.page_end = page->functions.back().function_identity;
+            state.page_functions = page->functions;
+            state.page_enqueued = false;
+        }
+
+        if (!state.page_enqueued) {
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(state.page_functions.size());
+            for (const auto& function : state.page_functions) {
+                const auto task_options = project_session_detail::serialize_task_options(
+                    project_session_detail::DurableTaskOptions{true, state.force_all}, task.active_run_id);
+                requests.push_back(task_queue::TaskRequest{
+                    .queue_name = "decompilation",
+                    .task_kind = "decompile_function",
+                    .deduplication_key = function.function_identity,
+                    .function_identity = function.function_identity,
+                    .payload_json = task_options,
+                    .input_fingerprint = function.input_fingerprint,
+                    .requested_revision = current_revision,
+                    .priority = 100,
+                    .parameters_json = project_session_detail::serialize_function_task_parameters(
+                        function.function_identity),
+                    .parent_task_id = task.task_id,
+                    .restart_if_terminal = state.force_all,
+                    .restart_payload_json = project_session_detail::serialize_task_options(
+                        project_session_detail::DurableTaskOptions{true, true})});
+            }
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            state.page_enqueued = true;
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+            span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(state.page_functions.size()));
+            span.result("page_admitted");
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        }
+
+        const auto children = task_queue_->child_counts(task.task_id, state.page_start, state.page_end);
+        if (!children)
+            return std::unexpected(children.error());
+        const auto active_children = children->pending + children->running + children->retry_wait;
+        if (active_children != 0U)
+            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+        const auto terminal_errors = children->failed + children->cancelled + children->superseded;
+        if (terminal_errors != 0U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project-wide decompilation page has failed or cancelled child tasks",
+                "Inspect task history and restart the project-wide task to retry incomplete functions."));
+        if (children->completed < state.page_functions.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Project-wide task lost one or more child function rows"));
+
+        state.cursor = state.page_end;
+        state.completed_functions = std::min<std::uint64_t>(
+            state.total_functions, state.completed_functions + state.page_functions.size());
+        state.page_start.clear();
+        state.page_end.clear();
+        state.page_functions.clear();
+        state.page_enqueued = false;
+        span.attribute("recode.task_queue.completed_functions", static_cast<std::int64_t>(state.completed_functions));
+        span.attribute("recode.task_queue.total_functions", static_cast<std::int64_t>(state.total_functions));
+        span.result("page_complete");
+        return yield_decompile_all_task(task, state, std::chrono::milliseconds{0});
+    }
+
+    /// Persists the coordinator cursor and bounded progress while releasing its worker slot.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    yield_decompile_all_task(const task_queue::TaskRecord& task,
+                             const project_session_detail::DecompileAllFunctionsTask& state,
+                             std::chrono::milliseconds delay) {
+        const auto yielded = task_queue_->yield_task(task.task_id, task.active_run_id, task.lease_owner,
+                                                     project_session_detail::serialize_decompile_all_task(state),
+                                                     state.completed_functions, state.total_functions, delay);
+        if (!yielded)
+            return std::unexpected(yielded.error());
+        return task_queue::TaskHandlerResult{"decompile_all_functions_step", true, true};
     }
 
     /// Admits one bounded page of indexed dependents and durably continues from its stable cursor.
@@ -3414,6 +3688,8 @@ private:
                 .requested_revision = query->current_revision().value,
                 .priority = fanout->priority,
                 .gate_batch_id = std::nullopt,
+                .parameters_json = project_session_detail::serialize_function_task_parameters(function_identity),
+                .restart_if_terminal = fanout->restart_existing_tasks,
             });
         }
         if (page->next_cursor) {
@@ -3424,7 +3700,7 @@ private:
                 .function_identity = "",
                 .payload_json = project_session_detail::serialize_dependency_fanout_task(
                     project_session_detail::DependencyFanoutTask{fanout->key, *page->next_cursor, fanout->options,
-                                                                 fanout->priority}),
+                                                                 fanout->priority, fanout->restart_existing_tasks}),
                 .input_fingerprint = "",
                 .requested_revision = query->current_revision().value,
                 .priority = fanout->priority,
@@ -3457,6 +3733,8 @@ private:
     /// @return Compact task result, including whether artifact/file publication already recorded terminal queue state.
     [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
     execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        if (task.task_kind == "decompile_all_functions")
+            return execute_decompile_all_task(task, stop);
         if (task.task_kind == "dependency_fanout")
             return execute_dependency_fanout_task(task, stop);
         telemetry::Span span{"task_queue.decompile_function", telemetry::current_operation_id(),
@@ -3526,7 +3804,8 @@ private:
             if (decoded_instruction_exceeds_body) {
                 constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
                 const auto completed = dependency_index_->complete_no_code_task(
-                    static_cast<std::uint64_t>(task.task_id), task.function_identity,
+                    static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
+                    task.function_identity,
                     task.input_fingerprint,
                     decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected_function),
                     query_snapshot->current_revision().value, task.lease_owner, no_code_result);
@@ -3570,7 +3849,8 @@ private:
             // The queue row already carries function_identity; keep the result key bounded independently of that ID.
             const auto result_key = "source:" + std::to_string(task.task_id);
             const auto completed = dependency_index_->complete_after_output_publication(
-                static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner, result_key);
+                static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
+                task.function_identity, artifact.input_fingerprint, task.lease_owner, result_key);
             if (!completed)
                 return std::unexpected(completed.error());
             const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
@@ -3590,7 +3870,8 @@ private:
                 return std::unexpected(existing.error());
             if (existing->has_value()) {
                 const auto authorization = dependency_index_->authorize_output_publication(
-                    static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner);
+                    static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
+                    task.function_identity, task.lease_owner);
                 if (!authorization)
                     return std::unexpected(authorization.error());
                 if (*authorization == decompilation_index::ArtifactPublicationStatus::superseded) {
@@ -3663,6 +3944,7 @@ private:
 
         const auto snapshot = decompilation_index::DecompilationSnapshotBuilder::build(
             selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id),
+            static_cast<std::uint64_t>(task.active_run_id),
             std::addressof(enum_value_name_index_cache_));
         if (!snapshot)
             return std::unexpected(snapshot.error());
@@ -4726,7 +5008,8 @@ private:
         const std::shared_ptr<std::optional<std::int64_t>>& gate_batch_id,
         project_session_detail::DurableTaskOptions task_options, std::int32_t priority,
         bool defer_until_initial_backfill,
-        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) {
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+        bool restart_existing_tasks = false) {
         telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.project.id", config_.id.value());
@@ -4812,9 +5095,18 @@ private:
                 if (function_id.empty())
                     continue;
                 requests.push_back(task_queue::TaskRequest{
-                    "decompilation", "decompile_function", function_id, function_id,
-                    project_session_detail::serialize_task_options(task_options), "", target_revision, priority,
-                    **gate_batch_id});
+                    .queue_name = "decompilation",
+                    .task_kind = "decompile_function",
+                    .deduplication_key = function_id,
+                    .function_identity = function_id,
+                    .payload_json = project_session_detail::serialize_task_options(task_options),
+                    .input_fingerprint = "",
+                    .requested_revision = target_revision,
+                    .priority = priority,
+                    .gate_batch_id = **gate_batch_id,
+                    .parameters_json = project_session_detail::serialize_function_task_parameters(function_id),
+                    .restart_if_terminal = restart_existing_tasks,
+                });
             }
             if (requests.empty())
                 return {};
@@ -4848,11 +5140,13 @@ private:
                         project_session_detail::dependency_fanout_deduplication_key(key),
                     .function_identity = "",
                     .payload_json = project_session_detail::serialize_dependency_fanout_task(
-                        project_session_detail::DependencyFanoutTask{key, "", task_options, priority}),
+                        project_session_detail::DependencyFanoutTask{key, "", task_options, priority,
+                                                                     restart_existing_tasks}),
                     .input_fingerprint = "",
                     .requested_revision = target_revision,
                     .priority = priority,
                     .gate_batch_id = **gate_batch_id,
+                    .restart_if_terminal = restart_existing_tasks,
                 };
                 const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
                 if (!enqueued)
@@ -4887,7 +5181,8 @@ public:
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions,
         bool force_native_decompilation, bool publish_generated_source, std::int32_t priority,
-        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) {
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+        bool restart_existing_tasks = false) {
         if (refresh_keys.empty() && direct_refresh_functions.empty())
             return {};
         const auto query = projection_->pinned_snapshot();
@@ -4900,7 +5195,7 @@ public:
         const auto prepared = prepare_mutation_refresh(
             query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
             project_session_detail::DurableTaskOptions{publish_generated_source, force_native_decompilation}, priority,
-            false, on_functions_queued);
+            false, on_functions_queued, restart_existing_tasks);
         if (!prepared)
             return std::unexpected(prepared.error());
         if (*gate_batch_id) {

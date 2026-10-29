@@ -256,10 +256,16 @@ TEST(RuntimeTaskQueue, RecoveryReclaimsLeasesFromHeartbeatStaleSessions) {
     ASSERT_TRUE((*store)->register_session("session-current"));
 
     const std::array requests{
-        task_queue::TaskRequest{"decompilation", "decompile_function", "function-stale", "function-stale", "{}",
-                                "input-stale", 1U, 10, std::nullopt},
-        task_queue::TaskRequest{"decompilation", "decompile_function", "function-successor", "function-successor",
-                                "{}", "input-old", 1U, 10, std::nullopt}};
+        task_queue::TaskRequest{.queue_name = "decompilation", .task_kind = "decompile_function",
+                                .deduplication_key = "function-stale", .function_identity = "function-stale",
+                                .payload_json = "{}", .input_fingerprint = "input-stale",
+                                .requested_revision = 1U, .priority = 10,
+                                .parameters_json = R"({"functionIdentity":"function-stale"})"},
+        task_queue::TaskRequest{.queue_name = "decompilation", .task_kind = "decompile_function",
+                                .deduplication_key = "function-successor", .function_identity = "function-successor",
+                                .payload_json = "{}", .input_fingerprint = "input-old",
+                                .requested_revision = 1U, .priority = 10,
+                                .parameters_json = R"({"functionIdentity":"function-successor"})"}};
     const auto enqueued = (*store)->enqueue_page(requests);
     ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
     ASSERT_EQ(enqueued->size(), 2U);
@@ -276,7 +282,9 @@ TEST(RuntimeTaskQueue, RecoveryReclaimsLeasesFromHeartbeatStaleSessions) {
     const auto successor = (*store)->enqueue_page(std::span{&successor_request, 1U});
     ASSERT_TRUE(successor) << (successor ? "" : successor.error().message);
     ASSERT_EQ(successor->size(), 1U);
-    ASSERT_GT(successor->front().task_id, enqueued->at(1).task_id);
+    EXPECT_TRUE(successor->front().coalesced);
+    EXPECT_TRUE(successor->front().new_run);
+    EXPECT_EQ(successor->front().task_id, enqueued->at(1).task_id);
 
     const auto while_live = (*store)->recover_abandoned_leases("session-current");
     ASSERT_TRUE(while_live) << (while_live ? "" : while_live.error().message);
@@ -290,10 +298,18 @@ TEST(RuntimeTaskQueue, RecoveryReclaimsLeasesFromHeartbeatStaleSessions) {
     ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
     EXPECT_EQ(*recovered, 2U);
 
-    const auto old_generation = (*store)->read_task(enqueued->at(1).task_id);
-    ASSERT_TRUE(old_generation) << (old_generation ? "" : old_generation.error().message);
-    EXPECT_EQ(old_generation->status, "superseded");
-    EXPECT_EQ(old_generation->result_key, "superseded");
+    const auto stable_task = (*store)->read_task(enqueued->at(1).task_id);
+    ASSERT_TRUE(stable_task) << (stable_task ? "" : stable_task.error().message);
+    EXPECT_EQ(stable_task->status, "pending");
+    EXPECT_EQ(stable_task->input_fingerprint, "input-new");
+    const auto history = (*store)->runs(enqueued->at(1).task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 2U);
+    EXPECT_FALSE(history->at(0).input_fingerprint.empty());
+    EXPECT_EQ(history->at(0).status, "pending");
+    EXPECT_FALSE(history->at(1).input_fingerprint.empty());
+    EXPECT_NE(history->at(0).input_fingerprint, history->at(1).input_fingerprint);
+    EXPECT_EQ(history->at(1).status, "superseded");
 
     const auto retried = (*store)->claim_next("decompilation", "session-current", std::chrono::seconds{30});
     ASSERT_TRUE(retried) << (retried ? "" : retried.error().message);
@@ -303,7 +319,7 @@ TEST(RuntimeTaskQueue, RecoveryReclaimsLeasesFromHeartbeatStaleSessions) {
     const auto requested_generation = (*store)->claim_next("decompilation", "session-current", std::chrono::seconds{30});
     ASSERT_TRUE(requested_generation) << (requested_generation ? "" : requested_generation.error().message);
     ASSERT_TRUE(requested_generation->has_value());
-    EXPECT_EQ(requested_generation->value().task_id, successor->front().task_id);
+    EXPECT_EQ(requested_generation->value().task_id, enqueued->at(1).task_id);
     EXPECT_EQ(requested_generation->value().input_fingerprint, "input-new");
 }
 
@@ -341,37 +357,42 @@ TEST(RuntimeTaskQueue, AbandonedGateStaysClosedAcrossSidecarReopenUntilRecovery)
     EXPECT_EQ(claimable->value().task_id, inserted->front().task_id);
 }
 
-/// Verifies pending requests coalesce, while every request arriving after claim remains a durable successor.
-TEST(RuntimeTaskQueue, CoalescesPendingRequestsAndQueuesRunningSuccessors) {
+/// Verifies explicit params define one stable task while mutable project inputs create separate execution runs.
+TEST(RuntimeTaskQueue, StableParametersReuseTaskAcrossPendingAndRunningInputChanges) {
     ScopedTaskQueueDirectory directory{"pending-running"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
     ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
 
-    task_queue::TaskRequest first{"decompilation", "decompile_function", "function-B", "function-B",
-                                  R"({"functionId":"function-B","revision":4})", "input-4", 4U, 20, std::nullopt};
+    task_queue::TaskRequest first{.queue_name = "decompilation", .task_kind = "decompile_function",
+                                  .deduplication_key = "function-B", .function_identity = "function-B",
+                                  .payload_json = R"({"functionId":"function-B","globalState":"snapshot-4"})",
+                                  .input_fingerprint = "input-4", .requested_revision = 4U, .priority = 20,
+                                  .parameters_json = R"({"functionIdentity":"function-B"})"};
     const auto queued = (*store)->enqueue_page(std::span{&first, 1U});
     ASSERT_TRUE(queued) << (queued ? "" : queued.error().message);
     ASSERT_EQ(queued->size(), 1U);
 
     auto newer = first;
-    newer.payload_json = R"({"functionId":"function-B","revision":5})";
+    newer.payload_json = R"({"functionId":"function-B","globalState":"snapshot-5"})";
     newer.input_fingerprint = "input-5";
     newer.requested_revision = 5U;
     const auto coalesced = (*store)->enqueue_page(std::span{&newer, 1U});
     ASSERT_TRUE(coalesced) << (coalesced ? "" : coalesced.error().message);
     ASSERT_EQ(coalesced->size(), 1U);
     EXPECT_TRUE(coalesced->front().coalesced);
+    EXPECT_TRUE(coalesced->front().new_run);
     EXPECT_EQ(coalesced->front().task_id, queued->front().task_id);
 
     auto stale = newer;
-    stale.payload_json = R"({"functionId":"function-B","revision":3})";
+    stale.payload_json = R"({"functionId":"function-B","globalState":"snapshot-3"})";
     stale.input_fingerprint = "input-3";
     stale.requested_revision = 3U;
     const auto ignored_stale = (*store)->enqueue_page(std::span{&stale, 1U});
     ASSERT_TRUE(ignored_stale) << (ignored_stale ? "" : ignored_stale.error().message);
     ASSERT_EQ(ignored_stale->size(), 1U);
     EXPECT_TRUE(ignored_stale->front().coalesced);
+    EXPECT_FALSE(ignored_stale->front().new_run);
     const auto current_pending = (*store)->list("decompilation", 0, 10U, "pending");
     ASSERT_TRUE(current_pending) << (current_pending ? "" : current_pending.error().message);
     ASSERT_EQ(current_pending->size(), 1U);
@@ -386,23 +407,72 @@ TEST(RuntimeTaskQueue, CoalescesPendingRequestsAndQueuesRunningSuccessors) {
     const auto running_successor = (*store)->enqueue_page(std::span{&newer, 1U});
     ASSERT_TRUE(running_successor) << (running_successor ? "" : running_successor.error().message);
     ASSERT_EQ(running_successor->size(), 1U);
-    EXPECT_FALSE(running_successor->front().coalesced);
-    EXPECT_NE(running_successor->front().task_id, running->value().task_id);
+    EXPECT_TRUE(running_successor->front().coalesced);
+    EXPECT_FALSE(running_successor->front().new_run);
+    EXPECT_EQ(running_successor->front().task_id, running->value().task_id);
 
     newer.input_fingerprint = "input-6";
     newer.requested_revision = 6U;
-    newer.payload_json = R"({"functionId":"function-B","revision":6})";
+    newer.payload_json = R"({"functionId":"function-B","globalState":"snapshot-6"})";
     const auto successor = (*store)->enqueue_page(std::span{&newer, 1U});
     ASSERT_TRUE(successor) << (successor ? "" : successor.error().message);
     ASSERT_EQ(successor->size(), 1U);
     EXPECT_TRUE(successor->front().coalesced);
+    EXPECT_TRUE(successor->front().new_run);
     EXPECT_EQ(successor->front().task_id, running_successor->front().task_id);
+
+    const auto advanced = (*store)->read_task(running->value().task_id);
+    ASSERT_TRUE(advanced) << (advanced ? "" : advanced.error().message);
+    EXPECT_EQ(advanced->parameters_hash, running->value().parameters_hash);
+    EXPECT_EQ(advanced->parameters_json, R"({"functionIdentity":"function-B"})");
+    EXPECT_NE(advanced->current_run_id, running->value().current_run_id);
+
+    // The old worker may finish, but its run is fenced and only releases the stable task for its newest input.
+    ASSERT_TRUE((*store)->complete(running->value().task_id, running->value().active_run_id, "worker-one",
+                                   "stale-artifact"));
 
     const auto next = (*store)->claim_next("decompilation", "worker-two", std::chrono::seconds{30});
     ASSERT_TRUE(next) << (next ? "" : next.error().message);
     ASSERT_TRUE(next->has_value());
-    EXPECT_EQ(next->value().task_id, successor->front().task_id);
+    EXPECT_EQ(next->value().task_id, running->value().task_id);
     EXPECT_EQ(next->value().input_fingerprint, "input-6");
+}
+
+/// Verifies different explicit task parameters create different logical tasks even when execution input is identical.
+TEST(RuntimeTaskQueue, DifferentExplicitParametersHaveDifferentStableIdentities) {
+    ScopedTaskQueueDirectory directory{"distinct-parameters"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    task_queue::TaskRequest first{.queue_name = "decompilation", .task_kind = "decompile_function",
+                                  .deduplication_key = "same-fallback", .function_identity = "function-A",
+                                  .payload_json = R"({"globalState":"snapshot-1"})",
+                                  .input_fingerprint = "same-global-input", .requested_revision = 7U,
+                                  .priority = 10, .parameters_json = R"({"functionIdentity":"function-A"})"};
+    const auto first_task = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(first_task) << (first_task ? "" : first_task.error().message);
+    ASSERT_EQ(first_task->size(), 1U);
+
+    auto second = first;
+    second.function_identity = "function-B";
+    second.parameters_json = R"({"functionIdentity":"function-B"})";
+    const auto second_task = (*store)->enqueue_page(std::span{&second, 1U});
+    ASSERT_TRUE(second_task) << (second_task ? "" : second_task.error().message);
+    ASSERT_EQ(second_task->size(), 1U);
+    EXPECT_FALSE(second_task->front().coalesced);
+    EXPECT_NE(second_task->front().task_id, first_task->front().task_id);
+
+    const auto tasks = (*store)->list("decompilation", 0, 10U);
+    ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
+    ASSERT_EQ(tasks->size(), 2U);
+    const auto first_record = (*store)->read_task(first_task->front().task_id);
+    const auto second_record = (*store)->read_task(second_task->front().task_id);
+    ASSERT_TRUE(first_record) << (first_record ? "" : first_record.error().message);
+    ASSERT_TRUE(second_record) << (second_record ? "" : second_record.error().message);
+    EXPECT_NE(first_record->parameters_hash, second_record->parameters_hash);
+    EXPECT_EQ(first_record->input_fingerprint, second_record->input_fingerprint)
+        << "Different explicit params may share the same mutable global execution input";
 }
 
 /// Verifies a user-selected function moves ahead of lower-priority automatic work already waiting in the lane.
@@ -493,8 +563,8 @@ TEST(RuntimeTaskQueue, ClaimPromotesDueRetriesBeforeSelectingByPriority) {
     EXPECT_EQ(retry_claim->value().attempt_count, 2U);
 }
 
-/// Verifies a failed generation cannot block the lane when a newer pending successor owns the same deduplication key.
-TEST(RuntimeTaskQueue, DueRetryWithPendingSuccessorIsSupersededDuringClaimAndRecovery) {
+/// Verifies a newer input reuses the same logical task and stale workers release it for the newest run.
+TEST(RuntimeTaskQueue, StaleWorkerReleasesStableTaskForNewestInput) {
     ScopedTaskQueueDirectory directory{"retry-successor-collision"};
     auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
     ASSERT_TRUE(store) << (store ? "" : store.error().message);
@@ -537,21 +607,66 @@ TEST(RuntimeTaskQueue, DueRetryWithPendingSuccessorIsSupersededDuringClaimAndRec
     const auto claim = (*store)->claim_next("claim", "claim-worker", std::chrono::seconds{30});
     ASSERT_TRUE(claim) << (claim ? "" : claim.error().message);
     ASSERT_TRUE(claim->has_value());
-    EXPECT_EQ(claim->value().task_id, claim_successor->front().task_id);
+    EXPECT_EQ(claim->value().task_id, stale_claim_task->front().task_id);
+    EXPECT_EQ(claim->value().input_fingerprint, "new-claim-input");
     const auto stale_claim = (*store)->read_task(stale_claim_task->front().task_id);
     ASSERT_TRUE(stale_claim) << (stale_claim ? "" : stale_claim.error().message);
-    EXPECT_EQ(stale_claim->status, "superseded");
+    EXPECT_EQ(stale_claim->status, "running");
+    EXPECT_EQ(stale_claim->input_fingerprint, "new-claim-input");
 
     const auto recovered = (*store)->promote_due_retries();
     ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
     EXPECT_EQ(*recovered, 0U);
     const auto stale_recovery = (*store)->read_task(stale_recovery_task->front().task_id);
     ASSERT_TRUE(stale_recovery) << (stale_recovery ? "" : stale_recovery.error().message);
-    EXPECT_EQ(stale_recovery->status, "superseded");
+    EXPECT_EQ(stale_recovery->status, "pending");
+    EXPECT_EQ(stale_recovery->input_fingerprint, "new-recovery-input");
     const auto recovery_claim = (*store)->claim_next("recovery", "recovery-worker", std::chrono::seconds{30});
     ASSERT_TRUE(recovery_claim) << (recovery_claim ? "" : recovery_claim.error().message);
     ASSERT_TRUE(recovery_claim->has_value());
-    EXPECT_EQ(recovery_claim->value().task_id, recovery_successor->front().task_id);
+    EXPECT_EQ(recovery_claim->value().task_id, stale_recovery_task->front().task_id);
+    EXPECT_EQ(recovery_claim->value().input_fingerprint, "new-recovery-input");
+}
+
+/// Verifies explicit restart reuses the stable task row and creates a distinct execution-history entry.
+TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
+    ScopedTaskQueueDirectory directory{"restart-stable-task"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    const task_queue::TaskRequest request{.queue_name = "decompilation", .task_kind = "decompile_function",
+                                          .deduplication_key = "function-restart", .function_identity = "function-restart",
+                                          .payload_json = R"({"functionIdentity":"function-restart"})",
+                                          .input_fingerprint = "project-input-v1", .requested_revision = 1U,
+                                          .priority = 10,
+                                          .parameters_json = R"({"functionIdentity":"function-restart"})"};
+    const auto created = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(created) << (created ? "" : created.error().message);
+    ASSERT_EQ(created->size(), 1U);
+    const auto first_claim = (*store)->claim_next("decompilation", "restart-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(first_claim) << (first_claim ? "" : first_claim.error().message);
+    ASSERT_TRUE(first_claim->has_value());
+    const auto completed = (*store)->complete(first_claim->value().task_id, first_claim->value().active_run_id,
+                                              "restart-worker", "source:first");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+
+    const auto restarted = (*store)->control_task(created->front().task_id, task_queue::TaskControlAction::restart);
+    ASSERT_TRUE(restarted) << (restarted ? "" : restarted.error().message);
+    EXPECT_EQ(restarted->task_id, created->front().task_id);
+    EXPECT_EQ(restarted->status, "pending");
+    EXPECT_NE(restarted->current_run_id, first_claim->value().current_run_id);
+
+    const auto history = (*store)->runs(created->front().task_id);
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->size(), 2U);
+    EXPECT_EQ(history->front().run_id, restarted->current_run_id);
+    EXPECT_EQ(history->front().status, "pending");
+    EXPECT_EQ(history->back().status, "completed");
+
+    const auto tasks = (*store)->list("decompilation", 0, 10U);
+    ASSERT_TRUE(tasks) << (tasks ? "" : tasks.error().message);
+    EXPECT_EQ(tasks->size(), 1U);
 }
 
 /// Verifies v1 sidecars migrate in place and the queue revision advances for each durable task lifecycle change.
@@ -594,6 +709,36 @@ TEST(RuntimeTaskQueue, QueueRevisionMigratesAndTracksTaskTransitions) {
     EXPECT_GT(after_completion->revision, after_claim->revision);
 }
 
+/// Verifies an existing run-history table from before retry deadlines is upgraded in place.
+TEST(RuntimeTaskQueue, MigratesLegacyRunRetryDeadlineColumn) {
+    ScopedTaskQueueDirectory directory{"run-retry-column-migration"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto legacy_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(legacy_connection) << (legacy_connection ? "" : legacy_connection.error().message);
+    ASSERT_TRUE((*legacy_connection)->execute(
+        "CREATE TABLE runtime_schema_versions(component TEXT PRIMARY KEY,version INTEGER NOT NULL);"
+        "INSERT INTO runtime_schema_versions(component,version) VALUES('task_queue',6);"
+        "CREATE TABLE runtime_task_runs("
+        "run_id INTEGER PRIMARY KEY AUTOINCREMENT,task_id INTEGER NOT NULL,function_identity TEXT NOT NULL DEFAULT '',"
+        "parameters_hash TEXT NOT NULL DEFAULT '',input_fingerprint TEXT NOT NULL DEFAULT '',"
+        "requested_revision INTEGER NOT NULL,status TEXT NOT NULL,attempt_count INTEGER NOT NULL DEFAULT 0,"
+        "created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,started_at_ms INTEGER,completed_at_ms INTEGER,"
+        "result_key TEXT NOT NULL DEFAULT '',last_error TEXT NOT NULL DEFAULT '',"
+        "operation_id TEXT NOT NULL DEFAULT '',traceparent TEXT NOT NULL DEFAULT '');"));
+    (*legacy_connection).reset();
+
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+
+    auto schema_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(schema_connection) << (schema_connection ? "" : schema_connection.error().message);
+    const auto run_columns = (*schema_connection)->query_text_rows("PRAGMA table_info(runtime_task_runs);");
+    ASSERT_TRUE(run_columns) << (run_columns ? "" : run_columns.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*run_columns, [](const auto& column) {
+        return column.size() > 1U && column[1] == "retry_at_ms";
+    }));
+}
+
 /// Verifies newest-first keyset pages remain stable and server-side state/function filters compose correctly.
 TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
     ScopedTaskQueueDirectory directory{"list-pages"};
@@ -606,7 +751,7 @@ TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
                                 10, std::nullopt},
         task_queue::TaskRequest{"decompilation", "decompile_function", "function-B", "function-B", "{}", "b", 1U,
                                 10, std::nullopt},
-        task_queue::TaskRequest{"decompilation", "decompile_function", "function-A2", "function-A2", "{}", "a2", 1U,
+        task_queue::TaskRequest{"decompilation", "decompile_all_functions", "function-A2", "function-A2", "{}", "a2", 1U,
                                 10, std::nullopt},
     };
     const auto inserted = (*store)->enqueue_page(requests);
@@ -629,6 +774,12 @@ TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
     ASSERT_EQ(filtered->size(), 2U);
     EXPECT_EQ(filtered->front().function_identity, "function-A2");
     EXPECT_EQ(filtered->back().function_identity, "function-A");
+
+    const auto kind_filtered = (*store)->list("decompilation", 0, 10U, std::nullopt, std::nullopt, std::nullopt,
+                                               "decompile_all_functions");
+    ASSERT_TRUE(kind_filtered) << (kind_filtered ? "" : kind_filtered.error().message);
+    ASSERT_EQ(kind_filtered->size(), 1U);
+    EXPECT_EQ(kind_filtered->front().task_kind, "decompile_all_functions");
 }
 
 /// Verifies one task-history page uses a single lean SELECT instead of one follow-up row query per task.

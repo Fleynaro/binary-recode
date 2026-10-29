@@ -152,6 +152,34 @@ public:
         return session_->runtime_task_counts();
     }
 
+    /// Reads indexed function coverage totals used to offer manual project-wide decompilation.
+    [[nodiscard]] core::Result<decompilation_index::DecompilationWorkSummary>
+    runtime_decompilation_work_summary() const {
+        return session_->runtime_decompilation_work_summary();
+    }
+
+    /// Resolves the stable logical project-wide decompilation task, if it has been created.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_decompile_all_task() const {
+        return session_->runtime_decompile_all_task();
+    }
+
+    /// Starts or reuses the durable all-internal-functions task.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_decompile_all_functions() {
+        return session_->start_decompile_all_functions();
+    }
+
+    /// Applies pause/resume/stop/restart to one permanent task identity.
+    [[nodiscard]] core::Result<task_queue::TaskRecord>
+    control_runtime_task(std::int64_t task_id, task_queue::TaskControlAction action) {
+        return session_->control_runtime_task(task_id, action);
+    }
+
+    /// Reads recent runs for one stable task identity.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskRunRecord>>
+    runtime_task_runs(std::int64_t task_id, std::uint32_t limit = 20U) const {
+        return session_->runtime_task_runs(task_id, limit);
+    }
+
     /// Reads dependency-backfill state so background observers do not mistake admission gaps for a drained queue.
     /// @return Durable cursor and enumeration completion evidence, or a project storage diagnostic.
     [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
@@ -171,9 +199,11 @@ public:
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
         bool publish_generated_source, std::int32_t priority = 0,
-        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) const {
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+        bool restart_existing_tasks = false) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
-                                                  publish_generated_source, priority, on_functions_queued);
+                                                  publish_generated_source, priority, on_functions_queued,
+                                                  restart_existing_tasks);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
@@ -186,6 +216,7 @@ public:
     /// @param after_task_id Exclusive stable task cursor; zero starts at the oldest retained task.
     /// @param limit Maximum page size, bounded to 500 by the queue.
     /// @param status Optional exact task lifecycle state.
+    /// @param task_kind Optional exact handler kind.
     /// @param function_identity Optional literal function identity prefix.
     /// @param search_text Optional literal substring matched by the SQLite task-history index.
     /// @return Lifecycle metadata without task payload JSON, or a storage diagnostic.
@@ -193,8 +224,9 @@ public:
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,
-                      std::optional<std::string_view> search_text = std::nullopt) const {
-        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text);
+                      std::optional<std::string_view> search_text = std::nullopt,
+                      std::optional<std::string_view> task_kind = std::nullopt) const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text, task_kind);
     }
 
     /// Reads a revision-matching durable decompilation artifact for one function identity.

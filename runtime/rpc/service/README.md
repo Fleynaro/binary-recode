@@ -17,7 +17,7 @@ algorithms live in the `source/` child package.
   and source-state values still owned by `BackendService`; focused services borrow
   these explicit state bundles while the composition root retains lifecycle locks.
 - [`backend_source_rpc.cppm`](backend_source_rpc.cppm) adapts those state bundles to
-  generated tree publication, background generation, source maps/resolution,
+  generated tree publication, explicit task-queue admission, source maps/resolution,
   mutation callbacks, and type endpoints. The persistent adapter owns no project
   resources and keeps its worker callbacks valid for the backend lifetime.
 - [`analysis.cppm`](analysis.cppm) owns the built-in analyzer catalog, option

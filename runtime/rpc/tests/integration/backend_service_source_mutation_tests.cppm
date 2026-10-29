@@ -118,13 +118,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "parameter");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), first_parameter_id);
 
-    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                    .count();
+    const auto previous_source_run_id = latest_function_source_run_id(function_id);
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", first_parameter_id}, {"newName", "renamedObject"}}));
     EXPECT_EQ(renamed.at("entityId").string(), first_parameter_id);
-    static_cast<void>(wait_for_function_source_task_after(function_id, rename_requested_after_unix_ms));
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_source_run_id));
     std::ifstream generated_source_stream(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_source_stream);
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
@@ -1209,9 +1207,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         << typed_global_contents;
     typed_global_header.close();
 
-    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                    .count();
+    std::vector<std::pair<std::string, std::int64_t>> previous_source_runs;
+    previous_source_runs.reserve(dependent_function_names.size());
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        previous_source_runs.emplace_back(dependent_function_id,
+                                          latest_function_source_run_id(dependent_function_id));
+    }
     const auto rename_started_at = std::chrono::steady_clock::now();
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
     const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
@@ -1230,9 +1232,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_NE(renamed_global_contents.find("lol"), std::string::npos) << renamed_global_contents;
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(wait_for_function_source_task_after(
-            function_id_for_export(function_name), rename_requested_after_unix_ms));
+    for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
+        static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
     const auto renamed_tree = service().handle("source/tree", object({}));
     for (const auto function_name : dependent_function_names) {
         const auto referenced_function = function_id_for_export(function_name);
@@ -1255,18 +1256,20 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 
     // This suite shares one analyzed project, so restore the deliberately edited symbol before later source tests run.
-    const auto restore_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                     std::chrono::system_clock::now().time_since_epoch())
-                                                     .count();
+    previous_source_runs.clear();
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        previous_source_runs.emplace_back(dependent_function_id,
+                                          latest_function_source_run_id(dependent_function_id));
+    }
     const auto restored_name =
         service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
     EXPECT_EQ(restored_name.at("entityId").string(), global_id);
     const auto restored_type = service().handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
     EXPECT_EQ(restored_type.at("entityId").string(), global_id);
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(wait_for_function_source_task_after(
-            function_id_for_export(function_name), restore_requested_after_unix_ms));
+    for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
+        static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
 }
 
 /// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.

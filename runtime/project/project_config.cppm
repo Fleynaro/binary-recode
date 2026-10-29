@@ -37,9 +37,6 @@ struct ProjectConfig {
     bool defer_task_dispatch_until_callbacks_registered{};
     /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
     bool publish_decompilation_source_files{};
-    /// Maximum number of initial project functions admitted to automatic decompilation; zero disables startup work.
-    /// The largest size_t value represents an unbounded cap; the dependency registry always indexes every function.
-    std::size_t automatic_decompilation_function_limit{};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};
@@ -51,21 +48,6 @@ struct ProjectConfig {
                                                          : primary_artifact_content_location;
     }
 };
-
-/// Computes how many startup decompilation identities remain within the configured count cap.
-/// @param automatic_limit Maximum initial function count; zero disables startup admission and size_t max is unbounded.
-/// @param already_admitted Durable number of local function identities already considered against this project's cap.
-/// @return Remaining slots, saturated at size_t max for an unbounded setting.
-[[nodiscard]] inline constexpr std::size_t remaining_automatic_decompilation_admissions(
-    std::size_t automatic_limit, std::uint64_t already_admitted) noexcept {
-    if (automatic_limit == 0U)
-        return 0U;
-    if (automatic_limit == (std::numeric_limits<std::size_t>::max)())
-        return automatic_limit;
-    if (already_admitted >= automatic_limit)
-        return 0U;
-    return automatic_limit - static_cast<std::size_t>(already_admitted);
-}
 
 /// Identifies the project resource set captured by one load operation.
 struct ProjectResources {

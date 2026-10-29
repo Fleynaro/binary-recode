@@ -105,7 +105,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         std::filesystem::temp_directory_path() /
         ("recode-runtime-rpc-pdb-name-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService pdb_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService pdb_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created =
         pdb_service.handle("project/create", object({{"project", object({{"id", "rpc-pdb-name-project"},
                                                                          {"name", "RPC PDB name integration"},
@@ -542,7 +542,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
         ("recode-runtime-rpc-pdb-lock-userops-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService pdb_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService pdb_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created = pdb_service.handle(
         "project/create",
         object({{"project", object({{"id", "rpc-pdb-lock-userops-project"},

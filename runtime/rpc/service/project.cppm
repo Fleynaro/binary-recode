@@ -86,7 +86,7 @@ struct ProjectRpcContext final {
     std::function<std::string()> take_cleanup_error;
     /// Callback that returns the current generated-source tree.
     std::function<JsonValue()> source_tree;
-    /// Callback that starts/reuses background function generation and may defer a large imported tree for workspace-open responses.
+    /// Callback that prepares bounded generated-source metadata and may defer a large imported tree for workspace-open responses.
     std::function<JsonValue()> source_tree_background;
 };
 

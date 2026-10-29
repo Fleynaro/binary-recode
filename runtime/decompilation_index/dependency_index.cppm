@@ -274,6 +274,8 @@ struct FunctionArtifactEnvelope final {
     std::string inferred_prototype_json;
     /// Durable queue task identity used to prevent an older running generation replacing a later successor.
     std::uint64_t task_id{};
+    /// Execution identity for this invocation of the stable task; zero is reserved for non-queued imports/tests.
+    std::uint64_t run_id{};
 };
 
 /// Reports whether a decompilation artifact or its task finalization won the function generation fence.
@@ -304,6 +306,8 @@ struct DependencyCoverageSummary final {
     std::uint64_t complete_functions{};
     /// Functions with partial or unknown dependency extraction.
     std::uint64_t incomplete_functions{};
+    /// Functions whose current generated source has been published, plus current no-code dispositions.
+    std::uint64_t source_ready_functions{};
     /// True only when every current function has complete extraction through indexed_revision.
     bool complete{};
 };
@@ -320,7 +324,7 @@ struct DependencyBackfillProgress final {
     std::string cursor_function_identity;
     /// Number of non-external function identities materialized in the backfill registry.
     std::uint64_t total_functions{};
-    /// Function identities already considered against the project's automatic-generation cap.
+    /// Legacy admission counter retained in the sidecar schema for older project databases; new backfills do not cap work.
     std::uint64_t automatic_admission_count{};
     /// Whether at least one complete project enumeration has populated the durable registry.
     bool registry_initialized{};
@@ -345,6 +349,32 @@ struct UncoveredFunctionPage final {
     /// Stable function identities with pending, partial, or unknown dependency coverage.
     std::vector<std::string> function_identities;
     /// Last identity in this page when another keyset page may follow.
+    std::optional<std::string> next_cursor;
+};
+
+/// Holds one bounded page of local functions that still need a current source artifact.
+struct DecompilationFunction final {
+    /// Stable function entity identity used by the task queue.
+    std::string function_identity;
+    /// Current registry fingerprint, kept separate from the stable task parameters.
+    std::string input_fingerprint;
+};
+
+/// Reports the current function materialization denominator and unresolved count from the indexed registry.
+struct DecompilationWorkSummary final {
+    /// Local functions with a body eligible for native decompilation.
+    std::uint64_t eligible_functions{};
+    /// Functions that do not yet have a current successful or no-code disposition.
+    std::uint64_t pending_functions{};
+    /// Project revision for which the compact coverage totals were recorded.
+    std::uint64_t indexed_revision{};
+};
+
+/// Holds one keyset page for the bounded all-functions coordinator.
+struct DecompilationFunctionPage final {
+    /// Functions in identity order, including their mutable input fingerprints.
+    std::vector<DecompilationFunction> functions;
+    /// Last identity in this page when another page may follow.
     std::optional<std::string> next_cursor;
 };
 
@@ -440,12 +470,13 @@ public:
     /// @param result_key Bounded terminal reason persisted in queue history for the no-code disposition.
     /// @return Published when the no-code result is current, superseded when a newer task exists, or a diagnostic.
     [[nodiscard]] core::Result<ArtifactPublicationStatus>
-    complete_no_code_task(std::uint64_t task_id, std::string_view function_identity,
+    complete_no_code_task(std::uint64_t task_id, std::uint64_t run_id, std::string_view function_identity,
                           std::string_view task_input_fingerprint, std::string_view current_input_fingerprint,
                           std::uint64_t project_revision, std::string_view lease_owner,
                           std::string_view result_key) {
         const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        if (task_id == 0U || task_id > maximum || function_identity.empty() || current_input_fingerprint.empty() ||
+        if (task_id == 0U || task_id > maximum || run_id == 0U || run_id > maximum ||
+            function_identity.empty() || current_input_fingerprint.empty() ||
             project_revision > maximum || lease_owner.empty() || result_key.empty() || result_key.size() > 512U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
@@ -457,43 +488,28 @@ public:
             return std::unexpected(transaction.error());
         const auto task_id_text = std::to_string(task_id);
         const auto running = connection_->query_text_rows(
-            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND active_run_id=? "
+            "AND queue_name='decompilation' "
             "AND task_kind='decompile_function' AND function_identity=? AND input_fingerprint=? "
             "AND status='running' AND lease_owner=?;",
-            std::array<std::string, 4>{task_id_text, std::string(function_identity),
-                                       std::string(task_input_fingerprint), std::string(lease_owner)});
+            std::array<std::string, 5>{task_id_text, std::to_string(run_id), std::string(function_identity),
+                                       std::string(task_input_fingerprint),
+                                       std::string(lease_owner)});
         if (!running)
             return std::unexpected(running.error());
         if (running->size() != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "No-code task no longer owns its durable queue lease"));
 
-        const auto latest = connection_->query_text_rows(
-            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-            "AND task_kind='decompile_function' AND function_identity=?;",
-            std::array<std::string, 1>{std::string(function_identity)});
-        if (!latest || latest->size() != 1U || latest->front().size() != 1U)
-            return std::unexpected(latest ? core::Error::make(
-                                               core::DiagnosticCode::projection_failure,
-                                               "No-code task generation query returned an invalid row")
-                                          : latest.error());
-        const auto latest_task_id = dependency_index_detail::parse_u64(latest->front().front(),
-                                                                        "latest no-code task identity");
-        if (!latest_task_id)
-            return std::unexpected(latest_task_id.error());
+        const auto latest_run_id = latest_function_run_locked(function_identity);
+        if (!latest_run_id)
+            return std::unexpected(latest_run_id.error());
         const auto now = std::to_string(now_milliseconds());
-        if (*latest_task_id > task_id ||
+        if (*latest_run_id > run_id ||
             (!task_input_fingerprint.empty() && task_input_fingerprint != current_input_fingerprint)) {
-            const auto superseded = connection_->execute_cached(
-                "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
-                "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
-                "AND lease_owner=?;",
-                std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
-            if (!superseded)
-                return std::unexpected(superseded.error());
-            if (*superseded != 1U)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict, "No-code task lease changed before supersession"));
+            const auto fenced = terminalize_stale_run_locked(task_id, run_id, lease_owner, now);
+            if (!fenced)
+                return std::unexpected(fenced.error());
             if (const auto committed = transaction->commit(); !committed)
                 return std::unexpected(committed.error());
             return ArtifactPublicationStatus::superseded;
@@ -508,9 +524,9 @@ public:
             return std::unexpected(deleted.error());
         const auto terminal = connection_->execute_cached(
             "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
-            "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,'no_code',?,?) "
+            "last_seen_project_revision,updated_at_ms,source_fingerprint) VALUES(?,?,?,'no_code',?,?,'') "
             "ON CONFLICT(project_id,function_identity) DO UPDATE SET input_fingerprint=excluded.input_fingerprint,"
-            "status='no_code',last_seen_project_revision=excluded.last_seen_project_revision,"
+            "status='no_code',source_fingerprint='',last_seen_project_revision=excluded.last_seen_project_revision,"
             "updated_at_ms=excluded.updated_at_ms;",
             std::array<std::string, 5>{project_id_, std::string(function_identity),
                                        std::string(current_input_fingerprint), std::to_string(project_revision), now});
@@ -518,13 +534,21 @@ public:
             return std::unexpected(terminal.error());
         const auto completed = connection_->execute_cached(
             "UPDATE runtime_tasks SET status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
-            "completed_at_ms=?,updated_at_ms=?,last_error='' WHERE task_id=? AND status='running' AND lease_owner=?;",
-            std::array<std::string, 5>{std::string(result_key), now, now, task_id_text, std::string(lease_owner)});
+            "active_run_id=0,pause_requested=0,completed_at_ms=?,updated_at_ms=?,last_error='' WHERE task_id=? "
+            "AND status='running' AND current_run_id=? AND active_run_id=? AND lease_owner=?;",
+            std::array<std::string, 7>{std::string(result_key), now, now, task_id_text, std::to_string(run_id),
+                                       std::to_string(run_id), std::string(lease_owner)});
         if (!completed)
             return std::unexpected(completed.error());
         if (*completed != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "No-code task lease changed before atomic completion"));
+        const auto run_completed = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status='completed',result_key=?,completed_at_ms=?,updated_at_ms=? "
+            "WHERE run_id=? AND status='running';",
+            std::array<std::string, 4>{std::string(result_key), now, now, std::to_string(run_id)});
+        if (!run_completed)
+            return std::unexpected(run_completed.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return ArtifactPublicationStatus::published;
@@ -582,9 +606,12 @@ public:
     /// @param lease_owner Owner token that must still hold the task's running lease.
     /// @return Published when this task is still the newest generation, or superseded after terminalizing stale work.
     [[nodiscard]] core::Result<ArtifactPublicationStatus>
-    authorize_output_publication(std::uint64_t task_id, std::string_view function_identity,
+    authorize_output_publication(std::uint64_t task_id, std::uint64_t run_id,
+                                 std::string_view function_identity,
                                  std::string_view lease_owner) {
-        if (task_id == 0U || task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        if (task_id == 0U || run_id == 0U ||
+            task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            run_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             function_identity.empty() || lease_owner.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Source publication requires a valid task, function, and lease"));
@@ -593,46 +620,30 @@ public:
         if (!transaction)
             return std::unexpected(transaction.error());
         const auto task_id_text = std::to_string(task_id);
-        const std::array<std::string, 3> owner_values{task_id_text, std::string(function_identity),
-                                                      std::string(lease_owner)};
+        const std::array<std::string, 5> owner_values{task_id_text, std::to_string(run_id), std::to_string(run_id),
+                                                      std::string(function_identity), std::string(lease_owner)};
         const auto running_task = connection_->query_text_rows(
-            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND active_run_id=? "
+            "AND queue_name='decompilation' "
             "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
-            owner_values);
+            std::array<std::string, 4>{owner_values[0], owner_values[1], owner_values[3], owner_values[4]});
         if (!running_task)
             return std::unexpected(running_task.error());
         if (running_task->size() != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Source task no longer owns its durable queue lease"));
-        const auto latest_task = connection_->query_text_rows(
-            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-            "AND task_kind='decompile_function' AND function_identity=?;",
-            std::array<std::string, 1>{std::string(function_identity)});
-        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
-            return std::unexpected(latest_task ? core::Error::make(
-                                                    core::DiagnosticCode::projection_failure,
-                                                    "Runtime queue generation query returned an invalid row")
-                                               : latest_task.error());
-        const auto latest_task_id = dependency_index_detail::parse_u64(
-            latest_task->front().front(), "latest source task identity");
-        if (!latest_task_id)
-            return std::unexpected(latest_task_id.error());
-        if (*latest_task_id <= task_id) {
+        const auto latest_run_id = latest_function_run_locked(function_identity);
+        if (!latest_run_id)
+            return std::unexpected(latest_run_id.error());
+        if (*latest_run_id <= run_id) {
             if (const auto committed = transaction->commit(); !committed)
                 return std::unexpected(committed.error());
             return ArtifactPublicationStatus::published;
         }
         const auto now = std::to_string(now_milliseconds());
-        const auto superseded = connection_->execute_cached(
-            "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
-            "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
-            "AND lease_owner=?;",
-            std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
-        if (!superseded)
-            return std::unexpected(superseded.error());
-        if (*superseded != 1)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict, "Source-task successor advanced before stale work was fenced"));
+        const auto fenced = terminalize_stale_run_locked(task_id, run_id, lease_owner, now);
+        if (!fenced)
+            return std::unexpected(fenced.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return ArtifactPublicationStatus::superseded;
@@ -645,10 +656,14 @@ public:
     /// @param result_key Bounded key describing the durable source output without embedding its contents.
     /// @return Published or superseded disposition after one SQLite transaction, or a lease/storage error.
     [[nodiscard]] core::Result<ArtifactPublicationStatus>
-    complete_after_output_publication(std::uint64_t task_id, std::string_view function_identity,
+    complete_after_output_publication(std::uint64_t task_id, std::uint64_t run_id,
+                                      std::string_view function_identity, std::string_view input_fingerprint,
                                       std::string_view lease_owner, std::string_view result_key) {
-        if (task_id == 0U || task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
-            function_identity.empty() || lease_owner.empty() || result_key.empty() || result_key.size() > 512U)
+        if (task_id == 0U || run_id == 0U ||
+            task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            run_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            function_identity.empty() || input_fingerprint.empty() || lease_owner.empty() || result_key.empty() ||
+            result_key.size() > 512U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Source-task completion requires a valid task, function, lease, and bounded result key"));
@@ -658,57 +673,60 @@ public:
         if (!transaction)
             return std::unexpected(transaction.error());
         const auto task_id_text = std::to_string(task_id);
-        const std::array<std::string, 3> owner_values{task_id_text, std::string(function_identity),
-                                                      std::string(lease_owner)};
+        const std::array<std::string, 5> owner_values{task_id_text, std::to_string(run_id), std::to_string(run_id),
+                                                      std::string(function_identity), std::string(lease_owner)};
         const auto running_task = connection_->query_text_rows(
-            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND active_run_id=? "
+            "AND queue_name='decompilation' "
             "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
-            owner_values);
+            std::array<std::string, 4>{owner_values[0], owner_values[1], owner_values[3], owner_values[4]});
         if (!running_task)
             return std::unexpected(running_task.error());
         if (running_task->size() != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Source task no longer owns its durable queue lease"));
 
-        const auto latest_task = connection_->query_text_rows(
-            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-            "AND task_kind='decompile_function' AND function_identity=?;",
-            std::array<std::string, 1>{std::string(function_identity)});
-        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
-            return std::unexpected(latest_task ? core::Error::make(
-                                                    core::DiagnosticCode::projection_failure,
-                                                    "Runtime queue generation query returned an invalid row")
-                                               : latest_task.error());
-        const auto latest_task_id = dependency_index_detail::parse_u64(
-            latest_task->front().front(), "latest source task identity");
-        if (!latest_task_id)
-            return std::unexpected(latest_task_id.error());
+        const auto latest_run_id = latest_function_run_locked(function_identity);
+        if (!latest_run_id)
+            return std::unexpected(latest_run_id.error());
         const auto now = std::to_string(now_milliseconds());
-        if (*latest_task_id > task_id) {
-            const auto superseded = connection_->execute_cached(
-                "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
-                "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
-                "AND lease_owner=?;",
-                std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
-            if (!superseded)
-                return std::unexpected(superseded.error());
-            if (*superseded != 1)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict, "Source-task successor advanced before stale work was fenced"));
+        if (*latest_run_id > run_id) {
+            const auto fenced = terminalize_stale_run_locked(task_id, run_id, lease_owner, now);
+            if (!fenced)
+                return std::unexpected(fenced.error());
             if (const auto committed = transaction->commit(); !committed)
                 return std::unexpected(committed.error());
             return ArtifactPublicationStatus::superseded;
         }
 
+        // Generated-source completeness is independent from dependency extraction coverage. Record the exact
+        // fingerprint only after the publisher confirms both files reached disk; stale generations cannot satisfy it.
+        const auto source_published = connection_->execute_cached(
+            "UPDATE dependency_backfill_functions SET source_fingerprint=input_fingerprint,updated_at_ms=? "
+            "WHERE project_id=? AND function_identity=? AND input_fingerprint=? AND status<>'removed';",
+            std::array<std::string, 4>{now, project_id_, std::string(function_identity),
+                                       std::string(input_fingerprint)});
+        if (!source_published)
+            return std::unexpected(source_published.error());
+
         const auto completed = connection_->execute_cached(
-            "UPDATE runtime_tasks SET status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
-            "completed_at_ms=?,updated_at_ms=?,last_error='' WHERE task_id=? AND status='running' AND lease_owner=?;",
-            std::array<std::string, 5>{std::string(result_key), now, now, task_id_text, std::string(lease_owner)});
+            "UPDATE runtime_tasks SET input_fingerprint=?,status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
+            "active_run_id=0,completed_at_ms=?,updated_at_ms=?,last_error='',pause_requested=0 "
+            "WHERE task_id=? AND status='running' AND active_run_id=? AND current_run_id=? AND lease_owner=?;",
+            std::array<std::string, 8>{std::string(input_fingerprint), std::string(result_key), now, now,
+                                       task_id_text, std::to_string(run_id), std::to_string(run_id),
+                                       std::string(lease_owner)});
         if (!completed)
             return std::unexpected(completed.error());
         if (*completed != 1)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "Source-task lease changed before generated files were completed"));
+        const auto run_completed = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status='completed',result_key=?,completed_at_ms=?,updated_at_ms=? "
+            "WHERE run_id=? AND status='running';",
+            std::array<std::string, 4>{std::string(result_key), now, now, std::to_string(run_id)});
+        if (!run_completed)
+            return std::unexpected(run_completed.error());
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
         return ArtifactPublicationStatus::published;
@@ -729,7 +747,9 @@ private:
             artifact.project_revision != dependencies.project_revision ||
             artifact.project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             artifact.task_id == 0U ||
-            artifact.task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            artifact.task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            (lease_owner && (artifact.run_id == 0U ||
+                             artifact.run_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Artifact and dependency generations must identify the same function, input, and project revision"));
@@ -747,72 +767,60 @@ private:
             const std::array<std::string, 3> current_task_values{
                 std::to_string(artifact.task_id), artifact.function_identity, std::string(*lease_owner)};
             const auto current_task = connection_->query_text_rows(
-                "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+                "SELECT current_run_id,active_run_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
                 "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
                 current_task_values);
             if (!current_task)
                 return std::unexpected(current_task.error());
-            if (current_task->size() != 1U)
+            if (current_task->size() != 1U || current_task->front().size() != 2U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict, "Decompilation task no longer owns its durable queue lease",
                     "Allow the current lease owner or recovered successor to publish this function."));
-
-            const auto latest_task = connection_->query_text_rows(
-                "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-                "AND task_kind='decompile_function' AND function_identity=?;",
-                std::array<std::string, 1>{artifact.function_identity});
-            if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
-                return std::unexpected(latest_task ? core::Error::make(
-                                                        core::DiagnosticCode::projection_failure,
-                                                        "Runtime queue generation query returned an invalid row")
-                                                   : latest_task.error());
-            const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
-                                                                           "latest decompilation task identity");
-            if (!latest_task_id)
-                return std::unexpected(latest_task_id.error());
-            if (*latest_task_id > artifact.task_id) {
-                const auto now = std::to_string(now_milliseconds());
-                const auto superseded = connection_->execute_cached(
-                    "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
-                    "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
-                    "AND lease_owner=?;",
-                    std::array<std::string, 4>{now, now, std::to_string(artifact.task_id), std::string(*lease_owner)});
-                if (!superseded)
-                    return std::unexpected(superseded.error());
-                if (*superseded != 1)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::conflict, "Decompilation successor advanced while superseding stale work"));
+            const auto current_run = dependency_index_detail::parse_u64(
+                current_task->front()[0], "current decompilation run identity");
+            const auto active_run = dependency_index_detail::parse_u64(
+                current_task->front()[1], "active decompilation run identity");
+            if (!current_run || !active_run)
+                return std::unexpected(!current_run ? current_run.error() : active_run.error());
+            const auto latest_run = latest_function_run_locked(artifact.function_identity);
+            if (!latest_run)
+                return std::unexpected(latest_run.error());
+            if (*active_run != artifact.run_id || *current_run != artifact.run_id || *latest_run > artifact.run_id) {
+                const auto fenced = terminalize_stale_run_locked(artifact.task_id, artifact.run_id, *lease_owner, now);
+                if (!fenced)
+                    return std::unexpected(fenced.error());
                 if (const auto committed = transaction->commit(); !committed)
                     return std::unexpected(committed.error());
                 telemetry::log(telemetry::Severity::info, "dependency_index",
-                               "A newer queued generation superseded an older decompilation result",
-                               std::array{telemetry::Field{"recode.function.id", artifact.function_identity},
-                                          telemetry::Field{"recode.task.id",
-                                                           static_cast<std::int64_t>(artifact.task_id)}});
+                               "A stale decompilation run was prevented from publishing", std::array{
+                                   telemetry::Field{"recode.function.id", artifact.function_identity},
+                                   telemetry::Field{"recode.task.id", static_cast<std::int64_t>(artifact.task_id)},
+                                   telemetry::Field{"recode.task.run_id", static_cast<std::int64_t>(artifact.run_id)}});
                 return ArtifactPublicationStatus::superseded;
             }
         }
-        const std::array<std::string, 10> artifact_values{
+        const std::array<std::string, 11> artifact_values{
             artifact.function_identity, artifact.input_fingerprint, std::to_string(artifact.project_revision),
-            std::to_string(artifact.task_id), "1", artifact.artifact_json, artifact.cfg_json, artifact.dfg_json,
-            artifact.inferred_prototype_json, digest};
+            std::to_string(artifact.task_id), std::to_string(artifact.run_id), "1", artifact.artifact_json,
+            artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json, digest};
         const auto saved = connection_->execute_cached(
             "INSERT INTO function_artifacts(function_identity,input_fingerprint,project_revision,source_task_id,"
-            "schema_version,artifact_json,cfg_json,dfg_json,inferred_prototype_json,digest,updated_at_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(function_identity) DO UPDATE SET "
+            "source_task_run_id,schema_version,artifact_json,cfg_json,dfg_json,inferred_prototype_json,digest,updated_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(function_identity) DO UPDATE SET "
             "input_fingerprint=excluded.input_fingerprint,project_revision=excluded.project_revision,"
-            "source_task_id=excluded.source_task_id,schema_version=excluded.schema_version,"
+            "source_task_id=excluded.source_task_id,source_task_run_id=excluded.source_task_run_id,"
+            "schema_version=excluded.schema_version,"
             "artifact_json=excluded.artifact_json,cfg_json=excluded.cfg_json,dfg_json=excluded.dfg_json,"
             "inferred_prototype_json=excluded.inferred_prototype_json,digest=excluded.digest,"
-            "updated_at_ms=excluded.updated_at_ms WHERE excluded.source_task_id>=function_artifacts.source_task_id;",
-            std::array<std::string, 11>{artifact_values[0], artifact_values[1], artifact_values[2], artifact_values[3],
+            "updated_at_ms=excluded.updated_at_ms WHERE excluded.source_task_run_id>=function_artifacts.source_task_run_id;",
+            std::array<std::string, 12>{artifact_values[0], artifact_values[1], artifact_values[2], artifact_values[3],
                                         artifact_values[4], artifact_values[5], artifact_values[6], artifact_values[7],
-                                        artifact_values[8], artifact_values[9], now});
+                                        artifact_values[8], artifact_values[9], artifact_values[10], now});
         if (!saved)
             return std::unexpected(saved.error());
         if (*saved == 0)
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict, "An older decompilation task cannot replace a newer artifact",
+                core::DiagnosticCode::conflict, "An older decompilation run cannot replace a newer artifact",
                 "Let the queued successor finish; the previous artifact and dependency index remain current."));
         if (const auto removed = delete_function_rows(artifact.function_identity); !removed)
             return std::unexpected(removed.error());
@@ -822,8 +830,11 @@ private:
             static_cast<std::uint8_t>(dependencies.coverage)));
         const auto indexed_function = connection_->execute_cached(
             "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
-            "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,function_identity) "
-            "DO UPDATE SET input_fingerprint=excluded.input_fingerprint,status=excluded.status,"
+            "last_seen_project_revision,updated_at_ms,source_fingerprint) VALUES(?,?,?,?,?,?, '') "
+            "ON CONFLICT(project_id,function_identity) DO UPDATE SET "
+            "source_fingerprint=CASE WHEN dependency_backfill_functions.input_fingerprint<>excluded.input_fingerprint "
+            "THEN '' ELSE dependency_backfill_functions.source_fingerprint END,"
+            "input_fingerprint=excluded.input_fingerprint,status=excluded.status,"
             "last_seen_project_revision=excluded.last_seen_project_revision,updated_at_ms=excluded.updated_at_ms;",
             std::array<std::string, 6>{project_id_, artifact.function_identity, artifact.input_fingerprint,
                                        backfill_status, std::to_string(artifact.project_revision), now});
@@ -834,15 +845,24 @@ private:
             const auto result_key = "artifact:" + artifact.function_identity + ":" + std::to_string(artifact.task_id);
             const auto completed = connection_->execute_cached(
                 "UPDATE runtime_tasks SET input_fingerprint=?,requested_revision=?,status='completed',"
-                "lease_owner=NULL,lease_expires_at_ms=NULL,"
-                "completed_at_ms=?,updated_at_ms=?,result_key=? WHERE task_id=? AND status='running' AND lease_owner=?;",
-                std::array<std::string, 7>{artifact.input_fingerprint, std::to_string(artifact.project_revision), now, now,
-                                           result_key, std::to_string(artifact.task_id), std::string(*lease_owner)});
+                "lease_owner=NULL,lease_expires_at_ms=NULL,active_run_id=0,pause_requested=0,"
+                "completed_at_ms=?,updated_at_ms=?,result_key=? WHERE task_id=? AND status='running' "
+                "AND current_run_id=? AND active_run_id=? AND lease_owner=?;",
+                std::array<std::string, 9>{artifact.input_fingerprint, std::to_string(artifact.project_revision), now,
+                                           now, result_key, std::to_string(artifact.task_id),
+                                           std::to_string(artifact.run_id), std::to_string(artifact.run_id),
+                                           std::string(*lease_owner)});
             if (!completed)
                 return std::unexpected(completed.error());
             if (*completed != 1)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict, "Decompilation queue lease changed before artifact completion"));
+            const auto run_completed = connection_->execute_cached(
+                "UPDATE runtime_task_runs SET status='completed',result_key=?,completed_at_ms=?,updated_at_ms=? "
+                "WHERE run_id=? AND status='running';",
+                std::array<std::string, 4>{result_key, now, now, std::to_string(artifact.run_id)});
+            if (!run_completed)
+                return std::unexpected(run_completed.error());
         }
         if (const auto committed = transaction->commit(); !committed)
             return std::unexpected(committed.error());
@@ -876,28 +896,28 @@ public:
         if (!transaction)
             return std::unexpected(transaction.error());
         const auto rows = connection_->query_text_rows(
-            "SELECT input_fingerprint,project_revision,source_task_id,schema_version,artifact_json,cfg_json,dfg_json,"
-            "inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
+            "SELECT input_fingerprint,project_revision,source_task_id,source_task_run_id,schema_version,artifact_json,"
+            "cfg_json,dfg_json,inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
             std::array<std::string, 1>{std::string(function_identity)});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict, "No durable native artifact exists for RPC presentation caching"));
-        if (rows->front().size() != 9U)
+        if (rows->front().size() != 10U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Runtime artifact row has an invalid shape"));
         const auto& row = rows->front();
-        if (row[0] != input_fingerprint || row[3] != "1")
+        if (row[0] != input_fingerprint || row[4] != "1")
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
                 "RPC presentation belongs to a different or unsupported durable artifact generation"));
-        const auto source_task_id = dependency_index_detail::parse_u64(row[2], "artifact source task identity");
-        if (!source_task_id)
-            return std::unexpected(source_task_id.error());
+        const auto source_run_id = dependency_index_detail::parse_u64(row[3], "artifact source run identity");
+        if (!source_run_id)
+            return std::unexpected(source_run_id.error());
         const auto existing_digest = core::sha256_digest_hex(
-            dependency_index_detail::artifact_digest_material(row[4], row[5], row[6], row[7]));
-        if (existing_digest != row[8])
+            dependency_index_detail::artifact_digest_material(row[5], row[6], row[7], row[8]));
+        if (existing_digest != row[9])
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
                 "Runtime artifact failed its digest check before RPC presentation update"));
@@ -911,27 +931,17 @@ public:
                                                            "RPC presentation cache must be a valid JSON object")
                                                      : presentation_kind.error());
 
-        const auto latest_task = connection_->query_text_rows(
-            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-            "AND task_kind='decompile_function' AND function_identity=?;",
-            std::array<std::string, 1>{std::string(function_identity)});
-        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
-            return std::unexpected(latest_task ? core::Error::make(
-                                                    core::DiagnosticCode::projection_failure,
-                                                    "Runtime presentation generation query returned an invalid row")
-                                               : latest_task.error());
-        const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
-                                                                       "latest decompilation task identity");
-        if (!latest_task_id)
-            return std::unexpected(latest_task_id.error());
-        if (*latest_task_id > *source_task_id)
+        const auto latest_run_id = latest_function_run_locked(function_identity);
+        if (!latest_run_id)
+            return std::unexpected(latest_run_id.error());
+        if (*latest_run_id > *source_run_id)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::conflict,
                 "A newer decompilation request invalidated RPC presentation caching"));
 
         const auto projected = connection_->query_text_rows(
             "SELECT json_set(?, '$.rpcArtifact', json(?));",
-            std::array<std::string, 2>{row[4], std::string(presentation_json)});
+            std::array<std::string, 2>{row[5], std::string(presentation_json)});
         if (!projected || projected->size() != 1U || projected->front().size() != 1U)
             return std::unexpected(projected ? core::Error::make(
                                                   core::DiagnosticCode::projection_failure,
@@ -939,12 +949,12 @@ public:
                                              : projected.error());
         const auto& updated_artifact_json = projected->front().front();
         const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
-            updated_artifact_json, row[5], row[6], row[7]));
+            updated_artifact_json, row[6], row[7], row[8]));
         const auto updated = connection_->execute_cached(
             "UPDATE function_artifacts SET artifact_json=?,digest=?,updated_at_ms=? "
-            "WHERE function_identity=? AND input_fingerprint=? AND source_task_id=? AND schema_version=1;",
+            "WHERE function_identity=? AND input_fingerprint=? AND source_task_run_id=? AND schema_version=1;",
             std::array<std::string, 6>{updated_artifact_json, digest, std::to_string(now_milliseconds()),
-                                       std::string(function_identity), std::string(input_fingerprint), row[2]});
+                                       std::string(function_identity), std::string(input_fingerprint), row[3]});
         if (!updated)
             return std::unexpected(updated.error());
         if (*updated != 1)
@@ -964,47 +974,38 @@ public:
                                                      "Artifact reads require a function and input fingerprint"));
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
-            "SELECT input_fingerprint,project_revision,source_task_id,schema_version,artifact_json,cfg_json,dfg_json,"
-            "inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
+            "SELECT input_fingerprint,project_revision,source_task_id,source_task_run_id,schema_version,artifact_json,"
+            "cfg_json,dfg_json,inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
             std::array<std::string, 1>{std::string(function_identity)});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<FunctionArtifactEnvelope>{};
-        if (rows->front().size() != 9U)
+        if (rows->front().size() != 10U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Runtime artifact row has an invalid shape"));
         const auto& row = rows->front();
-        if (row[0] != input_fingerprint || row[3] != "1")
+        if (row[0] != input_fingerprint || row[4] != "1")
             return std::optional<FunctionArtifactEnvelope>{};
         const auto revision = dependency_index_detail::parse_u64(row[1], "artifact project revision");
         const auto task_id = dependency_index_detail::parse_u64(row[2], "artifact source task identity");
-        if (!revision || !task_id)
-            return std::unexpected(!revision ? revision.error() : task_id.error());
-        const auto latest_task = connection_->query_text_rows(
-            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
-            "AND task_kind='decompile_function' AND function_identity=?;",
-            std::array<std::string, 1>{std::string(function_identity)});
-        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
-            return std::unexpected(latest_task ? core::Error::make(
-                                                    core::DiagnosticCode::projection_failure,
-                                                    "Runtime artifact generation query returned an invalid row")
-                                               : latest_task.error());
-        const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
-                                                                       "latest decompilation task identity");
-        if (!latest_task_id)
-            return std::unexpected(latest_task_id.error());
-        // Any later durable request invalidates the old read immediately, including gated, retrying, or failed work.
-        if (*latest_task_id > *task_id)
+        const auto run_id = dependency_index_detail::parse_u64(row[3], "artifact source run identity");
+        if (!revision || !task_id || !run_id)
+            return std::unexpected(!revision ? revision.error() : !task_id ? task_id.error() : run_id.error());
+        const auto latest_run_id = latest_function_run_locked(function_identity);
+        if (!latest_run_id)
+            return std::unexpected(latest_run_id.error());
+        // Any later durable execution invalidates this result immediately, including pending/retrying runs.
+        if (*latest_run_id > *run_id)
             return std::optional<FunctionArtifactEnvelope>{};
         const auto expected_digest = core::sha256_digest_hex(
-            dependency_index_detail::artifact_digest_material(row[4], row[5], row[6], row[7]));
-        if (expected_digest != row[8])
+            dependency_index_detail::artifact_digest_material(row[5], row[6], row[7], row[8]));
+        if (expected_digest != row[9])
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "Runtime decompilation artifact failed its digest check",
                 "Requeue this function for decompilation; the sidecar artifact cannot be trusted."));
         return std::optional<FunctionArtifactEnvelope>{FunctionArtifactEnvelope{
-            std::string(function_identity), row[0], *revision, row[4], row[5], row[6], row[7], *task_id}};
+            std::string(function_identity), row[0], *revision, row[5], row[6], row[7], row[8], *task_id, *run_id}};
     }
 
     /// Returns a bounded keyset page using the reverse entity-to-function index.
@@ -1022,6 +1023,10 @@ public:
         const auto coverage = read_coverage_locked();
         if (!coverage)
             return std::unexpected(coverage.error());
+        if (coverage->source_ready_functions > coverage->total_functions)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Generated-source coverage exceeds the current function count"));
         const auto memory_region_alias = key.entity_kind == DependencyEntityKind::global_symbol
                                              ? dependency_index_detail::memory_region_alias_for_global_symbol(
                                                    key.entity_id)
@@ -1087,10 +1092,10 @@ public:
         std::scoped_lock lock{mutex_};
         const auto stored = connection_->execute_cached(
             "INSERT INTO dependency_project_coverage(singleton,indexed_revision,total_functions,complete_functions,"
-            "status,updated_at_ms) VALUES(1,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+            "status,updated_at_ms,source_ready_functions) VALUES(1,?,?,?,?,?,0) ON CONFLICT(singleton) DO UPDATE SET "
             "indexed_revision=excluded.indexed_revision,total_functions=excluded.total_functions,"
             "complete_functions=excluded.complete_functions,status=excluded.status,"
-            "updated_at_ms=excluded.updated_at_ms;",
+            "updated_at_ms=excluded.updated_at_ms,source_ready_functions=0;",
             std::array<std::string, 5>{std::to_string(project_revision), std::to_string(total_functions),
                                        std::to_string(complete_functions), status,
                                        std::to_string(now_milliseconds())});
@@ -1475,11 +1480,13 @@ public:
                     "Backfill rows require stable function and input identities"));
             const auto staged = connection_->execute_cached(
                 "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
-                "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,'pending',?,?) "
+                "last_seen_project_revision,updated_at_ms,source_fingerprint) VALUES(?,?,?,'pending',?,?,'') "
                 "ON CONFLICT(project_id,function_identity) DO UPDATE SET "
                 "status=CASE WHEN dependency_backfill_functions.input_fingerprint<>excluded.input_fingerprint OR "
                 "dependency_backfill_functions.status='removed' THEN 'pending' ELSE dependency_backfill_functions.status "
-                "END,input_fingerprint=excluded.input_fingerprint,last_seen_project_revision="
+                "END,source_fingerprint=CASE WHEN dependency_backfill_functions.input_fingerprint<>excluded.input_fingerprint "
+                "OR dependency_backfill_functions.status='removed' THEN '' ELSE "
+                "dependency_backfill_functions.source_fingerprint END,input_fingerprint=excluded.input_fingerprint,last_seen_project_revision="
                 "excluded.last_seen_project_revision,updated_at_ms=excluded.updated_at_ms;",
                 std::array<std::string, 5>{project_id_, function_identity, input_fingerprint,
                                            std::to_string(*project_revision), now});
@@ -1593,8 +1600,9 @@ public:
                 continue;
             const auto pending = connection_->execute_cached(
                 "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
-                "updated_at_ms) VALUES(?,?,'','pending',?) ON CONFLICT(project_id,function_identity) DO UPDATE SET "
-                "status='pending',updated_at_ms=excluded.updated_at_ms;",
+                "updated_at_ms,source_fingerprint) VALUES(?,?,'','pending',?,'') "
+                "ON CONFLICT(project_id,function_identity) DO UPDATE SET status='pending',source_fingerprint='',"
+                "updated_at_ms=excluded.updated_at_ms;",
                 std::array<std::string, 3>{project_id_, function_identity, now});
             if (!pending)
                 return std::unexpected(pending.error());
@@ -1617,8 +1625,9 @@ public:
             return std::unexpected(deleted.error());
         const auto marked = connection_->execute_cached(
             "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
-            "updated_at_ms) VALUES(?,?,'','removed',?) ON CONFLICT(project_id,function_identity) DO UPDATE SET "
-            "status='removed',updated_at_ms=excluded.updated_at_ms;",
+            "updated_at_ms,source_fingerprint) VALUES(?,?,'','removed',?,'') "
+            "ON CONFLICT(project_id,function_identity) DO UPDATE SET status='removed',source_fingerprint='',"
+            "updated_at_ms=excluded.updated_at_ms;",
             std::array<std::string, 3>{project_id_, std::string(function_identity),
                                        std::to_string(now_milliseconds())});
         if (!marked)
@@ -1656,6 +1665,65 @@ public:
         return page;
     }
 
+    /// Returns the compact work totals maintained by the dependency coverage watermark.
+    /// This reads one singleton row and does not scan the project-sized function registry.
+    [[nodiscard]] core::Result<DecompilationWorkSummary> decompilation_work_summary() const {
+        std::scoped_lock lock{mutex_};
+        const auto coverage = read_coverage_locked();
+        if (!coverage)
+            return std::unexpected(coverage.error());
+        const auto pending_sources = coverage->total_functions - coverage->source_ready_functions;
+        return DecompilationWorkSummary{coverage->total_functions, pending_sources,
+                                        coverage->indexed_revision};
+    }
+
+    /// Reads a bounded identity-keyset page from the durable function registry.
+    /// @param after_function_identity Exclusive identity cursor from the prior page.
+    /// @param limit Requested batch size, bounded to 500.
+    /// @param include_completed Include already-current functions for an explicit full restart.
+    [[nodiscard]] core::Result<DecompilationFunctionPage>
+    decompilation_function_page(std::string_view after_function_identity, std::uint32_t limit,
+                                bool include_completed = false,
+                                std::string_view through_function_identity = {}) const {
+        if (limit == 0U || limit > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Decompilation page limit must be from 1 through 500"));
+        std::scoped_lock lock{mutex_};
+        const std::array<std::string, 4> all_values{
+            project_id_, std::string(after_function_identity), std::string(through_function_identity),
+            std::to_string(limit)};
+        const std::array<std::string, 5> pending_values{
+            project_id_, std::string(after_function_identity), std::string(through_function_identity),
+            std::string(through_function_identity), std::to_string(limit)};
+        const auto rows = include_completed
+                              ? connection_->query_text_rows(
+                                    "SELECT function_identity,input_fingerprint FROM dependency_backfill_functions "
+                                    "WHERE project_id=? AND status NOT IN ('no_code','removed') "
+                                    "AND function_identity>? AND (?='' OR function_identity<=?) "
+                                    "ORDER BY function_identity ASC LIMIT ?;",
+                                    all_values)
+                              : connection_->query_text_rows(
+                                    "SELECT function_identity,input_fingerprint FROM dependency_backfill_functions "
+                                    "WHERE project_id=? AND status NOT IN ('no_code','removed') "
+                                    "AND (source_fingerprint='' OR source_fingerprint<>input_fingerprint) "
+                                    "AND function_identity>? AND (?='' OR function_identity<=?) "
+                                    "ORDER BY function_identity ASC LIMIT ?;",
+                                    pending_values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        DecompilationFunctionPage page;
+        page.functions.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Decompilation function page returned a malformed row"));
+            page.functions.push_back(DecompilationFunction{row[0], row[1]});
+        }
+        if (rows->size() == limit && !rows->empty() && through_function_identity.empty())
+            page.next_cursor = rows->back()[0];
+        return page;
+    }
+
     /// Recomputes the coverage aggregate from the staged function registry after the queue reaches quiescence.
     /// @param project_revision Current recovered project revision after all relevant durable jobs have published.
     /// @return Updated project coverage, or storage/backfill progress diagnostics.
@@ -1668,31 +1736,35 @@ public:
             return set_coverage(project_revision, 0U, 0U);
         std::scoped_lock lock{mutex_};
         const auto counts = connection_->query_text_rows(
-            "SELECT count(*),sum(CASE WHEN status IN ('complete','no_code') THEN 1 ELSE 0 END) FROM "
+            "SELECT count(*),sum(CASE WHEN status IN ('complete','no_code') THEN 1 ELSE 0 END),"
+            "sum(CASE WHEN status='no_code' OR (source_fingerprint<>'' AND source_fingerprint=input_fingerprint) "
+            "THEN 1 ELSE 0 END) FROM "
             "dependency_backfill_functions WHERE project_id=? AND status<>'removed';",
             std::array<std::string, 1>{project_id_});
         if (!counts)
             return std::unexpected(counts.error());
-        if (counts->size() != 1U || counts->front().size() != 2U)
+        if (counts->size() != 1U || counts->front().size() != 3U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Backfill coverage aggregate returned an invalid row"));
         const auto total = dependency_index_detail::parse_u64(counts->front()[0], "backfill total functions");
         const auto complete = dependency_index_detail::parse_u64(counts->front()[1], "backfill complete functions");
-        if (!total || !complete)
-            return std::unexpected(!total ? total.error() : complete.error());
+        const auto source_ready = dependency_index_detail::parse_u64(counts->front()[2], "source-ready functions");
+        if (!total || !complete || !source_ready)
+            return std::unexpected(!total ? total.error() : !complete ? complete.error() : source_ready.error());
         constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        if (project_revision > maximum)
+        if (project_revision > maximum || *source_ready > *total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Coverage revision exceeds SQLite's supported range"));
+                                                     "Coverage revision or source-ready count exceeds its supported range"));
         const auto status = *total == *complete ? "complete" : *complete == 0U ? "unknown" : "partial";
         const auto stored = connection_->execute_cached(
             "INSERT INTO dependency_project_coverage(singleton,indexed_revision,total_functions,complete_functions,"
-            "status,updated_at_ms) VALUES(1,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+            "status,updated_at_ms,source_ready_functions) VALUES(1,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
             "indexed_revision=excluded.indexed_revision,total_functions=excluded.total_functions,"
             "complete_functions=excluded.complete_functions,status=excluded.status,"
-            "updated_at_ms=excluded.updated_at_ms;",
-            std::array<std::string, 5>{std::to_string(project_revision), std::to_string(*total),
-                                       std::to_string(*complete), status, std::to_string(now_milliseconds())});
+            "updated_at_ms=excluded.updated_at_ms,source_ready_functions=excluded.source_ready_functions;",
+            std::array<std::string, 6>{std::to_string(project_revision), std::to_string(*total),
+                                       std::to_string(*complete), status, std::to_string(now_milliseconds()),
+                                       std::to_string(*source_ready)});
         if (!stored)
             return std::unexpected(stored.error());
         return {};
@@ -1792,7 +1864,8 @@ private:
         if (const auto schema = connection_->execute(
                 "CREATE TABLE IF NOT EXISTS runtime_schema_versions(component TEXT PRIMARY KEY,version INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS function_artifacts(function_identity TEXT PRIMARY KEY,input_fingerprint TEXT "
-                "NOT NULL,project_revision INTEGER NOT NULL,source_task_id INTEGER NOT NULL,schema_version INTEGER NOT NULL,"
+                "NOT NULL,project_revision INTEGER NOT NULL,source_task_id INTEGER NOT NULL,"
+                "source_task_run_id INTEGER NOT NULL DEFAULT 0,schema_version INTEGER NOT NULL,"
                 "artifact_json TEXT NOT NULL,cfg_json TEXT NOT NULL,dfg_json TEXT NOT NULL,inferred_prototype_json TEXT "
                 "NOT NULL,digest TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS dependency_coverage(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
@@ -1818,11 +1891,13 @@ private:
                 "function_identity,site_identity);"
                 "CREATE TABLE IF NOT EXISTS dependency_project_coverage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
                 "indexed_revision INTEGER NOT NULL,total_functions INTEGER NOT NULL,complete_functions INTEGER NOT NULL,"
-                "status TEXT NOT NULL CHECK(status IN ('complete','partial','unknown')),updated_at_ms INTEGER NOT NULL);"
+                "status TEXT NOT NULL CHECK(status IN ('complete','partial','unknown')),updated_at_ms INTEGER NOT NULL,"
+                "source_ready_functions INTEGER NOT NULL DEFAULT 0 CHECK(source_ready_functions>=0));"
                 "CREATE TABLE IF NOT EXISTS dependency_backfill_functions(project_id TEXT NOT NULL,function_identity TEXT "
                 "NOT NULL,input_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN "
                 "('pending','complete','partial','unknown','removed','no_code')),updated_at_ms INTEGER NOT NULL,"
                 "last_seen_project_revision INTEGER NOT NULL DEFAULT 0,"
+                "source_fingerprint TEXT NOT NULL DEFAULT '',"
                 "PRIMARY KEY(project_id,function_identity));"
                 "CREATE INDEX IF NOT EXISTS dependency_backfill_uncovered ON dependency_backfill_functions(project_id,"
                 "status,function_identity);"
@@ -1848,12 +1923,12 @@ private:
                 dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored > 6U)
+            if (*stored > 8U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
                     "Back up the project and open it with a backend that supports this sidecar version."));
-            if (*stored == 6U)
-                return {};
+            if (*stored == 8U)
+                return ensure_source_coverage_support();
             auto current_version = *stored;
             if (current_version < 4U) {
                 const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
@@ -1931,13 +2006,142 @@ private:
                     "UPDATE runtime_schema_versions SET version='6' WHERE component='dependency_index';");
                 if (!migrated)
                     return std::unexpected(migrated.error());
+                current_version = 6U;
             }
-            return {};
+            // Version 7 fences durable artifacts by execution run instead of stable task row identity.
+            if (current_version < 7U) {
+                const auto columns = connection_->query_text_rows("PRAGMA table_info(function_artifacts);");
+                if (!columns)
+                    return std::unexpected(columns.error());
+                const bool has_source_run = std::ranges::any_of(*columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "source_task_run_id";
+                });
+                if (!has_source_run) {
+                    const auto altered = connection_->execute(
+                        "ALTER TABLE function_artifacts ADD COLUMN source_task_run_id INTEGER NOT NULL DEFAULT 0;");
+                    if (!altered)
+                        return std::unexpected(altered.error());
+                }
+                // Older dependency-index sidecars can predate the task queue entirely. Keep the
+                // artifact generation at zero when no run history exists; the queue owns creating
+                // runtime_task_runs later, and zero remains the correct legacy generation.
+                const auto task_run_table = connection_->query_text_rows(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_task_runs';");
+                if (!task_run_table)
+                    return std::unexpected(task_run_table.error());
+                if (!task_run_table->empty()) {
+                    const auto backfilled = connection_->execute(
+                        "UPDATE function_artifacts SET source_task_run_id=COALESCE((SELECT MAX(run_id) "
+                        "FROM runtime_task_runs WHERE task_id=function_artifacts.source_task_id),0) "
+                        "WHERE source_task_run_id=0;");
+                    if (!backfilled)
+                        return std::unexpected(backfilled.error());
+                }
+                const auto migrated = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='7' WHERE component='dependency_index';");
+                if (!migrated)
+                    return std::unexpected(migrated.error());
+                current_version = 7U;
+            }
+            // Version 8 separates generated-source completion from dependency extraction coverage. Existing
+            // completed source tasks seed the exact fingerprint marker through a selective partial task index.
+            if (current_version < 8U) {
+                const auto function_columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
+                if (!function_columns)
+                    return std::unexpected(function_columns.error());
+                const bool has_source_fingerprint = std::ranges::any_of(*function_columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "source_fingerprint";
+                });
+                if (!has_source_fingerprint) {
+                    if (const auto altered = connection_->execute(
+                            "ALTER TABLE dependency_backfill_functions ADD COLUMN source_fingerprint TEXT NOT NULL "
+                            "DEFAULT '';" ); !altered)
+                        return std::unexpected(altered.error());
+                }
+                const auto coverage_columns = connection_->query_text_rows("PRAGMA table_info(dependency_project_coverage);");
+                if (!coverage_columns)
+                    return std::unexpected(coverage_columns.error());
+                const bool has_source_ready_count = std::ranges::any_of(*coverage_columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "source_ready_functions";
+                });
+                if (!has_source_ready_count) {
+                    if (const auto altered = connection_->execute(
+                            "ALTER TABLE dependency_project_coverage ADD COLUMN source_ready_functions INTEGER NOT NULL "
+                            "DEFAULT 0 CHECK(source_ready_functions>=0);"); !altered)
+                        return std::unexpected(altered.error());
+                }
+                const auto task_table = connection_->query_text_rows(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_tasks';");
+                if (!task_table)
+                    return std::unexpected(task_table.error());
+                if (!task_table->empty()) {
+                    if (const auto task_index = connection_->execute(
+                            "CREATE INDEX IF NOT EXISTS runtime_tasks_source_publication_lookup "
+                            "ON runtime_tasks(function_identity,input_fingerprint) "
+                            "WHERE queue_name='decompilation' AND task_kind='decompile_function' "
+                            "AND status='completed' AND result_key GLOB 'source:*';"); !task_index)
+                        return std::unexpected(task_index.error());
+                    if (const auto seeded = connection_->execute(
+                            "UPDATE dependency_backfill_functions AS f SET source_fingerprint=f.input_fingerprint "
+                            "WHERE f.input_fingerprint<>'' AND f.status<>'removed' AND EXISTS (SELECT 1 FROM runtime_tasks t "
+                            "WHERE t.queue_name='decompilation' AND t.task_kind='decompile_function' "
+                            "AND t.status='completed' AND t.result_key GLOB 'source:*' "
+                            "AND t.function_identity=f.function_identity AND t.input_fingerprint=f.input_fingerprint);"); !seeded)
+                        return std::unexpected(seeded.error());
+                }
+                if (const auto reconciled = connection_->execute_cached(
+                        "UPDATE dependency_project_coverage SET source_ready_functions=CASE WHEN total_functions="
+                        "(SELECT count(*) FROM dependency_backfill_functions WHERE project_id=? AND status<>'removed') "
+                        "THEN COALESCE((SELECT sum(CASE "
+                        "WHEN status='no_code' OR (source_fingerprint<>'' AND source_fingerprint=input_fingerprint) "
+                        "THEN 1 ELSE 0 END) FROM dependency_backfill_functions WHERE project_id=? "
+                        "AND status<>'removed'),0) ELSE 0 END WHERE singleton=1;",
+                        std::array<std::string, 2>{project_id_, project_id_}); !reconciled)
+                    return std::unexpected(reconciled.error());
+                if (const auto migrated = connection_->execute_cached(
+                        "UPDATE runtime_schema_versions SET version='8' WHERE component='dependency_index';"); !migrated)
+                    return std::unexpected(migrated.error());
+            }
+            return ensure_source_coverage_support();
         }
         if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','6');");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','8');");
             !recorded)
             return std::unexpected(recorded.error());
+        return ensure_source_coverage_support();
+    }
+
+    /// Installs narrow indexes and trigger-maintained source coverage without scanning current project rows.
+    [[nodiscard]] core::Result<void> ensure_source_coverage_support() {
+        if (const auto support = connection_->execute(
+                "CREATE INDEX IF NOT EXISTS dependency_backfill_source_pending "
+                "ON dependency_backfill_functions(project_id,function_identity,input_fingerprint) "
+                "WHERE status NOT IN ('no_code','removed') AND "
+                "(source_fingerprint='' OR source_fingerprint<>input_fingerprint);"
+                "CREATE INDEX IF NOT EXISTS dependency_backfill_source_ready "
+                "ON dependency_backfill_functions(project_id,function_identity) "
+                "WHERE status='no_code' OR (source_fingerprint<>'' AND source_fingerprint=input_fingerprint);"
+                "CREATE TRIGGER IF NOT EXISTS dependency_source_coverage_insert "
+                "AFTER INSERT ON dependency_backfill_functions BEGIN "
+                "UPDATE dependency_project_coverage SET source_ready_functions=source_ready_functions+CASE "
+                "WHEN NEW.status<>'removed' AND (NEW.status='no_code' OR "
+                "(NEW.source_fingerprint<>'' AND NEW.source_fingerprint=NEW.input_fingerprint)) THEN 1 ELSE 0 END "
+                "WHERE singleton=1 AND total_functions>0; END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_source_coverage_update "
+                "AFTER UPDATE ON dependency_backfill_functions BEGIN "
+                "UPDATE dependency_project_coverage SET source_ready_functions=MAX(0,source_ready_functions+"
+                "CASE WHEN NEW.status<>'removed' AND (NEW.status='no_code' OR "
+                "(NEW.source_fingerprint<>'' AND NEW.source_fingerprint=NEW.input_fingerprint)) THEN 1 ELSE 0 END-"
+                "CASE WHEN OLD.status<>'removed' AND (OLD.status='no_code' OR "
+                "(OLD.source_fingerprint<>'' AND OLD.source_fingerprint=OLD.input_fingerprint)) THEN 1 ELSE 0 END) "
+                "WHERE singleton=1 AND total_functions>0; END;"
+                "CREATE TRIGGER IF NOT EXISTS dependency_source_coverage_delete "
+                "AFTER DELETE ON dependency_backfill_functions BEGIN "
+                "UPDATE dependency_project_coverage SET source_ready_functions=MAX(0,source_ready_functions-CASE "
+                "WHEN OLD.status<>'removed' AND (OLD.status='no_code' OR "
+                "(OLD.source_fingerprint<>'' AND OLD.source_fingerprint=OLD.input_fingerprint)) THEN 1 ELSE 0 END) "
+                "WHERE singleton=1 AND total_functions>0; END;"); !support)
+            return std::unexpected(support.error());
         return {};
     }
 
@@ -1947,6 +2151,43 @@ private:
         if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun)
             return std::unexpected(begun.error());
         return dependency_index_detail::Transaction{connection_};
+    }
+
+    /// Reads the newest execution generation for one function through the task-run identity index.
+    [[nodiscard]] core::Result<std::uint64_t> latest_function_run_locked(std::string_view function_identity) const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(run_id),0) FROM runtime_task_runs WHERE function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!rows || rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(rows ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Latest function run query returned an invalid row")
+                                        : rows.error());
+        return dependency_index_detail::parse_u64(rows->front().front(), "latest function run identity");
+    }
+
+    /// Closes one stale lease without overwriting a newer run already queued on the same stable task row.
+    [[nodiscard]] core::Result<void> terminalize_stale_run_locked(std::uint64_t task_id, std::uint64_t run_id,
+                                                                  std::string_view lease_owner,
+                                                                  std::string_view now) {
+        const auto task = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status=CASE WHEN current_run_id=? THEN 'superseded' ELSE 'pending' END,"
+            "active_run_id=0,lease_owner=NULL,lease_expires_at_ms=NULL,retry_at_ms=NULL,completed_at_ms=?,"
+            "updated_at_ms=?,result_key='superseded',pause_requested=0 WHERE task_id=? AND status='running' "
+            "AND active_run_id=? AND lease_owner=?;",
+            std::array<std::string, 6>{std::to_string(run_id), std::string(now), std::string(now),
+                                       std::to_string(task_id), std::to_string(run_id), std::string(lease_owner)});
+        if (!task)
+            return std::unexpected(task.error());
+        if (*task != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Stale decompilation run lost its active lease"));
+        const auto run = connection_->execute_cached(
+            "UPDATE runtime_task_runs SET status='superseded',result_key='superseded',completed_at_ms=?,"
+            "updated_at_ms=? WHERE run_id=? AND status IN ('pending','running','retry_wait','paused');",
+            std::array<std::string, 3>{std::string(now), std::string(now), std::to_string(run_id)});
+        if (!run)
+            return std::unexpected(run.error());
+        return {};
     }
 
     /// Validates stable identities and ensures every access path is stored in complete expression order.
@@ -2060,24 +2301,27 @@ private:
     /// @return Compact coverage totals, or a storage/shape diagnostic.
     [[nodiscard]] core::Result<DependencyCoverageSummary> read_coverage_locked() const {
         const auto rows = connection_->query_text_rows(
-            "SELECT indexed_revision,total_functions,complete_functions,status FROM dependency_project_coverage "
+            "SELECT indexed_revision,total_functions,complete_functions,status,source_ready_functions "
+            "FROM dependency_project_coverage "
             "WHERE singleton=1;");
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return DependencyCoverageSummary{};
-        if (rows->front().size() != 4U)
+        if (rows->front().size() != 5U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Dependency coverage row has an invalid shape"));
         const auto revision = dependency_index_detail::parse_u64(rows->front()[0], "coverage revision");
         const auto total = dependency_index_detail::parse_u64(rows->front()[1], "total function count");
         const auto complete = dependency_index_detail::parse_u64(rows->front()[2], "complete function count");
-        if (!revision || !total || !complete)
-            return std::unexpected(!revision ? revision.error() : !total ? total.error() : complete.error());
-        if (*complete > *total)
+        const auto source_ready = dependency_index_detail::parse_u64(rows->front()[4], "source-ready function count");
+        if (!revision || !total || !complete || !source_ready)
+            return std::unexpected(!revision ? revision.error() : !total ? total.error()
+                                                : !complete ? complete.error() : source_ready.error());
+        if (*complete > *total || *source_ready > *total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Dependency coverage counts exceed the current function count"));
-        return DependencyCoverageSummary{*revision, *total, *complete, *total - *complete,
+                                                     "Dependency or generated-source coverage exceeds the current function count"));
+        return DependencyCoverageSummary{*revision, *total, *complete, *total - *complete, *source_ready,
                                          rows->front()[3] == "complete" && *total == *complete};
     }
 

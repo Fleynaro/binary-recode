@@ -431,16 +431,13 @@ private:
 /// source generation and can be released during a gated lifecycle drain.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core and selects debugger, source-generation, and SQLite policies.
+    /// Starts one process-wide runtime core and selects debugger and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
-    /// @param function_generation_configuration Validated startup count cap loaded from the backend environment.
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
-        source::FunctionGenerationConfiguration function_generation_configuration = {},
         storage::SqliteRuntimeConfiguration sqlite_configuration = {})
-        : function_generation_configuration_(std::move(function_generation_configuration)),
-          runtime_(std::make_shared<project::RuntimeCore>(
+        : runtime_(std::make_shared<project::RuntimeCore>(
               project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
           debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
@@ -449,7 +446,6 @@ public:
               .query_state = query_state_,
               .listing_state = listing_state_,
               .source_state = source_state_,
-              .generation_configuration = function_generation_configuration_,
               .generation_worker = source_generation_worker_,
               .state_mutex = mutex_,
               .queued_task_waiters = queued_task_waiters_,
@@ -465,14 +461,6 @@ public:
               .address_string = [](const core::Address& address) { return address_string(address); },
               .parse_address = [](std::string_view address) { return parse_address(address); },
           }) {}
-
-    /// Starts the standard backend with explicitly resolved source-generation and SQLite policies.
-    /// @param function_generation_configuration Validated startup count cap loaded from the backend environment.
-    /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
-    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration,
-                            storage::SqliteRuntimeConfiguration sqlite_configuration = {})
-        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration),
-                         std::move(sqlite_configuration)) {}
 
     /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
@@ -699,19 +687,12 @@ public:
             return listing_rpc_service().settings_set(params);
         if (method == "source/tree") {
             bool background_generation{};
-            bool generate_all{};
             if (const auto* parameter = params.find("backgroundGeneration"); parameter != nullptr) {
                 if (!parameter->is_boolean())
                     throw RpcError{-32602, "backgroundGeneration must be a boolean"};
                 background_generation = parameter->boolean();
             }
-            if (const auto* parameter = params.find("generateAll"); parameter != nullptr) {
-                // This opt-in is intentionally separate from ordinary tree refreshes so a large project stays lazy.
-                if (!parameter->is_boolean())
-                    throw RpcError{-32602, "generateAll must be a boolean"};
-                generate_all = parameter->boolean();
-            }
-            return source_rpc_.source_tree(background_generation, generate_all);
+            return source_rpc_.source_tree(background_generation);
         }
         if (method == "source/tree/status")
             return source_rpc_.source_tree_status();
@@ -763,6 +744,12 @@ public:
             return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "taskQueue/startDecompileAll")
+            return TaskQueueRpcService{project_state_.facade}.start_decompile_all(params);
+        if (method == "taskQueue/control")
+            return TaskQueueRpcService{project_state_.facade}.control(params);
+        if (method == "taskQueue/runs")
+            return TaskQueueRpcService{project_state_.facade}.runs(params);
         if (method == "taskQueue/enqueueFunctions")
             return TaskQueueRpcService{project_state_.facade}.enqueue_functions(params);
         if (method == "taskQueue/list")
@@ -2219,8 +2206,6 @@ private:
         // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
         config.defer_task_dispatch_until_callbacks_registered = true;
         config.publish_decompilation_source_files = true;
-        config.automatic_decompilation_function_limit =
-            function_generation_configuration_.automatic_full_generation_limit;
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -3144,10 +3129,10 @@ private:
                 publish_failure(enabled.error().message);
                 throw RpcError{-32001, "Unable to start migrated project decompilation: " + enabled.error().message};
             }
-            // Keep migrated function generation behind the same configured automatic limit as ordinary opens;
-            // selected-function requests remain on demand. source/tree only builds its bounded inventory here.
+            // Project-wide function decompilation is opt-in through the durable task queue. Keep the migration-time
+            // source tree bounded to shared project files and inventory; it must not admit function tasks.
             outcome.stage = "materialize_generated_source_tree";
-            const auto generated_tree = source_rpc_.source_tree(true, false, true);
+            const auto generated_tree = source_rpc_.source_tree(true, true);
             std::size_t generated_type_header_count{};
             for (const auto& file : generated_tree.at("files").array())
                 if (file.at("kind").string() == "type-header")
@@ -4914,8 +4899,6 @@ private:
 
     /// State bundles are shared with endpoint collaborators without transferring their ownership.
 
-    /// Immutable startup policy for automatic full-source generation.
-    source::FunctionGenerationConfiguration function_generation_configuration_;
     /// Shared runtime services used by the project session.
     std::shared_ptr<project::RuntimeCore> runtime_;
     /// Debugger session registry owned by this backend service.

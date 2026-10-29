@@ -45,7 +45,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
         ("recode-runtime-rpc-ordinary-project-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService ordinary_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService ordinary_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created = ordinary_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-ordinary-project"},
                                                       {"name", "Ordinary user project"},
@@ -77,7 +77,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         ("recode-runtime-rpc-invalid-fixture-profile-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService invalid_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService invalid_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     expect_rpc_error(
         [&] {
             return invalid_service.handle(
@@ -238,11 +238,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         ("recode-runtime-rpc-gzf-import-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    source::FunctionGenerationConfiguration migration_generation_configuration;
-    // Exercise migration above its automatic cap: initialization must admit only one function, while selected
-    // decompiler requests below still share the durable queue and the explicit test sweep can opt into all functions.
-    migration_generation_configuration.automatic_full_generation_limit = 1U;
-    BackendService migration_service{migration_generation_configuration};
+    BackendService migration_service{};
     telemetry::DiagnosticCaptureScope migration_logs;
     telemetry::SpanCaptureScope migration_spans{"rpc.project.migrate"};
 
@@ -374,6 +370,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("memory_sub_block").integer(), 11);
     EXPECT_EQ(counts.at("memory_file_bytes").integer(), 1);
     EXPECT_GT(counts.at("memory_bytes").integer(), 0);
+
+    const auto imported_queue = migration_service.handle("taskQueue/status", object({}));
+    const auto& imported_task_counts = imported_queue.at("counts");
+    EXPECT_EQ(imported_task_counts.at("pending").integer() + imported_task_counts.at("running").integer() +
+                  imported_task_counts.at("retryWait").integer() + imported_task_counts.at("completed").integer() +
+                  imported_task_counts.at("failed").integer() + imported_task_counts.at("cancelled").integer() +
+                  imported_task_counts.at("superseded").integer() + imported_task_counts.at("paused").integer(),
+              0) << "Migration and project open must not automatically queue any function decompilation";
 
     // Migration completion must leave the editor-facing source tree and Patch SDK ready before the new window opens.
     const auto generated_root = project_root / "recode";
@@ -782,8 +786,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(initial_counts.at("pending").integer() + initial_counts.at("running").integer() +
                   initial_counts.at("retryWait").integer() + initial_counts.at("completed").integer() +
                   initial_counts.at("failed").integer() + initial_counts.at("cancelled").integer() +
-                  initial_counts.at("superseded").integer(),
-              1) << "A count cap of one must admit exactly one initial function task: "
+                  initial_counts.at("superseded").integer() + initial_counts.at("paused").integer(),
+              0) << "Migration and indexing must not automatically admit function decompilation tasks: "
                  << migration_queue_status.stringify();
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = decompiler_get_when_ready(
@@ -1109,7 +1113,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
     }
 
-    // Startup is capped at one queued local function. The twenty report-selected functions below exercise
+    // Startup leaves the function queue empty. The report-selected functions below exercise explicit on-demand
     // decompilation without turning this migration test into a project-wide source-generation sweep.
     const auto completed_migration_queue =
         checked_migration_rpc("final migration task queue status", "taskQueue/status", object({}));
@@ -1136,7 +1140,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             << "Imported/external functions must never enter the local decompilation queue: " << task.stringify();
     }
     EXPECT_GT(migrated_function_task_count, 0U)
-        << "Startup admission and selected native-report reads must leave inspectable durable task history";
+        << "Selected native-report reads must leave inspectable durable task history";
+    EXPECT_LT(migrated_function_task_count, static_cast<std::size_t>(initial_source_generation.at("totalFunctions").integer()))
+        << "Explicitly selected functions must not expand into project-wide automatic decompilation";
     const auto canonical_function_id_for_address = [](std::string_view address) {
         const auto digits = address.starts_with("0x") ? address.substr(2U) : address;
         return "function-" + std::to_string(std::stoull(std::string{digits}, nullptr, 16));
@@ -1214,7 +1220,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(latest_one_byte_task->at("resultKey").string(), "no_code:instruction_exceeds_function_body")
         << "A saved one-byte RET must not be mistaken for a missing instruction: " << one_byte_task_history.stringify();
     const auto one_byte_source_tree =
-        migration_service.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        migration_service.handle("source/tree", object({{"backgroundGeneration", true}}));
     const auto one_byte_file_name = std::string{"FUN_140007200"};
     const auto one_byte_source_path = generated_root / "functions" / one_byte_file_name /
                                      (one_byte_file_name + ".cpp");
@@ -1501,7 +1507,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
 /// Verifies the empty-service readiness snapshot and rejects lifecycle operations that require an open project.
 /// A fresh backend instance isolates validation failures from the shared PE fixture used by the other cases.
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
-    BackendService empty_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService empty_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto ready = empty_service.handle("workspace/load", object({}));
     EXPECT_EQ(ready.at("image").at("imageId").string(), "no-image");
     EXPECT_TRUE(ready.at("functions").array().empty());
@@ -1602,6 +1608,15 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
         "taskQueue/list", object({{"query", "historical task text with no fixture match"},
                                    {"limit", std::int64_t{2}}}));
     EXPECT_TRUE(searched_task_page.at("tasks").array().empty());
+    const auto function_tasks = service().handle(
+        "taskQueue/list", object({{"taskKind", "decompile_function"},
+                                  {"query", "historical task text with no fixture match"},
+                                  {"limit", std::int64_t{2}}}));
+    ASSERT_TRUE(function_tasks.at("tasks").is_array());
+    EXPECT_TRUE(function_tasks.at("tasks").array().empty());
+    expect_rpc_error([&] {
+        return service().handle("taskQueue/list", object({{"taskKind", std::string(129U, 'x')}}));
+    }, -32602, "kind");
     expect_rpc_error([&] {
         return service().handle("taskQueue/list", object({{"query", std::string(257U, 'x')}}));
     }, -32602, "search filters");
@@ -1662,7 +1677,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
                                ("recode-runtime-rpc-project-lifecycle-" +
                                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory isolated_project{isolated_root};
-    BackendService isolated_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService isolated_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created = isolated_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-project-lifecycle"},
                                                       {"name", "RPC lifecycle integration project"},
@@ -1723,17 +1738,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     // Analysis no longer launches project-wide decompilation implicitly; users opt in after analysis when needed.
     EXPECT_EQ(generation.at("state").string(), "idle") << generation.stringify();
     EXPECT_EQ(generation.at("totalFunctions").integer(), 0);
+    recode::runtime::rpc::JsonValue task_queue_status;
+    const auto index_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    do {
+        task_queue_status = isolated_service.handle("taskQueue/status", object({}));
+        if (task_queue_status.at("decompilationWork").at("ready").boolean())
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    } while (std::chrono::steady_clock::now() < index_deadline);
+    ASSERT_TRUE(task_queue_status.at("decompilationWork").at("ready").boolean()) << task_queue_status.stringify();
+    EXPECT_EQ(task_queue_status.at("counts").at("pending").integer(), 0);
+    EXPECT_EQ(task_queue_status.at("counts").at("running").integer(), 0);
+
+    const auto source_tree_started = std::chrono::steady_clock::now();
+    static_cast<void>(isolated_service.handle("source/tree", object({{"backgroundGeneration", true}})));
+    EXPECT_LT(std::chrono::steady_clock::now() - source_tree_started, std::chrono::seconds{2})
+        << "A source-tree read must not start project-wide function work";
+    EXPECT_EQ(isolated_service.handle("taskQueue/status", object({})).at("counts").at("pending").integer(), 0);
+
     const auto generation_started = std::chrono::steady_clock::now();
-    const auto requested_tree = isolated_service.handle(
-        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    const auto requested_task = isolated_service.handle("taskQueue/startDecompileAll", object({}));
     EXPECT_LT(std::chrono::steady_clock::now() - generation_started, std::chrono::seconds{2})
-        << "Explicit project-wide source generation must not block the initiating RPC";
-    ASSERT_TRUE(requested_tree.at("generationPending").boolean());
-    generation = isolated_service.handle("source/tree/status", object({}));
-    EXPECT_TRUE(generation.at("state").string() == "queued" || generation.at("state").string() == "running")
-        << generation.stringify();
-    EXPECT_GT(generation.at("totalFunctions").integer(), 0);
-    EXPECT_LE(generation.at("completedFunctions").integer(), generation.at("totalFunctions").integer());
+        << "Explicit project-wide task admission must not block the initiating RPC";
+    EXPECT_GT(requested_task.at("taskId").integer(), 0);
+    task_queue_status = isolated_service.handle("taskQueue/status", object({}));
+    ASSERT_TRUE(task_queue_status.at("projectDecompilationTask").is_object()) << task_queue_status.stringify();
+    EXPECT_EQ(task_queue_status.at("projectDecompilationTask").at("taskId").integer(),
+              requested_task.at("taskId").integer());
+    EXPECT_TRUE(task_queue_status.at("projectDecompilationTask").at("status").string() == "pending" ||
+                task_queue_status.at("projectDecompilationTask").at("status").string() == "running" ||
+                task_queue_status.at("projectDecompilationTask").at("status").string() == "retry_wait")
+        << task_queue_status.stringify();
 
     const auto snapshot = isolated_service.handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");

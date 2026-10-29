@@ -64,9 +64,8 @@ protected:
                            snapshot_fixture_path_.string() + "'";
             return;
         }
-        service_ = std::make_unique<BackendService>(
-            recode::runtime::rpc::service::source::FunctionGenerationConfiguration{},
-            runtime_rpc_test_sqlite_configuration());
+        service_ = std::make_unique<BackendService>(DebuggerSessionHosting::managed_workers,
+                                                    runtime_rpc_test_sqlite_configuration());
         try {
             const auto response =
                 service_->handle("project/create", object({{"project", object({{"id", "rpc-real-project"},
@@ -248,9 +247,9 @@ protected:
         }
     }
 
-    /// Waits for the asynchronous source worker before tests read paths returned in its pending manifest.
-    /// @return A refreshed generated-source tree whose function artifacts have been materialized.
-    /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
+    /// Requests project-wide function decompilation through its durable coordinator before checking generated files.
+    /// @return A refreshed generated-source tree after the queue coordinator and children complete.
+    /// @throws std::runtime_error If queue work reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
         return wait_for_generated_source_tree(service());
     }
@@ -262,23 +261,43 @@ protected:
     /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree(BackendService& backend,
                                                                  std::chrono::seconds timeout = std::chrono::seconds{60}) {
-        const auto initial_tree = backend.handle(
-            "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
-        // A completed or unanalyzed project has no queued worker to wait for, so preserve its current manifest.
-        if (!initial_tree.at("generationPending").boolean())
-            return initial_tree;
-
-        auto status = backend.handle("source/tree/status", object({}));
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-        // Poll only this asynchronous boundary; source-tree queries are intentionally nonblocking.
-        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
+        auto before = backend.handle("taskQueue/status", object({}));
+        while (!before.at("decompilationWork").at("ready").boolean() &&
                std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{25});
-            status = backend.handle("source/tree/status", object({}));
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            before = backend.handle("taskQueue/status", object({}));
         }
-        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
-            throw std::runtime_error("Generated source worker did not complete successfully: " + status.stringify());
-        return backend.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        if (!before.at("decompilationWork").at("ready").boolean())
+            throw std::runtime_error("Function indexing did not finish before the generated-source wait expired");
+        if (before.at("decompilationWork").at("pendingFunctions").integer() == 0)
+            return backend.handle("source/tree", object({{"backgroundGeneration", true}}));
+        const auto started = backend.handle("taskQueue/startDecompileAll", object({}));
+        const auto task_id = started.at("taskId").integer();
+        JsonValue status;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            const auto queue_status = backend.handle("taskQueue/status", object({}));
+            const auto& task = queue_status.at("projectDecompilationTask");
+            if (!task.is_object() || task.at("taskId").integer() != task_id)
+                throw std::runtime_error("Project-wide decompilation task disappeared from task history");
+            status = task;
+            const auto runs = backend.handle("taskQueue/runs",
+                                             object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
+            const auto run = std::ranges::find_if(runs.at("runs").array(), [&](const auto& candidate) {
+                return candidate.at("runId").integer() == status.at("currentRunId").integer();
+            });
+            if (run != runs.at("runs").array().end()) {
+                const auto run_status = run->at("status").string();
+                if (run_status == "completed")
+                    break;
+                if (run_status == "failed" || run_status == "cancelled" || run_status == "superseded")
+                    throw std::runtime_error("Project-wide decompilation run failed: " + run->stringify());
+            }
+        }
+        if (status.at("status").string() != "completed")
+            throw std::runtime_error("Project-wide decompilation did not complete: " + status.stringify());
+        return backend.handle("source/tree", object({{"backgroundGeneration", true}}));
     }
 
     /// Waits until the durable publisher has written one function's invalidated source pair.
@@ -345,13 +364,34 @@ protected:
         return *task;
     }
 
-    /// Waits for a dependent function task updated after an asynchronous source mutation to publish both files.
+    /// Returns the newest durable execution run for the permanent function task, or zero before its first enqueue.
+    /// @param function_id Stable function identity whose source-generation task is being inspected.
+    /// @return Monotonic run identity from the bounded run-history endpoint.
+    [[nodiscard]] static std::int64_t latest_function_source_run_id(std::string_view function_id) {
+        const auto page = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+        const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
+            return candidate.at("functionId").string() == function_id &&
+                   candidate.at("kind").string() == "decompile_function";
+        });
+        if (task == page.at("tasks").array().end())
+            return 0;
+        const auto runs = service().handle(
+            "taskQueue/runs", object({{"taskId", task->at("taskId")}, {"limit", std::int64_t{50}}}));
+        std::int64_t latest_run_id{};
+        for (const auto& run : runs.at("runs").array())
+            if (run.at("runId").integer() > latest_run_id)
+                latest_run_id = run.at("runId").integer();
+        return latest_run_id;
+    }
+
+    /// Waits for a new execution run of a permanent function task to publish its source after a mutation.
     /// @param function_id Stable function identity whose generated source should reflect the mutation.
-    /// @param updated_after_unix_ms Lower bound captured immediately before the mutation RPC.
-    /// @return The completed durable source task that ran after the mutation was requested.
+    /// @param previous_run_id Latest run identity captured before the mutation RPC.
+    /// @return The stable task row whose newer execution run completed after the mutation was requested.
     /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
     [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
-                                                                       std::int64_t updated_after_unix_ms) {
+                                                                       std::int64_t previous_run_id) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
         JsonValue last_page;
         while (std::chrono::steady_clock::now() < deadline) {
@@ -361,23 +401,30 @@ protected:
             const JsonValue* latest = nullptr;
             for (const auto& task : last_page.at("tasks").array()) {
                 if (task.at("functionId").string() != function_id ||
-                    task.at("kind").string() != "decompile_function" ||
-                    task.at("updatedAtMs").integer() < updated_after_unix_ms)
+                    task.at("kind").string() != "decompile_function")
                     continue;
                 if (latest == nullptr || task.at("taskId").integer() > latest->at("taskId").integer())
                     latest = &task;
             }
             if (latest != nullptr) {
-                const auto status = latest->at("status").string();
-                if (status == "completed")
-                    return *latest;
-                if (status == "failed" || status == "cancelled")
-                    throw std::runtime_error("Dependent source task ended as " + status + ": " + latest->stringify());
+                const auto runs = service().handle(
+                    "taskQueue/runs", object({{"taskId", latest->at("taskId")}, {"limit", std::int64_t{20}}}));
+                const auto run = std::ranges::find_if(runs.at("runs").array(), [&](const auto& candidate) {
+                    return candidate.at("runId").integer() > previous_run_id;
+                });
+                if (run != runs.at("runs").array().end()) {
+                    const auto status = run->at("status").string();
+                    if (status == "completed")
+                        return *latest;
+                    if (status == "failed" || status == "cancelled" || status == "superseded")
+                        throw std::runtime_error("Dependent source run ended as " + status + ": " + run->stringify());
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
         throw std::runtime_error("Timed out waiting for a post-mutation source task for " +
-                                 std::string{function_id} + ": " + last_page.stringify());
+                                 std::string{function_id} + " after run " + std::to_string(previous_run_id) +
+                                 ": " + last_page.stringify());
     }
 
     /// Waits for the latest durable decompilation task for one function to reach a terminal outcome.
@@ -401,14 +448,19 @@ protected:
                     newest_task = &candidate;
             }
             if (newest_task != nullptr) {
-                const auto status = newest_task->at("status").string();
-                if (status == "completed")
-                    return;
-                if (status == "failed" || status == "cancelled" || status == "superseded") {
-                    const auto* task_error = newest_task->find("lastError");
-                    const auto detail = task_error != nullptr && task_error->is_string() ? task_error->string() : status;
-                    throw std::runtime_error("Decompilation task for " + std::string{function_id} + " ended as " +
-                                             detail);
+                const auto runs = backend.handle(
+                    "taskQueue/runs", object({{"taskId", newest_task->at("taskId")}, {"limit", std::int64_t{20}}}));
+                if (!runs.at("runs").array().empty()) {
+                    const auto& run = runs.at("runs").array().front();
+                    const auto status = run.at("status").string();
+                    if (status == "completed")
+                        return;
+                    if (status == "failed" || status == "cancelled" || status == "superseded") {
+                        const auto* run_error = run.find("lastError");
+                        const auto detail = run_error != nullptr && run_error->is_string() ? run_error->string() : status;
+                        throw std::runtime_error("Decompilation run for " + std::string{function_id} + " ended as " +
+                                                 detail);
+                    }
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{25});

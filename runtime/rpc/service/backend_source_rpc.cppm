@@ -59,8 +59,6 @@ struct BackendSourceRpcContext final {
     BackendListingState& listing_state;
     /// Source overlays, generation status, and generated-artifact repository owned by BackendService.
     BackendSourceState& source_state;
-    /// Validated startup count cap and provenance for automatic function-source generation.
-    const source::FunctionGenerationConfiguration& generation_configuration;
     /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.
     std::jthread& generation_worker;
     /// State mutex shared with the worker and request router while generated artifacts are published.
@@ -1926,16 +1924,16 @@ public:
         return deferred_source_tree(page->total_count, context_.query_state.project_function_count);
     }
 
-    /// Publishes generated source metadata and schedules missing function outputs through the durable task queue.
+    /// Publishes generated source metadata; function decompilation is controlled only through the durable task queue.
     /// @param background_generation Requests nonblocking queueing for an eligible generated-source pass.
-    /// @param generate_all Explicitly bypasses the automatic project-size limit for queued function generation.
     /// @param omit_function_inventory Publishes shared headers and observes queued work without building a
     /// project-wide function-file list.
     /// @param generation_finalizer Allows the background observer to publish the final manifest before reporting
     /// generation complete.
     /// @return Canonical generated file inventory and current function-generation progress.
-    [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false,
-                                        bool omit_function_inventory = false, bool generation_finalizer = false) {
+    [[nodiscard]] JsonValue source_tree(bool background_generation = false,
+                                        bool omit_function_inventory = false,
+                                        bool generation_finalizer = false) {
         telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
         const auto source_tree_started_at = std::chrono::steady_clock::now();
         if (!context_.project_state.facade) {
@@ -1952,7 +1950,7 @@ public:
                            {"files", JsonValue::Array{}}});
         }
 
-        // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
+        // Function source files are materialized only by explicit task-queue admission or an interactive request.
         const bool function_generation_allowed = context_.project_state.analyzed;
         span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
         span.attribute("recode.source.tree.function_inventory_omitted", omit_function_inventory);
@@ -2160,10 +2158,8 @@ public:
                                                 ? source_function_count
                                                 : std::max(source_function_count,
                                                            context_.query_state.project_function_count);
-        const bool full_function_generation_allowed =
-            source::should_generate_all_functions(
-                generation_population, generate_all,
-                context_.generation_configuration.automatic_full_generation_limit);
+        // source/tree only publishes canonical shared files and inventories. The task queue owns all function work.
+        const bool full_function_generation_allowed = false;
         const auto project_metadata = source_project_metadata(
             query, false, function_generation_allowed && full_function_generation_allowed && !omit_function_inventory,
             {}, {}, true);
@@ -2183,17 +2179,9 @@ public:
                 header_error);
             return source_exists && header_exists && !source_error && !header_error;
         };
-        // Automatic generation remains opt-in through its configured size limit; explicit calls may opt in as well.
-        const bool function_generation_requested =
-            full_function_generation_allowed &&
-            (background_generation || generate_all ||
-             context_.generation_configuration.automatic_full_generation_limit != 0U);
-        span.attribute("recode.source.tree.generate_all_requested", generate_all);
+        // Function work is intentionally started through taskQueue/startDecompileAll or a selected-function request.
+        const bool function_generation_requested = false;
         span.attribute("recode.source.tree.full_generation_allowed", full_function_generation_allowed);
-        span.attribute("recode.source.tree.generation_limit_source",
-                       source::function_generation_limit_source_name(context_.generation_configuration.source));
-        span.attribute("recode.source.tree.generation_limit_invalid_override",
-                       context_.generation_configuration.invalid_override);
         const bool manifest_current =
             function_generation_allowed && !omit_function_inventory && function_inventory_complete &&
             source::GeneratedSourceRepository::has_current_function_manifest(
@@ -2413,7 +2401,7 @@ public:
                        static_cast<std::int64_t>(source_function_count - pending_function_count));
         span.attribute("recode.source.tree.generation_mode",
                        !function_generation_allowed      ? "deferred_until_analysis"
-                       : !full_function_generation_allowed ? "deferred_over_function_limit"
+                       : !full_function_generation_allowed ? "manual_task_queue_only"
                        : context_.source_state.generation_pending ? "queued"
                        : pending_function_count != 0U && !function_generation_requested ? "deferred"
                        : pending_function_count != 0U ? "queued"
@@ -2647,7 +2635,7 @@ public:
             try {
                 // Keep status as running until the final inventory and manifest are durable. Ordinary concurrent
                 // source/tree requests defer publication while the worker owns this finalization pass.
-                static_cast<void>(source_tree(true, false, false, true));
+                static_cast<void>(source_tree(true, false, true));
             } catch (const std::exception& error) {
                 std::scoped_lock lock{context_.state_mutex};
                 context_.source_state.generation_errors.push_back(
@@ -5314,7 +5302,7 @@ public:
                             // only the indexed users so the durable publisher cannot reuse their old cached text.
                             for (const auto& function_id : function_ids)
                                 context_.invalidate_function_source_artifacts(function_id);
-                        });
+                        }, true);
                     if (!queued)
                         throw RpcError{-32001, "Global symbol dependents could not be queued: " + queued.error().message};
                 },

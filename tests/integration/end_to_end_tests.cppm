@@ -104,35 +104,55 @@ protected:
         }
     }
 
-    /// Waits for full source-tree generation before comparing every report's C section with its oracle snapshot.
-    /// @return The completed source manifest.
-    /// @throws std::runtime_error If queued generation fails or does not finish within five minutes.
+    /// Explicitly materializes every indexed internal function before comparing its report with oracle snapshots.
+    /// @return A refreshed generated-source inventory after the durable decompilation coordinator completes.
+    /// @throws std::runtime_error If indexing or queued decompilation fails or remains active past five minutes.
     [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
-        auto tree = service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
-        const auto manifest_path = project_root_ / "recode" / ".function-generation.json";
-        if (!tree.at("generationPending").boolean()) {
-            if (tree.at("generation").at("state").string() == "complete" &&
-                !std::filesystem::is_regular_file(manifest_path))
-                throw std::runtime_error("Source generation reported complete before its manifest was published: " +
-                                         manifest_path.string());
-            return tree;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        auto queue_status = service().handle("taskQueue/status", object({}));
+        while (!queue_status.at("decompilationWork").at("ready").boolean() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            queue_status = service().handle("taskQueue/status", object({}));
+        }
+        if (!queue_status.at("decompilationWork").at("ready").boolean())
+            throw std::runtime_error("Function indexing did not complete before report generation: " +
+                                     queue_status.stringify());
+
+        if (queue_status.at("decompilationWork").at("pendingFunctions").integer() > 0) {
+            const auto started = service().handle("taskQueue/startDecompileAll", object({}));
+            const auto task_id = started.at("taskId").integer();
+            bool run_completed{};
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                queue_status = service().handle("taskQueue/status", object({}));
+                const auto& task = queue_status.at("projectDecompilationTask");
+                if (!task.is_object() || task.at("taskId").integer() != task_id)
+                    throw std::runtime_error("Project decompilation coordinator disappeared before report generation");
+                const auto runs = service().handle(
+                    "taskQueue/runs", object({{"taskId", task_id}, {"limit", std::int64_t{20}}}));
+                const auto& run_rows = runs.at("runs").array();
+                const auto run = std::ranges::find_if(run_rows, [&](const auto& candidate) {
+                    return candidate.at("runId").integer() == task.at("currentRunId").integer();
+                });
+                if (run == run_rows.end())
+                    continue;
+                const auto run_state = run->at("status").string();
+                if (run_state == "completed") {
+                    run_completed = true;
+                    break;
+                }
+                if (run_state == "failed" || run_state == "cancelled" || run_state == "superseded")
+                    throw std::runtime_error("Project decompilation failed before report generation: " +
+                                             run->stringify());
+            }
+            if (!run_completed)
+                throw std::runtime_error("Project decompilation did not complete before report generation: " +
+                                         queue_status.stringify());
         }
 
-        auto status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
-        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{25});
-            status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
-        }
-        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
-            throw std::runtime_error("Full native function source generation did not complete: " + status.stringify());
-        if (!std::filesystem::is_regular_file(manifest_path))
-            throw std::runtime_error("Source generation reported complete before its manifest was published: " +
-                                     manifest_path.string());
         return service().handle(
-            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}}));
     }
 
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.

@@ -839,14 +839,15 @@ public:
     /// @param function Exact revision-pinned function snapshot submitted to the native decompiler.
     /// @param decompilation Complete native result returned for that same function and revision.
     /// @param query Revision-pinned project query used for canonical types and target identities.
-    /// @param task_id Durable task identity used to reject older running output.
+    /// @param task_id Stable task identity used for queue ownership and diagnostics.
+    /// @param run_id Execution identity used to reject output from older restarts of that task.
     /// @param enum_index_cache Project-scoped bounded cache for enum-name dependency extraction, when available.
     /// @return A matching portable artifact/dependency pair, or a validation/provider diagnostic.
     [[nodiscard]] static core::Result<DurableDecompilationSnapshot>
     build(const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
-          const core::contracts::IProjectQuery& query, std::uint64_t task_id,
+          const core::contracts::IProjectQuery& query, std::uint64_t task_id, std::uint64_t run_id,
           EnumValueNameIndexCache* enum_index_cache = nullptr) {
-        if (task_id == 0U || decompilation.status != core::DecompilationStatus::complete ||
+        if (task_id == 0U || run_id == 0U || decompilation.status != core::DecompilationStatus::complete ||
             decompilation.function.entity != function.key.entity ||
             decompilation.read_revision != query.current_revision())
             return std::unexpected(core::Error::make(
@@ -1306,7 +1307,7 @@ public:
             inferred_prototype = decompilation_snapshot_detail::signature_json(*decompilation.recovered_signature);
         FunctionArtifactEnvelope artifact{function_identity, fingerprint, decompilation.read_revision.value,
                                           std::move(artifact_json), std::move(cfg_json), std::move(dfg_json),
-                                          std::move(inferred_prototype), task_id};
+                                          std::move(inferred_prototype), task_id, run_id};
         dependencies.input_fingerprint = fingerprint;
         dependencies.project_revision = decompilation.read_revision.value;
         telemetry::Span span{"decompilation_index.snapshot.build", telemetry::current_operation_id(),

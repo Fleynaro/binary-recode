@@ -106,6 +106,7 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:atomic");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
+    artifact.run_id = static_cast<std::uint64_t>(claimed->value().active_run_id);
     const auto publication = (*index)->publish_and_complete(std::move(artifact), std::move(dependencies),
                                                             claimed->value().lease_owner);
     ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
@@ -157,7 +158,10 @@ TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished)
 
     auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:source-output");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    ASSERT_TRUE((*index)->set_coverage(5U, 1U, 0U));
     auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
+    artifact.run_id = static_cast<std::uint64_t>(claimed->value().active_run_id);
+    dependencies.coverage = decompilation_index::DependencyCoverage::partial;
     const auto publication = (*index)->publish_before_output_completion(
         std::move(artifact), std::move(dependencies), claimed->value().lease_owner);
     ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
@@ -166,21 +170,37 @@ TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished)
     ASSERT_TRUE(during_output) << (during_output ? "" : during_output.error().message);
     EXPECT_EQ(during_output->status, "running");
     EXPECT_EQ(during_output->result_key, "");
+    const auto work_during_output = (*index)->decompilation_work_summary();
+    ASSERT_TRUE(work_during_output) << (work_during_output ? "" : work_during_output.error().message);
+    EXPECT_EQ(work_during_output->pending_functions, 1U);
 
     // The successful guard stands in for the source callback's completed `.cpp` and `.h` writes.
     const auto authorization = (*index)->authorize_output_publication(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner);
+        static_cast<std::uint64_t>(enqueued->front().task_id),
+        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:consumer",
+        claimed->value().lease_owner);
     ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
     ASSERT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::published);
     const auto completion = (*index)->complete_after_output_publication(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner,
-        "source:" + std::to_string(enqueued->front().task_id));
+        static_cast<std::uint64_t>(enqueued->front().task_id),
+        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:consumer", "input:5",
+        claimed->value().lease_owner, "source:" + std::to_string(enqueued->front().task_id));
     ASSERT_TRUE(completion) << (completion ? "" : completion.error().message);
     ASSERT_EQ(*completion, decompilation_index::ArtifactPublicationStatus::published);
     const auto after_output = (*queue)->read_task(enqueued->front().task_id);
     ASSERT_TRUE(after_output) << (after_output ? "" : after_output.error().message);
     EXPECT_EQ(after_output->status, "completed");
     EXPECT_EQ(after_output->result_key, "source:" + std::to_string(enqueued->front().task_id));
+    const auto coverage = (*index)->coverage();
+    ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
+    EXPECT_EQ(coverage->incomplete_functions, 1U);
+    EXPECT_EQ(coverage->source_ready_functions, 1U);
+    const auto work_after_output = (*index)->decompilation_work_summary();
+    ASSERT_TRUE(work_after_output) << (work_after_output ? "" : work_after_output.error().message);
+    EXPECT_EQ(work_after_output->pending_functions, 0U);
+    const auto pending_source_page = (*index)->decompilation_function_page("", 10U, false);
+    ASSERT_TRUE(pending_source_page) << (pending_source_page ? "" : pending_source_page.error().message);
+    EXPECT_TRUE(pending_source_page->functions.empty());
 }
 
 /// Verifies a no-code result atomically completes its task and does not re-enter resumable dependency backfill.
@@ -202,8 +222,9 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameI
         directory.path() / "runtime.sqlite", "project:no-code");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     const auto completed = (*index)->complete_no_code_task(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", "input:5", 5U,
-        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+        static_cast<std::uint64_t>(enqueued->front().task_id),
+        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:no-code", "input:5", "input:5",
+        5U, claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
     const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
@@ -256,8 +277,9 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionAcceptsAnUnfingerprintedRefreshTas
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
 
     const auto completed = (*index)->complete_no_code_task(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-refresh", "", "current:7", 7U,
-        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+        static_cast<std::uint64_t>(enqueued->front().task_id),
+        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:no-code-refresh", "", "current:7",
+        7U, claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
     const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
@@ -287,8 +309,9 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionSupersedesAStaleFingerprint) {
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
 
     const auto completed = (*index)->complete_no_code_task(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-stale", "old:4", "current:5", 5U,
-        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+        static_cast<std::uint64_t>(enqueued->front().task_id),
+        static_cast<std::uint64_t>(claimed->value().active_run_id), "function:no-code-stale", "old:4", "current:5",
+        5U, claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::superseded);
     const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
@@ -319,6 +342,7 @@ TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration)
         directory.path() / "runtime.sqlite", "project:source-output-successor");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [artifact, dependencies] = make_nested_generation(first->front().task_id);
+    artifact.run_id = static_cast<std::uint64_t>(old_claim->value().active_run_id);
     const auto persisted = (*index)->publish_before_output_completion(
         std::move(artifact), std::move(dependencies), old_claim->value().lease_owner);
     ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
@@ -332,15 +356,28 @@ TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration)
     ASSERT_EQ(second->size(), 1U);
 
     const auto authorization = (*index)->authorize_output_publication(
-        static_cast<std::uint64_t>(first->front().task_id), "function:consumer", old_claim->value().lease_owner);
+        static_cast<std::uint64_t>(first->front().task_id),
+        static_cast<std::uint64_t>(old_claim->value().active_run_id), "function:consumer",
+        old_claim->value().lease_owner);
     ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
     EXPECT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::superseded);
     const auto stale_task = (*queue)->read_task(first->front().task_id);
     ASSERT_TRUE(stale_task) << (stale_task ? "" : stale_task.error().message);
-    EXPECT_EQ(stale_task->status, "superseded");
+    EXPECT_EQ(stale_task->task_id, second->front().task_id)
+        << "A newer input generation reuses the permanent task row";
+    EXPECT_EQ(stale_task->status, "pending");
     const auto current_task = (*queue)->read_task(second->front().task_id);
     ASSERT_TRUE(current_task) << (current_task ? "" : current_task.error().message);
     EXPECT_EQ(current_task->status, "pending");
+    EXPECT_EQ(first->front().task_id, second->front().task_id);
+    EXPECT_TRUE(second->front().new_run);
+    const auto run_history = (*queue)->runs(first->front().task_id);
+    ASSERT_TRUE(run_history) << (run_history ? "" : run_history.error().message);
+    ASSERT_EQ(run_history->size(), 2U);
+    EXPECT_GT(run_history->front().run_id, run_history->back().run_id);
+    EXPECT_EQ(run_history->front().status, "pending");
+    EXPECT_EQ(run_history->back().run_id, old_claim->value().active_run_id);
+    EXPECT_EQ(run_history->back().status, "superseded");
 }
 
 /// Verifies a running result cannot publish after a duplicate request created its pending successor.
@@ -364,20 +401,30 @@ TEST(RuntimeDependencyIndex, RunningSuccessorFencesAndSupersedesTheOlderPublicat
     const auto second = (*queue)->enqueue_page(std::span{&successor, 1U});
     ASSERT_TRUE(second) << (second ? "" : second.error().message);
     ASSERT_EQ(second->size(), 1U);
-    ASSERT_GT(second->front().task_id, first->front().task_id);
+    EXPECT_EQ(second->front().task_id, first->front().task_id)
+        << "A changed execution input advances the run beneath one stable task";
+    EXPECT_TRUE(second->front().coalesced);
+    EXPECT_TRUE(second->front().new_run);
 
     auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:successor");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [stale_artifact, stale_dependencies] = make_nested_generation(first->front().task_id, "field:old");
+    stale_artifact.run_id = static_cast<std::uint64_t>(old_claim->value().active_run_id);
     const auto stale = (*index)->publish_and_complete(std::move(stale_artifact), std::move(stale_dependencies),
                                                      old_claim->value().lease_owner);
     ASSERT_TRUE(stale) << (stale ? "" : stale.error().message);
     EXPECT_EQ(*stale, decompilation_index::ArtifactPublicationStatus::superseded);
     const auto after_stale = (*queue)->counts("decompilation");
     ASSERT_TRUE(after_stale) << (after_stale ? "" : after_stale.error().message);
-    EXPECT_EQ(after_stale->superseded, 1U);
+    EXPECT_EQ(after_stale->superseded, 0U)
+        << "The stable task remains pending while its newer execution waits for the old lease to unwind";
     EXPECT_EQ(after_stale->pending, 1U);
     EXPECT_EQ(after_stale->running, 0U);
+    const auto runs_after_stale = (*queue)->runs(first->front().task_id);
+    ASSERT_TRUE(runs_after_stale) << (runs_after_stale ? "" : runs_after_stale.error().message);
+    ASSERT_EQ(runs_after_stale->size(), 2U);
+    EXPECT_EQ(runs_after_stale->front().status, "pending");
+    EXPECT_EQ(runs_after_stale->back().status, "superseded");
     const auto old_artifact = (*index)->get_artifact("function:consumer", "input:5");
     ASSERT_TRUE(old_artifact) << (old_artifact ? "" : old_artifact.error().message);
     EXPECT_FALSE(old_artifact->has_value());
@@ -387,10 +434,15 @@ TEST(RuntimeDependencyIndex, RunningSuccessorFencesAndSupersedesTheOlderPublicat
     ASSERT_TRUE(current_claim->has_value());
     auto [current_artifact, current_dependencies] =
         make_nested_generation(second->front().task_id, "field:new", "input:6", 6U);
+    current_artifact.run_id = static_cast<std::uint64_t>(current_claim->value().active_run_id);
     const auto current = (*index)->publish_and_complete(std::move(current_artifact), std::move(current_dependencies),
                                                         current_claim->value().lease_owner);
     ASSERT_TRUE(current) << (current ? "" : current.error().message);
     EXPECT_EQ(*current, decompilation_index::ArtifactPublicationStatus::published);
+    const auto completed_runs = (*queue)->runs(first->front().task_id);
+    ASSERT_TRUE(completed_runs) << (completed_runs ? "" : completed_runs.error().message);
+    ASSERT_EQ(completed_runs->size(), 2U);
+    EXPECT_EQ(completed_runs->front().status, "completed");
 }
 
 /// Verifies backfill cursors survive reopen, leases exclude concurrent scans, and only unresolved identities remain uncovered.
@@ -483,7 +535,7 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_FALSE(unknown->complete);
 }
 
-/// Verifies an existing schema-version-5 sidecar receives the durable automatic-admission counter on reopen.
+/// Verifies a schema-version-5 sidecar receives current admission and source-generation schema on reopen.
 TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ScopedDependencyIndexDirectory directory{"backfill-schema-upgrade"};
     const auto database_path = directory.path() / "runtime.sqlite";
@@ -522,7 +574,7 @@ TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
     ASSERT_EQ(schema_version->front().size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "6");
+    EXPECT_EQ(schema_version->front().front(), "8");
 }
 
 /// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
@@ -637,8 +689,10 @@ TEST(RuntimeDependencyIndex, OlderTaskGenerationCannotReplaceNewerArtifactAndEdg
     auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:fencing");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [newer_artifact, newer_dependencies] = make_nested_generation(22U, "field:new");
+    newer_artifact.run_id = 22U;
     ASSERT_TRUE((*index)->publish(std::move(newer_artifact), std::move(newer_dependencies)));
     auto [older_artifact, older_dependencies] = make_nested_generation(19U, "field:old");
+    older_artifact.run_id = 19U;
     const auto stale_publish = (*index)->publish(std::move(older_artifact), std::move(older_dependencies));
     ASSERT_FALSE(stale_publish);
     EXPECT_EQ(stale_publish.error().code, recode::core::DiagnosticCode::conflict);
