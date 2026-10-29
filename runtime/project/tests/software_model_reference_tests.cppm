@@ -9,6 +9,7 @@ export module recode.runtime.project.software_model_reference_tests;
 import recode.core;
 import recode.core.events.code;
 import recode.core.events.function;
+import recode.core.events.reference;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.projection;
@@ -203,6 +204,89 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     ASSERT_TRUE(replayed_reference_fingerprint);
     EXPECT_EQ(*updated_reference_fingerprint, *replayed_reference_fingerprint);
     EXPECT_EQ(projection.references_from(call_source).size(), 1U);
+}
+
+/// Verifies XREF views prefer the active decoded flow over an analyzer-imported duplicate route.
+TEST(SoftwareModelReferenceProjection, ListingXrefsCollapseAnalyzerRowsSupersededByActiveInstructionFlow) {
+    constexpr std::string_view producer{"legacy.ghidra-reference-import"};
+    const auto project = core::ProjectId{"listing-xref-canonical-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto source = core::Address{ram, 0x1000U};
+    const auto target = core::Address{ram, 0x2000U};
+    const auto same_kind_source = core::Address{ram, 0x3000U};
+    const auto same_kind_target = core::Address{ram, 0x4000U};
+    const auto listing_event = commit_envelope(
+        core::events::listing_state_changed(project, make_listing(source, core::FlowKind::branch, target, false, 5U),
+                                            core::CorrelationId{"listing-xref-canonical-flow"}),
+        1U);
+    const auto same_kind_listing_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(same_kind_source, core::FlowKind::conditional_branch, same_kind_target, false, 2U),
+            core::CorrelationId{"listing-xref-same-kind-flow"}),
+        2U);
+    // Imported analysis can either misclassify a route or duplicate the selected decode exactly.
+    const std::vector<core::Reference> imported_references{
+        make_analyzer_reference("xref-resource", producer, source, target, core::ReferenceKind::unconditional_call,
+                                core::ReferenceAccess::unspecified, std::nullopt),
+        make_analyzer_reference("xref-resource", producer, same_kind_source, same_kind_target,
+                                core::ReferenceKind::conditional_jump, core::ReferenceAccess::unspecified,
+                                std::nullopt)};
+    const auto reference_draft = core::events::analyzer_reference_set_state_changed(
+        project, "xref-resource", std::string{producer}, "ghidra-reference-import.v1", "xref-readset",
+        imported_references, core::CorrelationId{"listing-xref-canonical-import"});
+    ASSERT_TRUE(reference_draft) << (reference_draft ? "" : reference_draft.error().message);
+    const auto reference_event = commit_envelope(std::move(*reference_draft), 3U);
+
+    const auto directory = reference_test_directory("listing-xref-canonical");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, listing_event));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, same_kind_listing_event));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, reference_event));
+
+    const auto query = projection_store->reference_query();
+    ASSERT_NE(query, nullptr);
+    const auto stored_routes = query->page_from(source, 0U, 8U);
+    ASSERT_TRUE(stored_routes);
+    EXPECT_EQ(stored_routes->total_count, 2U);
+    const auto incoming = query->page_to(target, 0U, 8U);
+    ASSERT_TRUE(incoming);
+    ASSERT_EQ(incoming->total_count, 1U);
+    ASSERT_EQ(incoming->references.size(), 1U);
+    EXPECT_TRUE(incoming->references.front().id.value().starts_with("listing-flow-reference.v1:"));
+    EXPECT_EQ(incoming->references.front().kind, core::ReferenceKind::unconditional_jump);
+    const auto same_kind_incoming = query->page_to(same_kind_target, 0U, 8U);
+    ASSERT_TRUE(same_kind_incoming);
+    ASSERT_EQ(same_kind_incoming->total_count, 1U);
+    ASSERT_EQ(same_kind_incoming->references.size(), 1U);
+    EXPECT_EQ(same_kind_incoming->references.front().kind, core::ReferenceKind::conditional_jump);
+
+    const std::array targets{target, same_kind_target};
+    const auto previews = query->pages_to(targets, 0U, 8U);
+    ASSERT_TRUE(previews);
+    ASSERT_EQ(previews->size(), 2U);
+    ASSERT_TRUE(previews->front().total_count_is_exact);
+    ASSERT_EQ(previews->front().total_count, 1U);
+    ASSERT_EQ(previews->front().references.size(), 1U);
+    EXPECT_EQ(previews->front().references.front().kind, core::ReferenceKind::unconditional_jump);
+    ASSERT_EQ(previews->back().total_count, 1U);
+    ASSERT_EQ(previews->back().references.size(), 1U);
+    EXPECT_EQ(previews->back().references.front().kind, core::ReferenceKind::conditional_jump);
+
+    const std::array sources{source, same_kind_source};
+    const auto flow_pages = query->flow_pages_from(sources, 0U, 8U);
+    ASSERT_TRUE(flow_pages);
+    ASSERT_EQ(flow_pages->size(), 2U);
+    ASSERT_EQ(flow_pages->front().total_count, 1U);
+    ASSERT_EQ(flow_pages->front().references.size(), 1U);
+    EXPECT_EQ(flow_pages->front().references.front().kind, core::ReferenceKind::unconditional_jump);
+    ASSERT_EQ(flow_pages->back().total_count, 1U);
+    ASSERT_EQ(flow_pages->back().references.size(), 1U);
+    EXPECT_EQ(flow_pages->back().references.front().kind, core::ReferenceKind::conditional_jump);
+    const auto incoming_count = query->count_to(target);
+    ASSERT_TRUE(incoming_count);
+    EXPECT_EQ(*incoming_count, 1U);
 }
 
 /// Verifies a retained live-query facade opens current SQLite state without keeping a reader transaction across commits.

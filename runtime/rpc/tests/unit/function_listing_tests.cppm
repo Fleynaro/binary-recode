@@ -546,6 +546,27 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
     hidden_destination.length = 1U;
     const std::vector<core::Instruction> visible_instructions{
         selected_instruction, selected_destination, hidden_destination};
+    const core::FunctionSnapshot destination_function{
+        .key = core::FunctionKey{core::EntityId{"function.selected-destination"}, selected_target},
+        .name = "selected_destination",
+    };
+    std::vector<core::contracts::ListingViewRow> visible_rows;
+    visible_rows.reserve(visible_instructions.size() + 1U);
+    for (const auto& instruction : visible_instructions) {
+        if (instruction.key.address == selected_target)
+            visible_rows.push_back(core::contracts::ListingViewRow{
+                .kind = core::contracts::ListingViewRowKind::function_header,
+                .address = selected_target,
+                .payload = destination_function,
+            });
+        visible_rows.push_back(core::contracts::ListingViewRow{
+            .kind = core::contracts::ListingViewRowKind::instruction,
+            .address = instruction.key.address,
+            .byte_length = instruction.length,
+            .payload = core::contracts::ListingQueryRecord{.instruction = instruction,
+                                                           .candidate_identity = "selected-candidate"},
+        });
+    }
     std::vector<core::FunctionSnapshot> functions;
     std::vector<core::Instruction> instructions;
     std::vector<core::Symbol> symbols;
@@ -591,19 +612,13 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
         for (auto& page : pages) page.offset = offset;
         return pages;
     };
-    const auto mixed_page = [&visible_instructions](std::size_t offset, std::size_t limit, bool)
+    const auto mixed_page = [&visible_rows](std::size_t offset, std::size_t limit, bool)
         -> core::Result<core::contracts::ListingViewPage> {
-        core::contracts::ListingViewPage page{.offset = offset, .total_count = visible_instructions.size()};
-        const auto end = std::min(visible_instructions.size(), offset + limit);
-        for (auto index = offset; index < end; ++index) {
-            const auto& instruction = visible_instructions[index];
-            page.rows.push_back(core::contracts::ListingViewRow{
-                .kind = core::contracts::ListingViewRowKind::instruction,
-                .address = instruction.key.address,
-                .byte_length = instruction.length,
-                .payload = core::contracts::ListingQueryRecord{.instruction = instruction,
-                                                               .candidate_identity = "selected-candidate"}});
-        }
+        core::contracts::ListingViewPage page{.offset = offset, .total_count = visible_rows.size()};
+        const auto begin = std::min(offset, visible_rows.size());
+        const auto end = std::min(visible_rows.size(), begin + limit);
+        page.rows.insert(page.rows.end(), visible_rows.begin() + static_cast<std::ptrdiff_t>(begin),
+                         visible_rows.begin() + static_cast<std::ptrdiff_t>(end));
         return page;
     };
     rpc_service::ListingRpcService endpoint{rpc_service::ListingRpcContext{
@@ -636,7 +651,7 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
         {},
         {},
         {},
-        [](bool) { return core::Result<std::size_t>{3U}; },
+        [&visible_rows](bool) { return core::Result<std::size_t>{visible_rows.size()}; },
         mixed_page,
         {},
         [](bool) {
@@ -648,12 +663,15 @@ TEST(RuntimeRpcListing, EdgesUseVisibleCandidateFlowAndDeduplicateRoutes) {
     }};
 
     const auto response = endpoint.listing_edges(
-        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"endPosition", std::int64_t{3}}}));
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{0}}, {"endPosition", std::int64_t{4}}}));
 
     ASSERT_EQ(response.at("edges").array().size(), 1U);
     EXPECT_EQ(response.at("edges").array().front().at("sourceAddress").string(), core::format_address(source));
     EXPECT_EQ(response.at("edges").array().front().at("targetAddress").string(),
               core::format_address(selected_target));
+    EXPECT_EQ(response.at("edges").array().front().at("targetPosition").integer(), 2);
+    EXPECT_EQ(response.at("edges").array().front().at("targetId").string(),
+              "entry." + core::format_address(selected_target));
 }
 
 /// Verifies decompiler/get delegates artifact selection to the current builder when that contract is available.

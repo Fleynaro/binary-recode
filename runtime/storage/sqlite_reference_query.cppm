@@ -254,12 +254,29 @@ namespace telemetry = recode::observability::telemetry;
 /// Builds a source- or destination-address count statement while excluding inferred fallthrough rows.
 /// @param direction Indexed address column name selected by the typed query method.
 /// @return SQL that uses the corresponding composite address index.
+[[nodiscard]] std::string superseded_listing_flow_filter_sql() {
+    const auto kinds = control_flow_reference_kind_values_sql();
+    // A migrated analyzer may also publish the decoded machine-code branch/call. When the active Listing
+    // candidate has the same endpoints, its flow row is canonical for XREF presentation, even if the imported
+    // row classifies that route differently. Preserve user-created references and all non-flow analyzer rows.
+    return " AND NOT (r.producer_id<>'listing_flow_projection' AND r.origin<>'user_defined' AND r.kind IN (" + kinds +
+           ") AND EXISTS (SELECT 1 FROM references_projection AS listing_flow "
+           "INDEXED BY references_projection_source_flow_key WHERE "
+           "listing_flow.producer_id='listing_flow_projection' AND "
+           "listing_flow.source_space_id=r.source_space_id AND "
+           "listing_flow.source_address_key=r.source_address_key AND "
+           "listing_flow.target_space_id=r.target_space_id AND "
+           "listing_flow.target_address_key=r.target_address_key AND "
+           "listing_flow.target_address_key<>X'' AND listing_flow.kind IN (" + kinds + ")))";
+}
+
 [[nodiscard]] std::string count_sql(std::string_view direction) {
     return "SELECT COUNT(*) FROM references_projection AS r WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id "
            "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
            "h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
            "_space_id=? AND r." + std::string{direction} +
-           "_address_key=? AND (kind<>? OR origin='user_defined');";
+           "_address_key=? AND (kind<>? OR origin='user_defined')" +
+           (direction == "target" ? superseded_listing_flow_filter_sql() : std::string{}) + ";";
 }
 
 /// Builds one bounded, deterministically ordered page for a source or destination address.
@@ -273,7 +290,8 @@ namespace telemetry = recode::observability::telemetry;
            "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
            "_space_id=? AND r." + std::string{direction} +
            "_address_key=? AND (r.kind<>? OR r.origin='user_defined') "
-           "ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT ? OFFSET ?;";
+           + (direction == "target" ? superseded_listing_flow_filter_sql() : std::string{}) +
+           " ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT ? OFFSET ?;";
 }
 
 } // namespace recode::runtime::storage::reference_query_detail
@@ -510,6 +528,8 @@ private:
         sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
                "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
                "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')";
+        if (direction == "target" || control_flow_only)
+            sql += reference_query_detail::superseded_listing_flow_filter_sql();
         if (control_flow_only) {
             sql += " AND r.target_address_key<>X'' AND r.kind IN (";
             sql += control_flow_reference_kind_values_sql();
@@ -611,7 +631,10 @@ private:
                        "WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id FROM reference_scope_heads AS h WHERE "
                        "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND "
                        "r.target_space_id=? AND r.target_address_key=? AND r.target_address_key<>X'' AND "
-                       "(r.kind<>? OR r.origin='user_defined') "
+                       "(r.kind<>? OR r.origin='user_defined')";
+                sql += reference_query_detail::superseded_listing_flow_filter_sql();
+                sql += " ";
+                sql +=
                        "ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT 9)";
                 values.push_back(space_ids[index]);
                 values.push_back(address_keys[index]);

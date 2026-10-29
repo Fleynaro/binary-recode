@@ -1927,13 +1927,28 @@ public:
             std::map<core::Address, std::string> visible_mnemonics;
             std::map<core::Address, core::FlowInfo> visible_instruction_flows;
             std::map<core::Address, std::size_t> visible_positions;
+            std::map<core::Address, std::uint8_t> visible_row_priorities;
             std::optional<core::Address> first_visible_address;
             std::optional<core::Address> last_visible_address;
             for (std::size_t row_index{}; row_index < page->rows.size(); ++row_index) {
                 const auto& row = page->rows[row_index];
-                visible_ids.try_emplace(row.address, mixed_listing_entry_id(row));
+                // Headers are before their entry instruction in the mixed-row document. For edge targets, keep
+                // address resolution attached to the instruction row whenever both are visible at that address.
+                const auto priority = row.kind == Kind::instruction       ? std::uint8_t{3U}
+                                      : row.kind == Kind::data_symbol      ? std::uint8_t{2U}
+                                      : row.kind == Kind::function_header  ? std::uint8_t{1U}
+                                                                           : std::uint8_t{0U};
+                const auto previous_priority = visible_row_priorities.find(row.address);
+                const bool replace_visible =
+                    previous_priority == visible_row_priorities.end() || previous_priority->second < priority;
+                if (replace_visible) {
+                    visible_row_priorities.insert_or_assign(row.address, priority);
+                    visible_ids.insert_or_assign(row.address, mixed_listing_entry_id(row));
+                }
                 if (row.kind != Kind::segment_header && row.kind != Kind::unknown_bytes) {
-                    visible_positions.try_emplace(row.address, range_start + row_index);
+                    const auto previous_position = visible_positions.find(row.address);
+                    if (previous_position == visible_positions.end() || replace_visible)
+                        visible_positions.insert_or_assign(row.address, range_start + row_index);
                     if (!first_visible_address)
                         first_visible_address = row.address;
                     last_visible_address = row.address;
