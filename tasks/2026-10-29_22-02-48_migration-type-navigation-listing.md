@@ -1,0 +1,56 @@
+﻿# Task Execution Report
+
+## Task Statement
+
+Fix the migration-mode regression in `dev:extension:real:migration`: F12 navigation to type definitions fails throughout the project, including function parameters, while the same workflow works in `dev:extension:real:ready`. Also fix the code/data listing, which shows an internal type ID such as `ghidra.type.288230376151711746` instead of the type itself. Preserve normal post-migration behavior; determine whether migration imports the same data and correct any migration-specific loss or incompatibility that causes these differences.
+
+The user attached two screenshots. Screenshot 1 shows `default.h` with an `extern SnapshotFileTime* .bss;` declaration highlighted and a failed F12 navigation (the editor offers “Go to References” rather than navigating to a type definition). Screenshot 2 shows the Code/Data Listing at address `0x1419F1410`, rendering `ghidra.type.288230376151711746` in the code/data column for `vftable_meta_ptr` instead of a readable type.
+
+## Execution Timeline
+
+- 2026-10-29 22:02:48 UTC — Started investigation and created this report.
+- 2026-10-29 22:05–22:10 UTC — Located both checkouts, reviewed migration and type navigation, and confirmed that large generated-header inventories are deliberately deferred.
+- 2026-10-29 22:10–22:17 UTC — Traced F12 failure to the frontend requiring the optional full header tree. Added selected-type lookup through `type/get` and materialization of only that type's bound header.
+- 2026-10-29 22:17–22:20 UTC — Found that size-zero imported pointer descriptors were skipped before the Listing RPC filled `dataTypeName`. Added page-bounded name resolution and documented its cost.
+- 2026-10-29 22:20–22:22 UTC — Added the deferred-tree Extension Host regression. Fixed its TypeScript root/output layout and the include-navigation assertion uncovered by the first full run.
+- 2026-10-29 22:22–22:25 UTC — Frontend regression and full 13-test Extension Host suite passed. Started the focused RPC build and GZF migration test.
+- 2026-10-29 22:25–22:30 UTC — The RPC build completed after rebuilding its large dependency graph. An exploratory assertion against the small GZF fixture proved unsuitable because it did not expose the size-zero pointer row from the report screenshot; removed that assertion. The unchanged migration integration test then passed.
+- 2026-10-29 22:30–22:34 UTC — Launched `dev:extension:real:ready`. Its first attempt hit npm registry `ECONNRESET` while packaging production dependencies; confirmed the needed tarball was cached and reran offline.
+- 2026-10-29 22:34–22:35 UTC — The offline `real:ready` run exited successfully, opened an Extension Development Host, and appeared as a live backend in `rpc-agent discover`. Final diffs and whitespace checks passed.
+
+## Implementation Details
+
+The GZF migration already projects type records and generated-header bindings into SQLite. Existing large-project behavior deliberately defers listing all generated headers when the type catalog exceeds 4,096 entries, leaving the initial source tree's file list empty. The selected type remains queryable by ID, so migration did not need a bulk reimport: the frontend had treated the optional header inventory as mandatory for F12. `GeneratedSourceController` now resolves a missing type through bounded `type/get` calls, follows derived pointer/array/typedef targets when necessary, then maps only the selected bound header. Its path resolution also no longer prepends `recode` twice to a root already ending in that directory.
+
+For Code/Data Listing, GZF pointer descriptors with dynamic width can have `size == 0`. The backend previously skipped such descriptors before assigning `dataTypeName`, leaving the UI to display the internal `dataTypeId`. It now resolves the readable type name for each distinct zero-sized type in the bounded listing page using the pinned SQLite query and the indexed type-identity lookup. The API reference records this cost.
+
+Regression coverage includes an Extension Host test that begins with an empty/deferred source tree, resolves a function parameter's pointer to its bound generated header, and checks the exact RPC sequence. The small GZF fixture integration test verifies migration counts but does not contain a searchable address-backed size-zero pointer row matching the screenshot, so no fixture-specific Listing assertion remains. Relevant files: [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm), [`runtime/rpc/API.md`](../runtime/rpc/API.md), frontend [`generatedSource.ts`](../../re-vscode/extension/src/generatedSource.ts), [`extensionHost.test.ts`](../../re-vscode/extension/test/extensionHost.test.ts), [`tsconfig.json`](../../re-vscode/extension/test/tsconfig.json), and [`.vscode-test.mjs`](../../re-vscode/extension/.vscode-test.mjs).
+
+## Problems and Resolutions
+
+- Initial path inspection used an incorrect relative location, and one `git status` call was run from `C:\RE` rather than the backend repository; these were read-only command mistakes and did not alter files. Reran from `C:\RE\re`.
+- An `rg` invocation passed a wildcard in a Windows path position, and one PowerShell command used `&&`, which this runner's Windows PowerShell parser rejected. Both inspection commands failed in under 0.5 s and were rerun with valid PowerShell syntax/globs.
+- The first test TypeScript compile failed (2.803 s) because `extension/test/tsconfig.json` set `rootDir` to the test directory while the new test imports extension source. Changed it to the extension root.
+- The first full Extension Host run downloaded VS Code 1.144 (347 MB) and failed because the broad test glob loaded both stale flat output and the newly emitted nested test, causing duplicate suites/fixture contention; a preexisting include-navigation assertion also expected a struct declaration at the header start. Narrowed the glob to the current output and corrected the include assertion while retaining a separate F12 assertion on the type token.
+- An exploratory migration test first called `type/get` on a fixture reference `type.external`, which is absent from the fixture's type table. Removing that call exposed that the first 16 generated pointer declarations still do not provide the screenshot's address-backed size-zero case. Removed the unsuitable assertion instead of treating an unrelated fixture as evidence; the unmodified GZF migration integration test then passed.
+- Incremental CMake reconfiguration printed module-location disagreement errors for two analyzer BMI files, but Ninja continued, compiled and linked the selected targets, and the final filtered CTest command exited successfully. The messages did not recur in the frontend production build outcome.
+- The first ready launch reached production package installation but npm retried `@opentelemetry/api` after `ECONNRESET`. Confirmed the package tarball existed in the local npm cache, stopped that agent-owned launch, and reran the same ready command with process-scoped offline mode; npm used cached packages and the launch succeeded.
+
+## Validation
+
+- `pnpm run typecheck` from `C:\RE\re-vscode\extension` — passed in 3.847 s.
+- `pnpm exec tsc -p test/tsconfig.json --noEmit` — first attempt failed in 2.803 s with TS6059 root-directory errors; after changing the test root directory, compilation was exercised by the Extension Host test build.
+- `pnpm run test:integration:vscode -- --grep "resolves parameter types when the initial generated source inventory is deferred"` — passed, 1 test, 6.372 s.
+- `pnpm run test:integration:vscode` — passed, all 13 tests, 15.227 s (10 s suite execution). The preceding initial full run took about 60 s including VS Code download and failed for the duplicate-output/assertion reasons above.
+- `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive` — three runs. The first took about 131 s and failed in the exploratory assertion with `Unknown data type: type.external`. The second took about 45 s and failed because this fixture lacks a matching address-backed size-zero pointer. After removing the unsupported assertion, the final run took about 46 s and passed; the filtered migration test took 12.18 s, with two selected dependent test executables also passing.
+- `git diff --check` — passed in both repositories after the final edits.
+- `pnpm run dev:extension:real:ready` — first run was interrupted after npm registry connection resets during staging; the second run with `npm_config_offline=true` used the existing cache and exited 0 in 18.36 s. The script reported `Started VS Code Extension Development Host ... (ready)`. `Get-Process Code` showed the new ready workspace, and `rpc-agent discover` listed a live backend for `C:\RE\re`.
+- No migration-mode live UI click-through or GTA5-sized benchmark was run. The regression test exercises the frontend's deferred inventory path; the Listing cost is bounded by at most 512 entries in a page and one cached rendered name per distinct zero-sized type, using the existing `data_type` identity lookup. A live backend was available after ready launch, but no extra RPC was needed to validate these local code paths.
+
+## Performance and Process Reflection
+
+At final verification (2026-10-29 22:36:30 UTC), wall-clock time from task start was 33 minutes 42 seconds. Estimated time split: 11 minutes investigation, 8 minutes editing, 6 minutes test/build execution, and 8 minutes environment setup and waiting. Frontend typecheck took 3.847 s; the focused Extension Host test took 6.372 s; the final 13-test suite took 15.227 s; the initial suite attempt took about 60 s including its one-time 347 MB VS Code download. The three RPC build/test attempts took approximately 131 s, 45 s, and 46 s; two attempts were used to remove an invalid fixture-specific assertion, and the final filtered migration check passed. The ready launch's successful cached/offline run took 18.36 s; the prior attempt waited on npm registry retries before interruption. Validation stayed focused; no full C++ suite or large-binary performance benchmark was run because no suitable zero-sized-pointer fixture or live migration project was available. No agents, worktree conflicts, rebases, or duplicated code work occurred. Reusing a warm CMake graph and keeping generated test output isolated from stale files made the final checks faster; the remaining setup cost was caused by environment downloads and the broad CMake dependency graph.
+
+## Final Outcome
+
+Completed both requested fixes. Migrated types and generated-header bindings are present in the canonical SQLite projection; migration does not require a reimport. F12 now resolves a selected type through its indexed binding even when the optional full inventory is deferred, and listing rows retain readable names for selected zero-sized descriptors. The final frontend suite, focused RPC migration test/build, whitespace checks, and integrated `real:ready` launch passed. Remaining limitation: the size-zero Listing branch was not reproduced against the user's GTA5 project or the small checked-in GZF fixture, so its validation is code review plus bounded lookup design rather than an end-to-end screenshot-specific test.

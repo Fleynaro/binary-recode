@@ -4151,6 +4151,7 @@ private:
         std::size_t remaining_field_nodes = 512U;
         constexpr std::size_t maximum_single_typed_read = 64U * 1024U;
         constexpr std::size_t maximum_displayed_bytes = 16U;
+        std::unordered_map<std::string, std::string> zero_sized_type_names;
         for (auto& entry : entries) {
             const auto* kind_value = entry.find("kind");
             const auto* region_value = entry.find("region");
@@ -4212,8 +4213,22 @@ private:
             if (type_id.empty())
                 continue;
             const auto type = project_query->data_type(type_id);
-            if (!type || type->size == 0U)
+            if (!type)
                 continue;
+            if (type->size == 0U) {
+                // Imported GZF pointers can keep size zero when the archive says the length is dynamic. Preserve
+                // their semantic label even though this row cannot expand into a sized memory object.
+                auto [name, inserted] = zero_sized_type_names.try_emplace(type_id);
+                if (inserted)
+                    name->second = source_rpc_.type_name_for_id(type_id, project_query);
+                auto& fields = entry.object();
+                fields["dataTypeId"] = type_id;
+                fields["dataTypeName"] = name->second;
+                fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
+                                              ? "string"
+                                              : listing_data_type_kind(type->kind);
+                continue;
+            }
             const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
                 return candidate.range.contains(address);
             });
