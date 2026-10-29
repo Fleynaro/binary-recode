@@ -9,6 +9,7 @@ This directory owns portable immutable values shared by backend services, event 
 - [`function.cppm`](function.cppm), [`function_signature.cppm`](function_signature.cppm), [`variable.cppm`](variable.cppm), [`symbol.cppm`](symbol.cppm), and [`data_type.cppm`](data_type.cppm) model project entities and editable source-level metadata. [`fact_state.cppm`](fact_state.cppm) distinguishes unknown, unavailable, empty, and present facts; tombstone events represent deletion, and candidate-selection state records explicit choices.
 - [`decompilation.cppm`](decompilation.cppm), [`pcode.cppm`](pcode.cppm), [`low_pcode.cppm`](low_pcode.cppm), and [`pcode_opcode.cppm`](pcode_opcode.cppm) preserve native decompiler results and portable operation values.
 - [`analysis_fact.cppm`](analysis_fact.cppm), [`binary.cppm`](binary.cppm), [`memory_region.cppm`](memory_region.cppm), and [`relocation.cppm`](relocation.cppm) represent loader and analysis facts.
+- [`trace_analysis.cppm`](trace_analysis.cppm) defines image-relative address/count rows shared by function and basic-block statistics, along with analysis requests and scan summaries.
 
 Debugger, trace, snapshot, storage, byte, scalar, and ABI values are defined in their correspondingly named modules. [`domain.cppm`](domain.cppm) exports the public aggregate module; [`../CMakeLists.txt`](../CMakeLists.txt) registers sources and dependencies.
 

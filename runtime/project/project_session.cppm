@@ -1780,6 +1780,12 @@ public:
         return config_.id;
     }
 
+    /// Returns the current primary input identity after loader-established digest metadata is committed.
+    /// @return Immutable artifact metadata borrowed for the active session lifetime.
+    [[nodiscard]] const core::BinaryArtifact& primary_artifact() const noexcept {
+        return config_.primary_artifact;
+    }
+
     /// Returns the current lifecycle snapshot.
     [[nodiscard]] ProjectState state() const {
         std::scoped_lock lock(mutex_);

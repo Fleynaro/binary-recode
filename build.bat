@@ -179,6 +179,11 @@ if /I "%MODE%"=="trace_recorder" (
     set "TEST_FILTER=^ttd_recorder_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="trace_analysis" (
+    set "BUILD_TARGET=recode_trace_analysis trace_analysis_tests"
+    set "TEST_FILTER=^trace_analysis_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="ttd_replay" (
     set "BUILD_TARGET=win_ttd_tests"
     set "TEST_FILTER=^win_ttd_tests$"
@@ -478,6 +483,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"
     if /I "%MODE%"=="pcode_emulator" set "BUILD_TARGET=recode_pcode_emulator"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
+    if /I "%MODE%"=="trace_analysis" set "BUILD_TARGET=recode_trace_analysis"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"
     if /I "%MODE%"=="data_reference" set "BUILD_TARGET=analyzer_data_reference"

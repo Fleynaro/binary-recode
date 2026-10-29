@@ -22,6 +22,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/snapshot_targets.cppm
     service/trace_recording_rpc.cppm
     service/trace_test_snapshot_rpc.cppm
+    service/trace_analysis_rpc.cppm
     service/types.cppm
     service/source/artifact_change_set.cppm
     service/source/function_artifact_builder.cppm
@@ -70,6 +71,7 @@ target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::WinTtdReplay
     ReCode::TtdRecorder
     ReCode::TestSnapshots
+    ReCode::TraceAnalysis
 )
 target_link_libraries(recode_runtime_rpc PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)

@@ -28,6 +28,7 @@ import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.task_queue;
 import recode.runtime.rpc.service.decompilation_index;
 import recode.runtime.rpc.service.trace_recording_rpc;
+import recode.runtime.rpc.service.trace_analysis_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -57,6 +58,9 @@ namespace source = recode::runtime::rpc::service::source;
 namespace rpc_protocol = recode::runtime::rpc::protocol;
 namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
 using recode::runtime::rpc::TraceRecordingCoordinator;
+using recode::runtime::rpc::service::TraceAnalysisRpcContext;
+using recode::runtime::rpc::service::TraceAnalysisRpcService;
+using recode::runtime::rpc::service::TraceAnalysisTaskQueue;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
@@ -465,6 +469,7 @@ public:
     /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
         trace_recording_.shutdown();
+        trace_analysis_tasks_.shutdown();
         debug_sessions_.shutdown();
         std::unique_lock request_lock{request_mutex_};
         std::unique_lock state_lock{mutex_};
@@ -559,6 +564,8 @@ public:
         } handler_completion{handler_span};
         if (method.starts_with("traceRecorder/"))
             return trace_recording_rpc(method, params);
+        if (method.starts_with("traceAnalysis/"))
+            return trace_analysis_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
             return trace_test_snapshot_rpc(method, params);
         if (method == "pcodeSnapshot/test")
@@ -1000,6 +1007,32 @@ private:
         return recode::runtime::rpc::service::TraceRecordingRpcService{
             trace_recording_, project_state_.descriptor.binaryPath, project_state_.descriptor.architecture,
             project_state_.descriptor.rootPath}
+            .handle(method, params);
+    }
+
+    /// Dispatches trace-statistics RPC over a bounded worker while the backend request gate protects project state.
+    /// @param method Collection, AST execution, or status endpoint selected by the transport.
+    /// @param params Untrusted trace/plan/task parameters from the client.
+    /// @return Task admission or status metadata; trace scans and set evaluation run after this returns.
+    [[nodiscard]] JsonValue trace_analysis_rpc(std::string_view method, const JsonValue& params) {
+        auto live_query = method == "traceAnalysis/collect" && project_state_.facade
+                              ? project_state_.facade->query()
+                              : nullptr;
+        auto pinned_query = live_query ? live_query->pinned_snapshot() : nullptr;
+        const auto image = project_state_.facade ? project_state_.facade->primary_artifact() : core::BinaryArtifact{};
+        const auto revision = pinned_query ? pinned_query->current_revision() : core::Revision{};
+        return TraceAnalysisRpcService{TraceAnalysisRpcContext{
+                   .tasks = trace_analysis_tasks_,
+                   .query = std::move(pinned_query),
+                   .project_id = project_state_.descriptor.id.empty() ? core::ProjectId{}
+                                                                      : core::ProjectId{project_state_.descriptor.id},
+                   .revision = revision,
+                   .project_root = std::filesystem::path{project_state_.descriptor.rootPath},
+                   .image_path = std::filesystem::path{project_state_.descriptor.binaryPath},
+                   .image_sha256 = image.sha256,
+                   .preferred_image_base = query_state_.preferred_image_base,
+                   .analyzed = project_state_.analyzed,
+               }}
             .handle(method, params);
     }
 
@@ -2019,6 +2052,8 @@ private:
         telemetry::Span span{"rpc.backend.project_close", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
         const auto previous_root = project_state_.descriptor.rootPath;
+        if (!project_state_.descriptor.id.empty())
+            trace_analysis_tasks_.cancel_project(core::ProjectId{project_state_.descriptor.id});
         ++source_state_.generation_epoch;
         source_state_.generation_pending = false;
         source_state_.generation_complete = false;
@@ -4905,6 +4940,8 @@ private:
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.
     TraceRecordingCoordinator trace_recording_;
+    /// Single-worker queue for trace replay and potentially large statistics plan operations.
+    TraceAnalysisTaskQueue trace_analysis_tasks_;
     /// Transport callback for best-effort analysis lifecycle updates.
     std::function<void(JsonValue)> analysis_progress_publisher_;
     /// Transport callback for migration phases, per-family counters, and terminal outcomes.
