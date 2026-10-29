@@ -110,6 +110,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"project/status"},
         std::string_view{"search/delete"},
         std::string_view{"search/global"},
+        std::string_view{"taskQueue/enqueueFunctions"},
         std::string_view{"taskQueue/list"},
         std::string_view{"taskQueue/status"},
         std::string_view{"source/map"},

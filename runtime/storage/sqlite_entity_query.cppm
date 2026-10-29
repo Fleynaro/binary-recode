@@ -87,6 +87,44 @@ public:
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
 
+    /// Returns the checkpoint watermark for symbols or types from this exact pinned SQLite view.
+    /// @param family Direct model family whose last changed event sequence is requested.
+    /// @return Stable unsigned watermark read by checkpoint primary key.
+    [[nodiscard]] core::Result<std::uint64_t>
+    family_revision(contracts::ProjectModelFamily family) const {
+        if (!connection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project family watermark requires a pinned SQLite reader"));
+        std::scoped_lock lock{family_revision_mutex_};
+        if (!family_revisions_) {
+            const std::vector<std::string> parameters{project_.value(), project_.value()};
+            const auto rows = connection_->query_text_rows_without_span(
+                "SELECT COALESCE((SELECT symbol_revision_key FROM projection_checkpoint WHERE project_id=?),"
+                "'00000000000000000000'),COALESCE((SELECT type_revision_key FROM projection_checkpoint "
+                "WHERE project_id=?),'00000000000000000000');",
+                parameters);
+            if (!rows)
+                return std::unexpected(rows.error());
+            if (rows->size() != 1U || rows->front().size() != 2U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite project checkpoint has no valid family-revision row"));
+            std::uint64_t symbols{};
+            std::uint64_t types{};
+            const auto parse = [](const std::string& text, std::uint64_t& result) {
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), result);
+                return error == std::errc{} && end == text.data() + text.size();
+            };
+            if (!parse(rows->front()[0], symbols) || !parse(rows->front()[1], types))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite project checkpoint contains a malformed family-revision key"));
+            family_revisions_ = std::pair{symbols, types};
+        }
+        return family == contracts::ProjectModelFamily::symbols ? family_revisions_->first
+                                                                 : family_revisions_->second;
+    }
+
     /// Returns one deterministic page of current function, instruction, symbol, region, type, or type-file events.
     /// @param kind Collection family whose current entity rows are requested.
     /// @param offset Zero-based row position in the family order.
@@ -1256,10 +1294,17 @@ public:
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
         span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        span.attribute("recode.storage.sqlite.type_search.count_only_selected_category",
+                       request.count_only_selected_category);
         if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
             request.limit > contracts::maximum_project_model_enumeration_page_size ||
             (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
-            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+            (request.cursor_last_modified_at && request.page_category.empty()) ||
+            (request.count_only_selected_category &&
+             (request.filter != "types" || request.category_filter.empty() || request.category_filter == "all" ||
+              request.page_category != request.category_filter)) ||
+            (request.filter != "types" && request.category_filter != "all")) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Indexed type text search is outside its supported bounds");
             span.fail(error, "validate_type_text_search");
@@ -1313,9 +1358,15 @@ public:
                                         ? std::string{}
                                         : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
 
+        auto count_predicate = predicate;
+        auto count_parameters = search_parameters();
+        if (request.count_only_selected_category) {
+            count_predicate += " AND d.category=?";
+            count_parameters.push_back(request.category_filter);
+        }
         const auto count_rows = connection_->query_text_rows_without_span(
-            "SELECT " + result_group + ",COUNT(*)" + source + predicate + " GROUP BY " + result_group + ";",
-            search_parameters());
+            "SELECT " + result_group + ",COUNT(*)" + source + count_predicate + " GROUP BY " + result_group + ";",
+            count_parameters);
         if (!count_rows) {
             span.fail(count_rows.error(), "count_type_text_matches");
             return std::unexpected(count_rows.error());
@@ -2328,6 +2379,94 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Finds direct instruction events with persisted p-code using the address index and existing instruction rows.
+    /// @param body Normalized function-body ranges; only rows inside those ranges are examined.
+    /// @return Stable candidate addresses whose current instruction projection has p-code, or a bounded diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::Address>>
+    instruction_pcode_candidates_in(const core::AddressRangeSet& body) const {
+        telemetry::Span span{"storage.sqlite_entity_query.instruction_pcode_candidates",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.instruction_pcode_candidate.range_count",
+                       static_cast<std::int64_t>(body.ranges().size()));
+        constexpr std::size_t maximum_ranges{256U};
+        constexpr std::size_t maximum_candidates{16'385U};
+        if (!connection_ || !event_store_) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Indexed p-code candidate queries require a pinned SQLite reader and event store");
+            span.fail(error, "validate_provider");
+            return std::unexpected(error);
+        }
+        if (body.empty() || body.ranges().size() > maximum_ranges) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "P-code candidate query requires a nonempty body with at most 256 ranges");
+            span.fail(error, "validate_body_ranges");
+            return std::unexpected(error);
+        }
+
+        std::string predicate;
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(1U + body.ranges().size() * 3U + 1U);
+        for (const auto& range : body.ranges()) {
+            if (range.start.space.empty() || range.end.space != range.start.space ||
+                range.start.offset > range.end.offset) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "P-code candidate query contains an invalid function body range");
+                span.fail(error, "validate_body_range");
+                return std::unexpected(error);
+            }
+            if (!predicate.empty())
+                predicate += " OR ";
+            predicate += "(c.space=? AND c.address_key BETWEEN ? AND ?)";
+            parameters.push_back(range.start.space.name());
+            parameters.push_back(padded_decimal(range.start.offset));
+            parameters.push_back(padded_decimal(range.end.offset));
+        }
+        const std::string sql =
+            "SELECT c.space,c.address_key FROM instruction_current_by_address AS c "
+            "JOIN instructions AS i ON i.entity_id=c.entity_id WHERE c.project_id=? AND (" + predicate +
+            ") AND i.pcode_count>0 ORDER BY c.space,c.address_key LIMIT ?;";
+        parameters.push_back(std::to_string(maximum_candidates));
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_pcode_candidates");
+            return std::unexpected(rows.error());
+        }
+
+        std::vector<core::Address> result;
+        result.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "P-code candidate query returned a malformed indexed address");
+                span.fail(error, "validate_candidate_row");
+                return std::unexpected(error);
+            }
+            std::uint64_t offset{};
+            const auto [end, parse_error] =
+                std::from_chars(row[1].data(), row[1].data() + row[1].size(), offset);
+            if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "P-code candidate query returned an invalid unsigned address key");
+                span.fail(error, "parse_candidate_address");
+                return std::unexpected(error);
+            }
+            result.emplace_back(core::AddressSpaceId{row[0]}, offset);
+        }
+        span.attribute("recode.storage.sqlite.instruction_pcode_candidate.returned_count",
+                       static_cast<std::int64_t>(result.size()));
+        span.attribute("recode.storage.sqlite.instruction_pcode_candidate.limit_reached",
+                       result.size() == maximum_candidates);
+        span.result(result.empty() ? "no_pcode_candidates" : "indexed_candidates_loaded");
+        return result;
+    }
+
     /// Reads one address-ordered page of direct ListingStateChanged rows from an exact address-space range.
     /// @param space Address space whose direct listing rows are queried.
     /// @param start Inclusive lowest offset in the range.
@@ -2643,6 +2782,7 @@ private:
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>> read_verified_events(
         const std::vector<std::vector<std::string>>& rows, std::string_view aggregate_kind,
         std::string_view event_type) const {
+        constexpr std::size_t maximum_batch_size = core::contracts::maximum_event_read_batch_event_count;
         std::vector<core::EventId> event_ids;
         event_ids.reserve(rows.size());
         for (const auto& row : rows) {
@@ -2653,23 +2793,31 @@ private:
             event_ids.emplace_back(row[0]);
         }
 
-        auto events = event_store_->read_events(project_, event_ids);
-        if (!events)
-            return std::unexpected(events.error());
-        if (events->size() != rows.size())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "Authoritative event batch returned an incomplete page for the selected index rows"));
-        for (std::size_t index = 0U; index < events->size(); ++index) {
-            const auto& event = (*events)[index];
-            if (event.event_id != event_ids[index] || event.aggregate_kind != aggregate_kind ||
-                event.aggregate_id != rows[index][1] || event.event_type != event_type ||
-                event.global_sequence > revision_.value)
+        std::vector<core::events::EventEnvelope> verified;
+        verified.reserve(rows.size());
+        for (std::size_t offset{}; offset < event_ids.size(); offset += maximum_batch_size) {
+            const auto count = std::min(maximum_batch_size, event_ids.size() - offset);
+            auto events = event_store_->read_events(
+                project_, std::span<const core::EventId>{event_ids}.subspan(offset, count));
+            if (!events)
+                return std::unexpected(events.error());
+            if (events->size() != count)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt,
-                    "SQLite current-entity index does not match its pinned authoritative event"));
+                    "Authoritative event batch returned an incomplete page for the selected index rows"));
+            for (std::size_t index = 0U; index < events->size(); ++index) {
+                const auto row_index = offset + index;
+                const auto& event = (*events)[index];
+                if (event.event_id != event_ids[row_index] || event.aggregate_kind != aggregate_kind ||
+                    event.aggregate_id != rows[row_index][1] || event.event_type != event_type ||
+                    event.global_sequence > revision_.value)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite current-entity index does not match its pinned authoritative event"));
+                verified.push_back(std::move((*events)[index]));
+            }
         }
-        return events;
+        return verified;
     }
 
     /// Loads one current event and checks that the selected index row still identifies its expected aggregate.
@@ -2774,6 +2922,10 @@ private:
     core::ProjectId project_;
     /// Revision matched to the SQLite transaction and checked on every hydrated event.
     core::Revision revision_;
+    /// Serializes and memoizes the two checkpoint values selected by the primary key on first use.
+    mutable std::mutex family_revision_mutex_;
+    /// Family watermarks from this transaction-pinned projection row, when requested.
+    mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> family_revisions_;
     /// Serializes the first count read so many concurrent page consumers still issue one count query per collection.
     mutable std::mutex page_count_mutex_;
     /// Immutable collection totals scoped to the pinned project/revision connection and bounded to known families.

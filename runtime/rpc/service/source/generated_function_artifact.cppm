@@ -149,7 +149,10 @@ using recode::runtime::rpc::JsonValue;
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
-    static constexpr std::int64_t presentation_schema_version{2};
+    // Version 3 rebuilds presentations whose source includes were published before indexed call-target facts were
+    // available. Native decompilation provenance remains reusable; only the derived source/navigation projection is
+    // refreshed from the current bounded function-body and symbol indexes.
+    static constexpr std::int64_t presentation_schema_version{3};
 
     /// Complete generated C source for this function.
     std::string source;

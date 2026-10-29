@@ -988,6 +988,50 @@ TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
     }
 }
 
+/// Verifies stable unsupported work is terminal on the first attempt instead of consuming retry slots.
+TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) {
+    ScopedTaskQueueDirectory directory{"dispatcher-terminal-failure"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-terminal-failure"));
+    const task_queue::TaskRequest request{"decompilation", "decompile_function", "function-stable-failure",
+                                          "function-stable-failure", "{}", "fingerprint-stable", 4U, 10,
+                                          std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 1U);
+
+    std::atomic_uint32_t executions{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-terminal-failure", "session-terminal-failure:worker",
+        [&](const task_queue::TaskRecord&, std::stop_token) {
+            executions.fetch_add(1U, std::memory_order_relaxed);
+            return core::Result<task_queue::TaskHandlerResult>{std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported, "Native decompilation failed deterministically for this input"))};
+        }};
+    ASSERT_TRUE(dispatcher.start());
+    dispatcher.wake();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    auto counts = (*store)->counts("decompilation");
+    while (counts && counts->failed == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        counts = (*store)->counts("decompilation");
+    }
+    dispatcher.stop();
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->failed, 1U);
+    EXPECT_EQ(counts->retry_wait, 0U);
+    EXPECT_EQ(counts->pending, 0U);
+    EXPECT_EQ(counts->running, 0U);
+    EXPECT_EQ(executions.load(std::memory_order_relaxed), 1U);
+    const auto persisted = (*store)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    EXPECT_EQ(persisted->attempt_count, 1U);
+    EXPECT_EQ(persisted->status, "failed");
+}
+
 /// Verifies the persisted queue concurrency limit admits multiple workers and no slot is lost to a blocked handler.
 TEST(RuntimeTaskQueueDispatcher, RunsUpToConfiguredConcurrencyAndDistributesClaimsAcrossSlots) {
     ScopedTaskQueueDirectory directory{"dispatcher-concurrency"};

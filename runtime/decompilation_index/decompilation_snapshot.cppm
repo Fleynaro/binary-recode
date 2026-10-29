@@ -709,6 +709,115 @@ struct DurableDecompilationSnapshot final {
     FunctionDependencySnapshot dependencies;
 };
 
+/// One bounded, family-revision-keyed index of enum spellings used by dependency extraction.
+using EnumValueNameIndex = std::map<std::string, std::vector<std::string>, std::less<>>;
+
+/// Immutable enum-name index retained for one ProjectSession's current type-family watermark.
+struct EnumValueNameIndexSnapshot final {
+    /// Type-family revision represented by the indexed enum descriptors.
+    std::uint64_t type_revision{};
+    /// Enum-value names mapped to every canonical identity with that spelling.
+    EnumValueNameIndex values_by_name;
+    /// Number of indexed enum descriptors, used for bounded telemetry.
+    std::size_t enum_count{};
+    /// Conservative retained heap estimate used by the cache limit.
+    std::size_t estimated_bytes{};
+};
+
+/// Describes one cache lookup, including unsupported providers and request-scoped over-budget indexes.
+struct EnumValueNameIndexAccess final {
+    /// Immutable index for the request, or empty when the provider cannot supply indexed enum data.
+    std::shared_ptr<const EnumValueNameIndexSnapshot> snapshot;
+    /// True when an already-built index for the same family revision was reused.
+    bool cache_hit{};
+    /// False only when the provider explicitly does not support indexed enum search.
+    bool available{true};
+    /// True when the current index fits the 32 MiB per-session retained-memory budget.
+    bool retained{};
+};
+
+/// Builds enum dependency metadata once per type-family revision rather than once per decompiled function.
+class EnumValueNameIndexCache final {
+public:
+    /// Returns a stable enum-name map or builds it from bounded indexed type pages.
+    /// @param query Pinned view matching the decompiled function and supplied family watermark.
+    /// @param type_revision Last durable sequence that changed an enum/type row in this view.
+    /// @return Cached or request-scoped index, an unsupported-provider marker, or a storage diagnostic.
+    [[nodiscard]] core::Result<EnumValueNameIndexAccess>
+    get(const core::contracts::IProjectQuery& query, std::uint64_t type_revision) const {
+        constexpr std::size_t maximum_retained_bytes{32U * 1024U * 1024U};
+        std::scoped_lock lock{mutex_};
+        if (snapshot_ && snapshot_->type_revision == type_revision)
+            return EnumValueNameIndexAccess{snapshot_, true, true, true};
+        if (unavailable_revision_ && *unavailable_revision_ == type_revision)
+            return EnumValueNameIndexAccess{{}, true, false, false};
+
+        auto next = std::make_shared<EnumValueNameIndexSnapshot>();
+        next->type_revision = type_revision;
+        core::contracts::ProjectModelTypeTextSearchRequest request{
+            .query = {}, .filter = "types", .category_filter = "enum", .count_only_selected_category = true,
+            .page_category = "enum", .limit = 512U};
+        std::size_t enum_count{};
+        std::size_t rows_loaded{};
+        for (;;) {
+            const auto page = query.project_model_type_text_search_page(request);
+            if (!page) {
+                if (page.error().code == core::DiagnosticCode::unsupported) {
+                    snapshot_.reset();
+                    unavailable_revision_ = type_revision;
+                    return EnumValueNameIndexAccess{{}, false, false, false};
+                }
+                return std::unexpected(page.error());
+            }
+            if (const auto count = page->category_counts.find("enum"); count != page->category_counts.end())
+                enum_count = count->second;
+            for (const auto& type : page->types) {
+                if (type.kind != core::DataTypeKind::enumeration)
+                    continue;
+                ++next->enum_count;
+                for (const auto& value : type.enum_values)
+                    if (!value.id.empty() && !value.name.empty())
+                        next->values_by_name[value.name].push_back(value.id);
+            }
+            rows_loaded += page->matches.size();
+            if (rows_loaded >= enum_count || page->matches.empty())
+                break;
+            const auto& last = page->matches.back();
+            request.cursor_last_modified_at = last.last_modified_at;
+            request.cursor_entity_id = last.entity_id;
+        }
+
+        std::size_t estimated_bytes{sizeof(EnumValueNameIndexSnapshot)};
+        const auto add_bytes = [&estimated_bytes](std::size_t bytes) {
+            estimated_bytes = bytes > std::numeric_limits<std::size_t>::max() - estimated_bytes
+                                  ? std::numeric_limits<std::size_t>::max()
+                                  : estimated_bytes + bytes;
+        };
+        for (const auto& [name, ids] : next->values_by_name) {
+            add_bytes(sizeof(std::pair<const std::string, std::vector<std::string>>) + name.capacity() +
+                      ids.capacity() * sizeof(std::string) + 3U * sizeof(void*));
+            for (const auto& id : ids)
+                add_bytes(id.capacity() + sizeof(void*));
+        }
+        next->estimated_bytes = estimated_bytes;
+        unavailable_revision_.reset();
+        if (estimated_bytes <= maximum_retained_bytes) {
+            snapshot_ = std::move(next);
+            return EnumValueNameIndexAccess{snapshot_, false, true, true};
+        }
+        snapshot_.reset();
+        return EnumValueNameIndexAccess{std::move(next), false, true, false};
+    }
+
+private:
+    /// Serializes first-build work so concurrent queue workers do not repeat the full enum-family scan.
+    mutable std::mutex mutex_;
+    /// One latest-revision index; an older snapshot still owns its shared copy after invalidation.
+    mutable std::shared_ptr<const EnumValueNameIndexSnapshot> snapshot_;
+    /// Remembers that a provider has no indexed enum endpoint until the family's revision changes.
+    mutable std::optional<std::uint64_t> unavailable_revision_;
+};
+
 /// Builds one versioned SQLite-ready artifact and its matching stable dependency snapshot.
 class DecompilationSnapshotBuilder final {
 public:
@@ -731,10 +840,12 @@ public:
     /// @param decompilation Complete native result returned for that same function and revision.
     /// @param query Revision-pinned project query used for canonical types and target identities.
     /// @param task_id Durable task identity used to reject older running output.
+    /// @param enum_index_cache Project-scoped bounded cache for enum-name dependency extraction, when available.
     /// @return A matching portable artifact/dependency pair, or a validation/provider diagnostic.
     [[nodiscard]] static core::Result<DurableDecompilationSnapshot>
     build(const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
-          const core::contracts::IProjectQuery& query, std::uint64_t task_id) {
+          const core::contracts::IProjectQuery& query, std::uint64_t task_id,
+          EnumValueNameIndexCache* enum_index_cache = nullptr) {
         if (task_id == 0U || decompilation.status != core::DecompilationStatus::complete ||
             decompilation.function.entity != function.key.entity ||
             decompilation.read_revision != query.current_revision())
@@ -986,45 +1097,46 @@ public:
         // Unique enum spellings give exact value edges; an ambiguous spelling keeps coverage partial rather than
         // attributing a literal or local identifier to an arbitrary enum member.
         const auto masked_source = decompilation_snapshot_detail::mask_comments_and_literals(decompilation.c_source);
-        std::map<std::string, std::vector<std::string>, std::less<>> enum_values_by_name;
-        core::contracts::ProjectModelTypeTextSearchRequest enum_request{
-            .query = {}, .filter = "types", .category_filter = "enum", .page_category = "enum", .limit = 512U};
-        std::size_t enum_count{};
-        std::size_t enum_rows_loaded{};
-        for (;;) {
-            const auto enum_page = query.project_model_type_text_search_page(enum_request);
-            if (!enum_page) {
-                if (enum_page.error().code == core::DiagnosticCode::unsupported) {
-                    // Providers without the indexed type-search contract cannot establish enum dependencies without a
-                    // project-wide catalog scan. Keep the reverse index explicitly partial instead of blocking work.
-                    extraction_complete = false;
-                    type_scope_span.attribute("recode.decompilation.snapshot.enum_index_available", false);
-                    break;
-                }
-                type_scope_span.fail(enum_page.error(), "load_indexed_enum_types");
-                return std::unexpected(enum_page.error());
-            }
-            if (const auto count = enum_page->category_counts.find("enum"); count != enum_page->category_counts.end())
-                enum_count = count->second;
-            for (const auto& type : enum_page->types)
-                if (type.kind == core::DataTypeKind::enumeration)
-                    for (const auto& value : type.enum_values)
-                        if (!value.id.empty() && !value.name.empty())
-                            enum_values_by_name[value.name].push_back(value.id);
-            enum_rows_loaded += enum_page->matches.size();
-            if (enum_rows_loaded >= enum_count || enum_page->matches.empty())
-                break;
-            const auto& last = enum_page->matches.back();
-            enum_request.cursor_last_modified_at = last.last_modified_at;
-            enum_request.cursor_entity_id = last.entity_id;
+        const auto type_revision = query.project_model_family_revision(core::contracts::ProjectModelFamily::types);
+        if (!type_revision) {
+            type_scope_span.fail(type_revision.error(), "read_type_family_revision");
+            return std::unexpected(type_revision.error());
         }
+        EnumValueNameIndexCache request_local_cache;
+        auto& cache = enum_index_cache == nullptr ? request_local_cache : *enum_index_cache;
+        const auto enum_index = cache.get(query, *type_revision);
+        if (!enum_index) {
+            type_scope_span.fail(enum_index.error(), "load_indexed_enum_types");
+            return std::unexpected(enum_index.error());
+        }
+        if (!enum_index->available)
+            extraction_complete = false;
+        const EnumValueNameIndex empty_enum_values;
+        const auto& enum_values_by_name = enum_index->snapshot ? enum_index->snapshot->values_by_name
+                                                                : empty_enum_values;
+        const auto enum_rows_loaded = enum_index->snapshot ? enum_index->snapshot->enum_count : 0U;
         type_scope_span.attribute("recode.decompilation.snapshot.function_type_count",
                                   static_cast<std::int64_t>(function_types_by_id.size()));
         type_scope_span.attribute("recode.decompilation.snapshot.enum_type_count",
                                   static_cast<std::int64_t>(enum_rows_loaded));
         type_scope_span.attribute("recode.decompilation.snapshot.enum_value_name_count",
                                   static_cast<std::int64_t>(enum_values_by_name.size()));
-        type_scope_span.result("function_scoped_type_dependencies_loaded");
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_index_available", enum_index->available);
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_index_cache_hit", enum_index->cache_hit);
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_index_retained", enum_index->retained);
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_index_type_revision",
+                                  static_cast<std::int64_t>(std::min(
+                                      *type_revision,
+                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        type_scope_span.attribute("recode.decompilation.snapshot.enum_index_retained_bytes",
+                                  static_cast<std::int64_t>(enum_index->snapshot
+                                      ? std::min(enum_index->snapshot->estimated_bytes,
+                                                 static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+                                      : 0U));
+        type_scope_span.result(enum_index->cache_hit ? "enum_index_cache_hit"
+                           : enum_index->retained ? "enum_index_built_and_retained"
+                           : enum_index->available ? "enum_index_request_scoped"
+                                                   : "enum_index_unavailable");
         for (std::size_t offset = 0; offset < masked_source.size();) {
             if (!decompilation_snapshot_detail::identifier_start(masked_source[offset])) {
                 ++offset;

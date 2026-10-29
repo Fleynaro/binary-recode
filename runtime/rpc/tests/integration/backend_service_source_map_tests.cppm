@@ -56,8 +56,27 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     const auto mapped = service().handle(
         "source/map", object({{"documentPath", global_file->at("absolutePath")}, {"globalId", global_id}}));
 
-    ASSERT_EQ(mapped.at("entries").array().size(), 1U) << mapped.stringify();
-    const auto& declaration = mapped.at("entries").array().front();
+    const auto& entries = mapped.at("entries").array();
+    ASSERT_EQ(entries.size(), 3U) << mapped.stringify();
+    const auto global_name = std::ranges::find_if(entries, [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "name";
+    });
+    ASSERT_NE(global_name, entries.end()) << mapped.stringify();
+    const auto global_type = std::ranges::find_if(entries, [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(global_type, entries.end()) << mapped.stringify();
+    const auto type_definition = std::ranges::find_if(entries, [](const auto& entry) {
+        return entry.at("entityType").string() == "type";
+    });
+    ASSERT_NE(type_definition, entries.end()) << mapped.stringify();
+    EXPECT_EQ(global_name->at("name").string(), "engine_state");
+    EXPECT_EQ(global_type->at("typeId").string(), "type.uint1");
+    EXPECT_EQ(type_definition->at("typeId").string(), "type.uint1");
+    EXPECT_EQ(type_definition->at("definitionTypePath").string(), "types/primitives.h");
+    const auto& declaration = *global_name;
     EXPECT_EQ(declaration.at("entityType").string(), "global");
     EXPECT_EQ(declaration.at("entityId").string(), global_id);
     EXPECT_EQ(declaration.at("editTarget").string(), "name");
@@ -79,7 +98,7 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
     EXPECT_TRUE(std::ranges::any_of(rpc_span->attributes, [](const auto& attribute) {
         return attribute.key == "recode.rpc.source.map.global_lookup" &&
                std::holds_alternative<std::string>(attribute.value) &&
-               std::get<std::string>(attribute.value) == "indexed_identity_and_header_scan";
+               std::get<std::string>(attribute.value) == "indexed_identity_and_declaration_range";
     }));
 }
 

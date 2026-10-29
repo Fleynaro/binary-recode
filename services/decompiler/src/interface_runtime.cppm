@@ -17,6 +17,65 @@ import recode.observability.telemetry;
 
 namespace telemetry = recode::observability::telemetry;
 
+namespace {
+
+/// Enables expensive per-rule JSONL and raw-Pcode logging only for targeted native diagnostics.
+/// Aggregate OpenTelemetry spans and counters remain active at TRACE without this opt-in.
+bool decompiler_trace_details_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* configured = std::getenv("RECODE_DECOMPILER_TRACE_DETAILS");
+        if (configured == nullptr)
+            return false;
+        const std::string_view value{configured};
+        const auto equals_ascii_case_insensitive = [](std::string_view candidate, std::string_view expected) {
+            return candidate.size() == expected.size() &&
+                   std::equal(candidate.begin(), candidate.end(), expected.begin(), [](unsigned char left,
+                                                                                       unsigned char right) {
+                       return std::tolower(left) == std::tolower(right);
+                   });
+        };
+        return value == "1" || equals_ascii_case_insensitive(value, "true") ||
+               equals_ascii_case_insensitive(value, "yes") || equals_ascii_case_insensitive(value, "on");
+    }();
+    return enabled;
+}
+
+/// Keeps optional raw-Pcode capture bounded even when an unusually large function is being diagnosed.
+class BoundedDiagnosticStreamBuffer final : public std::streambuf {
+    static constexpr std::size_t maximum_captured_bytes = 64U * 1024U;
+    std::string captured_;
+    std::size_t total_bytes_{};
+
+protected:
+    std::streamsize xsputn(const char* source, std::streamsize count) override {
+        if (count <= 0)
+            return 0;
+        const auto requested = static_cast<std::size_t>(count);
+        total_bytes_ = requested > std::numeric_limits<std::size_t>::max() - total_bytes_
+                           ? std::numeric_limits<std::size_t>::max()
+                           : total_bytes_ + requested;
+        const auto remaining = maximum_captured_bytes - captured_.size();
+        captured_.append(source, std::min(requested, remaining));
+        // This is a sink after the cap: report all bytes as accepted so ostream keeps serialization semantics.
+        return count;
+    }
+
+    int_type overflow(int_type character) override {
+        if (traits_type::eq_int_type(character, traits_type::eof()))
+            return traits_type::not_eof(character);
+        const char byte = traits_type::to_char_type(character);
+        static_cast<void>(xsputn(&byte, 1));
+        return character;
+    }
+
+public:
+    BoundedDiagnosticStreamBuffer() { captured_.reserve(maximum_captured_bytes); }
+    [[nodiscard]] std::string_view captured() const noexcept { return captured_; }
+    [[nodiscard]] std::size_t total_bytes() const noexcept { return total_bytes_; }
+};
+
+} // namespace
+
 export namespace ghidra {
 // Restored declaration source: block.hh; textual includes and guard removed for the aggregate module.
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/block.hh.
@@ -1687,6 +1746,8 @@ class ActionPool : public Action {
     std::uint64_t telemetry_rule_events_captured{};
     /// Counts optional rule-record serialization failures that did not interrupt native processing.
     std::uint64_t telemetry_rule_capture_failures{};
+    /// Captures verbose rule/P-code details only when explicitly enabled for a diagnostic run.
+    bool telemetry_rule_details_enabled{};
     /// Emits and clears one ordered bundle of successful rule details.
     void flushTelemetryRuleEvents(Funcdata& data, bool partial);
     int4 processOp(PcodeOp* op, Funcdata& data); ///< Apply the next possible Rule to a PcodeOp
@@ -22489,6 +22550,7 @@ int4 ActionGroup::apply(Funcdata& data) {
             if (res > 0) { // A change was made
                 count += res;
                 if (telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+                    decompiler_trace_details_enabled() &&
                     dynamic_cast<ActionGroup*>(*state) == nullptr) {
                     try {
                         telemetry::log(
@@ -22516,7 +22578,8 @@ int4 ActionGroup::apply(Funcdata& data) {
                     return -1;
                 }
             } else if (res < 0) { // Partial completion of member
-                if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+                if (telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+                    decompiler_trace_details_enabled()) {
                     try {
                         telemetry::log(
                             telemetry::Severity::trace, "decompiler",
@@ -23023,7 +23086,7 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
         if (res > 0) {
             rl->count_apply += 1;
             count += res;
-            if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            if (telemetry_rule_details_enabled) {
                 ++telemetry_rule_events_attempted;
                 try {
                     auto event =
@@ -23100,7 +23163,9 @@ int4 ActionPool::apply(Funcdata& data) {
     pool_span.attribute("recode.decompiler.action_pool.name", getName());
     pool_span.attribute("recode.decompiler.action_pool.rule_count", static_cast<std::int64_t>(allrules.size()));
     const bool trace_enabled = telemetry::enabled(telemetry::Severity::trace, "decompiler");
-    pool_span.attribute("recode.decompiler.action_pool.trace_detail_enabled", trace_enabled);
+    telemetry_rule_details_enabled = trace_enabled && decompiler_trace_details_enabled();
+    pool_span.attribute("recode.decompiler.action_pool.trace_level_enabled", trace_enabled);
+    pool_span.attribute("recode.decompiler.action_pool.trace_detail_enabled", telemetry_rule_details_enabled);
     constexpr std::size_t applied_rule_profile_limit = 16U;
     const auto record_applied_rule_summary = [&] {
         std::size_t applied_rule_count{};
@@ -23190,27 +23255,27 @@ int4 ActionPool::apply(Funcdata& data) {
     }
     flushTelemetryRuleEvents(data, false);
 
-    if (count > changes_before && trace_enabled) {
+    if (count > changes_before && telemetry_rule_details_enabled) {
         telemetry::Span snapshot_span{"decompiler.action_pool.snapshot", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "decompiler"};
         snapshot_span.attribute("recode.decompiler.action_pool.name", getName());
         try {
             const auto snapshot_started = std::chrono::steady_clock::now();
-            std::ostringstream low_pcode;
+            BoundedDiagnosticStreamBuffer snapshot_buffer;
+            std::ostream low_pcode{&snapshot_buffer};
             data.printRaw(low_pcode);
-            const std::string snapshot = low_pcode.str();
-            constexpr std::size_t snapshot_limit = 64U * 1024U;
-            const std::size_t captured_size = std::min(snapshot.size(), snapshot_limit);
+            const std::size_t total_size = snapshot_buffer.total_bytes();
+            const std::size_t captured_size = snapshot_buffer.captured().size();
             std::string message;
             message.reserve(captured_size + name.size() + 80U);
             message.append("low_pcode after action pool ");
             message.append(name);
             message.push_back('\n');
-            message.append(snapshot.substr(0, captured_size));
-            const bool truncated = captured_size != snapshot.size();
+            message.append(snapshot_buffer.captured());
+            const bool truncated = captured_size != total_size;
             if (truncated) {
                 message.append("\n...[truncated ");
-                message.append(std::to_string(snapshot.size() - captured_size));
+                message.append(std::to_string(total_size - captured_size));
                 message.append(" trailing bytes]");
             }
             telemetry::log(telemetry::Severity::trace, "decompiler", message,
@@ -23221,12 +23286,12 @@ int4 ActionPool::apply(Funcdata& data) {
                                       telemetry::Field{"recode.decompiler.action_pool.change_count",
                                                        static_cast<std::int64_t>(count - changes_before)},
                                       telemetry::Field{"recode.decompiler.snapshot_bytes",
-                                                       static_cast<std::int64_t>(snapshot.size())},
+                                                       static_cast<std::int64_t>(total_size)},
                                       telemetry::Field{"recode.decompiler.snapshot_truncated", truncated}});
             const auto snapshot_elapsed = std::chrono::duration<double, std::milli>(
                                               std::chrono::steady_clock::now() - snapshot_started)
                                               .count();
-            snapshot_span.attribute("recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(snapshot.size()));
+            snapshot_span.attribute("recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(total_size));
             snapshot_span.attribute("recode.decompiler.snapshot_captured_bytes",
                                     static_cast<std::int64_t>(captured_size));
             snapshot_span.attribute("recode.decompiler.snapshot_truncated", truncated);
@@ -23242,7 +23307,9 @@ int4 ActionPool::apply(Funcdata& data) {
                            telemetry::Field{"recode.error.code", std::string{"action_pool_snapshot_failed"}}});
         }
     } else if (!trace_enabled) {
-        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_disabled");
+        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_level_disabled");
+    } else if (!telemetry_rule_details_enabled) {
+        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_details_not_opted_in");
     } else {
         pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "no_changes");
     }

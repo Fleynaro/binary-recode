@@ -1438,10 +1438,10 @@ public:
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
         // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. Reserve up to
-        // three shared workers for interactive project work, and cap decompilation at eight workers so concurrent
-        // listing leases leave the shared cache's interactive reserve available on larger hosts.
+        // three shared workers for interactive project work, and cap decompilation at twelve workers to match the
+        // documented 16-logical-processor configuration while leaving shared capacity for interactive operations.
         const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
-        constexpr std::size_t maximum_decompilation_workers{8U};
+        constexpr std::size_t maximum_decompilation_workers{12U};
         const auto reserved_project_workers = std::min<std::size_t>(3U, shared_worker_count - 1U);
         const auto requested_decompilation_workers = shared_worker_count - reserved_project_workers;
         const auto decompilation_workers = std::max<std::size_t>(
@@ -3644,19 +3644,26 @@ private:
             span.attribute("recode.decompiler.native_status", status_name);
             span.attribute("recode.decompiler.diagnostic_count",
                            static_cast<std::int64_t>(native_result->diagnostics.size()));
+            // A stable native failure (for example, an imported body range that contradicts its instructions)
+            // cannot improve by running the identical input five more times. Keep retry semantics for bounded
+            // timeouts and cancellation, but make this generation terminal so workers remain available for other
+            // functions. A later edit or explicit new generation can still enqueue the function again.
             const auto code = native_result->status == core::DecompilationStatus::timeout
                                   ? core::DiagnosticCode::timeout
                                   : native_result->status == core::DecompilationStatus::cancelled
                                         ? core::DiagnosticCode::cancelled
-                                        : core::DiagnosticCode::resource_unavailable;
-            const auto error = core::Error::make(code, std::move(message),
-                                                 "The durable queue will retry the function using bounded backoff.");
+                                        : core::DiagnosticCode::unsupported;
+            const auto remediation = native_result->status == core::DecompilationStatus::failed
+                                         ? "This input produced a stable native decompilation failure. Correct the function metadata or request a new generation after its inputs change."
+                                         : "The durable queue will retry the function using bounded backoff.";
+            const auto error = core::Error::make(code, std::move(message), remediation);
             span.fail(error, "incomplete_native_result");
             return std::unexpected(error);
         }
 
         const auto snapshot = decompilation_index::DecompilationSnapshotBuilder::build(
-            selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id));
+            selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id),
+            std::addressof(enum_value_name_index_cache_));
         if (!snapshot)
             return std::unexpected(snapshot.error());
         if (publish_source_files) {
@@ -5689,6 +5696,8 @@ private:
     std::shared_ptr<task_queue::SqliteTaskQueue> task_queue_;
     /// Durable artifacts and indexed dependency relationships for decompiled functions.
     std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index_;
+    /// Per-project enum spelling index, bounded to 32 MiB and invalidated only by type-family events.
+    decompilation_index::EnumValueNameIndexCache enum_value_name_index_cache_;
     /// Protects replacement of the optional source-layer callback used by file-publishing queue tasks.
     mutable std::mutex generated_source_task_publisher_mutex_;
     /// Source-layer callback retained only by the active project composition root.

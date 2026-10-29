@@ -294,7 +294,9 @@ public:
         const auto schema = connection_->execute(
             "CREATE TABLE IF NOT EXISTS projection_checkpoint(project_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
             "last_event_id TEXT NOT NULL, branch_identity TEXT NOT NULL, log_prefix_identity TEXT NOT NULL, "
-            "schema_version INTEGER NOT NULL, resolver_version INTEGER NOT NULL, object_manifest_identity TEXT NOT NULL);"
+            "schema_version INTEGER NOT NULL, resolver_version INTEGER NOT NULL, object_manifest_identity TEXT NOT NULL, "
+            "symbol_revision_key TEXT NOT NULL DEFAULT '00000000000000000000', "
+            "type_revision_key TEXT NOT NULL DEFAULT '00000000000000000000');"
             "CREATE TABLE IF NOT EXISTS applied_events(event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
             "event_type TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS event_history(project_id TEXT NOT NULL, event_id TEXT NOT NULL, "
@@ -607,6 +609,31 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
+        if (!prior_checkpoint_columns->empty()) {
+            const auto has_column = [&](std::string_view name) {
+                return std::ranges::any_of(*prior_checkpoint_columns, [name](const auto& row) {
+                    return row.size() > 1U && row[1] == name;
+                });
+            };
+            if (!has_column("symbol_revision_key")) {
+                if (const auto added = connection_->execute(
+                        "ALTER TABLE projection_checkpoint ADD COLUMN symbol_revision_key TEXT NOT NULL "
+                        "DEFAULT '00000000000000000000';"); !added) {
+                    static_cast<void>(connection_->execute("ROLLBACK;"));
+                    span.fail(added.error(), "add_symbol_family_watermark");
+                    return std::unexpected(added.error());
+                }
+            }
+            if (!has_column("type_revision_key")) {
+                if (const auto added = connection_->execute(
+                        "ALTER TABLE projection_checkpoint ADD COLUMN type_revision_key TEXT NOT NULL "
+                        "DEFAULT '00000000000000000000';"); !added) {
+                    static_cast<void>(connection_->execute("ROLLBACK;"));
+                    span.fail(added.error(), "add_type_family_watermark");
+                    return std::unexpected(added.error());
+                }
+            }
         }
         if (const auto committed = connection_->execute("COMMIT;"); !committed) {
             static_cast<void>(connection_->execute("ROLLBACK;"));
@@ -1296,9 +1323,15 @@ public:
         }
         const auto maximum_sequence = pending_events.back()->global_sequence;
         std::uint64_t payload_bytes{};
+        std::uint64_t symbol_family_revision{};
+        std::uint64_t type_family_revision{};
         bool object_manifest_changed{};
         // Only the uncheckpointed suffix is reduced; the same pass derives its checkpoint and payload-byte totals.
         for (const auto* event : pending_events) {
+            if (event->aggregate_kind == "symbol")
+                symbol_family_revision = std::max(symbol_family_revision, event->global_sequence);
+            else if (event->aggregate_kind == "type")
+                type_family_revision = std::max(type_family_revision, event->global_sequence);
             object_manifest_changed = object_manifest_changed || event->event_type == "ListingChunkPublished" ||
                                      event->event_type == "ListingChunkUnpublished";
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
@@ -1945,14 +1978,20 @@ public:
         const std::vector<SqliteParameter> checkpoint_values{
             project_->value(), sqlite_integer_or_text(std::to_string(maximum_sequence)), last_event_id,
             branch_identity, prefix_identity, static_cast<std::int64_t>(format_versions::sqlite_projection_schema),
-            static_cast<std::int64_t>(format_versions::sqlite_projection_resolver), object_manifest_identity};
+            static_cast<std::int64_t>(format_versions::sqlite_projection_resolver), object_manifest_identity,
+            padded_decimal(symbol_family_revision), padded_decimal(type_family_revision)};
         if (const auto checkpoint = connection_->execute_cached(
                 "INSERT INTO projection_checkpoint(project_id,sequence,last_event_id,branch_identity,log_prefix_identity,"
-                "schema_version,resolver_version,object_manifest_identity) VALUES(?,?,?,?,?,?,?,?) "
+                "schema_version,resolver_version,object_manifest_identity,symbol_revision_key,type_revision_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(project_id) DO UPDATE SET sequence=excluded.sequence,last_event_id=excluded.last_event_id,"
                 "branch_identity=excluded.branch_identity,log_prefix_identity=excluded.log_prefix_identity,"
                 "schema_version=excluded.schema_version,resolver_version=excluded.resolver_version,"
-                "object_manifest_identity=excluded.object_manifest_identity;",
+                "object_manifest_identity=excluded.object_manifest_identity,"
+                "symbol_revision_key=CASE WHEN excluded.symbol_revision_key>'00000000000000000000' "
+                "THEN excluded.symbol_revision_key ELSE projection_checkpoint.symbol_revision_key END,"
+                "type_revision_key=CASE WHEN excluded.type_revision_key>'00000000000000000000' "
+                "THEN excluded.type_revision_key ELSE projection_checkpoint.type_revision_key END;",
                 checkpoint_values);
             !checkpoint) {
             span.attribute("recode.storage.sqlite.failure_stage", "advance_batch_checkpoint");

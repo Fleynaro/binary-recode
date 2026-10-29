@@ -763,6 +763,8 @@ public:
             return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "taskQueue/enqueueFunctions")
+            return TaskQueueRpcService{project_state_.facade}.enqueue_functions(params);
         if (method == "taskQueue/list")
             return TaskQueueRpcService{project_state_.facade}.list(params);
         if (method == "symbol/references")

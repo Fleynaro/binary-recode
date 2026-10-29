@@ -135,24 +135,35 @@ public:
                 }
             }
 
-            std::vector<const core::FunctionSnapshot*> selected;
-            selected.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
-            std::vector<std::size_t> selected_function_indices;
-            selected_function_indices.reserve(selected.capacity());
+            struct SelectedFunction final {
+                const core::FunctionSnapshot* snapshot{};
+                std::size_t function_index{};
+            };
+            std::vector<SelectedFunction> selected_functions;
+            selected_functions.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
             for (std::size_t function_index{}; function_index < context_.functions.size(); ++function_index) {
                 const auto& function = context_.functions[function_index];
                 if (!function.external &&
                     (requested_ids.empty() || requested_ids.contains(function.key.entity.value()))) {
-                    selected.push_back(std::addressof(function));
-                    selected_function_indices.push_back(function_index);
+                    selected_functions.push_back(SelectedFunction{std::addressof(function), function_index});
                 }
             }
             // The oracle orders by entry address regardless of how a caller arranged an explicit ID list.
-            std::ranges::sort(selected, [](const auto* left, const auto* right) {
-                if (left->key.entry != right->key.entry)
-                    return left->key.entry < right->key.entry;
-                return left->key.entity < right->key.entity;
+            std::ranges::sort(selected_functions, [](const auto& left, const auto& right) {
+                const auto* left_function = left.snapshot;
+                const auto* right_function = right.snapshot;
+                if (left_function->key.entry != right_function->key.entry)
+                    return left_function->key.entry < right_function->key.entry;
+                return left_function->key.entity < right_function->key.entity;
             });
+            std::vector<const core::FunctionSnapshot*> selected;
+            std::vector<std::size_t> selected_function_indices;
+            selected.reserve(selected_functions.size());
+            selected_function_indices.reserve(selected_functions.size());
+            for (const auto& selected_function : selected_functions) {
+                selected.push_back(selected_function.snapshot);
+                selected_function_indices.push_back(selected_function.function_index);
+            }
             if (!requested_ids.empty() && selected.size() != requested_ids.size())
                 throw RpcError{-32602, "functionIds must identify local functions in the active project"};
             if (limit && selected.size() > *limit)
@@ -231,6 +242,7 @@ public:
                 std::vector<std::size_t> completed_indices(worker_count, std::numeric_limits<std::size_t>::max());
                 std::vector<std::size_t> completed_instruction_charges(worker_count);
                 std::mutex report_window_mutex;
+                std::mutex instruction_query_mutex;
                 std::condition_variable report_window_changed;
                 std::size_t next_to_schedule{};
                 std::size_t next_to_consume{};
@@ -273,7 +285,7 @@ public:
                                 *function, selected_function_indices[index],
                                 relationships == call_relationships.end() ? no_call_relationships
                                                                           : relationships->second,
-                                exported_function_ids);
+                                exported_function_ids, std::addressof(instruction_query_mutex));
                         } catch (...) {
                             {
                                 const std::scoped_lock lock{report_window_mutex};
@@ -1385,8 +1397,19 @@ private:
             ordered_indices = context_.function_instruction_indices[function_index];
         } else if (context_.project_query) {
             const auto query = context_.project_query->pinned_snapshot();
-            if (query)
+            if (query) {
                 result.owned_instructions = query->instructions_in(function.body);
+                if (result.owned_instructions.empty()) {
+                    telemetry::log(
+                        telemetry::Severity::debug, "rpc",
+                        "Function report indexed instruction lookup returned an empty body",
+                        std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                   telemetry::Field{"recode.function.entry",
+                                                    std::to_string(function.key.entry.offset)},
+                                   telemetry::Field{"recode.function.body_range_count",
+                                                    static_cast<std::int64_t>(function.body.ranges().size())}});
+                }
+            }
             result.instructions.reserve(result.owned_instructions.size());
             std::optional<core::Address> previous_address;
             for (const auto& instruction : result.owned_instructions) {
@@ -1684,7 +1707,8 @@ private:
     [[nodiscard]] RenderedFunctionReport render_function_report(
         const core::FunctionSnapshot& function, std::size_t function_index,
         const FunctionCallRelationships& call_relationships,
-        const std::set<std::string>& exported_function_ids) const {
+        const std::set<std::string>& exported_function_ids,
+        std::mutex* instruction_query_mutex = nullptr) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
         const auto entry = context_.address_string(function.key.entry);
@@ -1727,7 +1751,15 @@ private:
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
 
-        const auto instruction_view = function_listing_instructions(function, function_index);
+        FunctionListingInstructionView instruction_view;
+        if (instruction_query_mutex != nullptr) {
+            // SQLite's read snapshot provider is shared with projection publication. Keep only the indexed body read
+            // serialized; p-code formatting and Markdown construction remain parallel and bounded below.
+            const std::scoped_lock lock{*instruction_query_mutex};
+            instruction_view = function_listing_instructions(function, function_index);
+        } else {
+            instruction_view = function_listing_instructions(function, function_index);
+        }
         const auto& owned_instructions = instruction_view.instructions;
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;

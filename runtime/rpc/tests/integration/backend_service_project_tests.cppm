@@ -1193,41 +1193,26 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(one_byte_function, workspace.at("functions").array().end())
         << "The saved one-byte RET function must remain part of the imported project model";
     const auto one_byte_function_id = one_byte_function->at("id").string();
-    JsonValue one_byte_decompilation;
-    JsonValue one_byte_task_history{object({{"tasks", JsonValue::Array{}}})};
-    try {
-        one_byte_decompilation = migration_service.handle(
-            "decompiler/get", object({{"functionId", one_byte_function_id}}));
-        const auto* source_text = one_byte_decompilation.find("source");
-        if (source_text == nullptr || !source_text->is_string())
-            throw std::runtime_error("Decompiler returned no source for the one-byte RET function");
-    } catch (const std::exception& error) {
-        const auto queued_function_id = queued_source_function_id(error.what());
-        ASSERT_TRUE(queued_function_id.has_value()) << error.what();
-        ASSERT_EQ(*queued_function_id, one_byte_function_id) << error.what();
-        wait_for_decompilation_task(migration_service, *queued_function_id,
-                                    std::chrono::steady_clock::now() + std::chrono::seconds{30});
-        one_byte_task_history = migration_service.handle(
-            "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
-        const JsonValue* latest_one_byte_task{};
-        for (const auto& task : one_byte_task_history.at("tasks").array())
-            if (task.at("functionId").string() == one_byte_function_id &&
-                (latest_one_byte_task == nullptr ||
-                 task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
-                latest_one_byte_task = &task;
-        ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
-        EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
-            << one_byte_task_history.stringify();
-        EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
-                  "no_code:instruction_exceeds_function_body")
-            << "A saved one-byte RET must not be mistaken for a missing instruction: "
-            << one_byte_task_history.stringify();
-        one_byte_decompilation = migration_service.handle(
-            "decompiler/get", object({{"functionId", one_byte_function_id}}));
-    }
+    // `decompiler/get` now represents pending work as `{status:"queued", source:""}` rather than throwing.
+    // Use the shared queue-aware helper so this assertion waits for the task that publishes the .cpp/.h pair.
+    const auto one_byte_decompilation = decompiler_get_when_ready(migration_service, one_byte_function_id);
     ASSERT_TRUE(one_byte_decompilation.at("source").is_string()) << one_byte_decompilation.stringify();
+    EXPECT_FALSE(one_byte_decompilation.at("source").string().empty()) << one_byte_decompilation.stringify();
     EXPECT_EQ(one_byte_decompilation.at("source").string().find("halt_missing"), std::string::npos)
         << one_byte_decompilation.at("source").string();
+    const auto one_byte_task_history = migration_service.handle(
+        "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
+    const JsonValue* latest_one_byte_task{};
+    for (const auto& task : one_byte_task_history.at("tasks").array())
+        if (task.at("functionId").string() == one_byte_function_id &&
+            task.at("kind").string() == "decompile_function" &&
+            (latest_one_byte_task == nullptr ||
+             task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
+            latest_one_byte_task = &task;
+    ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
+    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed") << one_byte_task_history.stringify();
+    EXPECT_NE(latest_one_byte_task->at("resultKey").string(), "no_code:instruction_exceeds_function_body")
+        << "A saved one-byte RET must not be mistaken for a missing instruction: " << one_byte_task_history.stringify();
     const auto one_byte_source_tree =
         migration_service.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     const auto one_byte_file_name = std::string{"FUN_140007200"};
@@ -1623,6 +1608,30 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
 
     expect_rpc_error([&] { return service().handle("taskQueue/list", object({{"limit", std::int64_t{501}}})); },
                      -32602, "limit");
+
+    expect_rpc_error([&] { return service().handle("taskQueue/enqueueFunctions", object({})); }, -32602,
+                     "functionIds");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"forceNativeDecompilation", "true"}}));
+        },
+        -32602, "forceNativeDecompilation");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{std::int64_t{17}}}}}));
+        },
+        -32602, "functionIds");
+    JsonValue::Array oversized_function_batch;
+    oversized_function_batch.resize(501U, JsonValue{"function-1"});
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", std::move(oversized_function_batch)}}));
+        },
+        -32602, "functionIds");
 }
 
 /// Verifies the separate decompilation-index RPC reports dependency coverage without coupling it to queue status.

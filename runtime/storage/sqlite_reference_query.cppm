@@ -488,17 +488,24 @@ private:
         sql += "), ranked AS (SELECT requested.ordinal, COUNT(*) OVER (PARTITION BY requested.ordinal) AS total_count, ";
         sql += "ROW_NUMBER() OVER (PARTITION BY requested.ordinal ORDER BY r.order_sequence,r.order_index,r.entity_id) AS row_number, ";
         sql += reference_query_detail::reference_columns();
-        sql += " FROM references_projection AS r ";
+        // Keep the bounded request set as the outer loop and force the composite address index for each lookup.
+        // Without this join order SQLite may scan the entire references_projection table, even though each requested
+        // address has an indexed source/target key. On GTA5 that planner choice made a 311-address batch take 8.5s;
+        // indexed probes for the same addresses took under 8ms.
+        sql += " FROM requested CROSS JOIN references_projection AS r INDEXED BY ";
         if (control_flow_only)
-            sql += direction == "source" ? "INDEXED BY references_projection_source_flow_key "
-                                          : "INDEXED BY references_projection_target_flow_key ";
+            sql += direction == "source" ? "references_projection_source_flow_key "
+                                          : "references_projection_target_flow_key ";
+        else
+            sql += direction == "source" ? "references_projection_source_key "
+                                          : "references_projection_target_key ";
         sql += "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
                "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
-               "JOIN requested ON r.";
+               "WHERE r.";
         sql += direction;
         sql += "_space_id=requested.space_id AND r.";
         sql += direction;
-        sql += "_address_key=requested.address_key WHERE r.";
+        sql += "_address_key=requested.address_key AND r.";
         sql += direction;
         sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
                "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "

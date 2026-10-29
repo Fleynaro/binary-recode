@@ -335,6 +335,31 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto workspace = service().handle("workspace/load", object({}));
     const auto& image = workspace.at("image");
 
+    // Temporary diagnostic for report rows whose canonical function body query unexpectedly returns no rows.
+    for (const auto& report : reports.at("reports").array()) {
+        if (report.at("originalInstructionCount").integer() != 0)
+            continue;
+        try {
+            const auto position = service().handle(
+                "listing/resolvePosition", object({{"imageId", image.at("imageId")},
+                                                   {"address", report.at("entryAddress")}}));
+            const auto page = service().handle(
+                "listing/range", object({{"imageId", image.at("imageId")},
+                                         {"startPosition", std::max<std::int64_t>(
+                                                               position.at("position").integer() - 1, 0)},
+                                         {"count", std::int64_t{16}}}));
+            std::ostringstream diagnostic;
+            diagnostic << "Report instruction diagnostic " << report.at("name").string() << " at "
+                       << report.at("entryAddress").string() << ": ";
+            for (const auto& entry : page.at("entries").array())
+                diagnostic << entry.at("kind").string() << "@" << entry.at("address").string() << ",";
+            std::cout << diagnostic.str() << '\n';
+        } catch (const std::exception& error) {
+            std::cout << "Report instruction diagnostic " << report.at("name").string() << " at "
+                      << report.at("entryAddress").string() << " failed: " << error.what() << '\n';
+        }
+    }
+
     const auto repository_root = std::filesystem::path{RECODE_INTEGRATION_ROOT};
     const auto generated_directory = std::filesystem::path{RECODE_INTEGRATION_NATIVE_REPORT_PATH};
     const auto snapshot_directory = repository_root / "tests" / "integration" / "reports" /

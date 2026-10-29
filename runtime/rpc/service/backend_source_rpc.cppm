@@ -1379,7 +1379,8 @@ private:
     /// @param function Caller snapshot whose body ranges bound flow-target inspection.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*> called_functions(
-        const core::FunctionSnapshot& function) const {
+        const core::FunctionSnapshot& function,
+        std::span<const core::Instruction> instruction_snapshot = {}) const {
         telemetry::Span span{"rpc.backend.source.called_functions", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         span.attribute("recode.function.id", function.key.entity.value());
@@ -1408,8 +1409,18 @@ private:
         };
         const auto live_query = context_.query_state.project_query;
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        if (query) {
+        if (!instruction_snapshot.empty()) {
+            // The decompiler already loaded this function's revision-pinned body for source-map generation. Resolve
+            // includes from those exact rows so call targets cannot diverge from report/decompiler output, and avoid
+            // a second SQLite listing query for the same function.
+            span.attribute("recode.function.instruction_source", "decompiler_snapshot");
+            span.attribute("recode.function.body_instruction_count",
+                           static_cast<std::int64_t>(instruction_snapshot.size()));
+            for (const auto& instruction : instruction_snapshot)
+                add_callee(instruction);
+        } else if (query) {
             const auto owned_instructions = query->instructions_in(function.body);
+            span.attribute("recode.function.instruction_source", "indexed_body_range");
             span.attribute("recode.function.body_instruction_count",
                            static_cast<std::int64_t>(owned_instructions.size()));
             for (const auto& instruction : owned_instructions)
@@ -1433,7 +1444,8 @@ private:
                    GeneratedSourceRepository::function_source_name(*right);
         });
         span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
-        span.result(query ? "indexed_body_range" : "legacy_snapshot_scan");
+        span.result(!instruction_snapshot.empty() ? "decompiler_snapshot"
+                                                  : query ? "indexed_body_range" : "legacy_snapshot_scan");
         return result;
     }
 
@@ -3928,7 +3940,9 @@ public:
                     return std::string{};
                 return context_.project_state.facade->register_name(space, offset, size);
             },
-            .called_functions = [this](const auto& target) { return called_functions(target); },
+            .called_functions = [this, source_map_instructions](const auto& target) {
+                return called_functions(target, source_map_instructions);
+            },
             .function_source_relative_path =
                 [](const auto& target, std::string_view extension) {
                     return GeneratedSourceRepository::function_source_relative_path(target, extension);

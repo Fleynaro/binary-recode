@@ -44,6 +44,8 @@ struct FunctionIdentityMetadata final {
     std::string name;
     /// Function entry used by Listing navigation.
     Address entry;
+    /// Whether the function is an imported/external linkage stub rather than code in the loaded image.
+    bool external{};
 };
 
 /// Carries the scalar type-size fact needed to size a bounded set of project globals without hydrating full types.
@@ -113,6 +115,9 @@ struct ProjectModelEnumeration final {
 // Large model hydration is paged through SQLite and immutable objects. A 512-row page cuts query and
 // event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
+
+/// Independently changing project-model family whose stable projection watermark can key derived caches.
+enum class ProjectModelFamily : std::uint8_t { symbols, types };
 
 /// Maximum verified symbol events returned by a classification page that hydrates no unrelated symbol families.
 inline constexpr std::size_t maximum_project_model_symbol_classification_page_size{4096U};
@@ -585,6 +590,9 @@ struct ProjectModelTypeTextSearchRequest final {
     std::string filter;
     /// Optional type category used to narrow returned rows while retaining all category counts.
     std::string category_filter;
+    /// When true, return only the selected category's exact count; defaults to all matching category counts.
+    /// This is intended for bounded internal indexes that already know which category they need.
+    bool count_only_selected_category{};
     /// Optional result group used for one continuation page.
     std::string page_category;
     /// Last-modified timestamp from the preceding page, absent for the first page.
@@ -611,7 +619,7 @@ struct ProjectModelTypeTextSearchMatch final {
 
 /// Holds exact category totals, a bounded set of matching rows, and unique descriptors for those rows.
 struct ProjectModelTypeTextSearchPage final {
-    /// Exact counts for every matching category before page or category selection.
+    /// Exact counts for every matching category, or just the selected category when explicitly requested.
     std::map<std::string, std::size_t> category_counts;
     /// Matching type or field rows after category and keyset paging.
     std::vector<ProjectModelTypeTextSearchMatch> matches;
@@ -706,6 +714,9 @@ struct ProjectModelTypeFilePath final {
         (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
         (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
         (request.cursor_last_modified_at && request.page_category.empty()) ||
+        (request.count_only_selected_category &&
+         (request.filter != "types" || request.category_filter.empty() || request.category_filter == "all" ||
+          request.page_category != request.category_filter)) ||
         (request.filter != "types" && request.category_filter != "all"))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Project-model type text search is outside its supported bounds"));
@@ -1038,6 +1049,9 @@ struct ListingQueryRange final {
     std::size_t limit{};
     /// Direction that controls page selection and result ordering.
     ListingQueryDirection direction{ListingQueryDirection::forward};
+    /// Includes records that begin before `start_offset` but whose bytes overlap it. Disable only when the caller
+    /// already supplies a known record boundary, such as an exact function body range.
+    bool include_candidates_overlapping_start{true};
 };
 
 /// Holds one bounded page from an exact range or source-address project-model query.
@@ -1446,6 +1460,19 @@ public:
     /// @return Revision whose complete entity state and query results this provider exposes.
     [[nodiscard]] virtual Revision current_revision() const = 0;
 
+    /// Returns the last committed revision that changed one directly indexed model family.
+    ///
+    /// Providers that cannot distinguish families may return `current_revision()`; this preserves correctness while
+    /// causing derived caches to invalidate more often. Durable providers should use an indexed checkpoint field so
+    /// unrelated function-artifact publications do not invalidate symbol or type metadata.
+    /// @param family Model family whose stable watermark is requested.
+    /// @return Monotonic family sequence for the same pinned query view.
+    [[nodiscard]] virtual Result<std::uint64_t>
+    project_model_family_revision(ProjectModelFamily family) const {
+        static_cast<void>(family);
+        return current_revision().value;
+    }
+
     /// Captures an immutable query view whose revision and every project row come from one published boundary.
     /// @return Shared query snapshot that remains unchanged after later projection commits.
     /// @pre Implementations capture revision and model rows under one publication boundary and never expose a batch
@@ -1692,6 +1719,24 @@ public:
         return instruction;
     }
 
+    /// Returns direct instruction-event addresses with persisted p-code inside a bounded function body.
+    ///
+    /// This is an optional negative-lookup accelerator for decompilation. The compact instruction projection keeps
+    /// a p-code operation count, not the operations themselves, so a returned address is only a candidate:
+    /// callers must still use `instruction_with_pcode_at` to verify that the event contains reusable operations and
+    /// is not shadowed by a newer compact Listing publication. Addresses omitted from a successful result have no
+    /// current direct instruction row with a nonzero p-code count in the requested body. Providers that cannot
+    /// answer this from an indexed query return unsupported.
+    /// @param body Normalized function-body ranges; implementations must not enumerate outside these ranges.
+    /// @return Candidate addresses in stable order, or unsupported/storage/validation diagnostics.
+    [[nodiscard]] virtual Result<std::vector<Address>>
+    instruction_pcode_candidates_in(const AddressRangeSet& body) const {
+        static_cast<void>(body);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot batch-query persisted instruction p-code candidates"));
+    }
+
     /// Returns the exact mixed-row Listing total from its maintained count-only SQLite scope ranks.
     /// @param expand_unknown_bytes Select one row per unknown byte when true, otherwise one row per gap.
     [[nodiscard]] virtual Result<std::size_t> listing_view_count(bool expand_unknown_bytes) const {
@@ -1877,7 +1922,7 @@ public:
                 return std::unexpected(function.error());
             if (function->has_value())
                 result.push_back(FunctionIdentityMetadata{function->value().key.entity, function->value().name,
-                                                          function->value().key.entry});
+                                                          function->value().key.entry, function->value().external});
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
         return result;

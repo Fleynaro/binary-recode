@@ -28,6 +28,8 @@ enum class CacheCategory : std::size_t {
     reference_pages,
     /// Future graph caches retained independently from generated function artifacts.
     graph_artifacts,
+    /// Generated function artifacts held only by active callers when the retained artifact cache is full.
+    transient_generated_artifacts,
     /// Sentinel equal to the number of categories; it is not a reservable cache pool.
     count
 };
@@ -252,7 +254,8 @@ CacheBudgetLimits::CacheBudgetLimits()
                        {64ULL * 1024ULL * 1024ULL, 0U, 512ULL * 1024ULL * 1024ULL},
                        {32ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
-                       {64ULL * 1024ULL * 1024ULL, 0U, 0U}}} {}
+                       {64ULL * 1024ULL * 1024ULL, 0U, 0U},
+                       {96ULL * 1024ULL * 1024ULL, 0U, 0U}}} {}
 
 /// Creates an accounting ledger with the configured immutable limits.
 /// @param limits Total and per-category budgets applied to reservations.

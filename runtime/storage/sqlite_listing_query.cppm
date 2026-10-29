@@ -975,8 +975,9 @@ public:
         result.records.reserve(range.limit);
         std::size_t skipped{};
         const bool reverse = range.direction == contracts::ListingQueryDirection::reverse;
-        constexpr auto maximum_lookahead = static_cast<std::uint64_t>(
+        constexpr auto maximum_record_lookahead = static_cast<std::uint64_t>(
             listing::instruction_chunk_maximum_instruction_length - 1U);
+        const auto maximum_lookahead = range.include_candidates_overlapping_start ? maximum_record_lookahead : 0U;
         const auto earliest_relevant_address = range.start_offset > maximum_lookahead
                                                    ? range.start_offset - maximum_lookahead
                                                    : 0U;
@@ -1900,6 +1901,11 @@ private:
             }
             return cached->second;
         }
+        telemetry::Span load_span{"storage.sqlite_listing_query.group_load", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "storage"};
+        load_span.attribute("recode.listing.scope_start", static_cast<std::int64_t>(first.scope_start));
+        load_span.attribute("recode.listing.scope_candidate_chunk_count",
+                            static_cast<std::int64_t>(end - begin + 1U));
         std::vector<OverlayRecord> local_overlay_records;
         if (scope_overlay_records == nullptr) {
             auto selected_overlays = load_scope_overlays(manifest, cancellation);
@@ -1942,6 +1948,15 @@ private:
                                                          "Listing scope size exceeds cache accounting limits"));
             estimated_resident_bytes += metadata.object.byte_length * resident_bytes_per_encoded_byte;
         }
+        load_span.attribute("recode.listing.scope_encoded_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                total_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        load_span.attribute("recode.listing.scope_candidate_record_count",
+                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                record_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        load_span.attribute("recode.listing.scope_estimated_resident_bytes",
+                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                estimated_resident_bytes,
+                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         if (record_count >
             (std::numeric_limits<std::uint64_t>::max() - estimated_resident_bytes) /
                 estimated_bytes_per_record_reference)
@@ -1958,11 +1973,12 @@ private:
                       ? CacheAccessPattern::bounded_transient
                       : CacheAccessPattern::interactive;
         bool retain_interactive_cache = cache_access == CacheAccessPattern::interactive;
-        // A one-shot compatibility snapshot has no subsequent UI retry, so sequential reads get a bounded two-second
-        // window for concurrent decompiler leases to drain; interactive pages retain their shorter latency bound.
-        constexpr std::size_t maximum_interactive_cache_admission_retries{12U};
+        // Interactive reads evict their own cold scopes and make one immediate retry; waiting for another reader to
+        // release a lease would serialize independent decompiler workers. Sequential scans retain their cancellation-
+        // aware retry window because their results are required to complete a bulk materialization.
+        constexpr std::size_t maximum_interactive_cache_admission_retries{1U};
         constexpr std::size_t maximum_sequential_cache_admission_retries{80U};
-        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{25};
+        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{5};
         const auto maximum_cache_admission_retries =
             access == contracts::QueryAccessPattern::sequential_scan
                 ? maximum_sequential_cache_admission_retries
@@ -2004,34 +2020,32 @@ private:
                cache_admission_retry_count < maximum_cache_admission_retries && !cancellation.stop_requested()) {
             if (access != contracts::QueryAccessPattern::interactive || eligible_for_local_cache)
                 evict_cold_local_groups();
-            std::this_thread::sleep_for(cache_admission_retry_delay);
+            if (cache_admission_retry_count != 0U)
+                std::this_thread::sleep_for(cache_admission_retry_delay);
             if (cancellation.stop_requested())
                 break;
             ++cache_admission_retry_count;
             resident_budget = cache_budget_->try_reserve(
                 CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U}, cache_access);
         }
-        std::size_t transient_fallback_retries{};
+        std::size_t transient_fallback_attempt_count{};
         if (!resident_budget && access == contracts::QueryAccessPattern::interactive && !cancellation.stop_requested()) {
             // Keep a requested page usable when retained caches occupy the interactive share. One bounded scope can
             // borrow the reserved transient share, then its lease is released with the query instead of entering the
             // LRU; the rendered RPC page still owns only its bounded response rows.
-            constexpr std::size_t maximum_transient_fallback_retries{8U};
-            constexpr auto transient_fallback_retry_delay = std::chrono::milliseconds{25};
+            constexpr std::size_t maximum_transient_fallback_attempts{1U};
             const auto& listing_limit = limits.category_limits[listing_category_index];
             const bool transient_request_can_fit =
                 estimated_resident_bytes <= listing_limit.resident_bytes &&
                 estimated_resident_bytes <= limits.total_resident_bytes;
             while (transient_request_can_fit && !resident_budget &&
-                   transient_fallback_retries <= maximum_transient_fallback_retries &&
+                   transient_fallback_attempt_count < maximum_transient_fallback_attempts &&
                    !cancellation.stop_requested()) {
+                ++transient_fallback_attempt_count;
                 resident_budget = cache_budget_->try_reserve(
                     CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
                     CacheAccessPattern::bounded_transient);
-                if (resident_budget || transient_fallback_retries == maximum_transient_fallback_retries)
-                    break;
-                std::this_thread::sleep_for(transient_fallback_retry_delay);
-                ++transient_fallback_retries;
+                break;
             }
             if (resident_budget) {
                 retain_interactive_cache = false;
@@ -2047,7 +2061,7 @@ private:
                                                         std::numeric_limits<std::int64_t>::max())))},
                                telemetry::Field{"recode.cache.admission_retry_count",
                                                 static_cast<std::int64_t>(cache_admission_retry_count +
-                                                                          transient_fallback_retries)}});
+                                                                          transient_fallback_attempt_count)}});
             }
         }
         if (!resident_budget && cancellation.stop_requested())
@@ -2055,6 +2069,11 @@ private:
         const auto admission_wait = std::chrono::steady_clock::now() - retry_started;
         const auto admission_wait_ms = static_cast<std::int64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(admission_wait).count());
+        load_span.attribute("recode.listing.scope_cache_admission_retry_count",
+                            static_cast<std::int64_t>(cache_admission_retry_count));
+        load_span.attribute("recode.listing.scope_transient_fallback_attempt_count",
+                            static_cast<std::int64_t>(transient_fallback_attempt_count));
+        load_span.attribute("recode.listing.scope_cache_admission_wait_ms", admission_wait_ms);
         if (resident_budget && cache_admission_retry_count != 0U && retain_interactive_cache)
             telemetry::log(telemetry::Severity::debug, "storage",
                            "Listing scope admitted after shared cache pressure cleared",
@@ -2142,8 +2161,7 @@ private:
             }
             replacement.chunks.emplace_back(metadata, std::move(*chunk));
         }
-        const auto sort_records = [&](std::vector<RecordReference>& records) {
-            std::ranges::sort(records, [&](const RecordReference& left, const RecordReference& right) {
+        const auto record_less = [&](const RecordReference& left, const RecordReference& right) {
             const auto& left_chunk = replacement.chunks[left.chunk_index];
             const auto& right_chunk = replacement.chunks[right.chunk_index];
             const auto& left_record = left_chunk.second.records()[left.record_index];
@@ -2168,13 +2186,22 @@ private:
                    std::tuple{record_address(replacement, right), record_candidate_identity(replacement, right),
                               record_publication_sequence(replacement, right), right_producer, right_module,
                               right_provenance};
-            });
         };
-        sort_records(replacement.records);
+        // Sparse overlays locate their base candidates by identity and address, not vector position. Defer ordering
+        // until overlays are applied so a newly decoded scope pays at most one full candidate-order pass.
         const auto overlays_applied = apply_scope_overlays(replacement, *scope_overlay_records);
         if (!overlays_applied)
             return std::unexpected(overlays_applied.error());
-        sort_records(replacement.records);
+        const auto sort_started = std::chrono::steady_clock::now();
+        const bool sort_needed = !std::ranges::is_sorted(replacement.records, record_less);
+        if (sort_needed)
+            std::ranges::sort(replacement.records, record_less);
+        const auto sort_elapsed = std::chrono::steady_clock::now() - sort_started;
+        load_span.attribute("recode.listing.scope_ordering_required", sort_needed);
+        load_span.attribute("recode.listing.scope_ordering_elapsed_us",
+                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          sort_elapsed)
+                                                          .count()));
         replacement.encoded_byte_length = total_bytes;
         auto loaded_group = std::make_shared<CachedGroup>(std::move(replacement));
         if (eligible_for_local_cache && retain_interactive_cache) {
@@ -2183,6 +2210,7 @@ private:
             loaded_group->admitted_to_lru = true;
             cached_groups_.emplace(cache_key, loaded_group);
         }
+        load_span.result("scope_loaded");
         return loaded_group;
     }
 

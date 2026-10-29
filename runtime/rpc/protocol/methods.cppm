@@ -90,6 +90,7 @@ struct MethodMetadata final {
         MethodMetadata{"traceRecorder/validate"},
         MethodMetadata{"traceTestSnapshot/create", true},
         MethodMetadata{"traceTestSnapshot/createAll", true},
+        MethodMetadata{"taskQueue/enqueueFunctions", true},
         MethodMetadata{"taskQueue/list"},
         MethodMetadata{"taskQueue/status"},
         MethodMetadata{"type/create", true, true},

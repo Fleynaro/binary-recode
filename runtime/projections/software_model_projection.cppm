@@ -419,6 +419,19 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
+    /// Returns a durable family's change watermark, falling back to the full revision for detached test models.
+    /// @param family Direct family whose cache invalidation token is requested.
+    /// @return Symbol/type event watermark from the same SQLite snapshot, or the detached model revision.
+    [[nodiscard]] core::Result<std::uint64_t>
+    project_model_family_revision(core::contracts::ProjectModelFamily family) const override {
+        if (!reference_store_ && !pinned_entity_query_)
+            return current_revision().value;
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->family_revision(family);
+    }
+
     /// Pins one query-visible revision; nested pins share the existing SQLite readers without adding another operation
     /// span.
     /// @return Immutable project-query snapshot containing the captured revision.
@@ -1678,6 +1691,20 @@ public:
         return !*chunk_sequence || legacy_sequence >= **chunk_sequence ? legacy : std::nullopt;
     }
 
+    /// Finds persisted p-code candidates with one indexed body-range query before provider callbacks request them.
+    /// @param body Normalized function-body ranges to inspect.
+    /// @return Candidate event addresses, or an unsupported/storage diagnostic so callers can retain point lookups.
+    [[nodiscard]] core::Result<std::vector<core::Address>>
+    instruction_pcode_candidates_in(const core::AddressRangeSet& body) const override {
+        auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto candidates = (*entity_query)->instruction_pcode_candidates_in(body);
+        if (!candidates)
+            log_entity_query_failure("instruction_pcode_candidates_in", candidates.error());
+        return candidates;
+    }
+
     /// Returns one bounded page from the active chunk candidate stream in stable address order.
     /// @param offset Zero-based candidate position, counted from the selected traversal end.
     /// @param limit Maximum candidate count; the provider rejects values above 512.
@@ -2290,7 +2317,7 @@ public:
                     span.fail(function.error(), "decode_function_batch");
                     return std::unexpected(function.error());
                 }
-                result.push_back({function->key.entity, function->name, function->key.entry});
+                result.push_back({function->key.entity, function->name, function->key.entry, function->external});
             }
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });

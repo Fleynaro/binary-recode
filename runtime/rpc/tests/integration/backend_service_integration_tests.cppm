@@ -474,7 +474,16 @@ protected:
         std::string last_pending_error;
         while (std::chrono::steady_clock::now() < deadline) {
             try {
-                return backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+                auto result = backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+                // The RPC contract reports normal queue admission as a successful JSON response, not an error.
+                // Wait for the durable worker and retry so tests assert against the published artifact rather than
+                // treating the expected temporary empty source as a completed decompilation.
+                const auto* status = result.find("status");
+                if (status == nullptr || !status->is_string() || status->string() != "queued")
+                    return result;
+                last_pending_error = "Function source is queued for asynchronous generation: " +
+                                     std::string{function_id};
+                wait_for_decompilation_task(backend, function_id, deadline);
             } catch (const std::exception& error) {
                 const auto queued_function_id = queued_source_function_id(error.what());
                 if (!queued_function_id)

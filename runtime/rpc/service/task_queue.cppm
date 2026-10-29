@@ -87,6 +87,74 @@ public:
                                           {"superseded", bounded_count(counts->superseded)}})}});
     }
 
+    /// Admits a bounded, explicitly selected batch of local functions to the durable decompilation queue.
+    /// @param params Object with a unique `functionIds` string array containing at most 500 identities and an
+    /// optional `forceNativeDecompilation` Boolean for controlled regeneration/profile requests.
+    /// @return Counts for local functions accepted, imported functions skipped, and unknown identities ignored.
+    /// @throws RpcError for malformed input, unavailable project queries, or durable queue failures.
+    [[nodiscard]] JsonValue enqueue_functions(const JsonValue& params) const {
+        const auto facade = require_facade();
+        const auto* requested = params.find("functionIds");
+        if (requested == nullptr || !requested->is_array() || requested->array().empty() ||
+            requested->array().size() > core::contracts::maximum_function_identity_metadata_batch_size)
+            throw RpcError{-32602, "functionIds must be a non-empty array of at most 500 function identities"};
+        bool force_native_decompilation{};
+        if (const auto* force = params.find("forceNativeDecompilation"); force != nullptr) {
+            if (!force->is_boolean())
+                throw RpcError{-32602, "forceNativeDecompilation must be a Boolean when provided"};
+            force_native_decompilation = force->boolean();
+        }
+
+        std::vector<std::string> identities;
+        identities.reserve(requested->array().size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(requested->array().size());
+        for (const auto& value : requested->array()) {
+            if (!value.is_string() || value.string().empty() || value.string().size() > 4096U)
+                throw RpcError{-32602, "functionIds must contain non-empty strings of at most 4096 bytes"};
+            if (seen.insert(value.string()).second)
+                identities.push_back(value.string());
+        }
+
+        telemetry::Span span{"rpc.task_queue.enqueue_functions", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.task_queue.requested_function_count", static_cast<std::int64_t>(identities.size()));
+        span.attribute("recode.task_queue.force_native_decompilation", force_native_decompilation);
+        const auto live_query = facade->query();
+        const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!function_query)
+            throw RpcError{-32000, "Unable to query selected functions for durable queue admission"};
+        const auto metadata = function_query->function_metadata_by_identity(identities);
+        if (!metadata)
+            throw RpcError{-32000, metadata.error().message};
+
+        std::vector<std::string> local_functions;
+        local_functions.reserve(metadata->size());
+        std::size_t external_count{};
+        for (const auto& function : *metadata) {
+            if (function.external) {
+                ++external_count;
+                continue;
+            }
+            local_functions.push_back(function.identity.value());
+        }
+        if (const auto queued = facade->enqueue_decompilation_refresh(
+                {}, local_functions, force_native_decompilation, true, 0);
+            !queued) {
+            span.fail(queued.error(), "enqueue_selected_functions");
+            throw RpcError{-32000, queued.error().message};
+        }
+        const auto unknown_count = identities.size() - metadata->size();
+        span.attribute("recode.task_queue.accepted_function_count", static_cast<std::int64_t>(local_functions.size()));
+        span.attribute("recode.task_queue.skipped_external_function_count", static_cast<std::int64_t>(external_count));
+        span.attribute("recode.task_queue.unknown_function_count", static_cast<std::int64_t>(unknown_count));
+        span.result("queued");
+        return object({{"queue", "decompilation"},
+                       {"acceptedCount", static_cast<std::int64_t>(local_functions.size())},
+                       {"skippedExternalCount", static_cast<std::int64_t>(external_count)},
+                       {"unknownFunctionCount", static_cast<std::int64_t>(unknown_count)}});
+    }
+
     /// Returns a bounded keyset page of queue metadata for the queue view.
     /// @param params JSON-RPC object with optional afterTaskId, limit, status, functionIdPrefix, and query fields.
     /// @return Task state rows and a next cursor when a full page was returned.
