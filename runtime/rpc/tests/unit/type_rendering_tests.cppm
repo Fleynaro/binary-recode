@@ -68,6 +68,26 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
 }
 
+/// Verifies Ghidra's reserved -1 datatype sentinel renders as void rather than an unsigned pseudo-type identity.
+TEST(RuntimeRpcTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
+    constexpr std::string_view null_datatype_id = "ghidra.type.18446744073709551615";
+    const core::DataTypeDescriptor pointer{
+        .id = "pointer_to_null", .name = "pointer_to_null", .kind = core::DataTypeKind::pointer,
+        .element_type = std::string{null_datatype_id}, .source_archive = "ghidra.gzf"};
+    const auto resolve = [&pointer](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        if (id == pointer.id)
+            return pointer;
+        return std::nullopt;
+    };
+
+    EXPECT_TRUE(source::TypeRendering::is_ghidra_null_type_identity(null_datatype_id));
+    EXPECT_EQ(source::TypeRendering::source_spelling(null_datatype_id, resolve), "void_t");
+    EXPECT_EQ(source::TypeRendering::source_declaration(null_datatype_id, "value", resolve), "void_t value");
+    EXPECT_EQ(source::TypeRendering::source_spelling(pointer.id, resolve), "void_t*");
+    EXPECT_EQ(source::TypeRendering::source_declaration(pointer.id, "value", resolve), "void_t *value");
+    EXPECT_EQ(source::TypeRendering::display_name(null_datatype_id, resolve), "void_t");
+}
+
 /// Verifies a batch spelling cache resolves shared GZF wrapper targets only once.
 TEST(RuntimeRpcTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

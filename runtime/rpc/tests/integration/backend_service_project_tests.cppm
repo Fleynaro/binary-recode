@@ -389,6 +389,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     generated_global_header.close();
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    EXPECT_EQ(generated_global_text.find("ghidra.type.18446744073709551615"), std::string::npos)
+        << "Ghidra's NULL_DATATYPE_ID must render as ReCode's canonical void type";
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "sdk" / "patch" / "VERSION"));
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "build" / "CMakeLists.txt"));
     EXPECT_TRUE(std::filesystem::is_regular_file(
@@ -529,6 +531,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
     const auto imported_types = migration_service.handle("types/get", object({}));
     EXPECT_EQ(imported_types.array().size(), 4'837U);
+    EXPECT_FALSE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.18446744073709551615";
+    })) << "The reserved unsigned -1 sentinel must not enter the migrated datatype catalog";
     const auto imported_void_summary = std::ranges::find_if(imported_types.array(), [](const auto& type) {
         return type.at("id").string() == "type.void" && type.at("name").string() == "void_t";
     });

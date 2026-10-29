@@ -6273,6 +6273,12 @@ private:
         SourceRecordIndex& source_index, const GzfDataTypeLookup& data_type_lookup, std::uint64_t type_id,
         std::atomic<std::uint64_t>& cache_hits, std::atomic<std::uint64_t>& catalog_misses,
         std::atomic<std::uint64_t>& fallback_lookups) {
+        // Ghidra reserves the signed datatype ID -1 for a null type; its unsigned archive representation is not a
+        // missing user datatype and must retain ReCode's canonical void identity in this complete-catalog fast path.
+        if (std::bit_cast<std::int64_t>(type_id) == -1) {
+            source_index.cache_type_identity(type_id, "type.void");
+            return std::string{"type.void"};
+        }
         if (const auto found = data_type_lookup.entries.find(type_id);
             found != data_type_lookup.entries.end()) {
             cache_hits.fetch_add(1U, std::memory_order_relaxed);
@@ -6296,6 +6302,12 @@ private:
         SourceRecordIndex& source_index, std::uint64_t type_id) {
         if (const auto cached = source_index.cached_type_identity(type_id); cached)
             return *cached;
+        // Ghidra's NULL_DATATYPE_ID is signed -1. The archive stores it through unsigned key paths, so normalize it
+        // before probing datatype tables or synthesizing a `ghidra.type.<id>` identity.
+        if (std::bit_cast<std::int64_t>(type_id) == -1) {
+            source_index.cache_type_identity(type_id, "type.void");
+            return std::string{"type.void"};
+        }
         static constexpr std::array<std::string_view, 7U> type_tables{
             "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
             "Function Definitions", "Enumeration Data Types"};

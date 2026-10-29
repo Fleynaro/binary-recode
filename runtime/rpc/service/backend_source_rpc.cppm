@@ -3275,7 +3275,7 @@ public:
                                            : override->second;
                         const auto name_position = find_identifier(declaration, symbol.name);
                         if (name_position) {
-                            const auto line = static_cast<std::uint32_t>(line_index + 1U);
+                            const auto line = static_cast<std::uint32_t>(line_index);
                             entries.push_back(
                                 object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
                                                                static_cast<std::uint32_t>(*name_position +
@@ -3298,6 +3298,8 @@ public:
                                        visited.insert(type->id).second) {
                                     const auto element_type_id = type->element_type;
                                     type = find_type(element_type_id);
+                                    if (!type && TypeRendering::is_ghidra_null_type_identity(element_type_id))
+                                        type = find_type("type.void");
                                     if (!type)
                                         break;
                                 }
@@ -3417,9 +3419,9 @@ public:
 
     /// Converts a half-open source range into the wire representation shared by
     /// the extension host and WebView.
-    /// @param start_line One-based starting line of the source range.
+    /// @param start_line Zero-based starting line of the source range.
     /// @param start_character Zero-based starting character within the source line.
-    /// @param end_line One-based ending line of the source range.
+    /// @param end_line Zero-based ending line of the source range.
     /// @param end_character Zero-based ending character within the source line.
     [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
                                                 std::uint32_t end_line, std::uint32_t end_character) {
@@ -4226,6 +4228,24 @@ public:
             (!selected_global_id->is_string() || selected_global_id->string().empty() ||
              selected_global_id->string().size() > 512U))
             throw RpcError{-32602, "globalId must be a nonempty stable symbol identity"};
+        const auto* selected_global_line = params.find("globalLine");
+        const auto* selected_global_declaration_text = params.find("globalDeclarationText");
+        if ((selected_global_line == nullptr) != (selected_global_declaration_text == nullptr))
+            throw RpcError{-32602, "globalLine and globalDeclarationText must be supplied together"};
+        std::optional<std::pair<std::uint32_t, std::string>> selected_global_declaration;
+        if (selected_global_line != nullptr) {
+            if (selected_global_id == nullptr || !selected_global_line->is_number() ||
+                !selected_global_declaration_text->is_string())
+                throw RpcError{-32602, "global declaration hints require globalId, a line number, and source text"};
+            const auto zero_based_line = selected_global_line->integer();
+            const auto& declaration_text = selected_global_declaration_text->string();
+            if (zero_based_line < 0 ||
+                static_cast<std::uint64_t>(zero_based_line) >= std::numeric_limits<std::uint32_t>::max() ||
+                declaration_text.size() > 16384U ||
+                declaration_text.find_first_of("\r\n") != std::string::npos)
+                throw RpcError{-32602, "Selected global declaration hint is outside its bounded range"};
+            selected_global_declaration.emplace(static_cast<std::uint32_t>(zero_based_line), declaration_text);
+        }
 
         const auto query = pinned_query ? std::move(pinned_query)
                                         : context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
@@ -4279,6 +4299,16 @@ public:
             if (!GeneratedSourceRepository::is_global_header_path(path, context_.project_state.descriptor.rootPath))
                 throw RpcError{-32602, "globalId is only valid for recode/globals/default.h."};
             auto symbol = project_global_symbol(query, selected_global_id->string());
+            if (!symbol) {
+                // Some generated globals are known to the published header without a direct project symbol row. Reuse
+                // the retained, bounded global inventory before consulting the smaller function-artifact LRU.
+                const auto retained_globals = context_.source_state.repository.generated_global_symbols();
+                if (retained_globals) {
+                    const auto retained = retained_globals->find(selected_global_id->string());
+                    if (retained != retained_globals->end())
+                        symbol = retained->second;
+                }
+            }
             if (!symbol)
                 symbol = context_.source_state.repository.find_cached_global_symbol(selected_global_id->string());
             if (!symbol)
@@ -4287,11 +4317,19 @@ public:
             if (const auto rename = context_.source_state.global_renames.find(selected_global_id->string());
                 rename != context_.source_state.global_renames.end())
                 effective_name = rename->second.second;
+            auto effective_type_id = symbol->type_id;
+            if (const auto type_override = context_.source_state.global_type_overrides.find(selected_global_id->string());
+                type_override != context_.source_state.global_type_overrides.end())
+                effective_type_id = type_override->second;
+            if (effective_type_id.empty())
+                effective_type_id = primitive_global_type_id(symbol->size);
+            if (effective_type_id.empty())
+                effective_type_id = "type.uint1";
 
             const auto global_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                      GeneratedSourceRepository::global_header_relative_path();
             const auto marker = "// <recode-global id=\"" + selected_global_id->string() + "\">";
-            const auto find_declaration_range = [&]() -> std::optional<JsonValue> {
+            const auto find_declaration = [&]() -> std::optional<std::pair<std::uint32_t, std::string>> {
                 std::ifstream input{global_path, std::ios::binary};
                 if (!input)
                     return std::nullopt;
@@ -4308,10 +4346,7 @@ public:
                         ++line_number;
                         const auto name_position = find_identifier(line, effective_name);
                         if (name_position && line_number <= std::numeric_limits<std::uint32_t>::max())
-                            return source_range(static_cast<std::uint32_t>(line_number),
-                                                static_cast<std::uint32_t>(*name_position),
-                                                static_cast<std::uint32_t>(line_number),
-                                                static_cast<std::uint32_t>(*name_position + effective_name.size()));
+                            return std::pair{static_cast<std::uint32_t>(line_number), std::move(line)};
                         break;
                     }
                     ++line_number;
@@ -4321,24 +4356,102 @@ public:
                                    "Unable to read the generated global header for selected declaration mapping."};
                 return std::nullopt;
             };
-            auto declaration_range = find_declaration_range();
-            if (!declaration_range) {
+            auto declaration = selected_global_declaration;
+            bool used_cursor_line_hint = declaration.has_value();
+            if (declaration && !find_identifier(declaration->second, effective_name)) {
+                // The editor can hold an older declaration after a rename/type rewrite. Fall back to the stable
+                // marker only for this stale-line case; the normal cursor path remains independent of header size.
+                declaration.reset();
+                used_cursor_line_hint = false;
+                span.attribute("recode.rpc.source.map.global_line_hint_stale", true);
+            }
+            // Compatibility callers without a cursor hint still resolve by the stable marker. Interactive F12
+            // supplies the open editor's line, avoiding a scan through every preceding global declaration.
+            if (!declaration)
+                declaration = find_declaration();
+            if (!declaration) {
                 // The global search can select a canonical symbol before an untyped declaration has been added to
                 // the shared header. Publish only that identity, then resolve its marker in the generated file.
                 static_cast<void>(publish_global_type_header(selected_global_id->string()));
-                declaration_range = find_declaration_range();
+                declaration = find_declaration();
                 span.attribute("recode.rpc.source.map.global_header_materialized_on_demand", true);
             }
-            if (!declaration_range)
+            if (!declaration)
                 throw RpcError{-32001, "The selected global declaration is absent from the generated global header."};
+            const auto name_position = find_identifier(declaration->second, effective_name);
+            if (!name_position)
+                throw RpcError{-32001, "The selected global name is absent from its generated declaration."};
             JsonValue::Array selected_entries;
-            selected_entries.push_back(object({{"range", std::move(*declaration_range)},
+            selected_entries.push_back(object({{"range", source_range(
+                                                    declaration->first, static_cast<std::uint32_t>(*name_position),
+                                                    declaration->first, static_cast<std::uint32_t>(
+                                                                           *name_position + effective_name.size()))},
                                                {"entityType", "global"},
                                                {"entityId", selected_global_id->string()},
                                                {"name", effective_name},
                                                {"editTarget", "name"}}));
-            span.attribute("recode.rpc.source.map.global_lookup", "indexed_identity_and_header_scan");
-            span.attribute("recode.rpc.source.map.entry_count", std::int64_t{1});
+
+            // Resolve only this declaration's type chain and header membership so F12 stays bounded by the selected
+            // global rather than mapping every global or searching every generated type header.
+            const auto outer_type = query->data_type(effective_type_id);
+            const auto outer_kind = outer_type ? outer_type->kind : core::DataTypeKind::unknown;
+            auto concrete_type_id = effective_type_id;
+            auto concrete_type = outer_type;
+            std::set<std::string> visited_type_ids;
+            while (concrete_type &&
+                   (concrete_type->kind == core::DataTypeKind::pointer ||
+                    concrete_type->kind == core::DataTypeKind::array) &&
+                   visited_type_ids.insert(concrete_type_id).second) {
+                concrete_type_id = concrete_type->element_type;
+                concrete_type = query->data_type(concrete_type_id);
+                if (!concrete_type && TypeRendering::is_ghidra_null_type_identity(concrete_type_id)) {
+                    concrete_type_id = "type.void";
+                    concrete_type = query->data_type(concrete_type_id);
+                }
+            }
+            if (concrete_type) {
+                const auto type_token = TypeRendering::source_name(*concrete_type);
+                const auto type_position = find_identifier(
+                    std::string_view{declaration->second}.substr(0U, *name_position), type_token);
+                if (type_position) {
+                    std::string definition_type_path;
+                    const std::array requested_type_ids{concrete_type->id};
+                    const auto memberships = query->data_type_file_paths_for_types(requested_type_ids);
+                    if (memberships) {
+                        const auto membership = std::ranges::find(*memberships, concrete_type->id,
+                                                                  &core::contracts::ProjectModelTypeFilePath::type_id);
+                        if (membership != memberships->end())
+                            definition_type_path = membership->relative_path;
+                    }
+                    auto type_edit = object({
+                        {"range", source_range(declaration->first, static_cast<std::uint32_t>(*type_position),
+                                                declaration->first, static_cast<std::uint32_t>(
+                                                                        *type_position + type_token.size()))},
+                        {"entityType", "global"}, {"entityId", selected_global_id->string()},
+                        {"name", effective_name}, {"typeId", effective_type_id},
+                        {"typeKind", type_wire_kind(outer_kind)}, {"editTarget", "type"},
+                        {"definitionTypeId", concrete_type->id}});
+                    if (!definition_type_path.empty())
+                        type_edit.object().emplace("definitionTypePath", definition_type_path);
+                    selected_entries.push_back(std::move(type_edit));
+
+                    auto type_reference = object({
+                        {"range", source_range(declaration->first, static_cast<std::uint32_t>(*type_position),
+                                                declaration->first, static_cast<std::uint32_t>(
+                                                                        *type_position + type_token.size()))},
+                        {"entityType", "type"}, {"entityId", concrete_type->id},
+                        {"name", type_token}, {"typeId", effective_type_id},
+                        {"definitionTypeId", concrete_type->id}});
+                    if (!definition_type_path.empty())
+                        type_reference.object().emplace("definitionTypePath", definition_type_path);
+                    selected_entries.push_back(std::move(type_reference));
+                }
+            }
+            span.attribute("recode.rpc.source.map.global_lookup", "indexed_identity_and_declaration_range");
+            span.attribute("recode.rpc.source.map.global_declaration_lookup",
+                           used_cursor_line_hint ? "cursor_line_hint" : "stable_marker_scan");
+            span.attribute("recode.rpc.source.map.entry_count",
+                           static_cast<std::int64_t>(selected_entries.size()));
             span.result("mapped_selected_global");
             return object({{"documentPath", path},
                            {"sourceVersion", static_cast<std::int64_t>(source_version())},
@@ -4472,8 +4585,7 @@ public:
             .address_string = [this](const core::Address& address) { return context_.address_string(address); },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle { return generated_function_artifact(function); },
-            .source_map =
-                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
+            .source_map = [this](const JsonValue& params) { return source_map(params); },
             .render_type_file = [this, query, metadata](const std::vector<core::DataTypeDescriptor>& types,
                                                         const core::DataTypeFileBinding& binding) {
                 return generated_type_file(types, binding.relative_path, query, std::addressof(binding), metadata);

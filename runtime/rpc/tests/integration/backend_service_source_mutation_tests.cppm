@@ -872,6 +872,78 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     });
     ASSERT_NE(global, source_map.at("entries").array().end());
     const auto image = image_id();
+
+    // A selected global type should resolve through one editor line and its SQLite type-file membership.
+    const auto typed_global = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.player_kind"}, {"targetKind", "global"}}));
+    ASSERT_EQ(typed_global.at("entityId").string(), global_id);
+    const auto marker = "// <recode-global id=\"" + global_id + "\">";
+    std::optional<std::pair<std::int64_t, std::string>> selected_declaration;
+    {
+        std::ifstream global_header(global_file->at("absolutePath").string(), std::ios::binary);
+        ASSERT_TRUE(global_header);
+        std::int64_t line_number{};
+        std::string line;
+        while (std::getline(global_header, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line == marker) {
+                if (!std::getline(global_header, line))
+                    break;
+                ++line_number;
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                selected_declaration.emplace(line_number, line);
+                break;
+            }
+            ++line_number;
+        }
+    }
+    ASSERT_TRUE(selected_declaration);
+    JsonValue selected_global_map{nullptr};
+    {
+        telemetry::SpanCaptureScope captured_selected_map;
+        selected_global_map = service().handle(
+            "source/map",
+            object({{"documentPath", global_file->at("absolutePath")},
+                    {"globalId", global_id},
+                    {"globalLine", selected_declaration->first},
+                    {"globalDeclarationText", selected_declaration->second}}));
+        const auto selected_span = std::ranges::find(captured_selected_map.spans(), "rpc.source.map",
+                                                     &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(selected_span, captured_selected_map.spans().end());
+        const auto lookup = std::ranges::find_if(selected_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.rpc.source.map.global_declaration_lookup";
+        });
+        ASSERT_NE(lookup, selected_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::string>(lookup->value));
+        EXPECT_EQ(std::get<std::string>(lookup->value), "cursor_line_hint");
+    }
+    const auto selected_type = std::ranges::find_if(selected_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityId").string() == global_id && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(selected_type, selected_global_map.at("entries").array().end());
+    EXPECT_EQ(selected_type->at("typeId").string(), "type.player_kind");
+    EXPECT_EQ(selected_type->at("definitionTypeId").string(), "type.player_kind");
+    ASSERT_TRUE(selected_type->find("definitionTypePath"));
+    EXPECT_EQ(selected_type->at("definitionTypePath").string(), "types/player.h");
+    const auto selected_type_range = selected_type->at("range");
+    const auto resolved_selected_type = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", global_file->at("absolutePath")},
+                {"line", selected_type_range.at("startLine").integer()},
+                {"character", selected_type_range.at("startCharacter")},
+                {"globalId", global_id},
+                {"globalDeclarationText", selected_declaration->second}}));
+    ASSERT_FALSE(resolved_selected_type.is_null());
+    EXPECT_EQ(resolved_selected_type.at("definitionTypeId").string(), "type.player_kind");
+    EXPECT_EQ(resolved_selected_type.at("definitionTypePath").string(), "types/player.h");
+    const auto restore_selected_global = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restore_selected_global.at("entityId").string(), global_id);
+
     const auto before = service().handle("listing/info", object({{"imageId", image}}));
     const auto changed = [&] {
         recode::observability::telemetry::SpanCaptureScope captured_assignment;
@@ -933,6 +1005,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     });
     ASSERT_NE(restored_global_type, restored_global_map.at("entries").array().end());
     EXPECT_EQ(restored_global_type->at("typeId").string(), "type.uint4");
+
 }
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
