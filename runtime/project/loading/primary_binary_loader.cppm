@@ -390,7 +390,10 @@ public:
         constexpr std::string_view candidate_identity{"primary-binary"};
         const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{producer_id},
                                                      std::string{candidate_identity}};
-        const auto previous_scopes = projection->listing_chunk_scopes(owner);
+        const auto previous_scopes_result = projection->listing_chunk_scopes_checked(owner);
+        if (!previous_scopes_result)
+            return std::unexpected(previous_scopes_result.error());
+        const auto& previous_scopes = *previous_scopes_result;
         std::set<std::uint64_t> published_scopes;
         std::vector<core::Instruction> scope_instructions;
         std::optional<std::uint64_t> active_scope;

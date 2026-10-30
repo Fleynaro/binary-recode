@@ -197,7 +197,135 @@ namespace telemetry = recode::observability::telemetry;
 using GeneratedArtifactHandle = std::shared_ptr<const GeneratedFunctionArtifact>;
 
 /// Pins one immutable global-symbol snapshot independently from the repository's current view.
-using GeneratedGlobalSymbolsHandle = std::shared_ptr<const std::map<std::string, GeneratedGlobalSymbol>>;
+struct GeneratedGlobalSymbolsSnapshot final {
+    /// Complete derived global-symbol lookup map for one canonical source snapshot.
+    std::map<std::string, GeneratedGlobalSymbol> symbols;
+    /// Stable pointers into the immutable map, addressed by compact 32-bit candidate ordinals.
+    std::vector<const GeneratedGlobalSymbol*> ordered_symbols;
+    /// Lowercased name, identity, and hexadecimal address used for exact substring verification.
+    std::vector<std::string> searchable_text;
+    /// One-, two-, and three-byte ASCII/UTF-8 substring postings, bounded by a fixed membership cap.
+    std::unordered_map<std::string, std::vector<std::uint32_t>> ngram_postings;
+    /// False when the bounded index cannot represent the complete retained map.
+    bool search_index_complete{true};
+
+    /// Releases every auxiliary allocation when index construction exceeds its resource budget.
+    void discard_search_index() noexcept {
+        std::vector<const GeneratedGlobalSymbol*>{}.swap(ordered_symbols);
+        std::vector<std::string>{}.swap(searchable_text);
+        std::unordered_map<std::string, std::vector<std::uint32_t>>{}.swap(ngram_postings);
+    }
+
+    /// Builds the bounded substring index once when a new global snapshot is installed.
+    void build_search_index() {
+        constexpr std::size_t maximum_postings{4'000'000U};
+        std::size_t posting_count{};
+        discard_search_index();
+        search_index_complete = symbols.size() <= std::numeric_limits<std::uint32_t>::max();
+        if (!search_index_complete)
+            return;
+        ordered_symbols.reserve(symbols.size());
+        searchable_text.reserve(symbols.size());
+        for (const auto& [id, symbol] : symbols) {
+            const auto ordinal = static_cast<std::uint32_t>(ordered_symbols.size());
+            ordered_symbols.push_back(&symbol);
+            auto text = symbol.name + " " + id + " " + std::format("0x{:X}", symbol.address);
+            for (auto& character : text)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            searchable_text.push_back(std::move(text));
+            const auto& indexed_text = searchable_text.back();
+            std::vector<std::string_view> grams;
+            for (std::size_t width{1U}; width <= std::min<std::size_t>(3U, indexed_text.size()); ++width)
+                for (std::size_t offset{}; offset + width <= indexed_text.size(); ++offset)
+                    grams.emplace_back(indexed_text.data() + offset, width);
+            std::ranges::sort(grams);
+            grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+            for (const auto gram : grams) {
+                if (posting_count >= maximum_postings) {
+                    search_index_complete = false;
+                    discard_search_index();
+                    return;
+                }
+                std::string key;
+                key.reserve(gram.size() + 1U);
+                key.push_back(static_cast<char>('0' + gram.size()));
+                key.append(gram);
+                ngram_postings[std::move(key)].push_back(ordinal);
+                ++posting_count;
+            }
+        }
+        if (search_index_resident_bytes() > maximum_search_index_bytes) {
+            search_index_complete = false;
+            discard_search_index();
+        }
+    }
+
+    /// Returns a bounded candidate ordinal list for a lowercased substring query.
+    /// @param query Lowercased query string using the same character folding as `searchable_text`.
+    /// @return Empty when no candidate exists, ordinals for exact verification, or no value when the bounded index
+    /// cannot answer the query without exceeding its candidate budget.
+    [[nodiscard]] std::optional<std::vector<std::uint32_t>> search_candidates(std::string_view query) const {
+        constexpr std::size_t maximum_candidates{50'000U};
+        if (!search_index_complete || query.empty())
+            return std::nullopt;
+        std::vector<std::string_view> grams;
+        for (std::size_t width{1U}; width <= std::min<std::size_t>(3U, query.size()); ++width)
+            for (std::size_t offset{}; offset + width <= query.size(); ++offset)
+                grams.emplace_back(query.data() + offset, width);
+        std::ranges::sort(grams);
+        grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+        const std::vector<std::uint32_t>* selected{};
+        for (const auto gram : grams) {
+            std::string key;
+            key.reserve(gram.size() + 1U);
+            key.push_back(static_cast<char>('0' + gram.size()));
+            key.append(gram);
+            const auto found = ngram_postings.find(key);
+            if (found == ngram_postings.end())
+                return std::vector<std::uint32_t>{};
+            if (selected == nullptr || found->second.size() < selected->size())
+                selected = &found->second;
+        }
+        if (selected == nullptr || selected->size() > maximum_candidates)
+            return std::nullopt;
+        return *selected;
+    }
+
+    /// Returns one symbol by the stable candidate ordinal produced by `search_candidates`.
+    [[nodiscard]] const GeneratedGlobalSymbol* symbol(std::uint32_t ordinal) const noexcept {
+        return ordinal < ordered_symbols.size() ? ordered_symbols[ordinal] : nullptr;
+    }
+
+    /// Returns exact normalized search text for one candidate ordinal.
+    [[nodiscard]] std::string_view text(std::uint32_t ordinal) const noexcept {
+        return ordinal < searchable_text.size() ? std::string_view{searchable_text[ordinal]} : std::string_view{};
+    }
+
+    /// Estimates the bounded auxiliary index retained beside the symbol map.
+    [[nodiscard]] std::uint64_t search_index_resident_bytes() const noexcept {
+        std::uint64_t bytes = static_cast<std::uint64_t>(ordered_symbols.capacity()) *
+                                  sizeof(const GeneratedGlobalSymbol*) +
+                              static_cast<std::uint64_t>(searchable_text.capacity()) * sizeof(std::string) +
+                              static_cast<std::uint64_t>(ngram_postings.bucket_count()) * sizeof(void*);
+        for (const auto& value : searchable_text)
+            bytes = generated_source_repository_detail::saturating_add(
+                bytes, static_cast<std::uint64_t>(value.capacity()));
+        for (const auto& [gram, postings] : ngram_postings) {
+            bytes = generated_source_repository_detail::saturating_add(
+                bytes, static_cast<std::uint64_t>(gram.capacity() + sizeof(std::pair<const std::string,
+                                                                                     std::vector<std::uint32_t>>) +
+                                                                         64U));
+            bytes = generated_source_repository_detail::saturating_add(
+                bytes, static_cast<std::uint64_t>(postings.capacity()) * sizeof(std::uint32_t));
+        }
+        return bytes;
+    }
+
+    /// Maximum retained RAM for this optional search index, independent of symbol-map size.
+    static constexpr std::uint64_t maximum_search_index_bytes{64U * 1024U * 1024U};
+};
+
+using GeneratedGlobalSymbolsHandle = std::shared_ptr<const GeneratedGlobalSymbolsSnapshot>;
 
 /// Owns process-local generated function artifacts and derived global-symbol snapshots.
 /// A narrow internal mutex protects cache bookkeeping because bounded report batches and queue publishers can now
@@ -551,7 +679,7 @@ public:
 
         std::map<std::string, GeneratedGlobalSymbol> symbols;
         if (retained)
-            symbols = *retained;
+            symbols = retained->symbols;
         for (const auto& artifact : artifacts)
             for (const auto& symbol : artifact->globals) {
                 const auto [existing, inserted] = symbols.try_emplace(symbol.id, symbol);
@@ -566,9 +694,15 @@ public:
     /// @throws RpcError when the aggregate symbol view exceeds its configured budget.
     void set_generated_global_symbols(std::map<std::string, GeneratedGlobalSymbol> symbols) const {
         const std::scoped_lock lock{mutex_};
-        const auto resident_bytes = generated_source_repository_detail::estimate_global_symbols_bytes(symbols);
+        auto retained = std::make_shared<CachedGlobalSymbols>();
+        retained->value.symbols = std::move(symbols);
+        retained->value.build_search_index();
+        const auto resident_bytes = generated_source_repository_detail::estimate_global_symbols_bytes(
+            retained->value.symbols);
         const auto charged_bytes = generated_source_repository_detail::saturating_add(
-            resident_bytes, sizeof(CachedGlobalSymbols));
+            generated_source_repository_detail::saturating_add(
+                resident_bytes, retained->value.search_index_resident_bytes()),
+            sizeof(CachedGlobalSymbols));
         auto budget = cache_budget_->try_reserve(
             recode::runtime::storage::CacheCategory::generated_global_symbols, {charged_bytes, 0U, 0U},
             recode::runtime::storage::CacheAccessPattern::interactive);
@@ -591,8 +725,15 @@ public:
                            "The global generated-symbol snapshot exceeds the shared cache budget; reduce the "
                            "selected project scope or retry after other cache entries are released."};
         }
-        auto retained = std::make_shared<CachedGlobalSymbols>();
-        retained->value = std::move(symbols);
+        if (!retained->value.search_index_complete)
+            telemetry::log(
+                telemetry::Severity::warning, "source",
+                "Generated global-symbol search index exceeded its bounded build limit",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"generated_global_symbols"}},
+                           telemetry::Field{"recode.search.generated_global_cache.symbol_count",
+                                            static_cast<std::int64_t>(std::min<std::size_t>(
+                                                retained->value.symbols.size(),
+                                                static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())))}});
         retained->budget = std::move(*budget);
         generated_global_symbols_ = GeneratedGlobalSymbolsHandle{retained, &retained->value};
     }
@@ -887,8 +1028,8 @@ private:
     /// Couples one immutable global-symbol snapshot to its shared cache charge.
     /// Aliasing handles keep both the map and reservation alive after repository replacement or invalidation.
     struct CachedGlobalSymbols final {
-        /// Complete derived global-symbol lookup map for one canonical source snapshot.
-        std::map<std::string, GeneratedGlobalSymbol> value;
+        /// Complete derived symbol map plus its bounded substring index for one canonical source snapshot.
+        GeneratedGlobalSymbolsSnapshot value;
         /// Process-wide reservation held until the repository and every active query handle release the map.
         recode::runtime::storage::CacheBudgetLease budget;
     };

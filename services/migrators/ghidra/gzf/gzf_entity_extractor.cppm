@@ -9,8 +9,14 @@ module;
 export module recode.services.migrators.ghidra.gzf.entity_extractor;
 
 import std;
+import recode.core.address;
+import recode.core.bytes;
 import recode.core.contracts.migration;
 import recode.core.diagnostics;
+import recode.core.flow;
+import recode.core.identifiers;
+import recode.core.instruction;
+import recode.core.operand;
 import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
@@ -150,6 +156,14 @@ struct GzfInstructionBytes final {
     [[nodiscard]] std::span<const std::uint8_t> view() const noexcept {
         return std::span<const std::uint8_t>{values}.first(size);
     }
+};
+
+/// Carries a typed instruction location and its bounded memory sample into a decode worker.
+struct GzfInstructionInput final {
+    /// Address decoded once by the table reader and reused by the worker and canonical listing model.
+    core::Address address;
+    /// Exact initialized bytes sampled from the bounded memory window, when available.
+    GzfInstructionBytes memory_bytes;
 };
 
 /// Reads one named Ghidra schema column from a decoded typed-field array.
@@ -294,22 +308,31 @@ public:
     /// @param key Raw signed DB LongField bits stored by a ProgramDB manager.
     /// @return Human-readable address for RAM encodings or a tagged opaque Ghidra key for other address kinds.
     [[nodiscard]] std::string decode(std::uint64_t key) const {
+        const auto address = decode_address(key);
+        return address.space == "ram" ? "0x" + hexadecimal(address.offset)
+                                       : address.space.name() + ":0x" + hexadecimal(address.offset);
+    }
+
+    /// Decodes an AddressMapDB key directly into the typed common address without formatting and reparsing text.
+    /// @param key Raw signed DB LongField bits stored by a ProgramDB manager.
+    /// @return Typed address with the same RAM, named-space, or opaque-key semantics as `decode`.
+    [[nodiscard]] core::Address decode_address(std::uint64_t key) const {
         constexpr std::uint64_t address_type_mask{0x0fU};
         constexpr std::uint64_t base_index_mask{0x0fffffffU};
         constexpr std::uint64_t offset_mask{0xffffffffU};
         const auto type = (key >> 60U) & address_type_mask;
         if (type != 1U && type != 2U)
-            return "ghidra-key:0x" + hexadecimal(key);
+            return core::Address{core::AddressSpaceId{"ghidra-key"}, key};
 
         const auto base_index = (key >> 32U) & base_index_mask;
         const auto base = bases_.find(static_cast<std::int64_t>(base_index));
         if (base == bases_.end())
-            return "ghidra-key:0x" + hexadecimal(key);
+            return core::Address{core::AddressSpaceId{"ghidra-key"}, key};
         std::uint64_t address = base->second.offset + (key & offset_mask);
         if (type == 2U && base->second.space == "ram")
             address += image_offset_;
         const auto space = base->second.deleted ? "Deleted_" + base->second.space : base->second.space;
-        return space == "ram" ? "0x" + hexadecimal(address) : space + ":0x" + hexadecimal(address);
+        return core::Address{core::AddressSpaceId{space}, address};
     }
 
     /// Returns the saved Program image base used when decoding relocatable default-space keys.
@@ -394,19 +417,19 @@ class GzfEntityExtractor final {
         std::unordered_map<std::string, std::uint32_t> shard_count_by_root;
     };
 
-    /// Builds common reference entities in parallel while the caller retains bounded, ordered sink ownership.
+    /// Builds typed common references in parallel while the caller retains bounded, ordered sink ownership.
     ///
     /// Reference facts are fixed-size source values, so this pool can process a 2,048-edge batch without multiplying
     /// the archive's reference count into a resident entity collection. Workers only read the immutable address map;
     /// the owner alone emits events and advances progress after results return in source order.
     class ReferenceTransformWorkers final {
     public:
-        /// Converts one compact source fact into its serialized provider-neutral edge.
-        using Transform = std::function<core::Result<MigrationEntity>(const GzfReferenceFact&)>;
+        /// Converts one compact source fact into its typed provider-neutral edge.
+        using Transform = std::function<core::Result<core::Reference>(const GzfReferenceFact&)>;
 
         /// Starts a bounded set of persistent workers for the source reference family.
-        /// @param requested_workers Maximum concurrent JSON/address transforms selected for this archive.
-        /// @param transform Pure conversion that reads immutable source metadata and returns one serialized entity.
+        /// @param requested_workers Maximum concurrent address/model transforms selected for this archive.
+        /// @param transform Pure conversion that reads immutable source metadata and returns one typed reference.
         ReferenceTransformWorkers(std::size_t requested_workers, Transform transform)
             : transform_(std::move(transform)) {
             workers_.reserve(requested_workers);
@@ -443,19 +466,19 @@ class GzfEntityExtractor final {
             return workers_.size();
         }
 
-        /// Transforms one bounded fact batch concurrently and returns serialized edges in source order.
+        /// Transforms one bounded fact batch concurrently and returns typed edges in source order.
         /// @param facts Fixed-size source facts owned by the caller until all workers complete this batch.
-        /// @return Ordered common entities or the first malformed-reference diagnostic.
-        [[nodiscard]] core::Result<std::vector<MigrationEntity>> transform_batch(
+        /// @return Ordered typed references or the first malformed-reference diagnostic.
+        [[nodiscard]] core::Result<std::vector<core::Reference>> transform_batch(
             const std::vector<GzfReferenceFact>& facts) {
             if (facts.empty())
-                return std::vector<MigrationEntity>{};
+                return std::vector<core::Reference>{};
             if (workers_.size() < 2U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
                     "Parallel GZF reference transformation requires at least two worker threads"));
 
-            std::vector<std::optional<core::Result<MigrationEntity>>> results(facts.size());
+            std::vector<std::optional<core::Result<core::Reference>>> results(facts.size());
             {
                 std::scoped_lock lock{mutex_};
                 current_facts_ = &facts;
@@ -472,8 +495,8 @@ class GzfEntityExtractor final {
                 current_results_ = nullptr;
             }
 
-            std::vector<MigrationEntity> entities;
-            entities.reserve(facts.size());
+            std::vector<core::Reference> references;
+            references.reserve(facts.size());
             for (std::size_t index{}; index < results.size(); ++index) {
                 if (!results[index])
                     return std::unexpected(core::Error::make(
@@ -481,9 +504,9 @@ class GzfEntityExtractor final {
                         "A GZF reference worker did not return its assigned edge"));
                 if (!*results[index])
                     return std::unexpected((*results[index]).error());
-                entities.push_back(std::move(**results[index]));
+                references.push_back(std::move(**results[index]));
             }
-            return entities;
+            return std::move(references);
         }
 
     private:
@@ -537,7 +560,7 @@ class GzfEntityExtractor final {
         /// Active compact source facts, valid only until all worker completions are observed.
         const std::vector<GzfReferenceFact>* current_facts_{};
         /// Distinct ordered result slots written by workers and consumed by the owner.
-        std::vector<std::optional<core::Result<MigrationEntity>>>* current_results_{};
+        std::vector<std::optional<core::Result<core::Reference>>>* current_results_{};
         /// Atomically reserves the next disjoint source-fact range.
         std::atomic_size_t next_fact_{};
         /// Groups adjacent short transforms to reduce atomic cursor contention without harming balance.
@@ -560,11 +583,11 @@ class GzfEntityExtractor final {
         /// Starts up to the requested number of independent decoder workers for one Instructions table.
         /// @param language_id Source Program language identity used to choose the matching compiled SLA.
         /// @param requested_workers Upper bound selected from hardware concurrency and instruction-table size.
-        /// @param transform Pure per-row payload builder; shared source lookups are serialized by the index owner.
+        /// @param transform Pure per-row snapshot builder; shared source lookups use the worker-safe source index.
         InstructionDecodeWorkers(std::string language_id, std::size_t requested_workers,
-                                  std::function<core::Result<MigrationEntity>(
+                                  std::function<core::Result<core::Instruction>(
                                      const GzfDatabaseRecord&, const GzfInstructionDecoder&,
-                                     const GzfInstructionBytes&)> transform)
+                                     const GzfInstructionInput&)> transform)
             : language_id_(std::move(language_id)), transform_(std::move(transform)) {
             workers_.reserve(requested_workers);
             for (std::size_t index{}; index < requested_workers; ++index) {
@@ -600,28 +623,28 @@ class GzfEntityExtractor final {
             return workers_.size();
         }
 
-        /// Decodes and serializes one bounded row batch in parallel, returning entities in source scan order.
+        /// Decodes one bounded row batch in parallel, returning typed snapshots in source scan order.
         /// @param rows Owned rows whose strings stay alive until every worker has completed the current batch.
-        /// @return Ordered entities, or the first source-row diagnostic raised by a worker.
-        [[nodiscard]] core::Result<std::vector<MigrationEntity>> transform_batch(
+        /// @return Ordered instruction snapshots, or the first source-row diagnostic raised by a worker.
+        [[nodiscard]] core::Result<std::vector<core::Instruction>> transform_batch(
             const std::vector<GzfDatabaseRecord>& rows,
-            const std::vector<GzfInstructionBytes>& instruction_bytes) {
+            const std::vector<GzfInstructionInput>& instruction_inputs) {
             if (rows.empty())
-                return std::vector<MigrationEntity>{};
-            if (rows.size() != instruction_bytes.size())
+                return std::vector<core::Instruction>{};
+            if (rows.size() != instruction_inputs.size())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
-                    "A GZF instruction-byte batch does not match its source-row batch"));
+                    "A GZF typed instruction batch does not match its source-row batch"));
             if (workers_.size() < 2U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
                     "Parallel GZF instruction decoding requires at least two worker threads"));
 
-            std::vector<std::optional<core::Result<MigrationEntity>>> results(rows.size());
+            std::vector<std::optional<core::Result<core::Instruction>>> results(rows.size());
             {
                 std::scoped_lock lock{mutex_};
                 current_rows_ = &rows;
-                current_instruction_bytes_ = &instruction_bytes;
+                current_instruction_inputs_ = &instruction_inputs;
                 current_results_ = &results;
                 next_row_.store(0U, std::memory_order_relaxed);
                 active_workers_ = workers_.size();
@@ -632,12 +655,12 @@ class GzfEntityExtractor final {
                 std::unique_lock lock{mutex_};
                 batch_complete_.wait(lock, [this] { return active_workers_ == 0U; });
                 current_rows_ = nullptr;
-                current_instruction_bytes_ = nullptr;
+                current_instruction_inputs_ = nullptr;
                 current_results_ = nullptr;
             }
 
-            std::vector<MigrationEntity> entities;
-            entities.reserve(rows.size());
+            std::vector<core::Instruction> instructions;
+            instructions.reserve(rows.size());
             for (std::size_t index{}; index < results.size(); ++index) {
                 if (!results[index])
                     return std::unexpected(core::Error::make(
@@ -645,9 +668,9 @@ class GzfEntityExtractor final {
                         "A GZF instruction worker did not return its assigned row"));
                 if (!*results[index])
                     return std::unexpected((*results[index]).error());
-                entities.push_back(std::move(**results[index]));
+                instructions.push_back(std::move(**results[index]));
             }
-            return entities;
+            return instructions;
         }
 
     private:
@@ -666,7 +689,7 @@ class GzfEntityExtractor final {
                 observed_generation = generation_;
                 const auto* rows = current_rows_;
                 auto* results = current_results_;
-                const auto* instruction_bytes = current_instruction_bytes_;
+                const auto* instruction_inputs = current_instruction_inputs_;
                 lock.unlock();
 
                 std::size_t range_begin{};
@@ -674,7 +697,7 @@ class GzfEntityExtractor final {
                 for (;;) {
                     if (range_begin == range_end) {
                         range_begin = next_row_.fetch_add(instruction_rows_per_claim, std::memory_order_relaxed);
-                        if (rows == nullptr || instruction_bytes == nullptr || results == nullptr ||
+                        if (rows == nullptr || instruction_inputs == nullptr || results == nullptr ||
                             range_begin >= rows->size())
                             break;
                         range_end = std::min(rows->size(), range_begin + instruction_rows_per_claim);
@@ -682,7 +705,7 @@ class GzfEntityExtractor final {
                     const auto index = range_begin++;
                     try {
                         (*results)[index].emplace(
-                            transform_((*rows)[index], decoder, (*instruction_bytes)[index]));
+                            transform_((*rows)[index], decoder, (*instruction_inputs)[index]));
                     } catch (const std::exception& error) {
                         (*results)[index].emplace(std::unexpected(record_error(
                             "Unexpected instruction-row decoding error: " + std::string{error.what()},
@@ -698,9 +721,9 @@ class GzfEntityExtractor final {
 
         /// Source language identity copied into each independent worker decoder.
         std::string language_id_;
-        /// Payload conversion callback shared read-only by the worker threads.
-        std::function<core::Result<MigrationEntity>(
-            const GzfDatabaseRecord&, const GzfInstructionDecoder&, const GzfInstructionBytes&)> transform_;
+        /// Snapshot conversion callback shared read-only by the worker threads.
+        std::function<core::Result<core::Instruction>(
+            const GzfDatabaseRecord&, const GzfInstructionDecoder&, const GzfInstructionInput&)> transform_;
         /// Persistent workers each retain their own mutable Sleigh runtime between bounded batches.
         std::vector<std::jthread> workers_;
         /// Protects batch pointers, completion counts, and worker generation publication.
@@ -711,10 +734,10 @@ class GzfEntityExtractor final {
         std::condition_variable batch_complete_;
         /// Current immutable source batch; valid only while active_workers_ is nonzero.
         const std::vector<GzfDatabaseRecord>* current_rows_{};
-        /// Bounded exact memory-byte samples prepared serially before workers decode the current batch.
-        const std::vector<GzfInstructionBytes>* current_instruction_bytes_{};
-        /// Per-row entities written at distinct indices before the batch completion notification.
-        std::vector<std::optional<core::Result<MigrationEntity>>>* current_results_{};
+        /// Typed addresses and bounded memory-byte samples prepared serially before decoding the current batch.
+        const std::vector<GzfInstructionInput>* current_instruction_inputs_{};
+        /// Per-row snapshots written at distinct indices before the batch completion notification.
+        std::vector<std::optional<core::Result<core::Instruction>>>* current_results_{};
         /// Next row claimed by a worker without serializing the expensive transformation.
         std::atomic_size_t next_row_{};
         /// Reserves adjacent rows in one atomic operation to reduce shared-cursor cache-line traffic on millions of instructions.
@@ -1732,19 +1755,22 @@ public:
                 telemetry::Span instruction_span{
                     "migration.ghidra.gzf.instruction_decode", telemetry::current_operation_id(),
                     telemetry::SpanKind::internal, "project"};
-                constexpr std::size_t instruction_batch_size{16'384U};
+                const auto instruction_started = std::chrono::steady_clock::now();
+                constexpr std::size_t instruction_batch_size{
+                    core::contracts::maximum_migration_instruction_batch_rows};
+                constexpr std::size_t instruction_field_decode_workers{8U};
+                double instruction_byte_sampling_duration_ms{};
+                double instruction_transform_duration_ms{};
+                double instruction_emit_duration_ms{};
+                double instruction_source_field_decode_duration_ms{};
+                std::size_t instruction_source_peak_batch_bytes{};
+                std::uint64_t instruction_batch_count{};
                 const auto transform = [&](const GzfDatabaseRecord& instruction,
                                            const GzfInstructionDecoder& decoder,
-                                           const GzfInstructionBytes& instruction_bytes)
-                    -> core::Result<MigrationEntity> {
-                    const auto payload = build_record_payload(
-                        table, instruction, *address_decoder, source_index, decoder,
-                        builtin_type_widths, instruction_prototypes, nullptr, &instruction_bytes);
-                    if (!payload)
-                        return std::unexpected(payload.error());
-                    // Serialize each decoded record beside its worker-owned Sleigh runtime; the owner only commits the
-                    // already ordered compact entities, removing millions of JSON dumps from the serial emission loop.
-                    return MigrationEntity{"instruction", source_id(table.name, instruction.key), payload->dump()};
+                                           const GzfInstructionInput& input)
+                    -> core::Result<core::Instruction> {
+                    return build_instruction_snapshot(
+                        instruction, input, decoder, instruction_prototypes, source_index);
                 };
                 InstructionDecodeWorkers workers{instruction_language_id, instruction_workers, transform};
                 instruction_span.attribute("recode.migration.instruction_worker_count",
@@ -1752,41 +1778,56 @@ public:
                 if (workers.worker_count() >= 2U) {
                     std::vector<GzfDatabaseRecord> batch;
                     batch.reserve(instruction_batch_size);
-                    std::vector<GzfInstructionBytes> instruction_bytes_batch;
-                    instruction_bytes_batch.reserve(instruction_batch_size);
+                    std::vector<GzfInstructionInput> instruction_inputs;
+                    instruction_inputs.reserve(instruction_batch_size);
                     const auto flush_batch = [&]() -> core::Result<void> {
-                        instruction_bytes_batch.clear();
+                        if (batch.empty())
+                            return {};
+                        instruction_inputs.clear();
+                        const auto byte_sampling_started = std::chrono::steady_clock::now();
                         for (const auto& row : batch) {
                             const auto encoded_address = parse_signed_key(row.key);
                             if (!encoded_address)
                                 return std::unexpected(record_error(
                                     "A saved Ghidra instruction has a nonnumeric address key", table.name, row.key));
-                            const auto decoded_address = address_decoder->decode(
+                            GzfInstructionInput input;
+                            input.address = address_decoder->decode_address(
                                 static_cast<std::uint64_t>(*encoded_address));
-                            const auto address_offset = parse_default_space_address(decoded_address);
-                            if (!address_offset) {
-                                instruction_bytes_batch.emplace_back();
-                                continue;
+                            if (input.address.space == "ram") {
+                                auto sample = source_index.instruction_bytes_at(input.address.offset);
+                                if (!sample)
+                                    return std::unexpected(sample.error());
+                                input.memory_bytes = std::move(*sample);
                             }
-                            auto sample = source_index.instruction_bytes_at(*address_offset);
-                            if (!sample)
-                                return std::unexpected(sample.error());
-                            instruction_bytes_batch.push_back(std::move(*sample));
+                            instruction_inputs.push_back(std::move(input));
                         }
-                        const auto entities = workers.transform_batch(batch, instruction_bytes_batch);
-                        if (!entities)
-                            return std::unexpected(entities.error());
-                        for (auto& entity : *entities) {
-                            const auto emitted = emit(std::move(entity), accept, progress);
-                            if (!emitted)
-                                return std::unexpected(emitted.error());
-                            table_progress.advance(++table_rows_scanned);
-                        }
+                        instruction_byte_sampling_duration_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - byte_sampling_started).count();
+                        const auto transform_started = std::chrono::steady_clock::now();
+                        auto instructions = workers.transform_batch(batch, instruction_inputs);
+                        instruction_transform_duration_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - transform_started).count();
+                        if (!instructions)
+                            return std::unexpected(instructions.error());
+                        const auto rows_in_batch = static_cast<std::uint64_t>(batch.size());
+                        MigrationEntity entity;
+                        entity.kind = "instruction";
+                        entity.instruction_batch = std::move(*instructions);
+                        const auto emit_started = std::chrono::steady_clock::now();
+                        const auto emitted = emit(std::move(entity), accept, progress);
+                        instruction_emit_duration_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - emit_started).count();
+                        if (!emitted)
+                            return std::unexpected(emitted.error());
+                        ++instruction_batch_count;
+                        table_rows_scanned += rows_in_batch;
+                        table_progress.advance(table_rows_scanned);
                         batch.clear();
                         return {};
                     };
-                    const auto scanned = GzfDatabaseReader::for_each_table_record(
-                        database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                    const auto scanned = GzfDatabaseReader::for_each_table_record_parallel(
+                        database_path, table, instruction_field_decode_workers,
+                        [&](GzfDatabaseRecord row) -> core::Result<void> {
                             batch.push_back(std::move(row));
                             return batch.size() == instruction_batch_size ? flush_batch() : core::Result<void>{};
                         });
@@ -1795,6 +1836,8 @@ public:
                         extraction_span.fail(scanned.error(), "scan_instruction_rows");
                         return std::unexpected(scanned.error());
                     }
+                    instruction_source_field_decode_duration_ms = scanned->decode_duration_ms;
+                    instruction_source_peak_batch_bytes = scanned->peak_batch_accounted_bytes;
                     const auto flushed = flush_batch();
                     if (!flushed) {
                         instruction_span.fail(flushed.error(), "transform_instruction_rows");
@@ -1804,13 +1847,49 @@ public:
                     table_progress.finish(table_rows_scanned);
                     instruction_span.attribute("recode.migration.instruction_rows_completed",
                                                static_cast<std::int64_t>(table_rows_scanned));
+                    instruction_span.attribute("recode.migration.instruction_batch_count",
+                                               static_cast<std::int64_t>(instruction_batch_count));
+                    instruction_span.attribute("recode.migration.instruction_source_decode_worker_count",
+                                               static_cast<std::int64_t>(scanned->worker_count));
+                    instruction_span.attribute("recode.migration.instruction_source_field_decode_duration_ms",
+                                               instruction_source_field_decode_duration_ms);
+                    instruction_span.attribute("recode.migration.instruction_source_peak_batch_bytes",
+                                               static_cast<std::int64_t>(instruction_source_peak_batch_bytes));
+                    instruction_span.attribute("recode.migration.instruction_byte_sampling_duration_ms",
+                                               instruction_byte_sampling_duration_ms);
+                    instruction_span.attribute("recode.migration.instruction_transform_duration_ms",
+                                               instruction_transform_duration_ms);
+                    instruction_span.attribute("recode.migration.instruction_emit_duration_ms",
+                                               instruction_emit_duration_ms);
+                    instruction_span.attribute("recode.migration.instruction_total_elapsed_ms",
+                                               std::chrono::duration<double, std::milli>(
+                                                   std::chrono::steady_clock::now() - instruction_started).count());
                     instruction_span.result("completed");
                     telemetry::log_required(
                         telemetry::Severity::info, "project", "GZF instruction decoding completed",
                         std::array{telemetry::Field{"recode.migration.instruction_worker_count",
                                                    static_cast<std::int64_t>(workers.worker_count())},
                                    telemetry::Field{"recode.migration.instruction_rows_completed",
-                                                   static_cast<std::int64_t>(table_rows_scanned)}});
+                                                   static_cast<std::int64_t>(table_rows_scanned)},
+                                   telemetry::Field{"recode.migration.instruction_batch_count",
+                                                   static_cast<std::int64_t>(instruction_batch_count)},
+                                   telemetry::Field{"recode.migration.instruction_source_decode_worker_count",
+                                                   static_cast<std::int64_t>(scanned->worker_count)},
+                                   telemetry::Field{
+                                       "recode.migration.instruction_source_field_decode_duration_ms",
+                                       instruction_source_field_decode_duration_ms},
+                                   telemetry::Field{"recode.migration.instruction_source_peak_batch_bytes",
+                                                   static_cast<std::int64_t>(instruction_source_peak_batch_bytes)},
+                                   telemetry::Field{"recode.migration.instruction_byte_sampling_duration_ms",
+                                                   instruction_byte_sampling_duration_ms},
+                                   telemetry::Field{"recode.migration.instruction_transform_duration_ms",
+                                                   instruction_transform_duration_ms},
+                                   telemetry::Field{"recode.migration.instruction_emit_duration_ms",
+                                                   instruction_emit_duration_ms},
+                                   telemetry::Field{"recode.migration.instruction_total_elapsed_ms",
+                                                   std::chrono::duration<double, std::milli>(
+                                                       std::chrono::steady_clock::now() - instruction_started)
+                                                       .count()}});
                     continue;
                 }
                 // Thread scarcity falls back to the existing shared runtime so valid rows still receive full decoding.
@@ -1819,9 +1898,9 @@ public:
             }
 
             if (table.name == "FROM REFS") {
-                // Packed reference lists expand into millions of larger JSON entities. Keep the archive reader and
-                // snapshot sink on this owner thread, but parallelize address decoding and JSON construction in small
-                // fixed-size batches so neither a full edge collection nor an unbounded worker queue is retained.
+                // Packed reference lists expand into millions of rows. Keep the archive reader and snapshot sink on
+                // this owner thread, but move bounded typed batches through the queue to avoid per-row JSON encoding,
+                // source-ID allocation, and producer/consumer synchronization.
                 telemetry::Span reference_span{
                     "migration.ghidra.gzf.reference_import", telemetry::current_operation_id(),
                     telemetry::SpanKind::internal, "project"};
@@ -1833,7 +1912,7 @@ public:
                 if (requested_workers >= 2U) {
                     workers = std::make_unique<ReferenceTransformWorkers>(
                         requested_workers, [address_decoder_ptr](const GzfReferenceFact& fact) {
-                            return build_reference_entity(
+                            return build_reference(
                                 address_decoder_ptr->decode(fact.source_key), fact.target_key, fact.flags, fact.type_id,
                                 fact.operand_index, fact.ordinal, fact.symbol_id, fact.offset_or_shift,
                                 *address_decoder_ptr);
@@ -1852,36 +1931,53 @@ public:
                                              saved_reference_count,
                                              static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
 
-                constexpr std::size_t reference_batch_capacity{2'048U};
+                constexpr std::size_t reference_batch_capacity{
+                    core::contracts::maximum_migration_reference_batch_rows};
                 std::vector<GzfReferenceFact> reference_batch;
                 reference_batch.reserve(reference_batch_capacity);
                 double transform_duration_ms{};
                 double emit_duration_ms{};
                 std::uint64_t reference_entities_completed{};
+                std::uint64_t reference_batch_sequence{};
                 std::size_t peak_batch_accounted_bytes{};
                 const auto flush_reference_batch = [&]() -> core::Result<void> {
                     if (reference_batch.empty())
                         return {};
                     const auto transform_started = std::chrono::steady_clock::now();
-                    auto entities = workers->transform_batch(reference_batch);
+                    core::Result<std::vector<core::Reference>> transformed = [&]() {
+                        if (workers)
+                            return workers->transform_batch(reference_batch);
+                        std::vector<core::Reference> references;
+                        references.reserve(reference_batch.size());
+                        for (const auto& fact : reference_batch) {
+                            auto reference = build_reference(
+                                address_decoder->decode(fact.source_key), fact.target_key, fact.flags, fact.type_id,
+                                fact.operand_index, fact.ordinal, fact.symbol_id, fact.offset_or_shift,
+                                *address_decoder);
+                            if (!reference)
+                                return core::Result<std::vector<core::Reference>>{
+                                    std::unexpected(reference.error())};
+                            references.push_back(std::move(*reference));
+                        }
+                        return core::Result<std::vector<core::Reference>>{std::move(references)};
+                    }();
                     transform_duration_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - transform_started).count();
-                    if (!entities)
-                        return std::unexpected(entities.error());
-                    std::size_t batch_payload_bytes{};
-                    for (const auto& entity : *entities)
-                        batch_payload_bytes += entity.source_id.size() + entity.payload_json.size();
+                    if (!transformed)
+                        return std::unexpected(transformed.error());
+                    MigrationEntity entity{
+                        "reference", "ghidra-reference-batch:" + std::to_string(reference_batch_sequence++), {},
+                        std::move(*transformed)};
+                    const auto transient_result_bytes = reference_batch.size() *
+                        (sizeof(std::optional<core::Result<core::Reference>>) + sizeof(core::Reference));
                     const auto batch_accounted_bytes = reference_batch.capacity() * sizeof(GzfReferenceFact) +
-                        entities->size() * (sizeof(std::optional<core::Result<MigrationEntity>>) +
-                                            sizeof(MigrationEntity)) + batch_payload_bytes;
+                                                       entity.accounted_bytes() + transient_result_bytes;
                     peak_batch_accounted_bytes = std::max(peak_batch_accounted_bytes, batch_accounted_bytes);
                     const auto emit_started = std::chrono::steady_clock::now();
-                    for (auto& entity : *entities) {
-                        const auto emitted = emit(std::move(entity), accept, progress);
-                        if (!emitted)
-                            return std::unexpected(emitted.error());
-                        ++reference_entities_completed;
-                    }
+                    const auto emitted = emit(std::move(entity), accept, progress);
+                    if (!emitted)
+                        return std::unexpected(emitted.error());
+                    reference_entities_completed += static_cast<std::uint64_t>(reference_batch.size());
                     emit_duration_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - emit_started).count();
                     reference_batch.clear();
@@ -1899,22 +1995,10 @@ public:
                                 return std::unexpected(record_error(
                                     "A GZF source-reference list has a nonnumeric address key", table.name, row.key));
                             const auto append_fact = [&](GzfReferenceFact fact) -> core::Result<void> {
-                                if (parallel) {
-                                    reference_batch.push_back(std::move(fact));
-                                    return reference_batch.size() >= reference_batch_capacity
-                                               ? flush_reference_batch()
-                                               : core::Result<void>{};
-                                }
-                                const auto entity = build_reference_entity(
-                                    address_decoder->decode(fact.source_key), fact.target_key, fact.flags,
-                                    fact.type_id, fact.operand_index, fact.ordinal, fact.symbol_id,
-                                    fact.offset_or_shift, *address_decoder);
-                                if (!entity)
-                                    return std::unexpected(entity.error());
-                                const auto accepted = emit(std::move(*entity), accept, progress);
-                                if (accepted)
-                                    ++reference_entities_completed;
-                                return accepted;
+                                reference_batch.push_back(std::move(fact));
+                                return reference_batch.size() >= reference_batch_capacity
+                                           ? flush_reference_batch()
+                                           : core::Result<void>{};
                             };
                             const auto references = for_each_inline_reference_fact(
                                 row, static_cast<std::uint64_t>(*source_key), append_fact);
@@ -4935,18 +5019,26 @@ private:
             log_progress("", "started", started_at_);
         }
 
-        /// Records one staged entity and publishes only first, periodic, and final-family transitions.
+        /// Records staged source rows and publishes only first, periodic, and final-family transitions.
         /// @param kind Stable common entity family already accepted by the destination sink.
-        void accepted(std::string_view kind) {
+        /// @param count Number of rows represented by the accepted entity envelope.
+        void accepted(std::string_view kind, std::uint64_t count = 1U) {
+            if (count == 0U)
+                return;
             auto& family = ensure(kind);
             if (family.completed == 0U)
                 family_started_at_.try_emplace(std::string{kind}, std::chrono::steady_clock::now());
+            const auto previous_completed = family.completed;
             const bool was_complete = family.complete;
-            ++family.completed;
+            family.completed = count > std::numeric_limits<std::uint64_t>::max() - family.completed
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : family.completed + count;
             family.complete = family.total > 0U && family.completed >= family.total;
             if (std::ranges::find(order_, kind) == order_.end())
                 order_.emplace_back(kind);
-            ++completed_work_;
+            completed_work_ = count > std::numeric_limits<std::uint64_t>::max() - completed_work_
+                                  ? std::numeric_limits<std::uint64_t>::max()
+                                  : completed_work_ + count;
             if (!was_complete && family.complete) {
                 const auto started = family_started_at_.find(family.kind);
                 const auto elapsed = started == family_started_at_.end()
@@ -4965,7 +5057,8 @@ private:
             }
             // Keep progress visible while large tables stream without turning each few hundred rows into an RPC/UI
             // notification. A thousand-row cadence is responsive for multi-million-row archives and bounds overhead.
-            if (family.completed == 1U || family.complete || family.completed % 1024U == 0U)
+            if (previous_completed == 0U || family.complete ||
+                previous_completed / 1024U != family.completed / 1024U)
                 publish("extraction", family.display_name + " extracted", kind);
         }
 
@@ -5453,6 +5546,63 @@ private:
         }
     }
 
+    /// Parses one address emitted by the GZF address decoder into the canonical project model.
+    /// @param text Decoded memory address or opaque Ghidra address-map key.
+    /// @return Typed address when the text is a supported address representation.
+    [[nodiscard]] static std::optional<core::Address> parse_reference_address(std::string_view text) {
+        constexpr std::string_view opaque_prefix{"ghidra-key:0x"};
+        if (text.starts_with(opaque_prefix)) {
+            const auto digits = text.substr(opaque_prefix.size());
+            std::uint64_t offset{};
+            const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+            if (error != std::errc{} || end != digits.data() + digits.size())
+                return std::nullopt;
+            return core::Address{core::AddressSpaceId{"ghidra-key"}, offset};
+        }
+        const auto marker = text.rfind("0x");
+        if (marker == std::string_view::npos)
+            return std::nullopt;
+        const auto digits = text.substr(marker + 2U);
+        std::uint64_t offset{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+        if (error != std::errc{} || end != digits.data() + digits.size())
+            return std::nullopt;
+        auto space = text.substr(0U, marker);
+        if (space.ends_with(':'))
+            space.remove_suffix(1U);
+        return core::Address{core::AddressSpaceId{space.empty() ? "ram" : std::string{space}}, offset};
+    }
+
+    /// Preserves the prior JSON promotion's supported reference-kind mapping for migration compatibility.
+    /// @param kind Source kind produced from the saved Ghidra RefType identifier.
+    /// @return Canonical kind retained by the existing migration projection.
+    [[nodiscard]] static core::ReferenceKind migration_reference_kind(core::ReferenceKind kind) noexcept {
+        using Kind = core::ReferenceKind;
+        switch (kind) {
+        case Kind::fallthrough:
+        case Kind::conditional_jump:
+        case Kind::unconditional_jump:
+        case Kind::conditional_call:
+        case Kind::unconditional_call:
+        case Kind::computed_jump:
+        case Kind::computed_call:
+        case Kind::indirection:
+        case Kind::read:
+        case Kind::write:
+        case Kind::read_write:
+        case Kind::read_indirect:
+        case Kind::write_indirect:
+        case Kind::read_write_indirect:
+        case Kind::external_reference:
+        case Kind::data_indirect:
+        case Kind::parameter:
+        case Kind::data:
+            return kind;
+        default:
+            return Kind::data;
+        }
+    }
+
     /// Builds one provider-neutral directed reference from its checked Ghidra row facts.
     /// @param source_address Decoded source address owning the FROM REFS list.
     /// @param target_key Raw AddressMapDB key stored as the opposite endpoint.
@@ -5463,8 +5613,8 @@ private:
     /// @param symbol_id Optional Ghidra symbol identity retained by the relationship.
     /// @param offset_or_shift Optional big-endian offset or shift payload when the corresponding flag is set.
     /// @param address_decoder Source address map used for the saved target key.
-    /// @return A serialized migration entity, or the first malformed-reference diagnostic.
-    [[nodiscard]] static core::Result<MigrationEntity> build_reference_entity(
+    /// @return A typed canonical reference, or the first malformed-reference diagnostic.
+    [[nodiscard]] static core::Result<core::Reference> build_reference(
         std::string_view source_address, std::uint64_t target_key, std::uint8_t flags,
         std::uint8_t type_id, std::int8_t operand_index, std::uint64_t ordinal,
         std::optional<std::uint64_t> symbol_id, std::optional<std::uint64_t> offset_or_shift,
@@ -5487,79 +5637,51 @@ private:
         const std::string_view location_kind = external ? "external" : offset_reference ? "offset_memory"
                                                         : shift_reference ? "shifted_memory"
                                                         : type_id == 110U || type_id == 111U ? "stack" : "memory";
-        const auto kind_name = core::reference_kind_name(kind);
-        const auto origin_name = core::reference_origin_name(origin);
         const bool primary = (flags & 0x02U) != 0U;
-        std::string_view access{"unspecified"};
-        switch (kind) {
+        const auto source = parse_reference_address(source_address);
+        if (!source)
+            return std::unexpected(record_error(
+                "A GZF reference has an invalid decoded source address", "FROM REFS", std::to_string(ordinal)));
+        const auto target = parse_reference_address(target_address);
+        core::Reference reference;
+        reference.source = *source;
+        reference.target = target;
+        reference.kind = migration_reference_kind(kind);
+        reference.origin = origin;
+        reference.location_kind = external ? core::ReferenceLocationKind::external
+                                   : offset_reference ? core::ReferenceLocationKind::offset_memory
+                                   : shift_reference ? core::ReferenceLocationKind::shifted_memory
+                                   : type_id == 110U || type_id == 111U ? core::ReferenceLocationKind::stack
+                                                                        : core::ReferenceLocationKind::memory;
+        reference.primary = primary;
+        reference.external = external;
+        reference.provenance = "ghidra_gzf";
+        if (symbol_id) {
+            reference.target_entity = core::EntityId{"Symbols:" + std::to_string(*symbol_id)};
+        }
+        if (operand_index >= 0)
+            reference.operand_index = static_cast<std::uint8_t>(operand_index);
+        if (offset_reference)
+            reference.offset = std::bit_cast<std::int64_t>(*offset_or_shift);
+        if (shift_reference)
+            reference.shift = static_cast<std::uint32_t>(*offset_or_shift);
+        switch (reference.kind) {
         case core::ReferenceKind::read:
         case core::ReferenceKind::read_indirect:
-            access = "read";
+            reference.access = core::ReferenceAccess::read;
             break;
         case core::ReferenceKind::write:
         case core::ReferenceKind::write_indirect:
-            access = "write";
+            reference.access = core::ReferenceAccess::write;
             break;
         case core::ReferenceKind::read_write:
         case core::ReferenceKind::read_write_indirect:
-            access = "read_write";
+            reference.access = core::ReferenceAccess::read_write;
             break;
         default:
             break;
         }
-        std::string target_entity;
-        if (symbol_id) {
-            target_entity.reserve(24U);
-            target_entity.append("Symbols:");
-            append_json_unsigned(target_entity, *symbol_id);
-        }
-
-        // Ordered JSON preserves the previous nlohmann object encoding while avoiding millions of DOM allocations.
-        std::string payload;
-        payload.reserve(352U + source_address.size() + target_address.size() + target_entity.size());
-        payload.append("{\"access\":");
-        append_json_string(payload, access);
-        payload.append(",\"entry_point\":false,\"external\":");
-        payload.append(external ? "true" : "false");
-        payload.append(",\"kind\":");
-        append_json_string(payload, kind_name);
-        payload.append(",\"location_kind\":");
-        append_json_string(payload, location_kind);
-        if (offset_reference) {
-            payload.append(",\"offset\":");
-            append_json_signed(payload, std::bit_cast<std::int64_t>(*offset_or_shift));
-        }
-        if (operand_index >= 0) {
-            payload.append(",\"operand_index\":");
-            append_json_unsigned(payload, static_cast<std::uint8_t>(operand_index));
-        }
-        payload.append(",\"origin\":");
-        append_json_string(payload, origin_name);
-        payload.append(",\"primary\":");
-        payload.append(primary ? "true" : "false");
-        payload.append(",\"provenance\":\"ghidra_gzf\",\"schema_version\":1");
-        if (shift_reference) {
-            payload.append(",\"shift\":");
-            append_json_unsigned(payload, *offset_or_shift);
-        }
-        payload.append(",\"source_address\":");
-        append_json_string(payload, source_address);
-        payload.append(",\"source_reference\":false,\"target_address\":");
-        append_json_string(payload, target_address);
-        if (symbol_id) {
-            payload.append(",\"target_entity\":");
-            append_json_string(payload, target_entity);
-        }
-        payload.push_back('}');
-
-        std::string entity_id{"ghidra-reference:"};
-        entity_id.reserve(entity_id.size() + source_address.size() + target_address.size() + 22U);
-        entity_id.append(source_address);
-        entity_id.push_back(':');
-        entity_id.append(target_address);
-        entity_id.push_back(':');
-        append_json_unsigned(entity_id, ordinal);
-        return MigrationEntity{"reference", std::move(entity_id), std::move(payload)};
+        return reference;
     }
 
     /// Builds and synchronously accepts one high-fan-out reference entity.
@@ -5581,12 +5703,14 @@ private:
         std::optional<std::uint64_t> symbol_id, std::optional<std::uint64_t> offset_or_shift,
         const GzfProgramAddressDecoder& address_decoder, const MigrationEntityHandler& accept,
         ProgressTracker& progress) {
-        const auto entity = build_reference_entity(
+        auto reference = build_reference(
             source_address, target_key, flags, type_id, operand_index, ordinal,
             symbol_id, offset_or_shift, address_decoder);
-        if (!entity)
-            return std::unexpected(entity.error());
-        return emit(std::move(*entity), accept, progress);
+        if (!reference)
+            return std::unexpected(reference.error());
+        MigrationEntity entity{"reference", "ghidra-reference-batch:" + std::to_string(ordinal), {}};
+        entity.reference_batch.push_back(std::move(*reference));
+        return emit(std::move(entity), accept, progress);
     }
 
     /// Visits every compact reference record in one Ghidra RefListV0 BinaryField without retaining the full list.
@@ -7935,13 +8059,7 @@ private:
         }
 
         std::string payload_json;
-        constexpr std::size_t function_payload_headroom{768U};
-        if (symbol_fields_json.size() > payload_json.max_size() - function_payload_headroom ||
-            function.fields_json.size() > payload_json.max_size() - function_payload_headroom -
-                                              symbol_fields_json.size())
-            return std::unexpected(record_error(
-                "A normalized GZF function payload exceeds the supported size", "Function Data", function.key));
-        payload_json.reserve(function.fields_json.size() + symbol_fields_json.size() + 768U);
+        payload_json.reserve(768U);
         payload_json.append("{\"schema_version\":1,\"name\":");
         append_json_string(payload_json, function_name);
         payload_json.append(",\"entry\":");
@@ -7972,27 +8090,9 @@ private:
             payload_json.append(",\"calling_convention\":");
             append_json_string(payload_json, calling_convention);
         }
-        payload_json.push_back('}');
-        // The GZF reader already produced these validated source arrays as compact JSON. Reuse their bytes directly
-        // instead of copying their DOM trees and serializing hundreds of megabytes of provenance fields again.
-        constexpr std::string_view function_fields_member{",\"function_fields\":"};
-        constexpr std::string_view symbol_fields_member{",\"symbol_fields\":"};
-        auto final_payload_size = payload_json.size();
-        for (const auto additional_size : {function_fields_member.size(), function.fields_json.size(),
-                                           symbol_fields_member.size(), symbol_fields_json.size()}) {
-            if (additional_size > payload_json.max_size() - final_payload_size)
-                return std::unexpected(record_error(
-                    "A normalized GZF function payload exceeds the supported size", "Function Data", function.key));
-            final_payload_size += additional_size;
-        }
-        // Provenance arrays dominate the final string; reserve once so every function avoids geometric reallocation
-        // and repeated copies while its worker assembles the validated source fields.
-        payload_json.reserve(final_payload_size);
-        payload_json.pop_back();
-        payload_json.append(function_fields_member);
-        payload_json.append(function.fields_json);
-        payload_json.append(symbol_fields_member);
-        payload_json.append(symbol_fields_json);
+        // Function Data and Symbols source arrays are only inputs to the canonical mapping above. The downstream
+        // project importer ignores the raw arrays, so retaining them here needlessly multiplies JSON bytes and
+        // normalization work across every streamed function.
         payload_json.push_back('}');
         return MigrationEntity{"function", "function:" + entry + ":" + function.key, std::move(payload_json)};
     }
@@ -8044,6 +8144,98 @@ private:
         }
         source_index.cache_namespace_path(namespace_id, path);
         return path;
+    }
+
+    /// Builds the common instruction model directly, avoiding a JSON dump and parse for every source instruction.
+    /// @param row Saved Instructions-table row with its prototype identity.
+    /// @param input Address and bounded bytes already decoded by the owning source-scan thread.
+    /// @param instruction_decoder Worker-owned Sleigh decoder and source processor context.
+    /// @param instruction_prototypes Bounded prototype-byte cache populated before instruction extraction.
+    /// @param source_index Worker-safe fallback lookup for prototypes omitted from the cache.
+    /// @return Canonical instruction with the same fields produced by the legacy JSON promotion path.
+    [[nodiscard]] static core::Result<core::Instruction> build_instruction_snapshot(
+        const GzfDatabaseRecord& row, const GzfInstructionInput& input,
+        const GzfInstructionDecoder& instruction_decoder,
+        const GzfInstructionPrototypeCache& instruction_prototypes, SourceRecordIndex& source_index) {
+        const auto prototype_id = field_value(row.fields_json, "Proto ID");
+        if (!prototype_id.is_number_integer())
+            return std::unexpected(record_error(
+                "A saved Ghidra instruction has no prototype ID", "Instructions", row.key));
+        const auto prototype_key = std::to_string(prototype_id.get<std::int64_t>());
+        std::vector<std::uint8_t> fallback_prototype_bytes;
+        const std::vector<std::uint8_t>* prototype_bytes{};
+        if (const auto cached = instruction_prototypes.bytes_by_id.find(prototype_key);
+            cached != instruction_prototypes.bytes_by_id.end()) {
+            prototype_bytes = &cached->second;
+        } else {
+            const auto prototype = source_index.find_record_from_worker("Prototypes", prototype_key);
+            if (!prototype)
+                return std::unexpected(prototype.error());
+            if (!*prototype)
+                return std::unexpected(record_error(
+                    "A saved Ghidra instruction references a missing prototype", "Instructions", row.key));
+            const auto decoded = binary_field_bytes(field_value((**prototype).fields_json, "Bytes"));
+            if (decoded)
+                fallback_prototype_bytes = *decoded;
+            prototype_bytes = &fallback_prototype_bytes;
+        }
+        if (prototype_bytes->empty() || prototype_bytes->size() > GzfInstructionBytes::capacity)
+            return std::unexpected(record_error(
+                "A saved Ghidra instruction prototype has invalid instruction bytes", "Instructions", row.key));
+
+        const auto exact_memory_bytes = input.memory_bytes.view();
+        const bool has_exact_memory_bytes = !exact_memory_bytes.empty();
+        const auto initial_bytes = has_exact_memory_bytes
+                                       ? exact_memory_bytes
+                                       : std::span<const std::uint8_t>{*prototype_bytes};
+        const auto initial_length = std::min(prototype_bytes->size(), initial_bytes.size());
+        if (initial_length == 0U)
+            return std::unexpected(record_error(
+                "A saved Ghidra instruction has no usable prototype or memory bytes", "Instructions", row.key));
+
+        core::Instruction instruction;
+        instruction.key.address = input.address;
+        instruction.key.entity = core::EntityId{core::make_identifier(
+            "instruction-" + input.address.space.name(), input.address.offset)};
+        instruction.length = initial_length;
+        std::vector<std::uint8_t> owned_initial_bytes(
+            initial_bytes.begin(), initial_bytes.begin() + static_cast<std::ptrdiff_t>(initial_length));
+        instruction.bytes = core::Bytes{std::move(owned_initial_bytes)};
+        instruction.mnemonic = "UNKNOWN";
+        instruction.architecture = "unknown";
+        instruction.provenance = "ghidra_gzf";
+        instruction.assembly = instruction.mnemonic;
+        instruction.flow.kind = core::FlowKind::none;
+        instruction.flow.has_fallthrough = true;
+
+        if (instruction_decoder.decoder && input.address.space == "ram") {
+            auto decoded = instruction_decoder.decoder->decode(
+                input.address.offset, initial_bytes, instruction_decoder.context);
+            if (decoded) {
+                instruction.length = decoded->length;
+                instruction.bytes = core::Bytes{std::move(decoded->bytes)};
+                instruction.mnemonic = std::move(decoded->mnemonic);
+                instruction.assembly = instruction.mnemonic;
+                instruction.operands.reserve(decoded->operands.size());
+                for (auto& decoded_operand : decoded->operands) {
+                    core::InstructionOperand operand;
+                    operand.text = std::move(decoded_operand.text);
+                    instruction.assembly.append(instruction.operands.empty() ? " " : ", ");
+                    instruction.assembly.append(operand.text);
+                    instruction.operands.push_back(std::move(operand));
+                }
+                instruction.flow.kind = canonical_flow_kind(decoded->flow.kind);
+                instruction.flow.has_fallthrough = instruction.flow.kind != core::FlowKind::branch &&
+                                                   instruction.flow.kind != core::FlowKind::indirect_branch &&
+                                                   instruction.flow.kind != core::FlowKind::return_op;
+                instruction.flow.terminal = !instruction.flow.has_fallthrough;
+                // Prototype bytes are templates; only exact saved memory bytes may yield an address-specific edge.
+                if (has_exact_memory_bytes && decoded->flow.target && decoded->flow.target->space == "ram")
+                    instruction.flow.target = core::Address{
+                        core::AddressSpaceId{"ram"}, decoded->flow.target->offset};
+            }
+        }
+        return instruction;
     }
 
     /// Builds a source-row payload with its versioned schema fields and a decoded manager address when applicable.
@@ -8495,6 +8687,31 @@ private:
         return "UNKNOWN";
     }
 
+    /// Maps Sleigh's flow classification to the equivalent canonical listing classification.
+    /// @param kind Flow class returned by the worker-owned Sleigh decoder.
+    /// @return The value previously recovered from the provider-neutral flow-type label.
+    [[nodiscard]] static core::FlowKind canonical_flow_kind(sleigh_runtime::FlowKind kind) noexcept {
+        switch (kind) {
+        case sleigh_runtime::FlowKind::none:
+            return core::FlowKind::none;
+        case sleigh_runtime::FlowKind::branch:
+            return core::FlowKind::branch;
+        case sleigh_runtime::FlowKind::conditional_branch:
+            return core::FlowKind::conditional_branch;
+        case sleigh_runtime::FlowKind::conditional_call:
+        case sleigh_runtime::FlowKind::call:
+            // The established migration schema maps both source labels to the common `call` value.
+            return core::FlowKind::call;
+        case sleigh_runtime::FlowKind::indirect_branch:
+            return core::FlowKind::indirect_branch;
+        case sleigh_runtime::FlowKind::indirect_call:
+            return core::FlowKind::indirect_call;
+        case sleigh_runtime::FlowKind::return_op:
+            return core::FlowKind::return_op;
+        }
+        return core::FlowKind::none;
+    }
+
     /// Validates a compact decoded field array before exposing its typed field values to an entity mapper.
     /// @param fields_json JSON array emitted by GzfDatabaseReader for one primary record.
     /// @param record_key Source record key used to identify malformed arrays in diagnostics.
@@ -8520,11 +8737,12 @@ private:
     /// @return Success or the exact error returned by the entity sink.
     [[nodiscard]] static core::Result<void> emit(
         MigrationEntity entity, const MigrationEntityHandler& accept, ProgressTracker& progress) {
+        const auto record_count = static_cast<std::uint64_t>(entity.record_count());
         const auto kind = progress.retain_kind(entity.kind);
         const auto result = accept(std::move(entity));
         if (!result)
             return std::unexpected(result.error());
-        progress.accepted(kind);
+        progress.accepted(kind, record_count);
         return {};
     }
 

@@ -245,6 +245,7 @@ public:
                 return std::unexpected(cancellation_error());
             }
             journal.commit();
+            durable_checkpoint_only_ = false;
         } catch (const std::exception&) {
             rollback();
             const auto error = core::Error::make(
@@ -316,9 +317,64 @@ public:
         }
         revision_ = checkpoint.revision;
         last_event_id_ = checkpoint.last_event_id;
+        durable_checkpoint_only_ = true;
         span.attribute("recode.projection.restore.revision", static_cast<std::int64_t>(checkpoint.revision.value));
         span.attribute("recode.projection.restore.project_wide_rows_loaded", false);
         span.result("restored_from_sqlite_checkpoint");
+        return true;
+    }
+
+    /// Advances a fresh SQLite-backed read head without retaining duplicate entity snapshots in RAM.
+    /// @param checkpoint Exact durable projection checkpoint committed immediately before this call.
+    /// @return True when this projection was empty or already using SQLite as its current-row source.
+    [[nodiscard]] core::Result<bool>
+    advance_from_durable_checkpoint(const core::contracts::ProjectionCheckpoint& checkpoint) override {
+        telemetry::Span span{"projection.advance_durable_checkpoint", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projections"};
+        if (checkpoint.project != project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "A durable projection checkpoint belongs to another project");
+            span.fail(error, "validate_project_identity");
+            return std::unexpected(error);
+        }
+        if (!reference_store_) {
+            span.result("durable_reader_unavailable");
+            return false;
+        }
+
+        std::unique_lock lock{mutex_};
+        if (checkpoint.revision.value <= revision_.value) {
+            span.result("checkpoint_not_ahead");
+            return false;
+        }
+        const bool has_materialized_rows =
+            !instructions_.empty() || !instruction_sequences_.empty() || !instruction_override_addresses_.empty() ||
+            !listing_chunk_scopes_.empty() || !functions_.empty() || !data_objects_.empty() || !regions_.empty() ||
+            !symbols_.empty() || !types_.empty() || !type_files_.empty() || !last_modified_at_.empty();
+        if (has_materialized_rows && !durable_checkpoint_only_) {
+            span.result("in_memory_rows_require_reducer");
+            return false;
+        }
+
+        // The SQLite transaction already committed the full current state and event checkpoint. These in-memory
+        // collections duplicate that state and are not needed by the SQLite-backed page/query implementations.
+        instructions_.clear();
+        instruction_sequences_.clear();
+        instruction_override_addresses_.clear();
+        listing_chunk_scopes_.clear();
+        functions_.clear();
+        data_objects_.clear();
+        regions_.clear();
+        symbols_.clear();
+        types_.clear();
+        type_files_.clear();
+        last_modified_at_.clear();
+        revision_ = checkpoint.revision;
+        last_event_id_ = checkpoint.last_event_id;
+        durable_checkpoint_only_ = true;
+        span.attribute("recode.projection.advance.revision", static_cast<std::int64_t>(checkpoint.revision.value));
+        span.attribute("recode.projection.advance.project_wide_rows_loaded", false);
+        span.result("advanced_from_sqlite_checkpoint");
         return true;
     }
 
@@ -342,6 +398,7 @@ public:
         last_modified_at_.clear();
         last_event_id_.reset();
         revision_ = core::Revision{0};
+        durable_checkpoint_only_ = false;
         for (std::size_t event_index = 0; event_index < events.size(); ++event_index) {
             const auto& event = events[event_index];
             if (const auto result = apply_locked(event); !result) {
@@ -382,6 +439,7 @@ public:
         last_modified_at_.clear();
         last_event_id_.reset();
         revision_ = core::Revision{0};
+        durable_checkpoint_only_ = false;
         std::size_t event_count{};
         const core::contracts::EventBatchVisitor apply_batch = [&](
             std::span<const core::events::EventEnvelope> batch) -> core::Result<void> {
@@ -433,6 +491,7 @@ public:
                 std::shared_lock lock(mutex_);
                 snapshot->revision_ = revision_;
                 snapshot->last_event_id_ = last_event_id_;
+                snapshot->durable_checkpoint_only_ = durable_checkpoint_only_;
                 if (!pinned_entity_query_)
                     copy_model_rows_into(*snapshot);
             }
@@ -456,6 +515,7 @@ public:
                 std::shared_lock lock(mutex_);
                 snapshot->revision_ = revision_;
                 snapshot->last_event_id_ = last_event_id_;
+                snapshot->durable_checkpoint_only_ = durable_checkpoint_only_;
             }
             // One read transaction must pin both SQL providers: separate connections can straddle a later commit even
             // after a reference snapshot already matched this in-memory revision.
@@ -571,7 +631,8 @@ public:
                                                          "Instruction-range page is outside its supported bounds"));
             if (const auto key = core::contracts::encode_project_model_partition_key(partition); !key)
                 return std::unexpected(key.error());
-            if (auto entity_query = entity_query_handle(); entity_query) {
+            const auto entity_query = entity_query_handle();
+            if (entity_query) {
                 if (partition.ranges.empty()) {
                     if (offset != 0U)
                         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -597,9 +658,8 @@ public:
                 }
                 return Page{Kind::instruction_range, offset, selected->total_count, std::move(instructions)};
             }
-            if (pinned_entity_query_)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Pinned SQLite entity query is unavailable"));
+            if (pinned_entity_query_ || uses_durable_read_head())
+                return std::unexpected(entity_query.error());
             return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
         }
         if (partition.kind != Kind::references_from)
@@ -663,7 +723,8 @@ public:
         if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project-model enumeration page offset exceeds its supported iterator range"));
-        if (auto entity_query = entity_query_handle(); entity_query) {
+        const auto entity_query = entity_query_handle();
+        if (entity_query) {
             auto selected = (*entity_query)->page(enumeration.kind, offset, limit);
             if (!selected)
                 return std::unexpected(selected.error());
@@ -736,6 +797,8 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(entity_query.error());
         std::shared_lock lock(mutex_);
         switch (enumeration.kind) {
             case Kind::functions: {
@@ -812,7 +875,7 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite entity query is unavailable"));
 
@@ -873,7 +936,7 @@ public:
             }
             return result;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite entity query is unavailable"));
 
@@ -953,7 +1016,7 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite entity query is unavailable"));
 
@@ -1095,7 +1158,7 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite entity query is unavailable"));
 
@@ -1229,7 +1292,7 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite instruction cursor query is unavailable"));
 
@@ -1319,7 +1382,7 @@ public:
                 return std::unexpected(valid.error());
             return page;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Pinned SQLite entity query is unavailable"));
 
@@ -1541,9 +1604,11 @@ public:
             if (modified)
                 return std::move(*modified);
             log_entity_query_failure("last_modified_at", modified.error());
-            if (pinned_entity_query_)
+            if (pinned_entity_query_ || uses_durable_read_head())
                 return std::nullopt;
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::nullopt;
         return model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id);
     }
 
@@ -1564,9 +1629,9 @@ public:
             if (modified)
                 return std::move(*modified);
             log_entity_query_failure("last_modified_at_batch", modified.error());
-            if (pinned_entity_query_)
+            if (pinned_entity_query_ || uses_durable_read_head())
                 return std::unexpected(modified.error());
-        } else if (pinned_entity_query_) {
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
             return std::unexpected(query.error());
         }
         std::vector<std::uint64_t> timestamps;
@@ -1586,21 +1651,21 @@ public:
             auto selected = (*entity_query)->instruction_at(address);
             if (!selected) {
                 log_entity_query_failure("instruction_at", selected.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else if (*selected) {
                 auto decoded = decode_entity_row<core::Instruction>(
                     **selected, [](const auto& model) { return model.instructions(); });
                 if (!decoded) {
                     log_entity_query_failure("instruction_at_decode", decoded.error());
-                    if (pinned_entity_query_)
+                    if (pinned_entity_query_ || uses_durable_read_head())
                         return std::nullopt;
                 } else {
                     legacy_sequence = (**selected).global_sequence;
                     legacy = std::move(*decoded);
                 }
             }
-        } else if (!pinned_entity_query_) {
+        } else if (!pinned_entity_query_ && !uses_durable_read_head()) {
             legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
             std::shared_lock lock(mutex_);
             const auto found = instruction_sequences_.find(address);
@@ -1638,21 +1703,21 @@ public:
             auto selected = (*entity_query)->instruction_at(address);
             if (!selected) {
                 log_entity_query_failure("instruction_with_pcode_at", selected.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else if (*selected) {
                 auto decoded = decode_entity_row<core::Instruction>(
                     **selected, [](const auto& model) { return model.instructions(); });
                 if (!decoded) {
                     log_entity_query_failure("instruction_with_pcode_at_decode", decoded.error());
-                    if (pinned_entity_query_)
+                    if (pinned_entity_query_ || uses_durable_read_head())
                         return std::nullopt;
                 } else {
                     legacy_sequence = (**selected).global_sequence;
                     legacy = std::move(*decoded);
                 }
             }
-        } else if (!pinned_entity_query_) {
+        } else if (!pinned_entity_query_ && !uses_durable_read_head()) {
             legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
             std::shared_lock lock(mutex_);
             const auto found = instruction_sequences_.find(address);
@@ -2178,7 +2243,7 @@ public:
             auto selected = (*query)->function_at(address);
             if (!selected) {
                 log_entity_query_failure("function_at", selected.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else if (!*selected) {
                 return std::nullopt;
@@ -2188,10 +2253,12 @@ public:
                 if (decoded)
                     return std::move(*decoded);
                 log_entity_query_failure("function_at_decode", decoded.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             }
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::nullopt;
         return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
@@ -2204,7 +2271,7 @@ public:
             const auto event = (*query)->function_by_identity(entity_id);
             if (!event) {
                 log_entity_query_failure("function_by_identity", event.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::unexpected(event.error());
             } else if (!*event) {
                 return std::optional<core::FunctionSnapshot>{};
@@ -2213,10 +2280,14 @@ public:
                 if (decoded)
                     return std::optional<core::FunctionSnapshot>{std::move(*decoded)};
                 log_entity_query_failure("function_by_identity_decode", decoded.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::unexpected(decoded.error());
             }
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "SQLite function identity query is unavailable for the durable read head"));
         return model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
     }
 
@@ -2489,7 +2560,7 @@ public:
             auto candidates = (*query)->functions_containing(address);
             if (!candidates) {
                 log_entity_query_failure("function_containing", candidates.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else {
                 for (const auto& event : *candidates) {
@@ -2497,7 +2568,7 @@ public:
                         event, [](const auto& model) { return model.functions(); });
                     if (!decoded) {
                         log_entity_query_failure("function_containing_decode", decoded.error());
-                        if (pinned_entity_query_)
+                        if (pinned_entity_query_ || uses_durable_read_head())
                             return std::nullopt;
                         break;
                     }
@@ -2508,6 +2579,8 @@ public:
                     return std::nullopt;
             }
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::nullopt;
         return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
@@ -2663,6 +2736,7 @@ public:
         if (!reference_store_)
             return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
         std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
+        bool entity_query_failed{};
         if (auto entity_query = entity_query_handle(); entity_query) {
             if (!ranges.ranges().empty()) {
                 std::size_t offset{};
@@ -2671,6 +2745,7 @@ public:
                         ranges.ranges(), offset, core::contracts::maximum_project_model_enumeration_page_size);
                     if (!page) {
                         log_entity_query_failure("instructions_in", page.error());
+                        entity_query_failed = true;
                         break;
                     }
                     for (const auto& event : page->events) {
@@ -2678,16 +2753,19 @@ public:
                             event, [](const auto& model) { return model.instructions(); });
                         if (!decoded) {
                             log_entity_query_failure("instructions_in_decode", decoded.error());
+                            entity_query_failed = true;
                             break;
                         }
                         selected[decoded->key.address] = {event.global_sequence, std::move(*decoded)};
                     }
+                    if (entity_query_failed)
+                        break;
                     if (page->events.empty() || offset + page->events.size() >= page->total_count)
                         break;
                     offset += page->events.size();
                 }
             }
-        } else if (!pinned_entity_query_) {
+        } else if (!pinned_entity_query_ && !uses_durable_read_head()) {
             std::shared_lock lock(mutex_);
             // Seek directly to each normalized range so one function query does not scan every legacy instruction
             // retained in a large project-wide map.
@@ -2706,7 +2784,10 @@ public:
             log_entity_query_failure(
                 "instructions_in", core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                        "Pinned SQLite entity query is unavailable"));
+            entity_query_failed = true;
         }
+        if (entity_query_failed && uses_durable_read_head())
+            return {};
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instructions_in", query.error());
@@ -2776,7 +2857,7 @@ public:
             }
             return rows;
         }
-        if (pinned_entity_query_)
+        if (pinned_entity_query_ || uses_durable_read_head())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "Pinned typed-data root query is unavailable for the selected SQLite revision"));
@@ -3013,7 +3094,7 @@ public:
             auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::symbols, id);
             if (!event) {
                 log_entity_query_failure("symbol_by_identity", event.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else if (*event) {
                 auto decoded = decode_entity_row<core::Symbol>(
@@ -3021,12 +3102,14 @@ public:
                 if (decoded)
                     return std::move(*decoded);
                 log_entity_query_failure("symbol_by_identity_decode", decoded.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else {
                 return std::nullopt;
             }
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::nullopt;
         const auto current = model_query::SoftwareModelQuery::symbols(query_context());
         const auto found = std::ranges::find(current, id, [](const auto& symbol) { return symbol.id.value(); });
         return found == current.end() ? std::nullopt : std::optional<core::Symbol>{*found};
@@ -3051,7 +3134,7 @@ public:
             auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::data_types, id);
             if (!event) {
                 log_entity_query_failure("data_type", event.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             } else if (*event) {
                 auto decoded = decode_entity_row<core::DataTypeDescriptor>(
@@ -3059,10 +3142,12 @@ public:
                 if (decoded)
                     return std::move(*decoded);
                 log_entity_query_failure("data_type_decode", decoded.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::nullopt;
             }
         }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::nullopt;
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
     }
 
@@ -3078,7 +3163,7 @@ public:
             auto events = (*entity_query)->data_types_by_identity(type_ids);
             if (!events) {
                 log_entity_query_failure("data_types_by_identity", events.error());
-                if (pinned_entity_query_)
+                if (pinned_entity_query_ || uses_durable_read_head())
                     return std::unexpected(events.error());
             } else {
                 std::vector<core::DataTypeDescriptor> descriptors;
@@ -3094,7 +3179,7 @@ public:
                 }
                 return descriptors;
             }
-        } else if (pinned_entity_query_) {
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
             return std::unexpected(entity_query.error());
         }
 
@@ -3123,9 +3208,9 @@ public:
             if (sizes)
                 return std::move(*sizes);
             log_entity_query_failure("data_type_sizes", sizes.error());
-            if (pinned_entity_query_)
+            if (pinned_entity_query_ || uses_durable_read_head())
                 return std::unexpected(sizes.error());
-        } else if (pinned_entity_query_) {
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
             return std::unexpected(entity_query.error());
         }
         std::vector<core::contracts::ProjectModelDataTypeSize> result;
@@ -3282,11 +3367,42 @@ public:
     /// @param owner Address-space, module, producer, and candidate identity from the next publication.
     /// @return Stable ascending scope starts currently represented by this owner.
     [[nodiscard]] std::vector<std::uint64_t> listing_chunk_scopes(const listing::ListingChunkScopeOwner& owner) const {
-        std::shared_lock lock(mutex_);
-        const auto found = listing_chunk_scopes_.find(owner);
-        if (found == listing_chunk_scopes_.end())
+        auto scopes = listing_chunk_scopes_checked(owner);
+        if (!scopes)
             return {};
-        return {found->second.begin(), found->second.end()};
+        return std::move(*scopes);
+    }
+
+    /// Reads prior producer scopes from the pinned SQLite manifest after the model stopped retaining duplicate rows.
+    /// @param owner Address-space, module, producer, and candidate identity from the next publication.
+    /// @return Stable ascending scope starts, or a listing-reader diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::uint64_t>>
+    listing_chunk_scopes_checked(const listing::ListingChunkScopeOwner& owner) const {
+        {
+            std::shared_lock lock(mutex_);
+            if (!reference_store_ && !durable_checkpoint_only_) {
+                const auto found = listing_chunk_scopes_.find(owner);
+                if (found == listing_chunk_scopes_.end())
+                    return std::vector<std::uint64_t>{};
+                return std::vector<std::uint64_t>{found->second.begin(), found->second.end()};
+            }
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("listing_chunk_scopes", query.error());
+            if (!uses_durable_read_head()) {
+                std::shared_lock lock(mutex_);
+                const auto found = listing_chunk_scopes_.find(owner);
+                if (found == listing_chunk_scopes_.end())
+                    return std::vector<std::uint64_t>{};
+                return std::vector<std::uint64_t>{found->second.begin(), found->second.end()};
+            }
+            return std::unexpected(query.error());
+        }
+        auto scopes = (*query)->listing_chunk_scopes(owner);
+        if (!scopes)
+            log_listing_query_failure("listing_chunk_scopes", scopes.error());
+        return scopes;
     }
 
     /// Owns one reversible associative-container change without cloning unrelated projection rows.
@@ -4524,6 +4640,12 @@ public:
                 type_files_};
     }
 
+    /// Reports whether the live query head intentionally keeps canonical rows only in SQLite.
+    [[nodiscard]] bool uses_durable_read_head() const {
+        std::shared_lock lock{mutex_};
+        return durable_checkpoint_only_;
+    }
+
     /// Applies one publisher's replacement or invalidation without changing other producer-owned instruction rows.
     /// @param event Committed version-one listing publication or invalidation.
     /// @param journal Batch rollback journal, or null while rebuilding a private projection.
@@ -4649,6 +4771,22 @@ public:
         if (event.event_type == "ListingChunkPublished" || event.event_type == "ListingChunkUnpublished") {
             if (const auto applied = apply_listing_chunk_locked(event, journal); !applied)
                 return std::unexpected(applied.error());
+            replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
+            revision_ = core::Revision{event.global_sequence};
+            last_event_id_ = event.event_id;
+            return {};
+        }
+        if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
+            if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Analyzer reference-set event has an unexpected producer or aggregate family"));
+            const auto part = core::events::decode_analyzer_reference_set_part(
+                event.event_type, event.schema_version, event.payload);
+            if (!part)
+                return std::unexpected(part.error());
+            // SQLite owns queryable reference rows. Keep the in-memory model projection bounded to the publication
+            // envelope and skip decoding the same multi-megabyte row payload into a generic string-keyed map.
             replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
             revision_ = core::Revision{event.global_sequence};
             last_event_id_ = event.event_id;
@@ -5463,6 +5601,8 @@ public:
     core::Revision revision_;
     /// Last event identity applied, sufficient to make the ordered reducer idempotent without retaining all history IDs.
     std::optional<core::EventId> last_event_id_;
+    /// True when a verified durable checkpoint is the authoritative read head and RAM rows were intentionally dropped.
+    bool durable_checkpoint_only_{};
     /// Decoded instructions that make up the represented function or range.
     std::map<core::Address, core::Instruction> instructions_;
     /// Event sequence used to resolve a legacy point row against a newer or older chunk publication.

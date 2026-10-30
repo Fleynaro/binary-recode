@@ -16,6 +16,34 @@ namespace core = recode::core;
 namespace contracts = recode::core::contracts;
 namespace telemetry = recode::observability::telemetry;
 
+namespace sqlite_entity_query_detail {
+
+/// Builds a safe FTS5 trigram conjunction for common ASCII identifier searches.
+/// Exact LIKE predicates remain responsible for literal substring semantics after candidate narrowing.
+[[nodiscard]] inline std::optional<std::string> fts_trigram_conjunction(std::string_view query) {
+    if (query.size() < 3U ||
+        !std::ranges::all_of(query, [](unsigned char value) {
+            return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+                   (value >= '0' && value <= '9') || value == '_';
+        }))
+        return std::nullopt;
+    std::set<std::string_view, std::less<>> terms;
+    for (std::size_t offset{}; offset + 3U <= query.size(); ++offset)
+        terms.emplace(query.substr(offset, 3U));
+    std::string result;
+    result.reserve(terms.size() * 8U);
+    for (const auto term : terms) {
+        if (!result.empty())
+            result.append(" AND ");
+        result.push_back('"');
+        result.append(term);
+        result.push_back('"');
+    }
+    return result;
+}
+
+} // namespace sqlite_entity_query_detail
+
 /// Carries a bounded SQL-selected page of authoritative entity events at one immutable project revision.
 struct SqliteEntityEventPage final {
     /// Collection family whose current entity events were selected.
@@ -802,11 +830,11 @@ public:
             pattern.push_back(character);
         }
         pattern.push_back('%');
-        // FTS only narrows candidates, so keep wildcard characters active there; the exact SQL predicate below
-        // applies the escaped literal and removes any false-positive candidates.
-        const auto fts_pattern = "%" + request.query + "%";
+        // FTS only narrows common ASCII identifier candidates; the exact SQL predicate below preserves literal
+        // substring semantics and removes false positives from nonadjacent trigram matches.
+        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(request.query);
         const bool query_all = request.query.empty();
-        const bool use_trigram_index = request.query.size() >= 3U && request.query.find("::") == std::string::npos;
+        const bool use_trigram_index = fts_match.has_value() && request.query.find("::") == std::string::npos;
         // Empty queries can walk the recency index directly; qualified-name searches need one SQL predicate because
         // the event-history text projection stores namespace and basename as separate fields.
         const std::string from = query_all
@@ -828,16 +856,12 @@ public:
             "LIKE ? ESCAPE '\\')";
         if (!query_all) {
             predicate += exact_name_predicate;
-            if (use_trigram_index)
-                predicate += " AND (f.search_text LIKE ? OR n.name='')";
         }
         const auto make_values = [&]() {
             std::vector<std::string> values{project_.value()};
             if (!query_all) {
                 values.push_back(pattern);
                 values.push_back(pattern);
-                if (use_trigram_index)
-                    values.push_back(fts_pattern);
             }
             return values;
         };
@@ -853,12 +877,12 @@ public:
                 "c.event_id=n.event_id ";
             return "WITH function_matches(event_id,entity_id,created_key) AS ("
                    "SELECT c.event_id,n.entity_id,c.created_key" + named_from + "WHERE n.project_id=? AND "
-                   "n.name<>''" + exact_name_predicate + " AND f.search_text LIKE ? UNION ALL "
+                   "n.name<>''" + exact_name_predicate + " AND event_history_fts_v2 MATCH ? UNION ALL "
                    "SELECT c.event_id,n.entity_id,c.created_key" + unnamed_from + "WHERE n.project_id=? AND "
                    "n.name=''" + exact_name_predicate + ") ";
         };
         const auto function_matches_values = [&]() {
-            return std::vector<std::string>{project_.value(), pattern, pattern, fts_pattern,
+            return std::vector<std::string>{project_.value(), pattern, pattern, *fts_match,
                                             project_.value(), pattern, pattern};
         };
         const auto count_sql = use_trigram_index
@@ -1276,6 +1300,21 @@ public:
         }
         exact_pattern.push_back('%');
         const auto fts_pattern = "%" + request.query + "%";
+        const auto fts_match = sqlite_entity_query_detail::fts_trigram_conjunction(request.query);
+        bool use_indexed_candidates{};
+        if (fts_match) {
+            const auto field_type_index = connection_->scalar_u64(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' "
+                "AND name='data_type_search_by_field_type');",
+                {});
+            if (!field_type_index) {
+                span.fail(field_type_index.error(), "inspect_type_field_search_index");
+                return std::unexpected(field_type_index.error());
+            }
+            use_indexed_candidates = *field_type_index != 0U;
+        }
+        span.attribute("recode.storage.sqlite.type_search.strategy",
+                       use_indexed_candidates ? "materialized_trigram_candidates" : "project_document_scan");
         const std::string result_group = request.filter == "types"
                                              ? "d.category"
                                              : "CASE WHEN d.category='field' THEN 'fields' ELSE 'types' END";
@@ -1285,36 +1324,70 @@ public:
             "WHERE member.project_id=d.project_id AND member.type_id=d.type_id "
             "ORDER BY file.relative_path DESC LIMIT 1),"
             "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
+        const std::string candidate_cte = use_indexed_candidates
+            ? "WITH matching_type_ids AS MATERIALIZED ("
+              "SELECT DISTINCT d.result_id AS type_id FROM data_type_search_fts f "
+              "JOIN data_type_search_documents d ON d.rowid=f.rowid "
+              "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field'), "
+              "matching_search_rows AS MATERIALIZED ("
+              "SELECT f.rowid FROM data_type_search_fts f "
+              "JOIN data_type_search_documents d ON d.rowid=f.rowid "
+              "WHERE data_type_search_fts MATCH ? AND d.project_id=? UNION "
+              "SELECT d.rowid FROM data_type_files file "
+              "JOIN current_type_file_members member ON member.file_id=file.entity_id "
+              "JOIN data_type_search_documents d ON d.project_id=member.project_id AND d.type_id=member.type_id "
+              "WHERE member.project_id=? AND file.relative_path LIKE ? ESCAPE '\\' UNION "
+              "SELECT d.rowid FROM data_type_search_documents d "
+              "JOIN matching_type_ids target ON target.type_id=d.type_id "
+              "WHERE d.project_id=? AND d.category='field' UNION "
+              "SELECT d.rowid FROM data_type_search_documents d "
+              "JOIN matching_type_ids target ON target.type_id=d.field_type_id "
+              "WHERE d.project_id=? AND d.category='field')"
+            : std::string{};
         std::string predicate = " WHERE d.project_id=? AND current.aggregate_kind='type' "
                                 "AND current.entity_id=d.type_id AND current.event_id=d.event_id";
         if (request.filter == "fields")
             predicate += " AND d.category='field'";
         if (!request.query.empty()) {
-            predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR " +
-                          relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
+            if (use_indexed_candidates)
+                predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
+            else
+                predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR ";
+            predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
                           "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
                           "AND target.name LIKE ? ESCAPE '\\')))";
         }
         const auto search_parameters = [&]() {
-            std::vector<std::string> values{project_.value()};
+            std::vector<std::string> values;
+            if (use_indexed_candidates) {
+                values = {*fts_match, project_.value(), *fts_match, project_.value(), project_.value(),
+                          exact_pattern, project_.value(), project_.value()};
+            }
+            values.push_back(project_.value());
             if (!request.query.empty()) {
-                values.push_back(fts_pattern);
+                if (!use_indexed_candidates)
+                    values.push_back(fts_pattern);
                 values.push_back(exact_pattern);
                 values.push_back(exact_pattern);
                 values.push_back(exact_pattern);
             }
             return values;
         };
-        // Empty-query category counts do not need the text index; skipping its join avoids scanning and joining every
-        // FTS row just to populate the initial Types tab. Nonempty searches retain trigram candidate pruning.
-        const std::string source = " FROM data_type_search_documents d "
-                                   "JOIN current_entity_events current ON current.project_id=d.project_id " +
-                                   (request.query.empty()
-                                        ? std::string{}
-                                        : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
+        // Search long queries through FTS first, then visit only matching row IDs and the indexed field-type
+        // dependencies. The older join started from every project document and probed FTS by rowid, bypassing the
+        // trigram index. Empty queries remain on the canonical project/category indexes.
+        const std::string source = use_indexed_candidates
+            ? " FROM matching_search_rows candidate JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
+              "JOIN current_entity_events current ON current.project_id=d.project_id "
+            : " FROM data_type_search_documents d JOIN current_entity_events current ON "
+              "current.project_id=d.project_id " +
+                  (request.query.empty()
+                       ? std::string{}
+                       : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
 
         const auto count_rows = connection_->query_text_rows_without_span(
-            "SELECT " + result_group + ",COUNT(*)" + source + predicate + " GROUP BY " + result_group + ";",
+            (use_indexed_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group + ",COUNT(*)" +
+                source + predicate + " GROUP BY " + result_group + ";",
             search_parameters());
         if (!count_rows) {
             span.fail(count_rows.error(), "count_type_text_matches");
@@ -1344,7 +1417,8 @@ public:
         if (request.cursor_last_modified_at)
             page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.result_id>?))";
         const std::string page_sql =
-            "WITH matching AS (SELECT current.event_id,d.type_id,d.result_id,d.category," + relative_path +
+            (use_indexed_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
+            "SELECT current.event_id,d.type_id,d.result_id,d.category," + relative_path +
             " AS relative_path,current.created_key," + result_group + " AS result_group" + source + page_predicate +
             "), ranked AS (SELECT event_id,type_id,result_id,category,relative_path,created_key,result_group,"
             "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "

@@ -586,7 +586,8 @@ TEST(RuntimeInfrastructureTest, SqliteListingRankBackfillRebuildsExactCountsBefo
             core::events::memory_state_changed(project, far_region, correlation), 3U,
             "listing-rank-backfill-far-region-event"),
     };
-    ASSERT_TRUE(projection_store.persist_batch(events));
+    const auto persisted = projection_store.persist_batch(events);
+    ASSERT_TRUE(persisted) << persisted.error().message;
 
     // Simulate an existing projection created before the exact rank summaries were introduced.
     const auto legacy_writer = storage::SqliteConnection::open(database_path);
@@ -2354,7 +2355,8 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     ASSERT_TRUE(deferred_event_search_keys);
     EXPECT_EQ(*deferred_event_search_keys, 0U);
 
-    ASSERT_TRUE(projection_store.finish_bulk_projection_build());
+    const auto finished = projection_store.finish_bulk_projection_build();
+    ASSERT_TRUE(finished) << finished.error().message;
     secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
     EXPECT_EQ(*secondary_index_count, 17U);
@@ -2442,7 +2444,8 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationDefersListingRanksUntilFinali
             core::events::function_state_changed(project, function, correlation), index + 2U,
             "bulk-rank-function-event-" + std::to_string(index)));
     }
-    ASSERT_TRUE(projection_store.persist_batch(events));
+    const auto persisted = projection_store.persist_batch(events);
+    ASSERT_TRUE(persisted) << persisted.error().message;
 
     const std::array<std::string, 1> project_value{project.value()};
     const auto deferred_dirty_scopes = (*connection)->scalar_u64(
@@ -2455,7 +2458,8 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationDefersListingRanksUntilFinali
     ASSERT_TRUE(deferred_function_headers);
     EXPECT_EQ(*deferred_function_headers, 0U);
 
-    ASSERT_TRUE(projection_store.finish_bulk_projection_build());
+    const auto finished = projection_store.finish_bulk_projection_build();
+    ASSERT_TRUE(finished) << finished.error().message;
     const auto completed_dirty_scopes = (*connection)->scalar_u64(
         "SELECT COUNT(*) FROM listing_rank_dirty_scopes WHERE project_id=?;", project_value);
     ASSERT_TRUE(completed_dirty_scopes);
@@ -2465,6 +2469,42 @@ TEST(RuntimeInfrastructureTest, SqliteBulkMigrationDefersListingRanksUntilFinali
         project_value);
     ASSERT_TRUE(completed_function_headers);
     EXPECT_EQ(*completed_function_headers, function_count);
+
+    const std::vector<std::string> rank_query_values{"0", "ram", "4096", "20479"};
+    const auto region_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH targets(target_index,space,scope_start,scope_end) AS (VALUES (?,?,?,?)) "
+        "SELECT CAST(t.target_index AS TEXT),CAST(r.start_address AS TEXT),CAST(r.end_address AS TEXT),"
+        "CAST(r.executable AS TEXT) FROM targets t JOIN memory_regions r ON r.space=t.space "
+        "AND r.provenance='pe_loader' AND r.start_address<=t.scope_end AND r.end_address>=t.scope_start "
+        "ORDER BY CAST(t.target_index AS INTEGER),r.start_address,r.entity_id LIMIT 65537;",
+        rank_query_values);
+    ASSERT_TRUE(region_plan) << region_plan.error().message;
+    EXPECT_TRUE(std::ranges::any_of(*region_plan, [](const auto& row) {
+        return row.size() >= 4U && row[3].find("regions_by_address") != std::string::npos;
+    }));
+    const auto function_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH targets(target_index,space,scope_start,scope_end) AS (VALUES (?,?,?,?)) "
+        "SELECT CAST(t.target_index AS TEXT),CAST(f.entry_address AS TEXT),CAST(COUNT(*) AS TEXT) "
+        "FROM targets t JOIN functions f ON f.space=t.space AND f.entry_address>=t.scope_start "
+        "AND f.entry_address<=t.scope_end GROUP BY t.target_index,f.entry_address "
+        "ORDER BY CAST(t.target_index AS INTEGER),f.entry_address LIMIT 65537;",
+        rank_query_values);
+    ASSERT_TRUE(function_plan) << function_plan.error().message;
+    EXPECT_TRUE(std::ranges::any_of(*function_plan, [](const auto& row) {
+        return row.size() >= 4U && row[3].find("functions_by_space_entry") != std::string::npos;
+    }));
+    const auto symbol_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN WITH targets(target_index,space,scope_start,scope_end) AS (VALUES (?,?,?,?)) "
+        "SELECT CAST(t.target_index AS TEXT),CAST(s.address AS TEXT),CAST(COUNT(*) AS TEXT),"
+        "CAST(SUM(CASE WHEN s.kind='external' AND s.source='import' THEN 1 ELSE 0 END) AS TEXT) "
+        "FROM targets t JOIN symbols s ON s.space=t.space AND s.address>=t.scope_start "
+        "AND s.address<=t.scope_end GROUP BY t.target_index,s.address "
+        "ORDER BY CAST(t.target_index AS INTEGER),s.address LIMIT 65537;",
+        rank_query_values);
+    ASSERT_TRUE(symbol_plan) << symbol_plan.error().message;
+    EXPECT_TRUE(std::ranges::any_of(*symbol_plan, [](const auto& row) {
+        return row.size() >= 4U && row[3].find("symbols_by_address") != std::string::npos;
+    }));
 }
 
 /// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.
@@ -2814,6 +2854,120 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
         *second_instruction_cursor, second_instruction_cursor_request));
     ASSERT_EQ(second_instruction_cursor->instructions.size(), 1U);
     EXPECT_EQ(second_instruction_cursor->instructions.front().key.address, first.key.address);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Keeps entity and listing-scope reads on SQLite while advancing a live model without hydrating duplicate maps.
+TEST(RuntimeInfrastructureTest, MigrationBatchAdvancesEmptyModelFromCommittedSqliteCheckpoint) {
+    const auto directory = temporary_project_path("migration-durable-read-head");
+    const core::ProjectId project{"migration-durable-read-head-project"};
+    const core::CorrelationId correlation{"migration-durable-read-head-correlation"};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    std::array<core::FunctionSnapshot, 2U> functions;
+    std::array<core::events::EventDraft, 3U> drafts;
+    for (std::size_t index{}; index < functions.size(); ++index) {
+        auto& function = functions[index];
+        const auto address = core::Address{core::AddressSpaceId{"ram"}, 0x1000U + index * 0x10U};
+        function.key = core::FunctionKey{core::EntityId{"migration-function-" + std::to_string(index)}, address};
+        function.name = "migration_function_" + std::to_string(index);
+        function.body.add(core::AddressRange{address, address});
+        drafts[index] = core::events::function_state_changed(project, function, correlation);
+    }
+    constexpr std::uint64_t instruction_address{0x12000U};
+    constexpr auto scope_size = recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr auto scope_start = instruction_address - instruction_address % scope_size;
+    constexpr auto scope_end = scope_start + scope_size - 1U;
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"migration-listing-instruction"},
+                                           {core::AddressSpaceId{"ram"}, instruction_address}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "sleigh";
+    const recode::runtime::storage::listing::ListingChunkScopeOwner listing_owner{
+        "ram", "migration-module", "sleigh", "primary-binary"};
+    auto listing_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, "migration-module", scope_start, scope_end, "sleigh", "primary-binary",
+            std::string(64U, 'a'), "decoder-adapter-v1-sha256-" + std::string(64U, 'b')},
+        std::span{&instruction, 1U}, core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+        correlation);
+    ASSERT_TRUE(listing_draft) << (listing_draft ? "" : listing_draft.error().message);
+    drafts.back() = std::move(*listing_draft);
+
+    const auto committed = coordinator.commit(project, drafts);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+    EXPECT_EQ(projection->checkpoint(), committed->committed_revision);
+
+    const auto first = projection->function_by_identity(functions.front().key.entity.value());
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    ASSERT_TRUE(*first);
+    EXPECT_EQ((**first).name, functions.front().name);
+    const auto current_functions = projection->functions();
+    ASSERT_EQ(current_functions.size(), functions.size());
+    EXPECT_EQ(current_functions[0].key.entity, functions[0].key.entity);
+    EXPECT_EQ(current_functions[1].key.entity, functions[1].key.entity);
+    auto listing_scopes = projection->listing_chunk_scopes_checked(listing_owner);
+    ASSERT_TRUE(listing_scopes) << (listing_scopes ? "" : listing_scopes.error().message);
+    EXPECT_EQ(*listing_scopes, (std::vector<std::uint64_t>{scope_start}));
+    auto query_plan_connection = storage::SqliteConnection::open(directory / "projection.sqlite");
+    ASSERT_TRUE(query_plan_connection) << (query_plan_connection ? "" : query_plan_connection.error().message);
+    const std::array<std::string, 6U> listing_owner_values{
+        project.value(), listing_owner.address_space, listing_owner.module_id,
+        listing_owner.producer_id, listing_owner.candidate_identity, "0"};
+    const auto listing_scope_plan = (*query_plan_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT scope_start FROM listing_chunk_scopes WHERE project_id=? AND space=? AND "
+        "module_id=? AND producer_id=? AND candidate_id=? AND scope_start>? "
+        "ORDER BY scope_start COLLATE BINARY LIMIT 4096;",
+        listing_owner_values);
+    ASSERT_TRUE(listing_scope_plan) << listing_scope_plan.error().message;
+    EXPECT_TRUE(std::ranges::any_of(*listing_scope_plan, [](const auto& row) {
+        return row.size() >= 4U && row[3].find("USING") != std::string::npos &&
+               row[3].find("INDEX") != std::string::npos && row[3].find("listing_chunk_scopes") != std::string::npos;
+    }));
+
+    auto updated_function = functions.front();
+    updated_function.name = "migration_function_0_updated";
+    const core::CorrelationId interactive_correlation{"interactive-update-after-migration"};
+    const auto update_draft = core::events::function_state_changed(project, updated_function,
+                                                                   interactive_correlation);
+    const auto updated = coordinator.commit(project, std::span{&update_draft, 1U});
+    ASSERT_TRUE(updated) << (updated ? "" : updated.error().message);
+    EXPECT_EQ(projection->checkpoint(), updated->committed_revision);
+    const auto current = projection->function_by_identity(functions.front().key.entity.value());
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    ASSERT_TRUE(*current);
+    EXPECT_EQ((**current).name, updated_function.name);
+
+    auto manual_instruction = instruction;
+    manual_instruction.key.entity = core::EntityId{"interactive-manual-instruction"};
+    manual_instruction.provenance = "user";
+    manual_instruction.mnemonic = "manual";
+    manual_instruction.assembly = "manual";
+    const auto manual_draft = core::events::listing_state_changed(project, manual_instruction,
+                                                                   interactive_correlation);
+    const auto manual_commit = coordinator.commit(project, std::span{&manual_draft, 1U});
+    ASSERT_TRUE(manual_commit) << (manual_commit ? "" : manual_commit.error().message);
+    const auto selected_instruction = projection->instruction_at(instruction.key.address);
+    ASSERT_TRUE(selected_instruction);
+    EXPECT_EQ(selected_instruction->mnemonic, "manual");
+    listing_scopes = projection->listing_chunk_scopes_checked(listing_owner);
+    ASSERT_TRUE(listing_scopes) << (listing_scopes ? "" : listing_scopes.error().message);
+    EXPECT_EQ(*listing_scopes, (std::vector<std::uint64_t>{scope_start}));
+
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }

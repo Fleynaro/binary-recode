@@ -593,6 +593,20 @@ TEST(SoftwareModelReferenceProjection, MultipartReferenceManifestKeepsOldRowsVis
     EXPECT_EQ(decoded_first_part->part_count, 2U);
     ASSERT_EQ(decoded_first_part->rows.references.size(), 1U);
     EXPECT_EQ(decoded_first_part->rows.references.front().id, first_reference.id);
+    auto generated_id_reference = first_reference;
+    generated_id_reference.id = core::EntityId{};
+    const std::vector<core::Reference> generated_id_rows{generated_id_reference};
+    const auto generated_id_part = core::events::analyzer_reference_set_part(
+        project, set_id, 0U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
+        "readset-new", generated_id_rows, correlation);
+    ASSERT_TRUE(generated_id_part) << (generated_id_part ? "" : generated_id_part.error().message);
+    const auto decoded_generated_id_part = core::events::decode_analyzer_reference_set_part(
+        core::events::analyzer_reference_set_part_event_type,
+        core::events::analyzer_reference_part_event_schema_version, generated_id_part->payload);
+    ASSERT_TRUE(decoded_generated_id_part)
+        << (decoded_generated_id_part ? "" : decoded_generated_id_part.error().message);
+    ASSERT_EQ(decoded_generated_id_part->rows.references.size(), 1U);
+    EXPECT_EQ(decoded_generated_id_part->rows.references.front().id, first_reference.id);
     const auto second_part = core::events::analyzer_reference_set_part(
         project, set_id, 1U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
         "readset-new", second_rows, correlation);

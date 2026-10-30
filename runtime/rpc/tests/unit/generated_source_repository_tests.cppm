@@ -98,7 +98,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, RecoversGlobalsFromBoundedArtifactCach
     repository.set_generated_global_symbols(merged);
     const auto repaired = repository.generated_global_symbols();
     ASSERT_TRUE(repaired);
-    EXPECT_TRUE(repaired->contains(stale_only_symbol.id));
+    EXPECT_TRUE(repaired->symbols.contains(stale_only_symbol.id));
 }
 
 /// Verifies concurrent report readers can publish independent immutable artifacts through one bounded repository.
@@ -190,14 +190,14 @@ TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderRelea
     repository.set_generated_global_symbols(std::move(symbols));
     auto pinned = repository.generated_global_symbols();
     ASSERT_TRUE(pinned);
-    ASSERT_TRUE(pinned->contains("global-1"));
+    ASSERT_TRUE(pinned->symbols.contains("global-1"));
     const auto retained_bytes = manager->snapshot().total.resident_bytes;
     EXPECT_GT(retained_bytes, 0U);
 
     repository.clear_generated_global_symbols();
     EXPECT_FALSE(repository.generated_global_symbols());
     EXPECT_EQ(manager->snapshot().total.resident_bytes, retained_bytes);
-    EXPECT_EQ(pinned->at("global-1").name, "current_global");
+    EXPECT_EQ(pinned->symbols.at("global-1").name, "current_global");
 
     pinned.reset();
     EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);

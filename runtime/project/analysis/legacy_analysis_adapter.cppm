@@ -766,7 +766,10 @@ public:
             const listing::ListingChunkScopeOwner legacy_owner{"ram", module_id,
                                                                 std::string{legacy_listing_producer},
                                                                 std::string{legacy_listing_candidate}};
-            const auto previous_legacy_scopes = projection->listing_chunk_scopes(legacy_owner);
+            const auto previous_legacy_scopes_result = projection->listing_chunk_scopes_checked(legacy_owner);
+            if (!previous_legacy_scopes_result)
+                return std::unexpected(previous_legacy_scopes_result.error());
+            const auto& previous_legacy_scopes = *previous_legacy_scopes_result;
             const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{listing_producer},
                                                          std::string{listing_candidate}};
             const auto replacement_semantics =

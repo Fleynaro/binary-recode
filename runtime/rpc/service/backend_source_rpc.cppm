@@ -3040,20 +3040,20 @@ public:
             throw RpcError{-32001, "Unable to pin project metadata for the global type change."};
         const auto metadata = source_project_metadata(query);
         auto symbols = context_.source_state.repository.generated_global_symbols();
-        if (!symbols || symbols->empty()) {
+        if (!symbols || symbols->symbols.empty()) {
             auto collected = collect_generated_global_symbols();
             merge_project_global_symbols(collected, *metadata);
             context_.source_state.repository.set_generated_global_symbols(std::move(collected));
             symbols = context_.source_state.repository.generated_global_symbols();
         }
-        if (!symbols || !symbols->contains(std::string{symbol_id})) {
+        if (!symbols || !symbols->symbols.contains(std::string{symbol_id})) {
             // A nonempty snapshot can predate a symbol first discovered in a later source artifact. Repair only that
             // entry from the exact project identity or the bounded artifact LRU; never walk all project functions.
             auto recovered = project_global_symbol(query, symbol_id);
             if (!recovered)
                 recovered = context_.source_state.repository.find_cached_global_symbol(symbol_id);
             if (recovered) {
-                auto expanded = symbols ? *symbols : std::map<std::string, GeneratedGlobalSymbol>{};
+                auto expanded = symbols ? symbols->symbols : std::map<std::string, GeneratedGlobalSymbol>{};
                 apply_global_symbol_overlays(expanded);
                 expanded.insert_or_assign(std::string{symbol_id}, std::move(*recovered));
                 apply_global_symbol_overlays(expanded);
@@ -3063,7 +3063,7 @@ public:
                 span.attribute("recode.source.global_header.inventory_repaired", true);
             }
         }
-        if (!symbols || !symbols->contains(std::string{symbol_id}))
+        if (!symbols || !symbols->symbols.contains(std::string{symbol_id}))
             throw RpcError{-32001, "The selected global is not present in the generated symbol inventory."};
 
         const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
@@ -3079,7 +3079,7 @@ public:
                                         ? std::string_view{}
                                         : std::string_view{rename->second.second};
         const auto generated_source =
-            generated_global_file(*symbols, query, metadata, renamed_symbol_id, effective_name);
+            generated_global_file(symbols->symbols, query, metadata, renamed_symbol_id, effective_name);
         source::GeneratedSourceRepository::write_generated(global_path, generated_source, error);
         if (error)
             throw RpcError{-32001, "Unable to publish the generated global header: " + error.message()};
@@ -3092,7 +3092,8 @@ public:
         changes.revision = changes.source_version;
         auto result = changes.to_json().object();
         result.emplace("entityId", std::string{symbol_id});
-        span.attribute("recode.source.global_header.symbol_count", static_cast<std::int64_t>(symbols->size()));
+        span.attribute("recode.source.global_header.symbol_count",
+                       static_cast<std::int64_t>(symbols->symbols.size()));
         span.attribute("recode.source.global_header.byte_count", static_cast<std::int64_t>(generated_source.size()));
         span.result("published");
         return JsonValue{std::move(result)};
@@ -4304,8 +4305,8 @@ public:
                 // the retained, bounded global inventory before consulting the smaller function-artifact LRU.
                 const auto retained_globals = context_.source_state.repository.generated_global_symbols();
                 if (retained_globals) {
-                    const auto retained = retained_globals->find(selected_global_id->string());
-                    if (retained != retained_globals->end())
+                    const auto retained = retained_globals->symbols.find(selected_global_id->string());
+                    if (retained != retained_globals->symbols.end())
                         symbol = retained->second;
                 }
             }
@@ -4544,13 +4545,13 @@ public:
             .global_entries =
                 [this, query] {
                     auto symbols = context_.source_state.repository.generated_global_symbols();
-                    if (!symbols || symbols->empty()) {
+                    if (!symbols || symbols->symbols.empty()) {
                         context_.source_state.repository.set_generated_global_symbols(collect_generated_global_symbols());
                         symbols = context_.source_state.repository.generated_global_symbols();
                     }
                     const auto snapshot = query ? query->pinned_snapshot() : nullptr;
                     const auto metadata = snapshot ? source_project_metadata(snapshot) : nullptr;
-                    return generated_global_source_entries(*symbols, query, metadata);
+                    return generated_global_source_entries(symbols->symbols, query, metadata);
                 },
             .function_entries =
                 [this](const auto& function, std::string_view document_path, bool include_pcode) {

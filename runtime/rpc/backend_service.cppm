@@ -88,14 +88,15 @@ export namespace recode::runtime::rpc {
 /// Transfers extracted entities between the provider and importer with a fixed memory and queue-count budget.
 class MigrationEntityPipe final {
 public:
-    /// Limits queued JSON payload bytes; one oversized entity is allowed only while the queue is otherwise empty.
+    /// Limits estimated queued object, string, and typed-reference storage; one oversized envelope is allowed only
+    /// while the queue is otherwise empty.
     static constexpr std::size_t maximum_queued_bytes{64U * 1024U * 1024U};
     /// Bounds per-entity string/container overhead even when payloads are unusually small.
     static constexpr std::size_t maximum_queued_entities{8192U};
 
     /// Publishes one entity from the extraction worker, applying backpressure when the bounded queue is full.
     [[nodiscard]] core::Result<void> push(core::contracts::MigrationEntity entity) {
-        const auto entity_bytes = entity.kind.size() + entity.source_id.size() + entity.payload_json.size();
+        const auto entity_bytes = entity.accounted_bytes();
         std::unique_lock lock{mutex_};
         not_full_.wait(lock, [&] {
             return cancelled_ || closed_ ||
@@ -168,7 +169,7 @@ public:
                 } else if (!queue_.empty()) {
                     entity = std::move(queue_.front());
                     queue_.pop_front();
-                    const auto entity_bytes = entity->kind.size() + entity->source_id.size() + entity->payload_json.size();
+                    const auto entity_bytes = entity->accounted_bytes();
                     queued_bytes_ -= std::min(queued_bytes_, entity_bytes);
                     not_full_.notify_one();
                 } else if (failure_) {
@@ -3524,7 +3525,7 @@ private:
                     auto generated_globals = source_state_.repository.generated_global_symbols();
                     const std::string symbol_id{id};
                     return source_state_.global_symbol_names.contains(symbol_id) ||
-                           (generated_globals && generated_globals->contains(symbol_id));
+                           (generated_globals && generated_globals->symbols.contains(symbol_id));
                 },
             .live_sessions = [this] { return debug_sessions_.handle("debug/sessions", object({})); },
             .live_watchpoints =
@@ -4154,8 +4155,8 @@ private:
             } else {
                 const auto global_id = global_symbol_id(address.space.name(), address.offset);
                 if (generated_globals) {
-                    const auto generated = generated_globals->find(global_id);
-                    if (generated != generated_globals->end())
+                    const auto generated = generated_globals->symbols.find(global_id);
+                    if (generated != generated_globals->symbols.end())
                         generated_global = std::addressof(generated->second);
                 }
                 if (const auto override = source_state_.global_type_overrides.find(global_id);

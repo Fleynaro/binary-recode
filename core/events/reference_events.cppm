@@ -136,7 +136,7 @@ struct AnalyzerReferenceSetManifest final {
 /// @param producer_id Stable producer namespace used for scoped replacement and idempotency.
 /// @param producer_version Semantic version of the reference-producing behavior and effective profile.
 /// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
-/// @param references Canonically ordered slice; it must contain no more than the configured part row bound.
+/// @param references Typed slice; stable IDs are generated when absent, then rows are ordered by that identity.
 /// @param correlation Request identity shared by this output and the enclosing analysis operation.
 /// @return A bounded part event or a diagnostic for invalid identities, rows, metadata, or payload size.
 [[nodiscard]] core::Result<EventDraft> analyzer_reference_set_part(

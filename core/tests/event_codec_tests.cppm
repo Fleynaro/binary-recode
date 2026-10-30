@@ -92,7 +92,7 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
     function.key = FunctionKey{EntityId{"function-prototype"}, Address{AddressSpaceId{"ram"}, 0x1400}};
     function.name = "decode_value";
     FunctionSignature signature;
-    signature.comment = "Function documentation";
+    signature.comment = "Function documentation; input=value\\path";
     signature.return_type = DataTypeId{"type.uint64"};
     signature.return_storage = {StorageLocation{"register", 0x10, 4}, StorageLocation{"register", 0x18, 4}};
     signature.calling_convention = CallingConvention{"stdcall", "windows-x64"};
@@ -111,11 +111,12 @@ TEST(CoreEventTest, FunctionStateEventPreservesCompletePrototype) {
                           "parameter.value"});
     function.signature = signature;
 
-    const auto fields = events::decode_fields(
-        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"})
-            .payload);
+    const auto draft =
+        events::function_state_changed(ProjectId{"codec-project"}, function, CorrelationId{"codec-correlation"});
+    const auto fields = events::decode_fields(draft.payload);
+    EXPECT_EQ(events::encode_fields(fields), draft.payload);
     EXPECT_EQ(fields.at("signature.compiler_spec_id"), "windows-x64");
-    EXPECT_EQ(fields.at("signature.comment"), "Function documentation");
+    EXPECT_EQ(fields.at("signature.comment"), "Function documentation; input=value\\path");
     EXPECT_EQ(fields.at("signature.inline"), "1");
     EXPECT_EQ(fields.at("signature.this_call"), "1");
     EXPECT_EQ(fields.at("signature.return_storage_count"), "2");

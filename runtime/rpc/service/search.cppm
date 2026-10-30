@@ -429,6 +429,15 @@ public:
                 using GeneratedGlobal = recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
                 constexpr auto timestamp_batch_limit =
                     core::contracts::maximum_entity_last_modified_batch_size;
+                const auto candidate_ordinals = generated_globals->search_candidates(lowered_query);
+                span.attribute("recode.search.generated_global_cache.search_index_complete",
+                               generated_globals->search_index_complete);
+                if (!candidate_ordinals) {
+                    // A too-large retained cache cannot be searched within this RPC's explicit candidate budget.
+                    // Keep canonical SQLite results, and surface that the optional artifact-derived source is partial.
+                    missing_source = true;
+                    span.attribute("recode.search.generated_global_cache.candidate_budget_exceeded", true);
+                }
                 std::vector<const GeneratedGlobal*> pending_globals;
                 pending_globals.reserve(timestamp_batch_limit);
                 const auto flush_generated_globals = [&] {
@@ -472,22 +481,24 @@ public:
                     pending_globals.clear();
                 };
 
-                // The retained snapshot is admitted through the shared runtime cache budget, and additional
-                // discoveries come only from the repository's 128-artifact/64-MiB LRU. Keep each timestamp request
-                // under the query contract's 500-identity cap while reusing the pinned SQLite snapshot.
-                for (const auto& [id, global] : *generated_globals) {
-                    ++generated_global_cache_scan_count;
-                    const auto address_text = context_.address_string(
-                        core::Address{core::AddressSpaceId{global.space}, global.address});
-                    if (!query_matches(global.name + " " + id + " " + address_text))
-                        continue;
-                    const auto key = global_location_key(global.space, global.address);
-                    if (!indexed_global_locations.insert(key).second)
-                        continue;
-                    ++generated_global_cache_match_count;
-                    pending_globals.push_back(&global);
-                    if (pending_globals.size() == timestamp_batch_limit)
-                        flush_generated_globals();
+                // The snapshot's bounded n-gram postings select only candidate identities. Keep every timestamp
+                // request under the query contract's 500-identity cap while reusing the pinned SQLite snapshot.
+                if (candidate_ordinals) {
+                    for (const auto ordinal : *candidate_ordinals) {
+                        const auto* global = generated_globals->symbol(ordinal);
+                        if (global == nullptr)
+                            continue;
+                        ++generated_global_cache_scan_count;
+                        if (generated_globals->text(ordinal).find(lowered_query) == std::string_view::npos)
+                            continue;
+                        const auto key = global_location_key(global->space, global->address);
+                        if (!indexed_global_locations.insert(key).second)
+                            continue;
+                        ++generated_global_cache_match_count;
+                        pending_globals.push_back(global);
+                        if (pending_globals.size() == timestamp_batch_limit)
+                            flush_generated_globals();
+                    }
                 }
                 flush_generated_globals();
             }

@@ -41,12 +41,19 @@ sequenceDiagram
     Coordinator->>SQLite: persist_batch(batch)
     Note over SQLite: One BEGIN IMMEDIATE / COMMIT transaction covers the batch
     SQLite->>SQLite: Event rows + history + reducer + one batch checkpoint
-    Coordinator->>Model: apply_batch(batch)
+    alt Fresh canonical migration frame and durable reader available
+        Coordinator->>Model: advance verified SQLite checkpoint
+        Note over Model: Keep the revision cursor; do not duplicate imported entity rows in RAM
+    else Ordinary commit or populated in-memory model
+        Coordinator->>Model: apply_batch(batch)
+    end
     Coordinator->>Bus: publish(batch)
     Bus-->>Caller: Subscribers receive committed envelopes (at-least-once)
 ~~~
 
 The order matters: the authoritative log is committed first, then SQLite, then the in-memory projection, then subscriber delivery. If SQLite fails after append, the event is already committed to history. The coordinator reports committed_projection_pending; recovery should retry with the same idempotency keys or rebuild from history. A SQLite batch transaction does not leave the checkpoint halfway through a failed batch.
+
+For a fresh canonical migration, SQLite remains the queryable current-state source after the batch commits. When `SoftwareModelProjection` has no materialized entity rows, or already uses a durable-only head, the coordinator may advance its read-head cursor from the exact newly committed SQLite checkpoint and leave the entity maps empty. A populated in-memory model and ordinary event batches use the regular reducer. Migration does not build a project-sized RAM copy beside the SQLite projection. Operations that need prior Listing chunk scopes read those owner-specific rows through the checkpoint-pinned SQLite manifest.
 
 ~~~mermaid
 flowchart LR
