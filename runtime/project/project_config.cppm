@@ -17,7 +17,7 @@ struct ProjectConfig {
     int object_store_zstd_compression_level{3};
     /// Optional page size requested before creating the disposable SQLite projection database.
     std::optional<std::uint32_t> sqlite_page_size_bytes;
-    /// Retains WAL reader concurrency for ordinary projects; large imported snapshots use DELETE to avoid a huge WAL.
+    /// Retains WAL reader concurrency after project open; bulk migration temporarily uses DELETE and restores this mode.
     bool sqlite_projection_uses_wal{true};
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
@@ -43,6 +43,9 @@ struct ProjectConfig {
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};
+    /// Retains persisted instruction chunks when a project is reopened through the native loader. The loader's
+    /// bounded entry/export seed pass is not a complete replacement for the existing project listing.
+    bool preserve_existing_listing_scopes{};
 
     /// Resolves the verified current-session input path, falling back to the caller's locator before first load.
     /// @return Project-local captured bytes after loading, or the configured original path before capture.

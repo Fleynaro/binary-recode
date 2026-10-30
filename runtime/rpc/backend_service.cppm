@@ -683,7 +683,9 @@ public:
         if (method == "listing/edges")
             return listing_rpc_service().listing_edges(params);
         if (method == "listing/bookmarks")
-            return listing_rpc_service().listing_bookmarks();
+            return listing_rpc_service().listing_bookmarks(params);
+        if (method == "listing/bookmark/get")
+            return listing_rpc_service().listing_bookmark_get(params);
         if (method == "listing/bookmark/create")
             return listing_rpc_service().bookmark_create(params);
         if (method == "listing/bookmark/update")
@@ -2201,12 +2203,15 @@ private:
         // projection is disposable, so this applies only before a newly migrated project's database is created.
         if (migrated_project)
             config.sqlite_page_size_bytes = 16U * 1024U;
-        // The durable event log can rebuild this disposable snapshot; DELETE keeps large imported state out of a
-        // multi-gigabyte WAL sidecar while FULL synchronous writes preserve rollback-journal durability.
-        config.sqlite_projection_uses_wal = !migrated_project;
+        // The migration reducer temporarily uses DELETE journaling for the bulk build, then restores WAL so later
+        // interactive readers and bookmark writes can proceed concurrently.
+        config.sqlite_projection_uses_wal = true;
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
+        // This call can create a project or reopen one whose canonical listing is already persisted. The native
+        // loader's bounded entry/export seed pass cannot replace all those existing scopes, so keep them on open.
+        config.preserve_existing_listing_scopes = !defer_model_refresh;
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
@@ -2750,7 +2755,6 @@ private:
             throw RpcError{-32001, temporary_primary_binary.error().message};
         outcome.stage = "extract_source";
         JsonValue program_metadata{JsonValue::Object{}};
-        JsonValue::Array imported_bookmarks;
         std::string source_program_name = inspection->source_name;
         std::string architecture = "unknown";
         std::string compiler = "unknown";
@@ -2979,52 +2983,6 @@ private:
             open_descriptor(descriptor, state_lock, true);
             auto source_metadata = JsonValue::parse(inspection->metadata_json);
             source_metadata.object().emplace("program", std::move(program_metadata));
-            const auto retain_bookmark = [&](const core::contracts::MigrationEntity& entity) -> core::Result<void> {
-                JsonValue payload;
-                try {
-                    payload = JsonValue::parse(entity.payload_json);
-                } catch (const std::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid bookmark JSON"));
-                }
-                const auto* address = payload.find("address");
-                if (!payload.is_object() || address == nullptr || !address->is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated bookmark has no listing address"));
-                std::string category;
-                std::string comment;
-                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
-                    for (const auto& field : fields->array()) {
-                        if (!field.is_object())
-                            continue;
-                        const auto* name = field.find("name");
-                        const auto* values = field.find("value");
-                        if (name == nullptr || !name->is_string() || values == nullptr)
-                            continue;
-                        const auto* value = values->is_array() && !values->array().empty()
-                                                ? &values->array().front()
-                                                : values;
-                        if (!value->is_string())
-                            continue;
-                        if (name->string() == "Category")
-                            category = value->string();
-                        else if (name->string() == "Comment")
-                            comment = value->string();
-                    }
-                }
-                const auto name = !comment.empty() ? comment : !category.empty() ? category : entity.source_id;
-                imported_bookmarks.push_back(object({
-                    {"id", "bookmark.ghidra." + core::sha256_digest_hex(entity.source_id)},
-                    {"entryId", "ghidra-import"},
-                    {"address", address->string()},
-                    {"color", "blue"},
-                    {"comment", comment},
-                    {"name", name},
-                    {"category", category},
-                    {"lastModified", std::int64_t{0}},
-                }));
-                return {};
-            };
             std::size_t prefetched_index{};
             bool final_manifest_verified{};
             const auto verify_final_manifest = [&]() -> core::Result<void> {
@@ -3073,11 +3031,6 @@ private:
                         }
                     }
                 }
-                if (entity && entity->kind == "bookmark") {
-                    const auto retained = retain_bookmark(*entity);
-                    if (!retained)
-                        return std::unexpected(retained.error());
-                }
                 return entity;
             };
             const core::contracts::MigrationEntityProgressReader extraction_progress = [pipe = extraction_pipe] {
@@ -3108,7 +3061,6 @@ private:
                                                    {"total", bounded_json_integer(entity.total)},
                                                    {"complete", entity.complete}}));
             }
-            listing_state_.bookmarks = std::move(imported_bookmarks);
             project_state_.analyzed = true;
             project_state_.descriptor.analysisComplete = true;
             write_descriptor();
@@ -3184,10 +3136,10 @@ private:
                            bounded_json_integer(persisted->events_log_bytes).integer());
             span.attribute("recode.project.migration.projection_bytes",
                            bounded_json_integer(persisted->projection_bytes).integer());
-            const auto reported_project_bytes =
-                native_image_bytes > std::numeric_limits<std::uint64_t>::max() - persisted->project_bytes
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : persisted->project_bytes + native_image_bytes;
+            auto reported_project_bytes = persisted->project_bytes;
+            reported_project_bytes = native_image_bytes > std::numeric_limits<std::uint64_t>::max() - reported_project_bytes
+                                         ? std::numeric_limits<std::uint64_t>::max()
+                                         : reported_project_bytes + native_image_bytes;
             span.attribute("recode.project.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer());
             span.result("completed");
             telemetry::log(
@@ -3483,6 +3435,91 @@ private:
         return instruction_value(instruction, owner);
     }
 
+    /// Converts one canonical bookmark row to the stable Webview RPC shape.
+    [[nodiscard]] static JsonValue listing_bookmark_dto(const core::ListingBookmark& bookmark) {
+        return object({{"id", bookmark.id},
+                       {"entryId", bookmark.entry_id},
+                       {"address", address_string(bookmark.address)},
+                       {"color", bookmark.color},
+                       {"comment", bookmark.comment},
+                       {"name", bookmark.name},
+                       {"category", bookmark.category},
+                       {"source", bookmark.source},
+                       {"lastModified", bounded_json_integer(bookmark.last_modified)}});
+    }
+
+    /// Resolves one bookmark by its stable SQLite primary key.
+    [[nodiscard]] std::optional<JsonValue> find_listing_bookmark(std::string_view bookmark_id) const {
+        if (!project_state_.facade)
+            return std::nullopt;
+        const auto bookmark = project_state_.facade->listing_bookmark(bookmark_id);
+        if (!bookmark)
+            throw RpcError{-32001, "Unable to read project bookmark: " + bookmark.error().message};
+        if (!*bookmark)
+            return std::nullopt;
+        return listing_bookmark_dto(**bookmark);
+    }
+
+    /// Parses one complete frontend bookmark DTO and commits its replayable state event.
+    [[nodiscard]] JsonValue persist_listing_bookmark(const JsonValue& value) {
+        if (!project_state_.facade)
+            throw RpcError{-32002, "A project must be open before saving a bookmark."};
+        if (!value.is_object())
+            throw RpcError{-32602, "Invalid bookmark value"};
+        core::ListingBookmark bookmark;
+        bookmark.id = required_string(value, "id");
+        bookmark.entry_id = required_string(value, "entryId");
+        bookmark.address = parse_address(required_string(value, "address"));
+        bookmark.color = required_string(value, "color");
+        bookmark.comment = required_string(value, "comment");
+        const auto* name = value.find("name");
+        bookmark.name = name != nullptr && name->is_string() ? name->string() : bookmark.comment;
+        const auto* category = value.find("category");
+        bookmark.category = category != nullptr && category->is_string() ? category->string() : "user";
+        const auto* source = value.find("source");
+        bookmark.source = source != nullptr && source->is_string() ? source->string() : "user";
+        const auto* last_modified = value.find("lastModified");
+        if (last_modified == nullptr || !last_modified->is_number() || last_modified->integer() < 0)
+            throw RpcError{-32602, "Invalid bookmark lastModified timestamp"};
+        bookmark.last_modified = static_cast<std::uint64_t>(last_modified->integer());
+        const auto saved = project_state_.facade->save_listing_bookmark(bookmark, "listing");
+        if (!saved)
+            throw RpcError{-32001, "Unable to save project bookmark: " + saved.error().message};
+        return listing_bookmark_dto(bookmark);
+    }
+
+    /// Commits one bookmark tombstone; unknown IDs remain normal validation errors at the RPC edge.
+    [[nodiscard]] bool remove_listing_bookmark(std::string_view bookmark_id) {
+        if (!project_state_.facade)
+            return false;
+        const auto removed = project_state_.facade->remove_listing_bookmark(bookmark_id);
+        if (!removed) {
+            if (removed.error().code == core::DiagnosticCode::invalid_argument)
+                return false;
+            throw RpcError{-32001, "Unable to remove project bookmark: " + removed.error().message};
+        }
+        return true;
+    }
+
+    /// Returns one bounded, indexed bookmark search page and the exact category count.
+    [[nodiscard]] std::pair<std::int64_t, JsonValue::Array>
+    search_listing_bookmarks(std::string_view query, std::optional<std::uint64_t> cursor_last_modified,
+                             std::string_view cursor_id, std::size_t limit) const {
+        if (!project_state_.facade)
+            return {0, {}};
+        const auto page = project_state_.facade->search_listing_bookmarks(
+            query, cursor_last_modified, cursor_id, limit);
+        if (!page)
+            throw RpcError{-32001, "Unable to search project bookmarks: " + page.error().message};
+        JsonValue::Array results;
+        results.reserve(page->items.size());
+        for (const auto& bookmark : page->items)
+            results.push_back(listing_bookmark_dto(bookmark));
+        const auto count = std::min<std::uint64_t>(
+            page->total_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+        return {static_cast<std::int64_t>(count), std::move(results)};
+    }
+
     /// Builds search endpoints from canonical query values and narrow source, marker, and debugger callbacks.
     [[nodiscard]] SearchRpcService search_rpc_service() {
         return SearchRpcService{SearchRpcContext{
@@ -3541,7 +3578,12 @@ private:
                                                        {"watchpointId", static_cast<std::int64_t>(watchpoint_id)}})));
                 },
             .synchronize_listing_address = [this](std::string_view address,
-                                                  bool enabled) { synchronize_listing_address(address, enabled); }}};
+                                                  bool enabled) { synchronize_listing_address(address, enabled); },
+            .search_bookmarks = [this](std::string_view query, std::optional<std::uint64_t> cursor_timestamp,
+                                       std::string_view cursor_id, std::size_t limit) {
+                return search_listing_bookmarks(query, cursor_timestamp, cursor_id, limit);
+            },
+            .remove_bookmark = [this](std::string_view id) { return remove_listing_bookmark(id); }}};
     }
 
     /// Builds listing endpoints from canonical row snapshots, process-local state, and bounded query callbacks.
@@ -3679,7 +3721,23 @@ private:
                     return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project control-flow reference query is unavailable"))};
                 return project_query->control_flow_references_from_pages(addresses, offset, limit);
-            }}};
+            },
+            [this](std::optional<std::uint64_t> cursor_last_modified, std::string_view cursor_id,
+                   std::size_t limit) -> core::Result<core::ListingBookmarkPage> {
+                if (!project_state_.facade)
+                    return core::ListingBookmarkPage{};
+                return project_state_.facade->listing_bookmarks_page(cursor_last_modified, cursor_id, limit);
+            },
+            [this](std::span<const core::Address> addresses)
+                -> core::Result<std::vector<core::ListingBookmark>> {
+                if (!project_state_.facade)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                             "A project must be open to read bookmarks"));
+                return project_state_.facade->listing_bookmarks_at_addresses(addresses);
+            },
+            [this](std::string_view id) { return find_listing_bookmark(id); },
+            [this](const JsonValue& bookmark) { return persist_listing_bookmark(bookmark); },
+            [this](std::string_view id) { return remove_listing_bookmark(id); }}};
     }
 
     /// Identifies the loaded module that belongs to the analyzed PE for one explicitly selected debugger session.

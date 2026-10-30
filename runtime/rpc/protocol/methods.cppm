@@ -42,6 +42,7 @@ struct MethodMetadata final {
         MethodMetadata{"instructions/get"},
         MethodMetadata{"listing/bookmark/create", true},
         MethodMetadata{"listing/bookmark/delete", true},
+        MethodMetadata{"listing/bookmark/get"},
         MethodMetadata{"listing/bookmark/update", true},
         MethodMetadata{"listing/bookmarks"},
         MethodMetadata{"listing/breakpoint/set", true},

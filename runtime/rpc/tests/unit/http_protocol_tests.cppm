@@ -85,6 +85,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/delete"},
+        std::string_view{"listing/bookmark/get"},
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmarks"},
         std::string_view{"listing/candidateAddress"},

@@ -5818,33 +5818,52 @@ private:
         const std::filesystem::path& database_path, const std::vector<GzfTableDescriptor>& catalog) {
         telemetry::Span count_span{"migration.ghidra.gzf.count_references", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "project"};
+        const auto count_started = std::chrono::steady_clock::now();
         std::uint64_t total{};
         std::uint64_t rows_scanned{};
+        double decode_duration_ms{};
+        std::size_t worker_count{1U};
+        std::size_t peak_batch_accounted_bytes{};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || table.name != "FROM REFS")
                 continue;
             GzfScanProgress scan_progress{"reference_count", table.name, table.record_count,
                                            "logical_references_counted"};
-            const auto counted = GzfDatabaseReader::for_each_table_record(
-                database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+            const auto requested_workers = recommended_raw_record_worker_count(table.record_count);
+            std::uint64_t table_rows_scanned{};
+            const auto counted = GzfDatabaseReader::for_each_table_record_parallel(
+                database_path, table, requested_workers,
+                [&](GzfDatabaseRecord row) -> core::Result<void> {
                     const auto count = unsigned_value(field_value(row.fields_json, "Number of Refs"));
                     if (!count || *count > std::numeric_limits<std::uint64_t>::max() - total)
                         return std::unexpected(record_error(
                             "A GZF source-reference list has an invalid or overflowing count", table.name, row.key));
                     total += *count;
-                    scan_progress.advance(++rows_scanned, total);
+                    ++rows_scanned;
+                    scan_progress.advance(++table_rows_scanned, total);
                     return {};
                 });
             if (!counted) {
                 count_span.fail(counted.error(), "count_source_references");
                 return std::unexpected(counted.error());
             }
-            scan_progress.finish(rows_scanned, total);
+            worker_count = std::max(worker_count, counted->worker_count);
+            decode_duration_ms += counted->decode_duration_ms;
+            peak_batch_accounted_bytes = std::max(peak_batch_accounted_bytes,
+                                                  counted->peak_batch_accounted_bytes);
+            scan_progress.finish(table_rows_scanned, total);
         }
         count_span.attribute("recode.migration.reference_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             total, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         count_span.attribute("recode.migration.source_rows_scanned", static_cast<std::int64_t>(std::min<std::uint64_t>(
             rows_scanned, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.reference_count_worker_count", static_cast<std::int64_t>(worker_count));
+        count_span.attribute("recode.migration.reference_count_decode_duration_ms", decode_duration_ms);
+        count_span.attribute("recode.migration.reference_count_peak_batch_accounted_bytes",
+                             static_cast<std::int64_t>(peak_batch_accounted_bytes));
+        count_span.attribute("recode.migration.reference_count_elapsed_ms",
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - count_started).count());
         count_span.result("completed");
         return total;
     }

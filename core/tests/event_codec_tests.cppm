@@ -255,6 +255,7 @@ TEST(CoreEventTest, ListingStateEventPreservesTypedOperandAndFlowMetadata) {
     const auto decoded = events::decode_listing_state_payload(event.payload);
     ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
     EXPECT_EQ(event.schema_version, events::listing_state_event_schema_version);
+    EXPECT_EQ(event.payload, events::encode_fields(events::decode_fields(event.payload)));
     EXPECT_EQ(decoded->key, instruction.key);
     EXPECT_EQ(decoded->architecture, instruction.architecture);
     EXPECT_EQ(decoded->provenance, instruction.provenance);
@@ -285,6 +286,34 @@ TEST(CoreEventTest, ListingStateEventPreservesTypedOperandAndFlowMetadata) {
     EXPECT_TRUE(events::has_supported_listing_state_fields_v2(fields));
     fields.emplace("operand.unrecognized", "unexpected");
     EXPECT_FALSE(events::has_supported_listing_state_fields_v2(fields));
+}
+
+/// Verifies the allocation-light snapshot writer retains lexicographic keys across multi-digit operand/object indices.
+TEST(CoreEventTest, ListingStatePayloadKeepsCanonicalOrderingForMultiDigitIndices) {
+    Instruction instruction;
+    instruction.key = InstructionKey{EntityId{"instruction-canonical-snapshot"},
+                                     Address{AddressSpaceId{"ram"}, 0x6000U}};
+    instruction.length = 1U;
+    instruction.bytes = Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.architecture = "x86-64";
+    for (std::size_t operand_index{}; operand_index < 12U; ++operand_index) {
+        InstructionOperand operand;
+        operand.text = "operand-" + std::to_string(operand_index);
+        operand.kind = OperandKind::immediate;
+        for (std::size_t object_index{}; object_index < 12U; ++object_index) {
+            operand.objects.push_back(OperandObject{OperandObject::Kind::address,
+                                                    static_cast<std::int64_t>(object_index), false, false, false});
+        }
+        instruction.operands.push_back(std::move(operand));
+    }
+
+    const auto payload = events::listing_state_payload(instruction);
+    EXPECT_EQ(events::encode_fields(events::decode_fields(payload)), payload);
+    const auto decoded = events::decode_listing_state_payload(payload);
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    ASSERT_EQ(decoded->operands.size(), 12U);
+    EXPECT_EQ(decoded->operands.front().objects.size(), 12U);
 }
 
 } // namespace

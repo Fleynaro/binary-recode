@@ -474,7 +474,12 @@ protected:
         std::string last_pending_error;
         while (std::chrono::steady_clock::now() < deadline) {
             try {
-                return backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+                auto response = backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+                const auto* status = response.find("status");
+                if (status == nullptr || !status->is_string() || status->string() != "queued")
+                    return response;
+                last_pending_error = "decompiler/get returned status=queued for " + std::string{function_id};
+                wait_for_decompilation_task(backend, function_id, deadline);
             } catch (const std::exception& error) {
                 const auto queued_function_id = queued_source_function_id(error.what());
                 if (!queued_function_id)

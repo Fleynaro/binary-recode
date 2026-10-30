@@ -508,6 +508,25 @@ public:
             }
             // Preserve legacy Listing/Function semantics by translating them into the durable event model.
             promoted_mutations.reserve(legacy_context.functions().size());
+            for (const auto& legacy_bookmark : legacy_context.bookmarks()) {
+                core::ListingBookmark bookmark;
+                const auto stable_material = std::to_string(legacy_bookmark.address) + "\n" +
+                                             legacy_bookmark.category + "\n" + legacy_bookmark.comment;
+                bookmark.id = "bookmark.analysis." + core::sha256_digest_hex(stable_material);
+                bookmark.entry_id = "entry." + std::format("0x{:X}", legacy_bookmark.address);
+                bookmark.address = core::Address{core::AddressSpaceId{"ram"}, legacy_bookmark.address};
+                bookmark.color = "blue";
+                bookmark.comment = legacy_bookmark.comment;
+                bookmark.name = !bookmark.comment.empty() ? bookmark.comment : legacy_bookmark.category;
+                bookmark.category = legacy_bookmark.category;
+                bookmark.source = "analysis";
+                bookmark.last_modified = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+                promoted_mutations.push_back(core::events::bookmark_state_changed(
+                    config.id, bookmark, correlation, "legacy-analysis"));
+            }
+            span.attribute("recode.analysis.bookmark_count",
+                           static_cast<std::int64_t>(legacy_context.bookmarks().size()));
             std::map<std::string, core::DataTypeDescriptor> signature_types;
             if (snapshot.query)
                 for (auto& type : snapshot.query->data_types())

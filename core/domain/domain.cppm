@@ -11,6 +11,7 @@ export import recode.core.address_space;
 export import recode.core.address;
 export import recode.core.address_range;
 export import recode.core.address_factory;
+export import recode.core.listing_bookmark;
 export import recode.core.binary;
 export import recode.core.relocation;
 export import recode.core.storage_location;

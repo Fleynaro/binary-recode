@@ -104,6 +104,18 @@ struct ListingRpcContext final {
     std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
                                                                  std::size_t)>
         control_flow_reference_pages_from;
+    /// Reads one keyset page from the canonical SQLite bookmark projection.
+    std::function<core::Result<core::ListingBookmarkPage>(std::optional<std::uint64_t>, std::string_view,
+                                                           std::size_t)> load_bookmark_page;
+    /// Resolves at most one bookmark per address for a bounded Listing page in one indexed batch.
+    std::function<core::Result<std::vector<core::ListingBookmark>>(std::span<const core::Address>)>
+        load_bookmarks_at_addresses;
+    /// Resolves one bookmark by its SQLite primary key.
+    std::function<std::optional<JsonValue>(std::string_view)> find_bookmark;
+    /// Commits a complete bookmark snapshot through the event log and SQLite reducer.
+    std::function<JsonValue(const JsonValue&)> persist_bookmark;
+    /// Commits one bookmark tombstone and returns false when the identity is unknown.
+    std::function<bool(std::string_view)> remove_bookmark;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
@@ -176,7 +188,14 @@ struct ListingRpcContext final {
         std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
                                                                      std::size_t)> flow_target_reference_pages = {},
         std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
-                                                                     std::size_t)> flow_source_reference_pages = {})
+                                                                     std::size_t)> flow_source_reference_pages = {},
+        std::function<core::Result<core::ListingBookmarkPage>(std::optional<std::uint64_t>, std::string_view,
+                                                               std::size_t)> bookmark_page_loader = {},
+        std::function<core::Result<std::vector<core::ListingBookmark>>(std::span<const core::Address>)>
+            bookmark_address_loader = {},
+        std::function<std::optional<JsonValue>(std::string_view)> bookmark_finder = {},
+        std::function<JsonValue(const JsonValue&)> bookmark_persister = {},
+        std::function<bool(std::string_view)> bookmark_remover = {})
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
           listing_rows(active_rows), unknown_spans(active_unknown_spans),
@@ -198,6 +217,9 @@ struct ListingRpcContext final {
           mixed_listing_positions(std::move(mixed_positions)), mixed_listing_segments(std::move(mixed_segments)),
           control_flow_reference_pages_to(std::move(flow_target_reference_pages)),
           control_flow_reference_pages_from(std::move(flow_source_reference_pages)),
+          load_bookmark_page(std::move(bookmark_page_loader)),
+          load_bookmarks_at_addresses(std::move(bookmark_address_loader)), find_bookmark(std::move(bookmark_finder)),
+          persist_bookmark(std::move(bookmark_persister)), remove_bookmark(std::move(bookmark_remover)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
 };
 
@@ -1243,6 +1265,7 @@ public:
             }
             entries.push_back(std::move(entry));
         }
+        attach_bookmarks(entries, span);
         span.result(reference_error ? "page_returned_without_xrefs" : "page_returned");
         return object({{"imageId", context_.image_id},
                        {"startPosition", static_cast<std::int64_t>(begin)},
@@ -1545,6 +1568,7 @@ public:
             }
             entries.push_back(std::move(entry));
         }
+        attach_bookmarks(entries, span);
         span.attribute("recode.listing.indexed_function_owner_rows",
                        static_cast<std::int64_t>(indexed_owner_rows));
         span.attribute("recode.listing.fallback_function_owner_scans",
@@ -2361,12 +2385,63 @@ public:
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Returns persisted process-local bookmarks.
-    [[nodiscard]] JsonValue listing_bookmarks() const {
-        return context_.bookmarks;
+    /// Returns one bounded recent-first bookmark page from the canonical SQLite projection.
+    [[nodiscard]] JsonValue listing_bookmarks(const JsonValue& params) const {
+        const auto limit = positive_index(params, "limit");
+        if (limit > 512U)
+            throw RpcError{-32602, "listing bookmarks limit must not exceed 512"};
+
+        std::optional<std::uint64_t> cursor_last_modified;
+        std::string cursor_id;
+        if (const auto* cursor = params.find("cursor"); cursor != nullptr) {
+            if (!cursor->is_object())
+                throw RpcError{-32602, "listing bookmarks cursor must be an object"};
+            const auto* last_modified = cursor->find("lastModified");
+            if (last_modified == nullptr || !last_modified->is_number() || last_modified->integer() < 0)
+                throw RpcError{-32602, "listing bookmarks cursor.lastModified must be non-negative"};
+            cursor_id = required_string(*cursor, "id");
+            if (cursor_id.empty())
+                throw RpcError{-32602, "listing bookmarks cursor.id must not be empty"};
+            cursor_last_modified = static_cast<std::uint64_t>(last_modified->integer());
+        }
+        if (!context_.load_bookmark_page)
+            throw RpcError{-32001, "The indexed bookmark page query is unavailable"};
+        const auto page = context_.load_bookmark_page(cursor_last_modified, cursor_id, limit);
+        if (!page)
+            throw RpcError{-32001, "Unable to read project bookmark page: " + page.error().message};
+
+        JsonValue::Array items;
+        items.reserve(page->items.size());
+        for (const auto& bookmark : page->items) {
+            items.push_back(object({{"id", bookmark.id},
+                                    {"entryId", bookmark.entry_id},
+                                    {"address", context_.address_string(bookmark.address)},
+                                    {"color", bookmark.color},
+                                    {"comment", bookmark.comment},
+                                    {"name", bookmark.name},
+                                    {"category", bookmark.category},
+                                    {"source", bookmark.source},
+                                    {"lastModified", static_cast<std::int64_t>(bookmark.last_modified)}}));
+        }
+        JsonValue next_cursor{nullptr};
+        if (page->has_more && page->next_cursor)
+            next_cursor = object({{"lastModified", static_cast<std::int64_t>(page->next_cursor->first)},
+                                  {"id", page->next_cursor->second}});
+        return object({{"items", std::move(items)}, {"hasMore", page->has_more}, {"nextCursor", std::move(next_cursor)}});
     }
 
-    /// Creates a validated process-local bookmark for a real listing row.
+    /// Resolves one bookmark by stable identity through the indexed primary-key lookup.
+    [[nodiscard]] JsonValue listing_bookmark_get(const JsonValue& params) const {
+        const auto id = required_string(params, "bookmarkId");
+        if (!context_.find_bookmark)
+            throw RpcError{-32001, "The indexed bookmark lookup is unavailable"};
+        auto bookmark = context_.find_bookmark(id);
+        if (!bookmark)
+            throw RpcError{-32602, "Unknown bookmark"};
+        return std::move(*bookmark);
+    }
+
+    /// Creates a validated durable bookmark for a real listing row.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_create(const JsonValue& params) {
         const auto entry = required_string(params, "entryId");
@@ -2376,14 +2451,23 @@ public:
         if (!valid_color(color))
             throw RpcError{-32602, "Invalid bookmark color"};
         const auto comment = required_string(params, "comment");
-        const auto id = "bookmark." + std::to_string(++context_.marker_sequence);
         const auto last_modified = current_time_millis();
+        const auto sequence = ++context_.marker_sequence;
+        const auto unique_material = std::to_string(last_modified) + ":" +
+                                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ":" +
+                                     std::to_string(sequence) + ":" + entry + ":" + address;
+        const auto id = "bookmark.user." + core::sha256_digest_hex(unique_material);
         auto bookmark = object({{"id", id},
                                 {"entryId", entry},
                                 {"address", address},
                                 {"color", color},
                                 {"comment", comment},
+                                {"name", comment},
+                                {"category", "user"},
+                                {"source", "user"},
                                 {"lastModified", static_cast<std::int64_t>(last_modified)}});
+        if (context_.persist_bookmark)
+            return context_.persist_bookmark(bookmark);
         context_.bookmarks.push_back(bookmark);
         return bookmark;
     }
@@ -2392,6 +2476,19 @@ public:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_update(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
+        if (context_.find_bookmark) {
+            auto bookmark = context_.find_bookmark(id);
+            if (!bookmark)
+                throw RpcError{-32602, "Unknown bookmark"};
+            const auto color = required_string(params, "color");
+            if (!valid_color(color))
+                throw RpcError{-32602, "Invalid bookmark color"};
+            bookmark->object()["color"] = color;
+            bookmark->object()["comment"] = required_string(params, "comment");
+            bookmark->object()["name"] = required_string(params, "comment");
+            bookmark->object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
+            return context_.persist_bookmark ? context_.persist_bookmark(*bookmark) : *bookmark;
+        }
         for (auto& bookmark : context_.bookmarks) {
             if (bookmark.at("id").string() != id)
                 continue;
@@ -2400,6 +2497,7 @@ public:
                 throw RpcError{-32602, "Invalid bookmark color"};
             bookmark.object()["color"] = color;
             bookmark.object()["comment"] = required_string(params, "comment");
+            bookmark.object()["name"] = required_string(params, "comment");
             bookmark.object()["lastModified"] = static_cast<std::int64_t>(current_time_millis());
             return bookmark;
         }
@@ -2410,6 +2508,11 @@ public:
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue bookmark_delete(const JsonValue& params) {
         const auto id = required_string(params, "bookmarkId");
+        if (context_.remove_bookmark) {
+            if (!context_.remove_bookmark(id))
+                throw RpcError{-32602, "Unknown bookmark"};
+            return object({{"bookmarkId", id}});
+        }
         const auto iterator =
             std::ranges::find(context_.bookmarks, id, [](const auto& bookmark) { return bookmark.at("id").string(); });
         if (iterator == context_.bookmarks.end())
@@ -2523,6 +2626,56 @@ public:
     }
 
 private:
+    /// Adds at most one current bookmark per visible row using a single address-batch query.
+    /// @param entries Bounded listing page with at most 512 rows.
+    /// @param span Listing span receiving batch cardinality and result metadata.
+    void attach_bookmarks(JsonValue::Array& entries, telemetry::Span& span) const {
+        if (entries.empty() || !context_.load_bookmarks_at_addresses)
+            return;
+        std::vector<core::Address> addresses;
+        addresses.reserve(entries.size());
+        for (const auto& entry : entries) {
+            const auto* address = entry.find("address");
+            if (address != nullptr && address->is_string())
+                addresses.push_back(context_.parse_address(address->string()));
+        }
+        if (addresses.empty())
+            return;
+        const auto selected = context_.load_bookmarks_at_addresses(addresses);
+        if (!selected)
+            throw RpcError{-32001, "Unable to read bookmarks for the Listing page: " + selected.error().message};
+        std::unordered_map<std::string, JsonValue> by_address;
+        by_address.reserve(selected->size());
+        for (const auto& bookmark : *selected) {
+            const auto address = context_.address_string(bookmark.address);
+            by_address.insert_or_assign(
+                address,
+                object({{"id", bookmark.id},
+                        {"entryId", bookmark.entry_id},
+                        {"address", address},
+                        {"color", bookmark.color},
+                        {"comment", bookmark.comment},
+                        {"name", bookmark.name},
+                        {"category", bookmark.category},
+                        {"source", bookmark.source},
+                        {"lastModified", static_cast<std::int64_t>(bookmark.last_modified)}}));
+        }
+        std::size_t attached{};
+        for (auto& entry : entries) {
+            const auto* address = entry.find("address");
+            if (address == nullptr || !address->is_string())
+                continue;
+            const auto found = by_address.find(address->string());
+            if (found == by_address.end())
+                continue;
+            entry.object().insert_or_assign("bookmark", found->second);
+            ++attached;
+        }
+        span.attribute("recode.listing.bookmark.batch_address_count", static_cast<std::int64_t>(addresses.size()));
+        span.attribute("recode.listing.bookmark.returned_count", static_cast<std::int64_t>(selected->size()));
+        span.attribute("recode.listing.bookmark.attached_count", static_cast<std::int64_t>(attached));
+    }
+
     /// Converts one provider page into candidate DTOs without assigning a false unique identity by address.
     /// @param records Candidate records selected from the pinned manifest page.
     /// @return Candidate metadata paired with the shared instruction presentation DTO.

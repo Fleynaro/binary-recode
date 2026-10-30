@@ -1047,6 +1047,11 @@ public:
             " FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
             "AND c.entity_id=s.entity_id ";
         const std::string from = use_trigram_index ? indexed_from : direct_from;
+        // `symbols` and its FTS index are current-state projections. Exact category totals do not need one lookup
+        // into current_entity_events per symbol; keep that join only on bounded result pages that need timestamps.
+        const std::string count_indexed_from = " FROM symbol_search_fts f CROSS JOIN symbols s ON s.rowid=f.rowid ";
+        const std::string count_direct_from = " FROM symbols s ";
+        const std::string count_from = use_trigram_index ? count_indexed_from : count_direct_from;
         std::string match_predicate;
         if (!request.query.empty()) {
             if (!use_trigram_index)
@@ -1118,12 +1123,12 @@ public:
             return {};
         };
         if (use_trigram_index) {
-            const std::vector<std::string> function_search_values{project_.value(), fts_pattern, exact_pattern};
-            const std::vector<std::string> global_search_values{project_.value(), fts_pattern, exact_pattern};
+            const std::vector<std::string> function_search_values{fts_pattern, exact_pattern};
+            const std::vector<std::string> global_search_values{fts_pattern, exact_pattern};
             if (request.filter != "globals") {
                 const std::string function_bucket = request.filter == "all" ? "'functions'" : category_expression;
                 std::string function_count_sql =
-                    "SELECT " + function_bucket + ",COUNT(DISTINCT s.entity_id)" + indexed_from +
+                    "SELECT " + function_bucket + ",COUNT(DISTINCT s.entity_id)" + count_indexed_from +
                     "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\' AND NOT " + global_predicate;
                 if (request.filter == "functions")
                     function_count_sql += " GROUP BY " + category_expression;
@@ -1137,7 +1142,7 @@ public:
             }
             if (request.filter != "functions") {
                 const std::string global_count_sql =
-                    "SELECT 'globals',COUNT(DISTINCT " + count_identity + ")" + indexed_from +
+                    "SELECT 'globals',COUNT(DISTINCT " + count_identity + ")" + count_indexed_from +
                     "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\' AND " +
                     global_predicate + " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>'';";
                 if (const auto counted = run_count_query(global_count_sql, global_search_values,
@@ -1148,11 +1153,41 @@ public:
                 }
             }
             span.attribute("recode.search.symbol_search.strategy", "trigram_partitioned_index");
+        } else if (request.query.empty()) {
+            // The all-symbols default page needs exact totals, but a CASE + COUNT(DISTINCT) forces SQLite to build
+            // one temp B-tree across the complete symbol table. Function identities are unique in `symbols`; global
+            // display identities are unique addresses, so count those two projection families independently.
+            if (request.filter != "globals") {
+                const std::string function_bucket = request.filter == "all" ? "'functions'" : category_expression;
+                std::string function_count_sql = "SELECT " + function_bucket + ",COUNT(*) FROM symbols s WHERE NOT " +
+                                                 global_predicate;
+                if (request.filter == "functions")
+                    function_count_sql += " GROUP BY " + category_expression;
+                function_count_sql.push_back(';');
+                if (const auto counted = run_count_query(function_count_sql, {}, "current_symbol_projection");
+                    !counted) {
+                    span.fail(counted.error(), "count_symbol_function_matches");
+                    return std::unexpected(counted.error());
+                }
+            }
+            if (request.filter != "functions") {
+                const std::string global_count_sql =
+                    "SELECT 'globals',COUNT(*) FROM (SELECT " + count_identity + " AS identity FROM symbols s "
+                    "WHERE " + global_predicate + " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>'' "
+                    "GROUP BY identity);";
+                if (const auto counted = run_count_query(global_count_sql, {}, "current_global_address_projection");
+                    !counted) {
+                    span.fail(counted.error(), "count_symbol_global_matches");
+                    return std::unexpected(counted.error());
+                }
+            }
         } else {
             const std::string count_sql =
-                "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + from + "WHERE 1=1" +
+                "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + count_from + "WHERE 1=1" +
                 match_predicate + eligible_predicate + " GROUP BY " + bucket_expression + ";";
-            if (const auto counted = run_count_query(count_sql, base_values(), "current_symbol_projection");
+            auto count_values = base_values();
+            count_values.erase(count_values.begin());
+            if (const auto counted = run_count_query(count_sql, count_values, "current_symbol_projection");
                 !counted) {
                 span.fail(counted.error(), "count_symbol_text_matches");
                 return std::unexpected(counted.error());
@@ -1290,6 +1325,192 @@ public:
             return std::unexpected(error);
         }
 
+        if (request.query.empty()) {
+            span.attribute("recode.storage.sqlite.type_search.strategy", "ordered_page_and_category_counts");
+            const std::vector<std::string> project_value{project_.value()};
+            const auto count_rows = connection_->query_text_rows_without_span(
+                "SELECT category,document_count FROM data_type_search_category_counts "
+                "WHERE project_id=? AND document_count>0 ORDER BY category;",
+                project_value);
+            if (!count_rows) {
+                span.fail(count_rows.error(), "read_type_text_search_category_counts");
+                return std::unexpected(count_rows.error());
+            }
+            if (count_rows->size() > 16U) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "SQLite type-search category summary exceeded its bounded category count");
+                span.fail(error, "validate_type_text_search_category_count");
+                return std::unexpected(error);
+            }
+
+            SqliteTypeTextSearchPage result;
+            std::vector<std::pair<std::string, std::size_t>> categories;
+            categories.reserve(count_rows->size());
+            std::size_t total_matches{};
+            std::size_t type_count{};
+            std::size_t field_count{};
+            for (const auto& row : *count_rows) {
+                if (row.size() != 2U || row[0].empty()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite type-search category summary returned an unexpected row shape");
+                    span.fail(error, "validate_type_text_search_category_summary");
+                    return std::unexpected(error);
+                }
+                std::size_t count{};
+                const auto [end, parse_error] =
+                    std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
+                if (parse_error != std::errc{} || end != row[1].data() + row[1].size() || count == 0U) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite type-search category summary contains a malformed count");
+                    span.fail(error, "parse_type_text_search_category_summary");
+                    return std::unexpected(error);
+                }
+                categories.emplace_back(row[0], count);
+                total_matches += count;
+                if (row[0] == "field")
+                    field_count += count;
+                else
+                    type_count += count;
+                if (request.filter == "types")
+                    result.category_counts.emplace(row[0], count);
+            }
+            if (request.filter == "fields") {
+                if (field_count != 0U)
+                    result.category_counts.emplace("fields", field_count);
+            } else if (request.filter == "all") {
+                if (type_count != 0U)
+                    result.category_counts.emplace("types", type_count);
+                if (field_count != 0U)
+                    result.category_counts.emplace("fields", field_count);
+            }
+            total_matches = 0U;
+            for (const auto& [group, count] : result.category_counts) {
+                static_cast<void>(group);
+                total_matches += count;
+            }
+
+            std::string bounded_categories_sql;
+            std::vector<std::string> page_values;
+            const auto cursor_key = request.cursor_last_modified_at
+                                        ? std::optional<std::string>{padded_decimal(*request.cursor_last_modified_at)}
+                                        : std::nullopt;
+            for (const auto& [category, count] : categories) {
+                static_cast<void>(count);
+                if (request.filter == "fields" && category != "field")
+                    continue;
+                if (request.filter == "types" && !request.category_filter.empty() &&
+                    request.category_filter != "all" &&
+                    category != request.category_filter)
+                    continue;
+                const std::string result_group = request.filter == "types"
+                                                     ? category
+                                                     : category == "field" ? "fields" : "types";
+                if (!request.page_category.empty() && result_group != request.page_category)
+                    continue;
+
+                if (!bounded_categories_sql.empty())
+                    bounded_categories_sql += " UNION ALL ";
+                bounded_categories_sql +=
+                    "SELECT * FROM (SELECT p.result_id,p.type_id,p.category,p.created_key "
+                    "FROM data_type_search_page_documents p WHERE p.project_id=? AND p.category=?";
+                page_values.push_back(project_.value());
+                page_values.push_back(category);
+                if (cursor_key) {
+                    bounded_categories_sql +=
+                        " AND (p.created_key<? OR (p.created_key=? AND p.result_id>?))";
+                    page_values.push_back(*cursor_key);
+                    page_values.push_back(*cursor_key);
+                    page_values.push_back(request.cursor_entity_id);
+                }
+                bounded_categories_sql +=
+                    " ORDER BY p.created_key DESC,p.result_id ASC LIMIT CAST(? AS INTEGER))";
+                page_values.push_back(std::to_string(request.limit));
+            }
+
+            if (!bounded_categories_sql.empty()) {
+                const std::string page_sql =
+                    "WITH bounded AS (" + bounded_categories_sql + "), ranked AS ("
+                    "SELECT p.result_id,p.type_id,p.category,p.created_key," +
+                    (request.filter == "types" ? "p.category" :
+                     "CASE WHEN p.category='field' THEN 'fields' ELSE 'types' END") +
+                    " AS result_group,ROW_NUMBER() OVER(PARTITION BY " +
+                    (request.filter == "types" ? "p.category" :
+                     "CASE WHEN p.category='field' THEN 'fields' ELSE 'types' END") +
+                    " ORDER BY p.created_key DESC,p.result_id ASC) AS page_number FROM bounded p) "
+                    "SELECT d.event_id,p.type_id,p.result_id,p.category,"
+                    "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
+                    "JOIN data_type_files file ON file.entity_id=member.file_id "
+                    "WHERE member.project_id=d.project_id AND member.type_id=p.type_id "
+                    "ORDER BY file.relative_path DESC LIMIT 1),"
+                    "'types/'||CASE WHEN p.category='field' THEN d.parent_name ELSE d.name END||'.h'),"
+                    "p.created_key FROM ranked p JOIN data_type_search_documents d ON "
+                    "d.project_id=? AND d.result_id=p.result_id AND d.type_id=p.type_id "
+                    "JOIN current_entity_events current ON current.project_id=d.project_id AND "
+                    "current.aggregate_kind='type' AND current.entity_id=p.type_id AND "
+                    "current.event_id=d.event_id WHERE p.page_number<=CAST(? AS INTEGER) "
+                    "ORDER BY p.result_group,p.page_number;";
+                page_values.push_back(project_.value());
+                page_values.push_back(std::to_string(request.limit));
+                const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+                if (!rows) {
+                    span.fail(rows.error(), "read_ordered_type_text_search_page");
+                    return std::unexpected(rows.error());
+                }
+                const auto maximum_page_rows = request.limit * std::max<std::size_t>(1U, result.category_counts.size());
+                if (rows->size() > maximum_page_rows) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite ordered type-search page exceeded its category-derived row bound");
+                    span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+                    span.fail(error, "validate_ordered_type_text_search_page");
+                    return std::unexpected(error);
+                }
+
+                std::vector<std::vector<std::string>> type_event_rows;
+                std::unordered_set<std::string> selected_type_ids;
+                type_event_rows.reserve(rows->size());
+                result.matches.reserve(rows->size());
+                for (const auto& row : *rows) {
+                    if (row.size() != 6U || row[0].empty() || row[1].empty() || row[2].empty() ||
+                        row[3].empty() || row[4].empty() || row[5].empty()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "SQLite ordered type-search page contains an incomplete result row");
+                        span.fail(error, "validate_ordered_type_text_search_row");
+                        return std::unexpected(error);
+                    }
+                    std::uint64_t timestamp{};
+                    const auto [end, parse_error] =
+                        std::from_chars(row[5].data(), row[5].data() + row[5].size(), timestamp);
+                    if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "SQLite ordered type-search row has an invalid event timestamp");
+                        span.fail(error, "parse_ordered_type_text_search_timestamp");
+                        return std::unexpected(error);
+                    }
+                    result.matches.push_back({row[2], row[1], row[3], row[4], timestamp});
+                    if (selected_type_ids.emplace(row[1]).second)
+                        type_event_rows.push_back({row[0], row[1]});
+                }
+                auto selected_events = read_verified_events(type_event_rows, "type", "TypeStateChanged");
+                if (!selected_events) {
+                    span.fail(selected_events.error(), "hydrate_ordered_type_text_search_page");
+                    return std::unexpected(selected_events.error());
+                }
+                result.type_events = std::move(*selected_events);
+            }
+            span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_matches));
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.matches.size()));
+            span.attribute("recode.storage.sqlite.type_search.parent_event_count",
+                           static_cast<std::int64_t>(result.type_events.size()));
+            span.result("ordered_page_and_category_counts");
+            return result;
+        }
+
         std::string exact_pattern{"%"};
         exact_pattern.reserve(request.query.size() + 2U);
         for (const auto character : request.query) {
@@ -1324,39 +1545,44 @@ public:
             "WHERE member.project_id=d.project_id AND member.type_id=d.type_id "
             "ORDER BY file.relative_path DESC LIMIT 1),"
             "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
+        // Keep the compact file table and FTS-selected type IDs outside the larger membership/document tables.
+        // The reverse membership and parent/field indexes then expand only rows related to those selected keys.
         const std::string candidate_cte = use_indexed_candidates
             ? "WITH matching_type_ids AS MATERIALIZED ("
               "SELECT DISTINCT d.result_id AS type_id FROM data_type_search_fts f "
-              "JOIN data_type_search_documents d ON d.rowid=f.rowid "
+              "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
               "WHERE data_type_search_fts MATCH ? AND d.project_id=? AND d.category<>'field'), "
               "matching_search_rows AS MATERIALIZED ("
               "SELECT f.rowid FROM data_type_search_fts f "
-              "JOIN data_type_search_documents d ON d.rowid=f.rowid "
+              "CROSS JOIN data_type_search_documents d ON d.rowid=f.rowid "
               "WHERE data_type_search_fts MATCH ? AND d.project_id=? UNION "
               "SELECT d.rowid FROM data_type_files file "
-              "JOIN current_type_file_members member ON member.file_id=file.entity_id "
+              "CROSS JOIN current_type_file_members member INDEXED BY current_type_file_members_by_file "
+              "ON member.project_id=? AND member.file_id=file.entity_id "
               "JOIN data_type_search_documents d ON d.project_id=member.project_id AND d.type_id=member.type_id "
-              "WHERE member.project_id=? AND file.relative_path LIKE ? ESCAPE '\\' UNION "
-              "SELECT d.rowid FROM data_type_search_documents d "
-              "JOIN matching_type_ids target ON target.type_id=d.type_id "
-              "WHERE d.project_id=? AND d.category='field' UNION "
-              "SELECT d.rowid FROM data_type_search_documents d "
-              "JOIN matching_type_ids target ON target.type_id=d.field_type_id "
-              "WHERE d.project_id=? AND d.category='field')"
+              "WHERE file.relative_path LIKE ? ESCAPE '\\' UNION "
+              "SELECT d.rowid FROM matching_type_ids target "
+              "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_type "
+              "WHERE d.project_id=? AND d.category='field' AND d.type_id=target.type_id UNION "
+              "SELECT d.rowid FROM matching_type_ids target "
+              "CROSS JOIN data_type_search_documents d INDEXED BY data_type_search_by_field_type "
+              "WHERE d.project_id=? AND d.category='field' AND d.field_type_id=target.type_id)"
             : std::string{};
-        std::string predicate = " WHERE d.project_id=? AND current.aggregate_kind='type' "
-                                "AND current.entity_id=d.type_id AND current.event_id=d.event_id";
+        std::string document_predicate = " WHERE d.project_id=?";
         if (request.filter == "fields")
-            predicate += " AND d.category='field'";
+            document_predicate += " AND d.category='field'";
         if (!request.query.empty()) {
             if (use_indexed_candidates)
-                predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
+                document_predicate += " AND (d.search_text LIKE ? ESCAPE '\\' OR ";
             else
-                predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR ";
-            predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
-                          "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
-                          "AND target.name LIKE ? ESCAPE '\\')))";
+                document_predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR ";
+            document_predicate += relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
+                                  "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
+                                  "AND target.name LIKE ? ESCAPE '\\')))";
         }
+        // Search documents are transactionally maintained with their current type event. Counts can read this
+        // canonical document projection directly; the current-event join is needed only to order/hydrate the page.
+        const std::string predicate = document_predicate;
         const auto search_parameters = [&]() {
             std::vector<std::string> values;
             if (use_indexed_candidates) {
@@ -1376,18 +1602,28 @@ public:
         // Search long queries through FTS first, then visit only matching row IDs and the indexed field-type
         // dependencies. The older join started from every project document and probed FTS by rowid, bypassing the
         // trigram index. Empty queries remain on the canonical project/category indexes.
+        // CROSS JOIN is an intentional SQLite join-order barrier: candidate row IDs drive rowid lookups instead of
+        // letting the planner scan the project/category index and test membership afterward.
         const std::string source = use_indexed_candidates
-            ? " FROM matching_search_rows candidate JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
-              "JOIN current_entity_events current ON current.project_id=d.project_id "
+            ? " FROM matching_search_rows candidate "
+              "CROSS JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
+              "JOIN current_entity_events current ON current.project_id=d.project_id AND "
+              "current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
             : " FROM data_type_search_documents d JOIN current_entity_events current ON "
-              "current.project_id=d.project_id " +
+              "current.project_id=d.project_id AND current.aggregate_kind='type' AND "
+              "current.entity_id=d.type_id AND current.event_id=d.event_id " +
                   (request.query.empty()
                        ? std::string{}
                        : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
+        const std::string count_source = use_indexed_candidates
+            ? " FROM matching_search_rows candidate "
+              "CROSS JOIN data_type_search_documents d ON d.rowid=candidate.rowid "
+            : " FROM data_type_search_documents d " +
+                  (request.query.empty() ? std::string{} : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
 
         const auto count_rows = connection_->query_text_rows_without_span(
             (use_indexed_candidates ? candidate_cte + " " : std::string{}) + "SELECT " + result_group + ",COUNT(*)" +
-                source + predicate + " GROUP BY " + result_group + ";",
+                count_source + document_predicate + " GROUP BY " + result_group + ";",
             search_parameters());
         if (!count_rows) {
             span.fail(count_rows.error(), "count_type_text_matches");
@@ -1418,11 +1654,17 @@ public:
             page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.result_id>?))";
         const std::string page_sql =
             (use_indexed_candidates ? candidate_cte + ", matching AS (" : "WITH matching AS (") +
-            "SELECT current.event_id,d.type_id,d.result_id,d.category," + relative_path +
-            " AS relative_path,current.created_key," + result_group + " AS result_group" + source + page_predicate +
-            "), ranked AS (SELECT event_id,type_id,result_id,category,relative_path,created_key,result_group,"
+            "SELECT current.event_id,d.project_id,d.type_id,d.result_id,d.category,d.name,d.parent_name,"
+            "current.created_key," + result_group + " AS result_group" + source + page_predicate +
+            "), ranked AS (SELECT event_id,project_id,type_id,result_id,category,name,parent_name,created_key,result_group,"
             "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
-            "FROM matching) SELECT event_id,type_id,result_id,category,relative_path,created_key FROM ranked "
+            "FROM matching) SELECT event_id,type_id,result_id,category,"
+            "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
+            "JOIN data_type_files file ON file.entity_id=member.file_id "
+            "WHERE member.project_id=ranked.project_id AND member.type_id=ranked.type_id "
+            "ORDER BY file.relative_path DESC LIMIT 1),"
+            "'types/'||CASE WHEN ranked.category='field' THEN ranked.parent_name ELSE ranked.name END||'.h') "
+            "AS relative_path,created_key FROM ranked "
             // Query parameters are bound as text; explicitly cast the limit because a window-expression value has no
             // column affinity to coerce the parameter, otherwise SQLite may compare integer page numbers as types.
             "WHERE page_number<=CAST(? AS INTEGER) ORDER BY result_group,page_number;";

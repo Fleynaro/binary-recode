@@ -91,6 +91,82 @@ namespace recode::core::events::code_event_detail {
     return result;
 }
 
+/// Appends one already ordered field using the canonical compact event escaping rules.
+/// @param payload Destination payload buffer.
+/// @param key Field name in canonical lexical order.
+/// @param value Field value to escape and append.
+inline void append_encoded_field(std::string& payload, std::string_view key, std::string_view value) {
+    payload.append(key);
+    payload.push_back('=');
+    for (const auto character : value) {
+        if (character == '\\' || character == ';' || character == '=')
+            payload.push_back('\\');
+        payload.push_back(character);
+    }
+    payload.push_back(';');
+}
+
+/// Formats an integer directly into a caller-owned key buffer without allocating a temporary decimal string.
+/// @param output Destination key buffer.
+/// @param value Unsigned or signed integer to format.
+template <typename Integer>
+inline void append_decimal(std::string& output, Integer value) {
+    std::array<char, 32> buffer{};
+    const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    if (error == std::errc{})
+        output.append(buffer.data(), end);
+}
+
+/// Formats one integer field directly into the payload without constructing an owned decimal value.
+/// @param payload Destination payload buffer.
+/// @param key Field name in canonical lexical order.
+/// @param value Integer to format.
+template <typename Integer>
+inline void append_decimal_field(std::string& payload, std::string_view key, Integer value) {
+    std::array<char, 32> buffer{};
+    const auto [end, error] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    if (error == std::errc{})
+        append_encoded_field(payload, key, std::string_view{buffer.data(), static_cast<std::size_t>(end - buffer.data())});
+}
+
+/// Formats a present optional integer field or appends the empty value used by the listing snapshot schema.
+/// @param payload Destination payload buffer.
+/// @param key Field name in canonical lexical order.
+/// @param present Whether the value exists.
+/// @param value Integer value to append when present.
+template <typename Integer>
+inline void append_optional_decimal_field(std::string& payload, std::string_view key, bool present, Integer value) {
+    if (present) {
+        append_decimal_field(payload, key, value);
+        return;
+    }
+    append_encoded_field(payload, key, {});
+}
+
+/// Returns whether two nonnegative integers sort by their decimal spellings in ascending byte order.
+/// @param left First key suffix.
+/// @param right Second key suffix.
+/// @return True when `std::to_string(left)` is lexically smaller than `std::to_string(right)`.
+[[nodiscard]] inline bool decimal_lexical_less(std::size_t left, std::size_t right) noexcept {
+    const auto leading_divisor = [](std::size_t value) {
+        std::size_t divisor{1U};
+        while (value / divisor >= 10U)
+            divisor *= 10U;
+        return divisor;
+    };
+    auto left_divisor = leading_divisor(left);
+    auto right_divisor = leading_divisor(right);
+    while (left_divisor != 0U && right_divisor != 0U) {
+        const auto left_digit = left / left_divisor % 10U;
+        const auto right_digit = right / right_divisor % 10U;
+        if (left_digit != right_digit)
+            return left_digit < right_digit;
+        left_divisor /= 10U;
+        right_divisor /= 10U;
+    }
+    return left_divisor == 0U && right_divisor != 0U;
+}
+
 } // namespace recode::core::events::code_event_detail
 
 export namespace recode::core::events {
@@ -126,70 +202,191 @@ inline constexpr std::uint32_t listing_chunk_unpublished_event_schema_version{
 /// @param instruction Decoded instruction whose typed operands and control-flow metadata must survive replay.
 /// @return Escaped schema-two payload shared by point events, chunk snapshots, and user instruction overrides.
 [[nodiscard]] inline std::string listing_state_payload(const Instruction& instruction) {
-    std::map<std::string, std::string> fields{
-        {"version", "2"},
-        {"id", instruction.key.entity.value()},
-        {"space", instruction.key.address.space.name()},
-        {"address", std::to_string(instruction.key.address.offset)},
-        {"length", std::to_string(instruction.length)},
-        {"mnemonic", instruction.mnemonic},
-        {"assembly", instruction.assembly},
-        {"bytes", encode_hex(instruction.bytes.values())},
-        {"instruction_mask", encode_hex(instruction.instruction_mask)},
-        {"architecture", instruction.architecture},
-        {"provenance", instruction.provenance},
-        {"flow_kind", std::to_string(std::to_underlying(instruction.flow.kind))},
-        {"flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0"},
-        {"flow_terminal", instruction.flow.terminal ? "1" : "0"},
-        {"flow_target_present", instruction.flow.target ? "1" : "0"},
-        {"flow_target_space", instruction.flow.target ? instruction.flow.target->space.name() : ""},
-        {"flow_target", instruction.flow.target ? std::to_string(instruction.flow.target->offset) : ""},
-        {"flow_indirect_present", instruction.flow.indirect_target ? "1" : "0"},
-        {"flow_indirect_space", instruction.flow.indirect_target ? instruction.flow.indirect_target->space.name() : ""},
-        {"flow_indirect_offset", instruction.flow.indirect_target ? std::to_string(instruction.flow.indirect_target->offset) : ""},
-        {"flow_indirect_size", instruction.flow.indirect_target ? std::to_string(instruction.flow.indirect_target->size) : ""},
-        {"pcode_count", std::to_string(instruction.pcode.operations.size())},
-        {"operand_count", std::to_string(instruction.operands.size())}};
-    for (std::size_t index{}; index < instruction.operands.size(); ++index) {
+    using code_event_detail::append_decimal;
+    using code_event_detail::append_decimal_field;
+    using code_event_detail::append_encoded_field;
+    using code_event_detail::append_optional_decimal_field;
+    using code_event_detail::decimal_lexical_less;
+
+    // The hot migration path serializes millions of instructions. Build the same sorted key/value wire format
+    // directly instead of allocating a tree node and owned key/value strings for every field of every instruction.
+    std::string payload;
+    payload.reserve(256U + instruction.mnemonic.size() + instruction.assembly.size() +
+                    instruction.architecture.size() + instruction.provenance.size() +
+                    instruction.operands.size() * 512U);
+    append_decimal_field(payload, "address", instruction.key.address.offset);
+    append_encoded_field(payload, "architecture", instruction.architecture);
+    append_encoded_field(payload, "assembly", instruction.assembly);
+    const auto encoded_bytes = encode_hex(instruction.bytes.values());
+    append_encoded_field(payload, "bytes", encoded_bytes);
+    append_encoded_field(payload, "flow_fallthrough", instruction.flow.has_fallthrough ? "1" : "0");
+    append_optional_decimal_field(payload, "flow_indirect_offset", instruction.flow.indirect_target.has_value(),
+                                  instruction.flow.indirect_target ? instruction.flow.indirect_target->offset : 0U);
+    append_encoded_field(payload, "flow_indirect_present", instruction.flow.indirect_target ? "1" : "0");
+    append_optional_decimal_field(payload, "flow_indirect_size", instruction.flow.indirect_target.has_value(),
+                                  instruction.flow.indirect_target ? instruction.flow.indirect_target->size : 0U);
+    append_encoded_field(payload, "flow_indirect_space",
+                         instruction.flow.indirect_target ? instruction.flow.indirect_target->space.name() : "");
+    append_decimal_field(payload, "flow_kind", std::to_underlying(instruction.flow.kind));
+    append_optional_decimal_field(payload, "flow_target", instruction.flow.target.has_value(),
+                                  instruction.flow.target ? instruction.flow.target->offset : 0U);
+    append_encoded_field(payload, "flow_target_present", instruction.flow.target ? "1" : "0");
+    append_encoded_field(payload, "flow_target_space",
+                         instruction.flow.target ? instruction.flow.target->space.name() : "");
+    append_encoded_field(payload, "flow_terminal", instruction.flow.terminal ? "1" : "0");
+    append_encoded_field(payload, "id", instruction.key.entity.value());
+    const auto encoded_mask = encode_hex(instruction.instruction_mask);
+    append_encoded_field(payload, "instruction_mask", encoded_mask);
+    append_decimal_field(payload, "length", instruction.length);
+    append_encoded_field(payload, "mnemonic", instruction.mnemonic);
+
+    if (instruction.operands.size() > 256U) {
+        // Schema validation rejects more than 256 operands; preserve the legacy encoder's deterministic representation
+        // for malformed oversized values so validation continues to report the same downstream diagnostic.
+        return encode_fields([&] {
+            std::map<std::string, std::string> fields = decode_fields(payload);
+            fields.emplace("operand_count", std::to_string(instruction.operands.size()));
+            fields.emplace("pcode_count", std::to_string(instruction.pcode.operations.size()));
+            fields.emplace("provenance", instruction.provenance);
+            fields.emplace("space", instruction.key.address.space.name());
+            fields.emplace("version", "2");
+            for (std::size_t index{}; index < instruction.operands.size(); ++index) {
+                const auto& operand = instruction.operands[index];
+                const auto prefix = "operand." + std::to_string(index) + ".";
+                fields.emplace(prefix + "text", operand.text);
+                fields.emplace(prefix + "kind", std::to_string(std::to_underlying(operand.kind)));
+                fields.emplace(prefix + "scalar_present", operand.scalar ? "1" : "0");
+                fields.emplace(prefix + "scalar_value", operand.scalar ? std::to_string(operand.scalar->value) : "");
+                fields.emplace(prefix + "scalar_width", operand.scalar ? std::to_string(operand.scalar->bit_width) : "");
+                fields.emplace(prefix + "scalar_signed", operand.scalar ? (operand.scalar->signed_value ? "1" : "0") : "");
+                fields.emplace(prefix + "scalar_address", operand.scalar ? (operand.scalar->address_value ? "1" : "0") : "");
+                fields.emplace(prefix + "scalar_relocated", operand.scalar ? (operand.scalar->relocated ? "1" : "0") : "");
+                fields.emplace(prefix + "address_present", operand.address ? "1" : "0");
+                fields.emplace(prefix + "address_space", operand.address ? operand.address->space.name() : "");
+                fields.emplace(prefix + "address_offset", operand.address ? std::to_string(operand.address->offset) : "");
+                fields.emplace(prefix + "register_present", operand.register_value ? "1" : "0");
+                fields.emplace(prefix + "register_name", operand.register_value ? operand.register_value->name : "");
+                fields.emplace(prefix + "register_storage_space", operand.register_value ? operand.register_value->storage.space.name() : "");
+                fields.emplace(prefix + "register_storage_offset", operand.register_value ? std::to_string(operand.register_value->storage.offset) : "");
+                fields.emplace(prefix + "register_storage_size", operand.register_value ? std::to_string(operand.register_value->storage.size) : "");
+                fields.emplace(prefix + "register_display_name", operand.register_value ? operand.register_value->display_name : "");
+                fields.emplace(prefix + "register_parent_present", operand.register_value && operand.register_value->parent ? "1" : "0");
+                fields.emplace(prefix + "register_parent", operand.register_value && operand.register_value->parent ? *operand.register_value->parent : "");
+                fields.emplace(prefix + "register_bit_offset", operand.register_value ? std::to_string(operand.register_value->bit_offset) : "");
+                fields.emplace(prefix + "register_bit_size", operand.register_value ? std::to_string(operand.register_value->bit_size) : "");
+                fields.emplace(prefix + "value_mask", encode_hex(operand.value_mask));
+                fields.emplace(prefix + "object_count", std::to_string(operand.objects.size()));
+                for (std::size_t object_index{}; object_index < operand.objects.size(); ++object_index) {
+                    const auto& object = operand.objects[object_index];
+                    const auto object_prefix = prefix + "object." + std::to_string(object_index) + ".";
+                    fields.emplace(object_prefix + "kind", std::to_string(std::to_underlying(object.kind)));
+                    fields.emplace(object_prefix + "value", std::to_string(object.value));
+                    fields.emplace(object_prefix + "whole_scalar", object.whole_scalar ? "1" : "0");
+                    fields.emplace(object_prefix + "address_scalar", object.address_scalar ? "1" : "0");
+                    fields.emplace(object_prefix + "relocated", object.relocated ? "1" : "0");
+                }
+            }
+            return fields;
+        }());
+    }
+
+    std::array<std::size_t, 256U> operand_order{};
+    for (std::size_t index{}; index < instruction.operands.size(); ++index)
+        operand_order[index] = index;
+    std::sort(operand_order.begin(), operand_order.begin() +
+                  static_cast<std::ptrdiff_t>(instruction.operands.size()), decimal_lexical_less);
+    std::string key;
+    key.reserve(96U);
+    for (std::size_t order_index{}; order_index < instruction.operands.size(); ++order_index) {
+        const auto index = operand_order[order_index];
         const auto& operand = instruction.operands[index];
-        const auto prefix = "operand." + std::to_string(index) + ".";
         const auto& scalar = operand.scalar;
         const auto& address = operand.address;
         const auto& reg = operand.register_value;
-        fields.emplace(prefix + "text", operand.text);
-        fields.emplace(prefix + "kind", std::to_string(std::to_underlying(operand.kind)));
-        fields.emplace(prefix + "scalar_present", scalar ? "1" : "0");
-        fields.emplace(prefix + "scalar_value", scalar ? std::to_string(scalar->value) : "");
-        fields.emplace(prefix + "scalar_width", scalar ? std::to_string(scalar->bit_width) : "");
-        fields.emplace(prefix + "scalar_signed", scalar ? (scalar->signed_value ? "1" : "0") : "");
-        fields.emplace(prefix + "scalar_address", scalar ? (scalar->address_value ? "1" : "0") : "");
-        fields.emplace(prefix + "scalar_relocated", scalar ? (scalar->relocated ? "1" : "0") : "");
-        fields.emplace(prefix + "address_present", address ? "1" : "0");
-        fields.emplace(prefix + "address_space", address ? address->space.name() : "");
-        fields.emplace(prefix + "address_offset", address ? std::to_string(address->offset) : "");
-        fields.emplace(prefix + "register_present", reg ? "1" : "0");
-        fields.emplace(prefix + "register_name", reg ? reg->name : "");
-        fields.emplace(prefix + "register_storage_space", reg ? reg->storage.space.name() : "");
-        fields.emplace(prefix + "register_storage_offset", reg ? std::to_string(reg->storage.offset) : "");
-        fields.emplace(prefix + "register_storage_size", reg ? std::to_string(reg->storage.size) : "");
-        fields.emplace(prefix + "register_display_name", reg ? reg->display_name : "");
-        fields.emplace(prefix + "register_parent_present", reg && reg->parent ? "1" : "0");
-        fields.emplace(prefix + "register_parent", reg && reg->parent ? *reg->parent : "");
-        fields.emplace(prefix + "register_bit_offset", reg ? std::to_string(reg->bit_offset) : "");
-        fields.emplace(prefix + "register_bit_size", reg ? std::to_string(reg->bit_size) : "");
-        fields.emplace(prefix + "value_mask", encode_hex(operand.value_mask));
-        fields.emplace(prefix + "object_count", std::to_string(operand.objects.size()));
-        for (std::size_t object_index{}; object_index < operand.objects.size(); ++object_index) {
-            const auto& object = operand.objects[object_index];
-            const auto object_prefix = prefix + "object." + std::to_string(object_index) + ".";
-            fields.emplace(object_prefix + "kind", std::to_string(std::to_underlying(object.kind)));
-            fields.emplace(object_prefix + "value", std::to_string(object.value));
-            fields.emplace(object_prefix + "whole_scalar", object.whole_scalar ? "1" : "0");
-            fields.emplace(object_prefix + "address_scalar", object.address_scalar ? "1" : "0");
-            fields.emplace(object_prefix + "relocated", object.relocated ? "1" : "0");
+        key.assign("operand.");
+        append_decimal(key, index);
+        key.push_back('.');
+        const auto prefix_size = key.size();
+        const auto append_operand_field = [&](std::string_view suffix, std::string_view value) {
+            key.resize(prefix_size);
+            key.append(suffix);
+            append_encoded_field(payload, key, value);
+        };
+        const auto append_operand_number = [&](std::string_view suffix, auto value) {
+            key.resize(prefix_size);
+            key.append(suffix);
+            append_decimal_field(payload, key, value);
+        };
+        const auto append_operand_optional_number = [&](std::string_view suffix, bool present, auto value) {
+            key.resize(prefix_size);
+            key.append(suffix);
+            code_event_detail::append_optional_decimal_field(payload, key, present, value);
+        };
+        append_operand_optional_number("address_offset", address.has_value(), address ? address->offset : 0U);
+        append_operand_field("address_present", address ? "1" : "0");
+        append_operand_field("address_space", address ? address->space.name() : "");
+        append_operand_number("kind", std::to_underlying(operand.kind));
+        std::array<std::size_t, 256U> object_order{};
+        std::vector<std::size_t> oversized_object_order;
+        std::span<std::size_t> ordered_objects;
+        if (operand.objects.size() <= object_order.size()) {
+            ordered_objects = std::span{object_order}.first(operand.objects.size());
+        } else {
+            oversized_object_order.resize(operand.objects.size());
+            ordered_objects = oversized_object_order;
         }
+        for (std::size_t object_index{}; object_index < ordered_objects.size(); ++object_index)
+            ordered_objects[object_index] = object_index;
+        std::sort(ordered_objects.begin(), ordered_objects.end(), decimal_lexical_less);
+        for (const auto object_index : ordered_objects) {
+            const auto& object = operand.objects[object_index];
+            key.resize(prefix_size);
+            key.append("object.");
+            append_decimal(key, object_index);
+            key.push_back('.');
+            const auto object_prefix_size = key.size();
+            key.append("address_scalar");
+            append_encoded_field(payload, key, object.address_scalar ? "1" : "0");
+            key.resize(object_prefix_size);
+            key.append("kind");
+            append_decimal_field(payload, key, std::to_underlying(object.kind));
+            key.resize(object_prefix_size);
+            key.append("relocated");
+            append_encoded_field(payload, key, object.relocated ? "1" : "0");
+            key.resize(object_prefix_size);
+            key.append("value");
+            append_decimal_field(payload, key, object.value);
+            key.resize(object_prefix_size);
+            key.append("whole_scalar");
+            append_encoded_field(payload, key, object.whole_scalar ? "1" : "0");
+        }
+        append_operand_number("object_count", operand.objects.size());
+        append_operand_optional_number("register_bit_offset", reg.has_value(), reg ? reg->bit_offset : 0U);
+        append_operand_optional_number("register_bit_size", reg.has_value(), reg ? reg->bit_size : 0U);
+        append_operand_field("register_display_name", reg ? std::string_view{reg->display_name} : std::string_view{});
+        append_operand_field("register_name", reg ? std::string_view{reg->name} : std::string_view{});
+        append_operand_field("register_parent", reg && reg->parent ? std::string_view{*reg->parent} : std::string_view{});
+        append_operand_field("register_parent_present", reg && reg->parent ? "1" : "0");
+        append_operand_field("register_present", reg ? "1" : "0");
+        append_operand_optional_number("register_storage_offset", reg.has_value(), reg ? reg->storage.offset : 0U);
+        append_operand_optional_number("register_storage_size", reg.has_value(), reg ? reg->storage.size : 0U);
+        append_operand_field("register_storage_space", reg ? std::string_view{reg->storage.space.name()} : std::string_view{});
+        append_operand_field("scalar_address", scalar ? (scalar->address_value ? "1" : "0") : "");
+        append_operand_field("scalar_present", scalar ? "1" : "0");
+        append_operand_field("scalar_relocated", scalar ? (scalar->relocated ? "1" : "0") : "");
+        append_operand_field("scalar_signed", scalar ? (scalar->signed_value ? "1" : "0") : "");
+        append_operand_optional_number("scalar_value", scalar.has_value(), scalar ? scalar->value : 0U);
+        append_operand_optional_number("scalar_width", scalar.has_value(), scalar ? scalar->bit_width : 0U);
+        append_operand_field("text", operand.text);
+        const auto encoded_value_mask = encode_hex(operand.value_mask);
+        append_operand_field("value_mask", encoded_value_mask);
     }
-    return encode_fields(fields);
+    append_decimal_field(payload, "operand_count", instruction.operands.size());
+    append_decimal_field(payload, "pcode_count", instruction.pcode.operations.size());
+    append_encoded_field(payload, "provenance", instruction.provenance);
+    append_encoded_field(payload, "space", instruction.key.address.space.name());
+    append_encoded_field(payload, "version", "2");
+    return payload;
 }
 
 /// Validates the exact schema-two instruction snapshot, including all optional operand and flow subrecords.

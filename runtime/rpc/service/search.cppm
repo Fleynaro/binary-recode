@@ -66,6 +66,11 @@ struct SearchRpcContext final {
     std::function<void(std::string_view, std::uint64_t)> remove_watchpoint;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool)> synchronize_listing_address;
+    /// Searches the canonical bookmark table and returns an exact match count plus a bounded ordered page.
+    std::function<std::pair<std::int64_t, JsonValue::Array>(std::string_view, std::optional<std::uint64_t>,
+                                                            std::string_view, std::size_t)> search_bookmarks;
+    /// Removes one bookmark through its durable tombstone event.
+    std::function<bool(std::string_view)> remove_bookmark;
 };
 
 /// Owns global search, search deletion, direct function dependencies, and generated-source symbol references.
@@ -504,7 +509,29 @@ public:
             }
         }
         if (filter == "all" || filter == "bookmarks") {
-                for (const auto& bookmark : context_.bookmarks) {
+            if (context_.search_bookmarks) {
+                const auto [matched_count, bookmark_page] = context_.search_bookmarks(
+                    lowered_query, cursor_timestamp ? std::optional<std::uint64_t>{
+                        static_cast<std::uint64_t>(*cursor_timestamp)} : std::nullopt,
+                    cursor_id, static_cast<std::size_t>(page_size));
+                category_counts["bookmarks"] = matched_count;
+                for (const auto& bookmark : bookmark_page) {
+                    const auto* bookmark_name = bookmark.find("name");
+                    const auto& name = bookmark_name != nullptr && bookmark_name->is_string()
+                                           ? bookmark_name->string()
+                                           : bookmark.at("id").string();
+                    add_result(object({{"id", bookmark.at("id")},
+                                       {"kind", "bookmarks"},
+                                       {"entityKind", "bookmarks"},
+                                       {"name", name},
+                                       {"detail", bookmark.at("address")},
+                                       {"comment", bookmark.at("comment")},
+                                       {"lastModified", bookmark.at("lastModified")},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", context_.image_id},
+                                                              {"address", bookmark.at("address")}})}}), {}, {}, false);
+                }
+            } else for (const auto& bookmark : context_.bookmarks) {
                     const auto* bookmark_name = bookmark.find("name");
                     const auto& name = bookmark_name != nullptr && bookmark_name->is_string()
                                            ? bookmark_name->string()
@@ -523,7 +550,7 @@ public:
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", context_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
-                }
+            }
         }
         if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
@@ -788,6 +815,11 @@ public:
         const auto id = required_string(params, "id");
         const auto kind = required_string(params, "kind");
         if (kind == "bookmarks") {
+            if (context_.remove_bookmark) {
+                if (!context_.remove_bookmark(id))
+                    throw RpcError{-32602, "Unknown bookmark"};
+                return object({{"deletedId", id}});
+            }
             const auto iterator = std::ranges::find(context_.bookmarks, id,
                                                     [](const auto& bookmark) { return bookmark.at("id").string(); });
             if (iterator == context_.bookmarks.end())

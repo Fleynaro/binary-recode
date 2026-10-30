@@ -204,7 +204,7 @@ struct GeneratedGlobalSymbolsSnapshot final {
     std::vector<const GeneratedGlobalSymbol*> ordered_symbols;
     /// Lowercased name, identity, and hexadecimal address used for exact substring verification.
     std::vector<std::string> searchable_text;
-    /// One-, two-, and three-byte ASCII/UTF-8 substring postings, bounded by a fixed membership cap.
+    /// Three-byte ASCII/UTF-8 substring postings, bounded by a fixed membership cap.
     std::unordered_map<std::string, std::vector<std::uint32_t>> ngram_postings;
     /// False when the bounded index cannot represent the complete retained map.
     bool search_index_complete{true};
@@ -235,9 +235,10 @@ struct GeneratedGlobalSymbolsSnapshot final {
             searchable_text.push_back(std::move(text));
             const auto& indexed_text = searchable_text.back();
             std::vector<std::string_view> grams;
-            for (std::size_t width{1U}; width <= std::min<std::size_t>(3U, indexed_text.size()); ++width)
-                for (std::size_t offset{}; offset + width <= indexed_text.size(); ++offset)
-                    grams.emplace_back(indexed_text.data() + offset, width);
+            constexpr std::size_t trigram_width{3U};
+            if (indexed_text.size() >= trigram_width)
+                for (std::size_t offset{}; offset + trigram_width <= indexed_text.size(); ++offset)
+                    grams.emplace_back(indexed_text.data() + offset, trigram_width);
             std::ranges::sort(grams);
             grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
             for (const auto gram : grams) {
@@ -268,10 +269,21 @@ struct GeneratedGlobalSymbolsSnapshot final {
         constexpr std::size_t maximum_candidates{50'000U};
         if (!search_index_complete || query.empty())
             return std::nullopt;
+        // Short queries have no selective trigram. The symbol cache is explicitly capped by the shared 64 MiB
+        // generated-global budget, so scan it only when the complete candidate set also fits this hard limit.
+        if (query.size() < 3U) {
+            if (ordered_symbols.size() > maximum_candidates)
+                return std::nullopt;
+            std::vector<std::uint32_t> candidates;
+            candidates.reserve(ordered_symbols.size());
+            for (std::size_t ordinal{}; ordinal < ordered_symbols.size(); ++ordinal)
+                candidates.push_back(static_cast<std::uint32_t>(ordinal));
+            return candidates;
+        }
         std::vector<std::string_view> grams;
-        for (std::size_t width{1U}; width <= std::min<std::size_t>(3U, query.size()); ++width)
-            for (std::size_t offset{}; offset + width <= query.size(); ++offset)
-                grams.emplace_back(query.data() + offset, width);
+        constexpr std::size_t trigram_width{3U};
+        for (std::size_t offset{}; offset + trigram_width <= query.size(); ++offset)
+            grams.emplace_back(query.data() + offset, trigram_width);
         std::ranges::sort(grams);
         grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
         const std::vector<std::uint32_t>* selected{};
@@ -322,7 +334,7 @@ struct GeneratedGlobalSymbolsSnapshot final {
     }
 
     /// Maximum retained RAM for this optional search index, independent of symbol-map size.
-    static constexpr std::uint64_t maximum_search_index_bytes{64U * 1024U * 1024U};
+    static constexpr std::uint64_t maximum_search_index_bytes{32U * 1024U * 1024U};
 };
 
 using GeneratedGlobalSymbolsHandle = std::shared_ptr<const GeneratedGlobalSymbolsSnapshot>;
@@ -699,7 +711,7 @@ public:
         retained->value.build_search_index();
         const auto resident_bytes = generated_source_repository_detail::estimate_global_symbols_bytes(
             retained->value.symbols);
-        const auto charged_bytes = generated_source_repository_detail::saturating_add(
+        auto charged_bytes = generated_source_repository_detail::saturating_add(
             generated_source_repository_detail::saturating_add(
                 resident_bytes, retained->value.search_index_resident_bytes()),
             sizeof(CachedGlobalSymbols));
@@ -709,6 +721,16 @@ public:
         // Replace an unpinned snapshot only when it is the reason admission failed; active readers keep its lease.
         if (!budget && generated_global_symbols_ && generated_global_symbols_.use_count() == 1L) {
             generated_global_symbols_.reset();
+            budget = cache_budget_->try_reserve(
+                recode::runtime::storage::CacheCategory::generated_global_symbols, {charged_bytes, 0U, 0U},
+                recode::runtime::storage::CacheAccessPattern::interactive);
+        }
+        // Preserve the canonical global map if its optional substring index is what exceeds the shared cache cap.
+        // A later search reports its derived overlay as incomplete instead of failing source publication outright.
+        if (!budget && retained->value.search_index_complete) {
+            retained->value.search_index_complete = false;
+            retained->value.discard_search_index();
+            charged_bytes = generated_source_repository_detail::saturating_add(resident_bytes, sizeof(CachedGlobalSymbols));
             budget = cache_budget_->try_reserve(
                 recode::runtime::storage::CacheCategory::generated_global_symbols, {charged_bytes, 0U, 0U},
                 recode::runtime::storage::CacheAccessPattern::interactive);
@@ -728,7 +750,7 @@ public:
         if (!retained->value.search_index_complete)
             telemetry::log(
                 telemetry::Severity::warning, "source",
-                "Generated global-symbol search index exceeded its bounded build limit",
+                "Generated global-symbol search index exceeded its bounded build or cache limit",
                 std::array{telemetry::Field{"recode.cache.category", std::string{"generated_global_symbols"}},
                            telemetry::Field{"recode.search.generated_global_cache.symbol_count",
                                             static_cast<std::int64_t>(std::min<std::size_t>(

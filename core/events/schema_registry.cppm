@@ -21,6 +21,10 @@ inline constexpr std::uint32_t data_object_state_changed{1U};
 inline constexpr std::uint32_t data_object_removed{1U};
 /// Active schema for complete instruction listing snapshots.
 inline constexpr std::uint32_t listing_state_changed{2U};
+/// Active schema for complete project bookmark snapshots.
+inline constexpr std::uint32_t bookmark_state_changed{1U};
+/// Active schema for project bookmark tombstones.
+inline constexpr std::uint32_t bookmark_removed{1U};
 /// Active schema for instruction edit overlays.
 inline constexpr std::uint32_t instruction_override_changed{1U};
 /// Active schema for immutable listing chunk publication references.
@@ -67,6 +71,8 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"DataObjectStateChanged", event_schema_versions::data_object_state_changed},
     ActiveEventSchema{"DataObjectRemoved", event_schema_versions::data_object_removed},
     ActiveEventSchema{"ListingStateChanged", event_schema_versions::listing_state_changed},
+    ActiveEventSchema{"BookmarkStateChanged", event_schema_versions::bookmark_state_changed},
+    ActiveEventSchema{"BookmarkRemoved", event_schema_versions::bookmark_removed},
     ActiveEventSchema{"InstructionOverrideChanged", event_schema_versions::instruction_override_changed},
     ActiveEventSchema{"ListingChunkPublished", event_schema_versions::listing_chunk_published},
     ActiveEventSchema{"ListingChunkUnpublished", event_schema_versions::listing_chunk_unpublished},

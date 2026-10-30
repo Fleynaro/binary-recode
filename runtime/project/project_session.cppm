@@ -75,7 +75,7 @@ public:
     [[nodiscard]] core::Result<void> finish() {
         if (!active_ || store_ == nullptr)
             return {};
-        const auto restored = store_->finish_bulk_projection_build();
+        const auto restored = store_->finish_bulk_projection_build(true);
         if (restored)
             active_ = false;
         return restored;
@@ -190,6 +190,60 @@ struct MigrationEntityView final {
     if (!entity.payload.is_object())
         return migration_entity_error("A normalized migration entity payload is not an object");
     return std::nullopt;
+}
+
+/// Converts one normalized GZF bookmark to the canonical project marker model.
+/// @param entity Provider-neutral bookmark identity, address, category, and comment.
+/// @return Complete project bookmark or an integrity diagnostic.
+[[nodiscard]] core::Result<core::ListingBookmark>
+promote_migration_bookmark(const MigrationEntityView& entity) {
+    if (const auto error = validate_migration_entity(entity, "bookmark"))
+        return std::unexpected(*error);
+    const auto& payload = entity.payload;
+    if (!payload.contains("address") || !payload["address"].is_string())
+        return std::unexpected(migration_entity_error("A normalized bookmark has no address"));
+    const auto address = migration_address(payload["address"].get_ref<const std::string&>());
+    if (!address)
+        return std::unexpected(migration_entity_error("A normalized bookmark address is invalid"));
+
+    std::string category = payload.value("category", std::string{});
+    std::string comment = payload.value("comment", std::string{});
+    if (const auto fields = payload.find("fields"); fields != payload.end() && fields->is_array()) {
+        for (const auto& field : *fields) {
+            if (!field.is_object() || !field.contains("name") || !field["name"].is_string() ||
+                !field.contains("value"))
+                continue;
+            const auto& source_value = field["value"];
+            const auto* value = &source_value;
+            if (source_value.is_array()) {
+                if (source_value.empty())
+                    continue;
+                value = &source_value.front();
+            }
+            if (!value->is_string())
+                continue;
+            const auto field_name = field["name"].get_ref<const std::string&>();
+            if (field_name == "Category")
+                category = value->get<std::string>();
+            else if (field_name == "Comment")
+                comment = value->get<std::string>();
+        }
+    }
+    core::ListingBookmark bookmark;
+    bookmark.id = "bookmark.ghidra." + core::sha256_digest_hex(entity.source_id);
+    // Match the stable Listing entry identity so imported markers attach to the correct visible row.
+    bookmark.entry_id = "entry." + std::format("0x{:X}", address->offset);
+    bookmark.address = *address;
+    bookmark.color = "blue";
+    bookmark.comment = std::move(comment);
+    bookmark.name = !bookmark.comment.empty() ? bookmark.comment
+                    : !category.empty() ? category
+                                        : std::string{entity.source_id};
+    bookmark.category = std::move(category);
+    bookmark.source = "ghidra";
+    bookmark.last_modified = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    return bookmark;
 }
 
 /// Converts one normalized function into the ordinary project function snapshot.
@@ -617,7 +671,8 @@ struct MigrationEntityView final {
 /// Holds one normalized stream entity after its payload has been parsed and its typed value promoted.
 using PromotedMigrationEntity =
     std::variant<std::monostate, core::Instruction, core::FunctionSnapshot, core::Symbol,
-                 core::DataTypeDescriptor, core::DataTypeFileBinding, std::optional<core::DataObject>, core::Reference>;
+                 core::DataTypeDescriptor, core::DataTypeFileBinding, std::optional<core::DataObject>, core::Reference,
+                 core::ListingBookmark>;
 
 struct PreparedMigrationEntity final {
     /// Source family is retained so the ordered importer can preserve reference and instruction grouping.
@@ -628,6 +683,8 @@ struct PreparedMigrationEntity final {
     std::optional<core::Error> error;
     /// Function event serialized by the normalization worker so ordered materialization only queues its bytes.
     std::optional<core::events::EventDraft> prepared_function_event;
+    /// Bookmark event serialized by the normalization worker so ordered import only queues its bytes.
+    std::optional<core::events::EventDraft> prepared_bookmark_event;
     /// Stable stage label retained for failure telemetry.
     std::string failure_stage;
     /// Source envelope position used to move a typed reference batch after workers finish.
@@ -652,6 +709,21 @@ struct PreparedMigrationEntity final {
     if (function == nullptr)
         return std::unexpected(migration_entity_error("A normalized function has no typed snapshot"));
     prepared.prepared_function_event = core::events::function_state_changed(project, *function, correlation);
+    prepared.value = std::monostate{};
+    return {};
+}
+
+/// Serializes one promoted bookmark on the bounded migration worker set.
+[[nodiscard]] core::Result<void> prepare_bookmark_event(PreparedMigrationEntity& prepared,
+                                                       const core::ProjectId& project,
+                                                       const core::CorrelationId& correlation) {
+    if (prepared.kind != "bookmark")
+        return {};
+    auto* bookmark = std::get_if<core::ListingBookmark>(&prepared.value);
+    if (bookmark == nullptr)
+        return std::unexpected(migration_entity_error("A normalized bookmark has no typed snapshot"));
+    prepared.prepared_bookmark_event = core::events::bookmark_state_changed(
+        project, *bookmark, correlation, "project-migrator.ghidra-gzf");
     prepared.value = std::monostate{};
     return {};
 }
@@ -709,7 +781,7 @@ struct PreparedMigrationEntity final {
     }
     const bool supported = source.kind == "instruction" || source.kind == "function" || source.kind == "symbol" ||
                            source.kind == "data_type" || source.kind == "data_type_file" ||
-                           source.kind == "string" || source.kind == "reference";
+                           source.kind == "string" || source.kind == "reference" || source.kind == "bookmark";
     if (!supported)
         return prepared;
 
@@ -770,6 +842,11 @@ struct PreparedMigrationEntity final {
         auto promoted = promote_migration_reference(entity);
         if (!promoted)
             return fail(promoted.error(), "decode_reference");
+        prepared.value = std::move(*promoted);
+    } else if (kind == "bookmark") {
+        auto promoted = promote_migration_bookmark(entity);
+        if (!promoted)
+            return fail(promoted.error(), "decode_bookmark");
         prepared.value = std::move(*promoted);
     }
     return prepared;
@@ -969,6 +1046,12 @@ private:
                     if (!function_event) {
                         result->error = function_event.error();
                         result->failure_stage = "encode_function_event";
+                        break;
+                    }
+                    const auto bookmark_event = prepare_bookmark_event(prepared, project_, correlation_);
+                    if (!bookmark_event) {
+                        result->error = bookmark_event.error();
+                        result->failure_stage = "encode_bookmark_event";
                         break;
                     }
                     if (prepared.prepared_function_event) {
@@ -1841,6 +1924,68 @@ public:
         return projection_store_->event_history_facets();
     }
 
+    /// Reads one bounded bookmark page from the maintained recent-order SQLite index.
+    [[nodiscard]] core::Result<core::ListingBookmarkPage>
+    listing_bookmarks_page(std::optional<std::uint64_t> cursor_last_modified, std::string_view cursor_id,
+                           std::size_t limit) const {
+        return projection_store_->listing_bookmarks_page(cursor_last_modified, cursor_id, limit);
+    }
+
+    /// Resolves the newest bookmark for each requested address with one indexed SQLite batch.
+    [[nodiscard]] core::Result<std::vector<core::ListingBookmark>>
+    listing_bookmarks_at_addresses(std::span<const core::Address> addresses) const {
+        return projection_store_->listing_bookmarks_at_addresses(addresses);
+    }
+
+    /// Resolves one project bookmark through the SQLite primary-key index.
+    [[nodiscard]] core::Result<std::optional<core::ListingBookmark>>
+    listing_bookmark(std::string_view bookmark_id) const {
+        return projection_store_->listing_bookmark(bookmark_id);
+    }
+
+    /// Searches bookmark state using the maintained trigram and recent-order indexes.
+    [[nodiscard]] core::Result<core::ListingBookmarkSearchPage>
+    search_listing_bookmarks(std::string_view query, std::optional<std::uint64_t> cursor_last_modified,
+                             std::string_view cursor_id, std::size_t limit) const {
+        return projection_store_->search_listing_bookmarks(query, cursor_last_modified, cursor_id, limit);
+    }
+
+    /// Commits one complete bookmark snapshot through the authoritative event log and SQLite reducer.
+    [[nodiscard]] core::Result<core::Revision>
+    save_listing_bookmark(core::ListingBookmark bookmark, std::string source_service = "listing") {
+        std::scoped_lock session_lock{mutex_};
+        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing || !projection_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project is closed or closing"));
+        const auto correlation = core::CorrelationId{core::make_identifier("bookmark", next_operation_++)};
+        const auto event = core::events::bookmark_state_changed(config_.id, bookmark, correlation,
+                                                                 std::move(source_service));
+        const auto committed = commit(std::span{&event, 1U}, state_.revision);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
+    /// Commits one bookmark tombstone after confirming its current primary-key row exists.
+    [[nodiscard]] core::Result<core::Revision> remove_listing_bookmark(std::string_view bookmark_id) {
+        std::scoped_lock session_lock{mutex_};
+        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing || !projection_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                     "Project is closed or closing"));
+        const auto current = projection_store_->listing_bookmark(bookmark_id);
+        if (!current)
+            return std::unexpected(current.error());
+        if (!*current)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Unknown bookmark"));
+        const auto correlation = core::CorrelationId{core::make_identifier("bookmark-remove", next_operation_++)};
+        const auto event = core::events::bookmark_removed(config_.id, std::string{bookmark_id}, correlation);
+        const auto committed = commit(std::span{&event, 1U}, state_.revision);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return committed->committed_revision;
+    }
+
     /// Returns the current revision-stamped project query.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const noexcept {
         return projection_;
@@ -2221,7 +2366,9 @@ public:
         // Migration is a single explicit bulk operation, so one bounded atomic batch avoids repeated event-log flushes
         // and SQLite transactions. The payload cap stays below the event store's 64 MiB input limit.
         constexpr std::size_t maximum_event_batch_count{16'384U};
-        constexpr std::size_t maximum_event_batch_payload_bytes{32U * 1024U * 1024U};
+        // Reference parts average a few MiB; 48 MiB reduces commit frequency while keeping the extra transient
+        // payload and encoding buffers bounded to 16 MiB each over the previous 32 MiB ceiling.
+        constexpr std::size_t maximum_event_batch_payload_bytes{48U * 1024U * 1024U};
         std::vector<core::events::EventDraft> event_batch;
         event_batch.reserve(maximum_event_batch_count);
         std::size_t event_batch_payload_bytes{};
@@ -2285,7 +2432,11 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "The migration plan does not contain a reference count"));
         const auto expected_reference_count = expected_reference->total;
-        constexpr std::size_t reference_part_row_limit{1024U};
+        // Two thousand rows halve the reference event count while keeping ample headroom under the 4 MiB part cap;
+        // the exact payload size is still validated by analyzer_reference_set_part before each event is queued.
+        constexpr std::size_t reference_part_row_limit{
+            std::min(core::contracts::maximum_migration_reference_batch_rows,
+                     core::events::maximum_analyzer_reference_set_part_rows)};
         const auto reference_part_count_u64 = expected_reference_count / reference_part_row_limit +
                                               (expected_reference_count % reference_part_row_limit == 0U ? 0U : 1U);
         if (reference_part_count_u64 > core::events::maximum_analyzer_reference_set_parts)
@@ -2643,6 +2794,13 @@ public:
                             batch->failure_stage = "encode_function_event";
                             break;
                         }
+                        const auto bookmark_event = project_session_detail::prepare_bookmark_event(
+                            prepared, config_.id, correlation);
+                        if (!bookmark_event) {
+                            batch->error = bookmark_event.error();
+                            batch->failure_stage = "encode_bookmark_event";
+                            break;
+                        }
                         if (prepared.prepared_function_event) {
                             batch->function_event_bytes += static_cast<std::uint64_t>(
                                 prepared.prepared_function_event->payload.size());
@@ -2761,6 +2919,15 @@ public:
                         auto& symbol = std::get<core::Symbol>(entity.value);
                         promoted = queue_event(core::events::symbol_state_changed(config_.id, symbol, correlation),
                                                entity.kind, 1U);
+                    } else if (entity.kind == "bookmark") {
+                        if (!entity.prepared_bookmark_event) {
+                            const auto error = core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A normalized bookmark is missing its prepared migration event");
+                            materialize_span.fail(error, "validate_prepared_bookmark_event");
+                            return std::unexpected(error);
+                        }
+                        promoted = queue_event(std::move(*entity.prepared_bookmark_event), entity.kind, 1U);
                     } else if (entity.kind == "data_type") {
                         auto& type = std::get<core::DataTypeDescriptor>(entity.value);
                         promoted = queue_event(core::events::type_state_changed(config_.id, type, correlation),
@@ -2806,7 +2973,7 @@ public:
                     }
                     if (entity.kind == "instruction" || entity.kind == "function" || entity.kind == "symbol" ||
                         entity.kind == "data_type" || entity.kind == "data_type_file" || string_materialized ||
-                        entity.kind == "reference")
+                        entity.kind == "reference" || entity.kind == "bookmark")
                         materialized_entity_count = source_record_count >
                                                            std::numeric_limits<std::uint64_t>::max() -
                                                                materialized_entity_count
@@ -2814,7 +2981,7 @@ public:
                                                        : materialized_entity_count + source_record_count;
                     if (entity.kind != "instruction" && entity.kind != "reference" &&
                         entity.kind != "function" && entity.kind != "symbol" && entity.kind != "data_type" &&
-                        entity.kind != "data_type_file" && !string_materialized) {
+                        entity.kind != "data_type_file" && entity.kind != "bookmark" && !string_materialized) {
                         const auto family = projection_entity_indices.find(entity.kind);
                         if (family != projection_entity_indices.end())
                             ++pending_projection_counts[family->second];

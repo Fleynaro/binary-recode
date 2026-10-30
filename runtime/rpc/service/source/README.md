@@ -207,6 +207,16 @@ the backend briefly reacquires that lock to publish each completed artifact.
 `SourceResolutionService` resolves source cursors and instruction addresses from
 those generated views without owning project state.
 
+The process-local generated-global overlay keeps a three-byte substring index
+with at most 4 million postings and a 32 MiB auxiliary-index cap. Its symbol map
+and index share a 64 MiB category in the process-wide 256 MiB cache ledger. Text
+queries of three or more bytes probe the rarest trigram and verify at most 50,000
+candidates; one- and two-byte queries scan the cached declarations only when the
+complete set is at most 50,000 entries. If an index or candidate bound is exceeded,
+global search reports an incomplete derived overlay while its SQLite-backed
+canonical result remains available. These bounds keep the retained and query-time
+working sets independent of the full project symbol count.
+
 The primitive header also carries a generated `code` function-type alias for the
 decompiler's unprototyped indirect-call spelling. This keeps recovered expressions
 such as `(**(code **)slot)()` valid C++ and preserves the full 64-bit Windows x64

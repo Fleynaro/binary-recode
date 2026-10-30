@@ -123,7 +123,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
 
     const auto projection_path = project_root / ".recode" / "runtime" / "projection.sqlite";
     ASSERT_TRUE(std::filesystem::is_regular_file(projection_path));
-    const auto database = storage::SqliteConnection::open_readonly(projection_path);
+    auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
     const auto migration_tables = (*database)->scalar_u64(
@@ -219,14 +219,116 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
     ASSERT_TRUE(journal_mode.has_value()) << (journal_mode ? "" : journal_mode.error().message);
     ASSERT_EQ(journal_mode->size(), 1U);
     ASSERT_EQ(journal_mode->front().size(), 1U);
-    EXPECT_EQ(journal_mode->front().front(), "delete");
-    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-wal"));
-    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-shm"));
+    EXPECT_EQ(journal_mode->front().front(), "wal");
     const auto integrity = (*database)->query_text_rows("PRAGMA integrity_check;");
     ASSERT_TRUE(integrity.has_value()) << (integrity ? "" : integrity.error().message);
     ASSERT_EQ(integrity->size(), 1U);
     ASSERT_EQ(integrity->front().size(), 1U);
     EXPECT_EQ(integrity->front().front(), "ok");
+
+    const auto bookmark_count = static_cast<std::size_t>(counts.at("bookmark").integer());
+    ASSERT_GT(bookmark_count, 0U);
+    const auto bookmarks_before_close =
+        migration_service.handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}));
+    ASSERT_TRUE(bookmarks_before_close.at("items").is_array());
+    EXPECT_EQ(bookmarks_before_close.at("items").array().size(),
+              (std::min)(bookmark_count, std::size_t{512U}));
+    EXPECT_EQ(bookmarks_before_close.at("hasMore").boolean(), bookmark_count > 512U);
+    if (bookmarks_before_close.at("hasMore").boolean()) {
+        const auto next_page = migration_service.handle(
+            "listing/bookmarks", object({{"limit", std::int64_t{512}}, {"cursor", bookmarks_before_close.at("nextCursor")}}));
+        ASSERT_TRUE(next_page.at("items").is_array());
+        EXPECT_LE(next_page.at("items").array().size(), 512U);
+        ASSERT_FALSE(next_page.at("items").array().empty());
+        EXPECT_NE(next_page.at("items").array().front().at("id").string(),
+                  bookmarks_before_close.at("items").array().back().at("id").string());
+    }
+    const auto bookmark_events = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='BookmarkStateChanged';", project_id);
+    ASSERT_TRUE(bookmark_events.has_value()) << (bookmark_events ? "" : bookmark_events.error().message);
+    EXPECT_EQ(*bookmark_events, static_cast<std::uint64_t>(bookmark_count));
+    const auto bookmark_rows = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_bookmarks WHERE project_id=?;", project_id);
+    ASSERT_TRUE(bookmark_rows.has_value()) << (bookmark_rows ? "" : bookmark_rows.error().message);
+    EXPECT_EQ(*bookmark_rows, static_cast<std::uint64_t>(bookmark_count));
+    const auto bookmark_search_rows = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM listing_bookmark_search_fts WHERE project_id=?;", project_id);
+    ASSERT_TRUE(bookmark_search_rows.has_value())
+        << (bookmark_search_rows ? "" : bookmark_search_rows.error().message);
+    EXPECT_EQ(*bookmark_search_rows, static_cast<std::uint64_t>(bookmark_count));
+    // The external read-only connection uses DELETE journal mode and must release its file lock before CRUD RPCs.
+    *database = std::shared_ptr<storage::SqliteConnection>{};
+
+    const auto listing_entry = std::ranges::find_if(listing_page.at("entries").array(), [](const auto& entry) {
+        return entry.at("kind").string() == "instruction";
+    });
+    ASSERT_NE(listing_entry, listing_page.at("entries").array().end());
+    const auto created_bookmark = migration_service.handle(
+        "listing/bookmark/create", object({{"entryId", listing_entry->at("id")},
+                                            {"address", listing_entry->at("address")},
+                                            {"color", "green"},
+                                            {"comment", "Bookmark lifecycle retained"}}));
+    const auto updated_bookmark = migration_service.handle(
+        "listing/bookmark/update", object({{"bookmarkId", created_bookmark.at("id")},
+                                            {"color", "purple"},
+                                            {"comment", "Bookmark lifecycle updated"}}));
+    EXPECT_EQ(updated_bookmark.at("comment").string(), "Bookmark lifecycle updated");
+    const auto removed_bookmark = migration_service.handle(
+        "listing/bookmark/create", object({{"entryId", listing_entry->at("id")},
+                                            {"address", listing_entry->at("address")},
+                                            {"color", "red"},
+                                            {"comment", "Bookmark lifecycle removed"}}));
+    EXPECT_EQ(migration_service.handle("listing/bookmark/delete",
+                                       object({{"bookmarkId", removed_bookmark.at("id")}}))
+                  .at("bookmarkId")
+                  .string(),
+              removed_bookmark.at("id").string());
+
+    // Imported and user-created state is rebuilt from bookmark events after a real project reopen.
+    const auto closed = migration_service.handle("project/close", object({}));
+    ASSERT_EQ(closed.at("state").string(), "closed");
+    const auto& project = imported.at("project");
+    const auto reopened = migration_service.handle(
+        "project/create", object({{"project", object({{"id", project.at("id")},
+                                                      {"name", project.at("name")},
+                                                      {"rootPath", project.at("rootPath")},
+                                                      {"binaryPath", (project_root / ".recode" / "runtime" /
+                                                                       "migration-primary.exe").string()},
+                                                      {"architecture", project.at("architecture")},
+                                                      {"compiler", project.at("compiler")},
+                                                      {"analysisComplete", true},
+                                                      {"migrationFormat", "ghidra.gzf"},
+                                                      {"migrationSourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH}})}}));
+    ASSERT_EQ(reopened.at("state").string(), "open");
+    const auto bookmarks_after_reopen =
+        migration_service.handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}));
+    ASSERT_TRUE(bookmarks_after_reopen.at("items").is_array());
+    EXPECT_EQ(bookmarks_after_reopen.at("items").array().size(),
+              (std::min)(bookmark_count + 1U, std::size_t{512U}));
+    EXPECT_EQ(bookmarks_after_reopen.at("hasMore").boolean(), bookmark_count + 1U > 512U);
+    const auto retained_bookmark = migration_service.handle(
+        "listing/bookmark/get", object({{"bookmarkId", created_bookmark.at("id")}}));
+    EXPECT_EQ(retained_bookmark.at("comment").string(), "Bookmark lifecycle updated");
+    EXPECT_EQ(retained_bookmark.at("entryId").string(), listing_entry->at("id").string());
+    expect_rpc_error([&] {
+        return migration_service.handle("listing/bookmark/get", object({{"bookmarkId", removed_bookmark.at("id")}}));
+    }, -32602, "Unknown bookmark");
+    const auto updated_after_reopen = migration_service.handle(
+        "listing/bookmark/update", object({{"bookmarkId", created_bookmark.at("id")},
+                                            {"color", "yellow"},
+                                            {"comment", "Bookmark lifecycle updated after reopen"}}));
+    EXPECT_EQ(updated_after_reopen.at("comment").string(), "Bookmark lifecycle updated after reopen");
+    const auto bookmark_search = migration_service.handle(
+        "search/global", object({{"query", ""}, {"filter", "bookmarks"},
+                                  {"requestId", "migration-reopen-bookmarks"}, {"limit", std::int64_t{1}}}));
+    EXPECT_EQ(bookmark_search.at("categoryCounts").at("bookmarks").integer(),
+              static_cast<std::int64_t>(bookmark_count + 1U));
+    const auto lifecycle_search = migration_service.handle(
+        "search/global", object({{"query", "Bookmark lifecycle updated after reopen"}, {"filter", "bookmarks"},
+                                  {"requestId", "migration-user-bookmark-search"}, {"limit", std::int64_t{5}}}));
+    ASSERT_EQ(lifecycle_search.at("categoryCounts").at("bookmarks").integer(), 1);
+    ASSERT_EQ(lifecycle_search.at("results").array().size(), 1U);
+    EXPECT_EQ(lifecycle_search.at("results").array().front().at("id").string(), created_bookmark.at("id").string());
 }
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
@@ -646,6 +748,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                    "types/ghidra/engine/engine.h";
     })) << searched_type.stringify();
 
+    const auto empty_migrated_type_search = checked_migration_rpc(
+        "empty migrated type search", "search/global",
+        object({{"query", ""}, {"filter", "types"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-empty-type-search"}}));
+    ASSERT_GT(empty_migrated_type_search.at("totalCount").integer(), 0)
+        << empty_migrated_type_search.stringify();
+    ASSERT_FALSE(empty_migrated_type_search.at("results").array().empty())
+        << empty_migrated_type_search.stringify();
+
     // Keep field category counts and result contracts consistent with native type search.
     const auto searched_fields = checked_migration_rpc(
         "empty migrated field search", "search/global",
@@ -664,8 +775,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                 {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
                 {"requestId", "migration-export-bookmark-search"}}));
     ASSERT_GT(searched_bookmark.at("totalCount").integer(), 0) << searched_bookmark.stringify();
-    const auto imported_bookmarks = checked_migration_rpc("ordinary listing bookmarks", "listing/bookmarks", object({}));
-    ASSERT_EQ(imported_bookmarks.array().size(), 19U) << imported_bookmarks.stringify();
+    const auto imported_bookmarks = checked_migration_rpc(
+        "ordinary listing bookmarks", "listing/bookmarks", object({{"limit", std::int64_t{512}}}));
+    ASSERT_EQ(imported_bookmarks.at("items").array().size(), 19U) << imported_bookmarks.stringify();
     const auto found_bookmark = std::ranges::find_if(
         searched_bookmark.at("results").array(), [](const auto& result) {
             return result.at("name").string() == "IMAGE_DIRECTORY_ENTRY_EXPORT";
@@ -673,7 +785,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(found_bookmark, searched_bookmark.at("results").array().end()) << searched_bookmark.stringify();
     EXPECT_EQ(found_bookmark->at("kind").string(), "bookmarks");
     EXPECT_EQ(found_bookmark->at("navigation").at("address").string(), "0x140015470");
-    EXPECT_TRUE(std::ranges::any_of(imported_bookmarks.array(), [&](const auto& bookmark) {
+    EXPECT_TRUE(std::ranges::any_of(imported_bookmarks.at("items").array(), [&](const auto& bookmark) {
         return bookmark.at("id").string() == found_bookmark->at("id").string() &&
                bookmark.at("address").string() == "0x140015470";
     }));
@@ -789,7 +901,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto decompiled_function = decompiler_get_when_ready(
         migration_service, first_function_result->at("id").string());
     ASSERT_TRUE(decompiled_function.at("source").is_string()) << decompiled_function.stringify();
-    EXPECT_FALSE(decompiled_function.at("source").string().empty());
+    EXPECT_FALSE(decompiled_function.at("source").string().empty()) << decompiled_function.stringify();
     EXPECT_NE(decompiled_function.at("source").string().find(first_function_result->at("name").string()),
               std::string::npos);
     const auto target_function_search = checked_migration_rpc(
@@ -806,8 +918,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto target_decompilation = decompiler_get_when_ready(
         migration_service, target_function->at("id").string());
     const auto& target_source = target_decompilation.at("source").string();
-    EXPECT_NE(target_source.find("filler_engine_a(void)"), std::string::npos) << target_source;
-    EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos) << target_source;
+    EXPECT_NE(target_source.find("filler_engine_a(void)"), std::string::npos)
+        << target_decompilation.stringify();
+    EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos)
+        << target_decompilation.stringify();
     EXPECT_EQ(target_source.find("type.void"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("DAT_140017ab4"), std::string::npos) << target_source;
 
@@ -1193,38 +1307,19 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(one_byte_function, workspace.at("functions").array().end())
         << "The saved one-byte RET function must remain part of the imported project model";
     const auto one_byte_function_id = one_byte_function->at("id").string();
-    JsonValue one_byte_decompilation;
-    JsonValue one_byte_task_history{object({{"tasks", JsonValue::Array{}}})};
-    try {
-        one_byte_decompilation = migration_service.handle(
-            "decompiler/get", object({{"functionId", one_byte_function_id}}));
-        const auto* source_text = one_byte_decompilation.find("source");
-        if (source_text == nullptr || !source_text->is_string())
-            throw std::runtime_error("Decompiler returned no source for the one-byte RET function");
-    } catch (const std::exception& error) {
-        const auto queued_function_id = queued_source_function_id(error.what());
-        ASSERT_TRUE(queued_function_id.has_value()) << error.what();
-        ASSERT_EQ(*queued_function_id, one_byte_function_id) << error.what();
-        wait_for_decompilation_task(migration_service, *queued_function_id,
-                                    std::chrono::steady_clock::now() + std::chrono::seconds{30});
-        one_byte_task_history = migration_service.handle(
-            "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
-        const JsonValue* latest_one_byte_task{};
-        for (const auto& task : one_byte_task_history.at("tasks").array())
-            if (task.at("functionId").string() == one_byte_function_id &&
-                (latest_one_byte_task == nullptr ||
-                 task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
-                latest_one_byte_task = &task;
-        ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
-        EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
-            << one_byte_task_history.stringify();
-        EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
-                  "no_code:instruction_exceeds_function_body")
-            << "A saved one-byte RET must not be mistaken for a missing instruction: "
-            << one_byte_task_history.stringify();
-        one_byte_decompilation = migration_service.handle(
-            "decompiler/get", object({{"functionId", one_byte_function_id}}));
-    }
+    const auto one_byte_decompilation = decompiler_get_when_ready(migration_service, one_byte_function_id);
+    const auto one_byte_task_history = migration_service.handle(
+        "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
+    const JsonValue* latest_one_byte_task{};
+    for (const auto& task : one_byte_task_history.at("tasks").array())
+        if (task.at("functionId").string() == one_byte_function_id &&
+            (latest_one_byte_task == nullptr ||
+             task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
+            latest_one_byte_task = &task;
+    ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
+    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed") << one_byte_task_history.stringify();
+    EXPECT_NE(latest_one_byte_task->at("resultKey").string(), "no_code:instruction_exceeds_function_body")
+        << "A saved one-byte RET must not be mistaken for a missing instruction: " << one_byte_task_history.stringify();
     ASSERT_TRUE(one_byte_decompilation.at("source").is_string()) << one_byte_decompilation.stringify();
     EXPECT_EQ(one_byte_decompilation.at("source").string().find("halt_missing"), std::string::npos)
         << one_byte_decompilation.at("source").string();
@@ -1769,7 +1864,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
     EXPECT_EQ(closed.at("state").string(), "closed");
     EXPECT_EQ(closed.at("analysisStatus").string(), "not-analyzed");
     EXPECT_EQ(service().handle("workspace/load", object({})).at("image").at("imageId").string(), "no-image");
-    EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
+    const auto empty_bookmarks = service().handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}));
+    EXPECT_TRUE(empty_bookmarks.at("items").array().empty());
+    EXPECT_FALSE(empty_bookmarks.at("hasMore").boolean());
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
     EXPECT_TRUE(service().handle("source/tree", object({})).at("files").array().empty());
     EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode"));
