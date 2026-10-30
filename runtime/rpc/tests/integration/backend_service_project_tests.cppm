@@ -556,6 +556,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         "type/get", object({{"typeId", c_exit_entry->at("dataTypeId").string()}}));
     EXPECT_EQ(c_exit_type_detail.at("name").string(), "bool") << c_exit_type_detail.stringify();
     EXPECT_EQ(c_exit_entry->at("dataTypeName").string(), "bool") << c_exit_entry->stringify();
+    ASSERT_NE(c_exit_entry->find("symbolName"), nullptr) << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("symbolName").string(), "c_exit_complete") << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("value").string(), "false") << c_exit_entry->stringify();
 
     const auto ctrlc_position = migration_service.handle(
         "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},

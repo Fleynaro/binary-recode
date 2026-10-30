@@ -4227,44 +4227,50 @@ private:
             std::string type_id;
             std::string symbol_name;
             const source::GeneratedGlobalSymbol* generated_global{};
+            // The raw Listing row carries the symbol's display name in value; preserve it before typed-data
+            // decoding replaces value with the concrete static value (for example, "false").
+            if (kind_value->string() == "data")
+                if (const auto* initial_value = entry.find("value");
+                    initial_value != nullptr && initial_value->is_string())
+                    symbol_name = initial_value->string();
+            const auto global_id = global_symbol_id(address.space.name(), address.offset);
+            if (generated_globals) {
+                const auto generated = generated_globals->find(global_id);
+                if (generated != generated_globals->end())
+                    generated_global = std::addressof(generated->second);
+            }
             if (data_object != nullptr) {
                 type_id = data_object->type.value();
             } else {
-                const auto global_id = global_symbol_id(address.space.name(), address.offset);
-                if (generated_globals) {
-                    const auto generated = generated_globals->find(global_id);
-                    if (generated != generated_globals->end())
-                        generated_global = std::addressof(generated->second);
-                }
                 if (const auto override = source_state_.global_type_overrides.find(global_id);
                     override != source_state_.global_type_overrides.end())
                     type_id = override->second;
-
-                const auto symbol_end = query_state_.symbols.begin() +
-                                        static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
-                auto symbol = std::ranges::lower_bound(
-                    query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
-                    [](const auto& candidate) -> const core::Address& { return *candidate.address; });
-                for (; symbol != symbol_end; ++symbol) {
-                    const auto& candidate = *symbol;
-                    if (!candidate.address || *candidate.address != address)
-                        break;
-                    if ((candidate.kind == core::SymbolKind::external &&
-                         candidate.source == core::SymbolSource::import) ||
-                        candidate.kind == core::SymbolKind::function)
-                        continue;
-                    if (symbol_name.empty() && candidate.kind == core::SymbolKind::data)
-                        symbol_name = candidate.name;
-                    if (type_id.empty() && candidate.data_type)
-                        type_id = candidate.data_type->value();
-                }
-                // Decompiled globals may have a precise type even when the canonical symbol row has no type fact.
-                // Prefer project-symbol types above, then use the source artifact's stable address identity as fallback.
-                if (type_id.empty() && generated_global != nullptr)
-                    type_id = generated_global->type_id;
-                if (symbol_name.empty() && generated_global != nullptr)
-                    symbol_name = generated_global->name;
             }
+
+            const auto symbol_end = query_state_.symbols.begin() +
+                                    static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
+            auto symbol = std::ranges::lower_bound(
+                query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
+                [](const auto& candidate) -> const core::Address& { return *candidate.address; });
+            for (; symbol != symbol_end; ++symbol) {
+                const auto& candidate = *symbol;
+                if (!candidate.address || *candidate.address != address)
+                    break;
+                if ((candidate.kind == core::SymbolKind::external &&
+                     candidate.source == core::SymbolSource::import) ||
+                    candidate.kind == core::SymbolKind::function)
+                    continue;
+                if (symbol_name.empty() && candidate.kind == core::SymbolKind::data)
+                    symbol_name = candidate.name;
+                if (data_object == nullptr && type_id.empty() && candidate.data_type)
+                    type_id = candidate.data_type->value();
+            }
+            // Decompiled globals may have a precise type even when the canonical symbol row has no type fact.
+            // Prefer project-symbol types above, then use the source artifact's stable address identity as fallback.
+            if (data_object == nullptr && type_id.empty() && generated_global != nullptr)
+                type_id = generated_global->type_id;
+            if (symbol_name.empty() && generated_global != nullptr)
+                symbol_name = generated_global->name;
             // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
             if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
@@ -4298,6 +4304,8 @@ private:
                                           ? "string"
                                           : listing_data_type_kind(type->kind);
             fields["byteLength"] = static_cast<std::int64_t>(type->size);
+            if (!symbol_name.empty())
+                fields["symbolName"] = symbol_name;
             if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
                 fields["eolComment"] = symbol_name;
             if (type->size == 0U) {
