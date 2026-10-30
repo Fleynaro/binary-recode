@@ -186,4 +186,36 @@ TEST(RuntimeDependencyExtractor, UnknownMemberRootKeepsCoveragePartial) {
     EXPECT_EQ(extracted->coverage, decompilation_index::DependencyCoverage::partial);
 }
 
+/// Verifies the indexed type resolver retains only descriptors touched by one function's member expression.
+TEST(RuntimeDependencyExtractor, IndexedTypeLookupDoesNotEnumerateUnrelatedTypes) {
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {"type.pointer", core::DataTypeDescriptor{.id = "type.pointer", .kind = core::DataTypeKind::pointer,
+                                                   .element_type = "type.root"}},
+        {"type.root", core::DataTypeDescriptor{.id = "type.root", .kind = core::DataTypeKind::structure,
+                                                .fields = {core::DataTypeField{.id = "field.root.value",
+                                                                              .name = "value",
+                                                                              .type_id = "type.leaf"}}}},
+        {"type.unrelated", core::DataTypeDescriptor{.id = "type.unrelated", .kind = core::DataTypeKind::structure}},
+    };
+    std::set<std::string, std::less<>> requested_type_ids;
+    const auto lookup = [&types, &requested_type_ids](std::string_view id)
+        -> std::optional<core::DataTypeDescriptor> {
+        requested_type_ids.emplace(id);
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional<core::DataTypeDescriptor>{found->second};
+    };
+    const std::array variables{
+        decompilation_index::DependencyVariableType{"function:scoped.parameter.0", "p", "type.pointer"}};
+
+    const auto extracted = decompilation_index::DecompilationDependencyExtractor::extract_source_field_paths_with_lookup(
+        "function:scoped", "int read_value(Node *p) { return p->value; }", lookup, variables);
+
+    ASSERT_TRUE(extracted) << (extracted ? "" : extracted.error().message);
+    ASSERT_EQ(extracted->access_sites.size(), 1U);
+    ASSERT_EQ(extracted->dependencies.size(), 2U);
+    EXPECT_EQ(extracted->dependencies.front().key.entity_id, "field.root.value");
+    EXPECT_EQ(extracted->dependencies.back().key.entity_id, "type.leaf");
+    EXPECT_EQ(requested_type_ids, (std::set<std::string, std::less<>>{"type.pointer", "type.root"}));
+}
+
 } // namespace recode::runtime::tests

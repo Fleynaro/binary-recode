@@ -24,7 +24,6 @@ This directory contains isolated RPC contract and helper tests that do not requi
 
 ### Policies and asynchronous behavior
 
-- [`source_generation_policy_tests.cppm`](source_generation_policy_tests.cppm) checks automatic generation limits, dotenv precedence, environment overrides, and invalid settings.
 - [`trace_recording_tests.cppm`](trace_recording_tests.cppm) checks recorder startup, stop, cancellation, timeout, and shutdown with a controlled asynchronous provider.
 
 ### Shared test support

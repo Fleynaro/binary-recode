@@ -30,6 +30,11 @@ inline constexpr std::uint64_t instruction_chunk_maximum_dictionary_bytes{16ULL 
 inline constexpr std::uint64_t instruction_chunk_maximum_owned_text_bytes{16ULL * 1024ULL * 1024ULL};
 /// Marks a record whose address context is represented by no interval in this chunk.
 inline constexpr std::uint32_t instruction_chunk_no_context{std::numeric_limits<std::uint32_t>::max()};
+/// Indicates that absent direct-flow extensions in this chunk mean the instruction has no projected direct edge.
+inline constexpr std::uint16_t instruction_chunk_feature_compact_flow_projection{0x0001U};
+/// Header feature bits understood by this reader; unknown bits fail closed instead of changing reducer behavior.
+inline constexpr std::uint16_t instruction_chunk_supported_features{
+    instruction_chunk_feature_compact_flow_projection};
 
 /// Names stable facts that must be retained beside the instruction boundary record.
 enum class InstructionChunkExtensionKind : std::uint16_t {
@@ -38,6 +43,7 @@ enum class InstructionChunkExtensionKind : std::uint16_t {
     flow_override = 3U,           ///< Explicit project or analysis correction to decoded control flow.
     user_override = 4U,           ///< User-authored listing fact that must survive re-decoding.
     listing_projection_snapshot = 5U, ///< Exact typed listing fields used by current bounded query readers.
+    listing_flow_projection_snapshot = 6U, ///< Compact flow facts used by the SQLite reference reducer.
 };
 
 /// Identifies a required semantic record property stored in the compact flags word.
@@ -67,6 +73,8 @@ struct InstructionChunkHeader final {
     std::string input_digest;
     /// Versioned fingerprint of the exact decoder rules and adapter semantics used for regeneration.
     std::string decoder_fingerprint;
+    /// Optional chunk-level reader capabilities stored in the version-two header's feature word.
+    std::uint16_t feature_flags{};
 };
 
 /// Stores processor-context state over one inclusive interval in the chunk's address scope.
@@ -327,6 +335,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
         header.candidate_identity.empty() || header.module_id.size() > maximum_string_bytes ||
         header.producer_id.size() > maximum_string_bytes || header.candidate_identity.size() > maximum_string_bytes ||
         !valid_sha256(header.input_digest) || !valid_decoder_fingerprint(header.decoder_fingerprint) ||
+        (header.feature_flags & static_cast<std::uint16_t>(~instruction_chunk_supported_features)) != 0U ||
         header.scope_start % instruction_chunk_scope_size != 0U ||
         header.scope_start > std::numeric_limits<std::uint64_t>::max() - (instruction_chunk_scope_size - 1U) ||
         header.scope_end_inclusive != expected_end)
@@ -638,7 +647,7 @@ public:
             detail::append_integer(output, format_versions::instruction_chunk_binary_minor);
             detail::append_integer(output, static_cast<std::uint8_t>(1U));
             detail::append_integer(output, static_cast<std::uint8_t>(1U));
-            detail::append_integer(output, static_cast<std::uint16_t>(0U));
+            detail::append_integer(output, header_.feature_flags);
             detail::append_integer(output, instruction_chunk_scope_size);
             detail::append_integer(output, header_.scope_start);
             detail::append_integer(output, header_.scope_end_inclusive);
@@ -798,8 +807,9 @@ public:
                 !reader.integer(context_count) || !reader.integer(dictionary_count) || !reader.integer(body_size))
                 return fail("Instruction chunk fixed header is truncated");
             if (major != format_versions::instruction_chunk_binary_major ||
-                minor != format_versions::instruction_chunk_binary_minor || endian != 1U || layout != 1U ||
-                reserved != 0U) {
+                minor > format_versions::instruction_chunk_binary_minor || endian != 1U || layout != 1U ||
+                (minor == 0U && reserved != 0U) ||
+                (reserved & static_cast<std::uint16_t>(~instruction_chunk_supported_features)) != 0U) {
                 auto error = core::Error::make(
                     core::DiagnosticCode::unsupported,
                     "Instruction chunk version, byte order, or record layout is unsupported",
@@ -817,6 +827,7 @@ public:
                 !reader.text(header.input_digest, 4096U) || !reader.text(header.decoder_fingerprint, 4096U))
                 return fail("Instruction chunk identity fields are truncated or exceed their string bounds");
             header.address_space = core::AddressSpaceId{std::move(address_space)};
+            header.feature_flags = reserved;
             std::uint64_t parsed_owned_text_bytes{};
             const std::array<std::string_view, 6U> parsed_header_text{
                 header.address_space.name(), header.module_id, header.producer_id, header.candidate_identity,

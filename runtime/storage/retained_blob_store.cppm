@@ -232,7 +232,16 @@ public:
     /// @param reference Content digest and expected byte count recorded in the event frame.
     /// @return Verified payload bytes, or an integrity diagnostic for an incomplete committed closure.
     [[nodiscard]] core::Result<std::string> read(const core::events::RetainedPayloadRef& reference) const {
-        telemetry::Span span{"storage.retained_payload.read", telemetry::current_operation_id(),
+        return read(reference, telemetry::current_operation_id());
+    }
+
+    /// Reads one immutable payload while preserving the caller's operation correlation across worker threads.
+    /// @param reference Content digest and expected byte count recorded in the event frame.
+    /// @param operation_id Active operation identity captured by the caller before dispatching background work.
+    /// @return Verified payload bytes, or an integrity/I/O diagnostic for an incomplete committed closure.
+    [[nodiscard]] core::Result<std::string> read(const core::events::RetainedPayloadRef& reference,
+                                                  const core::OperationId& operation_id) const {
+        telemetry::Span span{"storage.retained_payload.read", operation_id,
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.storage.retained_payload.expected_bytes", static_cast<std::int64_t>(reference.byte_length));
         std::string_view phase{"validate_reference"};
@@ -247,7 +256,8 @@ public:
         if (!valid_reference(reference))
             return std::unexpected(fail_at_phase(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "An event contains a malformed retained-payload reference")));
-        std::scoped_lock lock(mutex_);
+        // Published payloads are immutable and each call owns its file handle and buffers. Read-only verification
+        // therefore remains safe concurrently with other reads and does not serialize event-store recovery.
         const auto path = blob_path(reference);
         std::error_code size_error;
         const auto observed_bytes = std::filesystem::file_size(path, size_error);
@@ -255,9 +265,9 @@ public:
             span.attribute("recode.storage.retained_payload.observed_bytes",
                            static_cast<std::int64_t>(observed_bytes));
         set_phase("read_payload");
-        const auto bytes = read_bytes(path, reference.byte_length, core::DiagnosticCode::event_corrupt,
-                                      "A committed retained event payload is missing or unreadable",
-                                      "Restore the referenced payload from a verified project backup.");
+        auto bytes = read_bytes(path, reference.byte_length, core::DiagnosticCode::event_corrupt,
+                                "A committed retained event payload is missing or unreadable",
+                                "Restore the referenced payload from a verified project backup.");
         if (!bytes)
             return std::unexpected(fail_at_phase(bytes.error()));
         span.attribute("recode.storage.retained_payload.observed_bytes", static_cast<std::int64_t>(bytes->size()));
@@ -269,7 +279,7 @@ public:
                 "A committed retained event payload failed its SHA-256 check",
                 "Restore the referenced payload from a verified project backup.")));
         span.result("verified");
-        return *bytes;
+        return std::move(*bytes);
     }
 
     /// Returns the deterministic digest-sharded path used for a valid retained-payload reference.
@@ -320,7 +330,7 @@ private:
         input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (input.gcount() != static_cast<std::streamsize>(bytes.size()))
             return std::unexpected(core::Error::make(code, std::string{message}, std::string{remediation}));
-        return bytes;
+        return std::move(bytes);
     }
 
     /// Computes the portable SHA-256 address and converts cryptographic provider errors to storage diagnostics.

@@ -14,6 +14,7 @@ import recode.core.diagnostics;
 import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
+import recode.services.migrators.ghidra.gzf.type_file_grouping;
 import sleigh_runtime;
 
 export namespace recode::services::migrators::ghidra::gzf {
@@ -30,10 +31,10 @@ using contracts::MigrationProgressSnapshot;
 using contracts::MigrationSourceInspection;
 using Json = nlohmann::json;
 
-/// Holds the optional local Sleigh decoder and the language context needed for saved prototype bytes.
+/// Holds the optional local Sleigh decoder and the language context needed for saved Program-memory bytes.
 ///
-/// Ghidra stores instruction bytes and prototype IDs rather than persisted assembly text. The decoder is optional
-/// because a valid archive may target a language whose compiled SLA is not shipped in this ReCode build.
+/// Ghidra stores instruction prototype IDs separately from current instruction bytes in MemoryMapDB. The decoder is
+/// optional because a valid archive may target a language whose compiled SLA is not shipped in this ReCode build.
 struct GzfInstructionDecoder final {
     /// Decoder for one supported source language, or null when no local SLA can represent the language.
     std::unique_ptr<sleigh_runtime::Decoder> decoder;
@@ -130,6 +131,25 @@ struct GzfMemoryByteSegment final {
     std::uint64_t start_address{};
     /// Immutable range bytes shared by string rows that address the same initialized memory segment.
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+};
+
+/// Holds at most one exact instruction-byte sample copied from a bounded staged-memory window.
+///
+/// Ghidra's `Instructions` table stores prototype IDs, not concrete instruction bytes. The imported current bytes come
+/// from MemoryMapDB and are sampled here without materializing an entire memory block or allocating per instruction.
+struct GzfInstructionBytes final {
+    /// Largest supported x86/ARM instruction byte count used by this extractor's decoder boundary.
+    static constexpr std::size_t capacity{16U};
+    /// Exact bytes copied from initialized Program memory at this instruction address.
+    std::array<std::uint8_t, capacity> values{};
+    /// Number of valid bytes copied, or zero when the address has no saved initialized memory.
+    std::uint8_t size{};
+
+    /// Exposes the valid prefix to the native Sleigh decoder.
+    /// @return Exact initialized-memory prefix for one saved instruction address.
+    [[nodiscard]] std::span<const std::uint8_t> view() const noexcept {
+        return std::span<const std::uint8_t>{values}.first(size);
+    }
 };
 
 /// Reads one named Ghidra schema column from a decoded typed-field array.
@@ -366,6 +386,14 @@ struct GzfReferenceFact final {
 /// projection to retain every supported primary record, including source-only manager state, without claiming that
 /// opaque Ghidra records already satisfy ReCode's analysis-event invariants.
 class GzfEntityExtractor final {
+    /// Exact migration-progress total and stable shard counts for the streamed datatype catalog.
+    struct TypeFileGroupingPlan final {
+        /// Number of non-empty generated headers, including source-header groups and every planned shard.
+        std::uint64_t file_count{};
+        /// Planned bounded shard count for each category/table root; one means the root needs no shard suffix.
+        std::unordered_map<std::string, std::uint32_t> shard_count_by_root;
+    };
+
     /// Builds common reference entities in parallel while the caller retains bounded, ordered sink ownership.
     ///
     /// Reference facts are fixed-size source values, so this pool can process a 2,048-edge batch without multiplying
@@ -535,7 +563,8 @@ class GzfEntityExtractor final {
         /// @param transform Pure per-row payload builder; shared source lookups are serialized by the index owner.
         InstructionDecodeWorkers(std::string language_id, std::size_t requested_workers,
                                   std::function<core::Result<MigrationEntity>(
-                                     const GzfDatabaseRecord&, const GzfInstructionDecoder&)> transform)
+                                     const GzfDatabaseRecord&, const GzfInstructionDecoder&,
+                                     const GzfInstructionBytes&)> transform)
             : language_id_(std::move(language_id)), transform_(std::move(transform)) {
             workers_.reserve(requested_workers);
             for (std::size_t index{}; index < requested_workers; ++index) {
@@ -575,9 +604,14 @@ class GzfEntityExtractor final {
         /// @param rows Owned rows whose strings stay alive until every worker has completed the current batch.
         /// @return Ordered entities, or the first source-row diagnostic raised by a worker.
         [[nodiscard]] core::Result<std::vector<MigrationEntity>> transform_batch(
-            const std::vector<GzfDatabaseRecord>& rows) {
+            const std::vector<GzfDatabaseRecord>& rows,
+            const std::vector<GzfInstructionBytes>& instruction_bytes) {
             if (rows.empty())
                 return std::vector<MigrationEntity>{};
+            if (rows.size() != instruction_bytes.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A GZF instruction-byte batch does not match its source-row batch"));
             if (workers_.size() < 2U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
@@ -587,6 +621,7 @@ class GzfEntityExtractor final {
             {
                 std::scoped_lock lock{mutex_};
                 current_rows_ = &rows;
+                current_instruction_bytes_ = &instruction_bytes;
                 current_results_ = &results;
                 next_row_.store(0U, std::memory_order_relaxed);
                 active_workers_ = workers_.size();
@@ -597,6 +632,7 @@ class GzfEntityExtractor final {
                 std::unique_lock lock{mutex_};
                 batch_complete_.wait(lock, [this] { return active_workers_ == 0U; });
                 current_rows_ = nullptr;
+                current_instruction_bytes_ = nullptr;
                 current_results_ = nullptr;
             }
 
@@ -630,6 +666,7 @@ class GzfEntityExtractor final {
                 observed_generation = generation_;
                 const auto* rows = current_rows_;
                 auto* results = current_results_;
+                const auto* instruction_bytes = current_instruction_bytes_;
                 lock.unlock();
 
                 std::size_t range_begin{};
@@ -637,13 +674,15 @@ class GzfEntityExtractor final {
                 for (;;) {
                     if (range_begin == range_end) {
                         range_begin = next_row_.fetch_add(instruction_rows_per_claim, std::memory_order_relaxed);
-                        if (rows == nullptr || results == nullptr || range_begin >= rows->size())
+                        if (rows == nullptr || instruction_bytes == nullptr || results == nullptr ||
+                            range_begin >= rows->size())
                             break;
                         range_end = std::min(rows->size(), range_begin + instruction_rows_per_claim);
                     }
                     const auto index = range_begin++;
                     try {
-                        (*results)[index].emplace(transform_((*rows)[index], decoder));
+                        (*results)[index].emplace(
+                            transform_((*rows)[index], decoder, (*instruction_bytes)[index]));
                     } catch (const std::exception& error) {
                         (*results)[index].emplace(std::unexpected(record_error(
                             "Unexpected instruction-row decoding error: " + std::string{error.what()},
@@ -660,7 +699,8 @@ class GzfEntityExtractor final {
         /// Source language identity copied into each independent worker decoder.
         std::string language_id_;
         /// Payload conversion callback shared read-only by the worker threads.
-        std::function<core::Result<MigrationEntity>(const GzfDatabaseRecord&, const GzfInstructionDecoder&)> transform_;
+        std::function<core::Result<MigrationEntity>(
+            const GzfDatabaseRecord&, const GzfInstructionDecoder&, const GzfInstructionBytes&)> transform_;
         /// Persistent workers each retain their own mutable Sleigh runtime between bounded batches.
         std::vector<std::jthread> workers_;
         /// Protects batch pointers, completion counts, and worker generation publication.
@@ -671,6 +711,8 @@ class GzfEntityExtractor final {
         std::condition_variable batch_complete_;
         /// Current immutable source batch; valid only while active_workers_ is nonzero.
         const std::vector<GzfDatabaseRecord>* current_rows_{};
+        /// Bounded exact memory-byte samples prepared serially before workers decode the current batch.
+        const std::vector<GzfInstructionBytes>* current_instruction_bytes_{};
         /// Per-row entities written at distinct indices before the batch completion notification.
         std::vector<std::optional<core::Result<MigrationEntity>>>* current_results_{};
         /// Next row claimed by a worker without serializing the expensive transformation.
@@ -846,6 +888,34 @@ public:
                 extraction_span.fail(committed.error(), "index_source_tables");
                 return std::unexpected(committed.error());
             }
+            const auto receiver_index_started = std::chrono::steady_clock::now();
+            auto receiver_index_result = build_receiver_type_index(source_index);
+            if (!receiver_index_result) {
+                stage_span.fail(receiver_index_result.error(), "index_receiver_types");
+                extraction_span.fail(receiver_index_result.error(), "index_receiver_types");
+                return std::unexpected(receiver_index_result.error());
+            }
+            stage_span.attribute("recode.migration.receiver_class_rows_indexed",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                     receiver_index_result->class_rows,
+                                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            stage_span.attribute("recode.migration.receiver_pointer_rows_indexed",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                     receiver_index_result->pointer_rows,
+                                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            stage_span.attribute("recode.migration.receiver_type_index_elapsed_ms",
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - receiver_index_started).count());
+            telemetry::log_required(
+                telemetry::Severity::info, "project", "GZF receiver datatype lookup index completed",
+                std::array{telemetry::Field{"recode.migration.phase", std::string{"source_index"}},
+                           telemetry::Field{"recode.migration.receiver_class_rows_indexed",
+                                            static_cast<std::int64_t>(receiver_index_result->class_rows)},
+                           telemetry::Field{"recode.migration.receiver_pointer_rows_indexed",
+                                            static_cast<std::int64_t>(receiver_index_result->pointer_rows)},
+                           telemetry::Field{"recode.migration.receiver_type_index_elapsed_ms",
+                                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - receiver_index_started).count()}});
             stage_span.attribute("recode.migration.source_rows_staged", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 staged_source_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.attribute("recode.migration.source_table_count", static_cast<std::int64_t>(indexed_source_table_count));
@@ -900,6 +970,7 @@ public:
         std::uint64_t saved_reference_count{};
         std::uint64_t initialized_memory_count{};
         std::uint64_t imported_type_file_count{};
+        TypeFileGroupingPlan type_file_grouping_plan;
         {
             telemetry::Span stage_span{"migration.ghidra.gzf.preflight_counts", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
@@ -940,18 +1011,19 @@ public:
             }
             const auto initialized_memory = count_initialized_memory_entities(
                 source_index, primary_table_record_count(*catalog, "Sub Memory Blocks"));
-            const auto type_file_count = count_unique_type_file_bindings(*catalog, source_index);
-            if (!references || !initialized_memory || !type_file_count) {
+            auto type_file_plan = count_unique_type_file_groups(*catalog, source_index);
+            if (!references || !initialized_memory || !type_file_plan) {
                 const auto& error = !references ? references.error()
                                   : !initialized_memory ? initialized_memory.error()
-                                                        : type_file_count.error();
+                                                        : type_file_plan.error();
                 stage_span.fail(error, "count_entity_totals");
                 extraction_span.fail(error, "count_entity_totals");
                 return std::unexpected(error);
             }
             saved_reference_count = *references;
             initialized_memory_count = *initialized_memory;
-            imported_type_file_count = *type_file_count;
+            type_file_grouping_plan = std::move(*type_file_plan);
+            imported_type_file_count = type_file_grouping_plan.file_count;
             stage_span.attribute("recode.migration.string_entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
                 string_record_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
             stage_span.attribute("recode.migration.reference_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
@@ -965,6 +1037,40 @@ public:
         ProgressTracker progress{report, progress_totals(
             *catalog, initialized_memory_count, string_record_count, saved_reference_count,
             imported_type_file_count)};
+        std::uint64_t omitted_raw_payload_rows{};
+        std::uint64_t omitted_raw_payload_tables{};
+        std::uint64_t normalized_reference_side_rows{};
+        for (const auto& table : *catalog) {
+            if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
+                continue;
+            const auto kind = entity_kind(table.name);
+            if (kind != "database_record" && kind != "reference_storage")
+                continue;
+            ++omitted_raw_payload_tables;
+            omitted_raw_payload_rows = table.record_count > std::numeric_limits<std::uint64_t>::max() -
+                    omitted_raw_payload_rows
+                ? std::numeric_limits<std::uint64_t>::max()
+                : omitted_raw_payload_rows + table.record_count;
+            if (table.name.starts_with("FromBigRefList_"))
+                normalized_reference_side_rows = table.record_count >
+                        std::numeric_limits<std::uint64_t>::max() - normalized_reference_side_rows
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : normalized_reference_side_rows + table.record_count;
+        }
+        telemetry::log_required(
+            telemetry::Severity::info, "project", "GZF noncanonical source rows excluded from entity history",
+            std::array{telemetry::Field{"recode.migration.raw_payload_tables_omitted",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            omitted_raw_payload_tables,
+                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.raw_payload_rows_omitted",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            omitted_raw_payload_rows,
+                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.normalized_reference_side_rows",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            normalized_reference_side_rows,
+                                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
         {
             telemetry::Span stage_span{"migration.ghidra.gzf.file_bytes", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
@@ -1048,6 +1154,52 @@ public:
         if (!parallel_instruction_decode)
             instruction_decoder = create_instruction_decoder(instruction_language_id);
 
+        // The runtime needs the primary executable before it can open the destination project. Emit the
+        // reconstructed File Bytes entity immediately after Program so the migration RPC can materialize
+        // the binary without buffering an unbounded prefix of later project entities.
+        const auto file_bytes_table = std::ranges::find(*catalog, "File Bytes", &GzfTableDescriptor::name);
+        if (file_bytes_table != catalog->end()) {
+            telemetry::Span file_bytes_span{"migration.ghidra.gzf.file_bytes_entities",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                            "project"};
+            file_bytes_span.attribute("recode.migration.file_bytes_rows_total",
+                                      static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                          file_bytes_table->record_count,
+                                          static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            GzfScanProgress file_bytes_progress{"file_bytes_entities", file_bytes_table->name,
+                                                 file_bytes_table->record_count};
+            std::uint64_t file_bytes_rows_completed{};
+            const auto streamed = source_index.for_each_record(
+                file_bytes_table->name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                    auto payload = build_record_payload(
+                        *file_bytes_table, row, *address_decoder, source_index, instruction_decoder,
+                        builtin_type_widths, instruction_prototypes);
+                    if (!payload)
+                        return std::unexpected(payload.error());
+                    const auto bytes = source_index.file_bytes_original_contents(row.key);
+                    if (!bytes)
+                        return std::unexpected(bytes.error());
+                    (*payload)["original_bytes_hex"] = hexadecimal_bytes(*bytes);
+                    const auto emitted = emit(MigrationEntity{
+                        "memory_file_bytes", source_id(file_bytes_table->name, row.key), payload->dump()},
+                        accept, progress);
+                    if (!emitted)
+                        return emitted;
+                    ++file_bytes_rows_completed;
+                    file_bytes_progress.advance(file_bytes_rows_completed);
+                    return {};
+                });
+            if (!streamed) {
+                file_bytes_span.fail(streamed.error(), "emit_file_bytes_entities");
+                extraction_span.fail(streamed.error(), "emit_file_bytes_entities");
+                return std::unexpected(streamed.error());
+            }
+            file_bytes_progress.finish(file_bytes_rows_completed);
+            file_bytes_span.attribute("recode.migration.file_bytes_rows_completed",
+                                      static_cast<std::int64_t>(file_bytes_rows_completed));
+            file_bytes_span.result("completed");
+        }
+
         {
             telemetry::Span stage_span{"migration.ghidra.gzf.memory_entities", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
@@ -1061,18 +1213,21 @@ public:
             stage_span.result("completed");
         }
 
-        // Per-type bindings mirror Ghidra's category/type hierarchy in the generated tree while the extractor still
-        // streams descriptor payloads directly to the snapshot sink. Only compact identity/path metadata is retained.
+        // Category bindings mirror Ghidra's source grouping in the generated tree while the extractor still streams
+        // descriptor payloads directly to the snapshot sink. Only compact identity/path and membership metadata is
+        // retained.
         struct ImportedTypeFile final {
-            /// Stable binding identity assigned to this canonical Ghidra datatype.
+            /// Stable binding identity assigned to one Ghidra category header.
             std::string id;
-            /// Safe project-relative header path under `types/ghidra/`.
+            /// Safe project-relative header path shared by the category's canonical datatypes.
             std::string relative_path;
-            /// Canonical imported datatype identity owned by this one-type header.
-            std::string type_id;
+            /// Canonical imported datatype identities owned by this category header.
+            std::vector<std::string> type_ids;
         };
         std::vector<ImportedTypeFile> imported_type_files;
         std::unordered_map<std::string, std::size_t> imported_type_file_index;
+        std::unordered_map<std::string, std::size_t> imported_type_file_group_index;
+        std::unordered_map<std::string, std::vector<std::uint16_t>> type_shard_occupancy;
         std::set<std::string> occupied_type_file_paths;
 
         /// Produces an eight-digit stable suffix so shortening never merges distinct imported names.
@@ -1095,7 +1250,9 @@ public:
                 if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
                     (character >= '0' && character <= '9') || character == '_' || character == '-' ||
                     character == '.')
-                    component.push_back(static_cast<char>(character));
+                    component.push_back(static_cast<char>(character >= 'A' && character <= 'Z'
+                                                              ? character - 'A' + 'a'
+                                                              : character));
                 else
                     component.push_back('_');
             }
@@ -1129,42 +1286,58 @@ public:
                     character = static_cast<char>(character - 'A' + 'a');
             return value;
         };
-        /// Builds a portable per-type header path, preserving Ghidra category components and avoiding path aliases.
-        const auto make_type_file = [&](const Json& model) {
-            const auto type_id = model.at("id").get<std::string>();
-            const auto binding_id = "type-file.ghidra." + type_id;
+        /// Builds a portable header path for a Ghidra header category or bounded top-level category shard.
+        const auto make_type_file = [&](const GzfTypeFileGroup& group, std::string_view source_table) {
             std::filesystem::path relative_path{"types/ghidra"};
-            const auto namespace_name = model.value("namespace_name", std::string{});
+            std::vector<std::string> category_components;
             std::size_t begin{};
-            while (begin < namespace_name.size()) {
-                const auto separator = namespace_name.find("::", begin);
-                const auto end = separator == std::string::npos ? namespace_name.size() : separator;
-                relative_path /= safe_path_component(std::string_view{namespace_name}.substr(begin, end - begin));
-                if (separator == std::string::npos)
+            while (begin < group.category_path.size()) {
+                const auto separator = group.category_path.find("::", begin);
+                const auto end = separator == std::string::npos ? group.category_path.size() : separator;
+                category_components.push_back(safe_path_component(
+                    std::string_view{group.category_path}.substr(begin, end - begin)));
+                if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
             }
-            if (relative_path.generic_string().size() > 56U) {
-                // Retain the source category in the type record, but hash unusually deep paths to bound file names.
-                relative_path = std::filesystem::path{"types/ghidra"} /
-                                ("_nested_" + stable_path_suffix(namespace_name));
+            std::string file_stem;
+            if (category_components.empty()) {
+                // Uncategorised Ghidra manager rows still get a small number of predictable family headers.
+                relative_path /= "_root";
+                file_stem = safe_path_component(group.file_stem.empty() ? source_table : group.file_stem);
+            } else {
+                for (auto& component : category_components) {
+                    if (component.ends_with(".h"))
+                        component.resize(component.size() - 2U);
+                    if (component.empty())
+                        component = "unnamed";
+                    relative_path /= component;
+                }
+                file_stem = safe_path_component(group.file_stem.empty() ? category_components.back()
+                                                                         : group.file_stem);
             }
-            const auto file_stem = safe_path_component(model.value("name", std::string{}));
+            if (relative_path.generic_string().size() > 56U) {
+                // Retain the source category in each descriptor, but hash unusually deep paths to bound file names.
+                relative_path = std::filesystem::path{"types/ghidra"} /
+                                ("_nested_" + stable_path_suffix(group.key));
+            }
             auto filename = file_stem + ".h";
             relative_path /= filename;
             if (!occupied_type_file_paths.emplace(type_path_key(relative_path.generic_string())).second) {
                 // Distinct source categories may collapse to the same safe path on a case-insensitive filesystem.
-                filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(type_id) + ".h";
+                filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(group.key) + ".h";
                 relative_path.replace_filename(filename);
                 auto candidate = relative_path.generic_string();
                 for (std::uint32_t collision{};
                      !occupied_type_file_paths.emplace(type_path_key(candidate)).second; ++collision) {
-                    relative_path.replace_filename(file_stem + "__" + safe_path_component(type_id) + "_" +
+                    relative_path.replace_filename(file_stem + "__" + stable_path_suffix(group.key) + "_" +
                                                    std::to_string(collision + 1U) + ".h");
                     candidate = relative_path.generic_string();
                 }
             }
-            return ImportedTypeFile{binding_id, relative_path.generic_string(), type_id};
+            const auto binding_id = "type-file.ghidra.category." + stable_path_suffix(group.key) +
+                                    stable_path_suffix(relative_path.generic_string());
+            return ImportedTypeFile{binding_id, relative_path.generic_string(), {}};
         };
 
         std::atomic<std::uint64_t> function_type_lookup_hits{};
@@ -1184,9 +1357,33 @@ public:
             return table->name == "Data" ? 0U : table->name == "Symbols" ? 2U : 1U;
         };
         std::ranges::stable_sort(extraction_tables, {}, extraction_rank);
+        std::unique_ptr<SourceRecordTransformWorkers<Json>> data_type_workers;
+        std::atomic<const GzfTableDescriptor*> active_data_type_table{};
+        bool data_type_worker_setup_attempted{};
+        std::size_t data_type_worker_count{};
+        std::uint64_t data_type_parallel_rows{};
+        std::uint64_t data_type_parallel_batch_count{};
+        std::uint64_t data_type_parallel_peak_batch_bytes{};
+        std::uint64_t data_type_parallel_transform_wall_ms{};
+        std::uint64_t data_type_parallel_ordered_materialization_ms{};
+        const auto transform_data_type = [&](const GzfDatabaseRecord& row,
+                                             SourceRecordIndex& worker_index) -> core::Result<Json> {
+            const auto* table = active_data_type_table.load(std::memory_order_acquire);
+            if (table == nullptr)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "The GZF datatype worker has no active source table"));
+            return build_record_payload(*table, row, *address_decoder, worker_index, instruction_decoder,
+                                        builtin_type_widths, instruction_prototypes, &data_type_lookup);
+        };
         for (const auto* table_pointer : extraction_tables) {
             const auto& table = *table_pointer;
-            if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
+            if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata" ||
+                table.name == "File Bytes")
+                continue;
+            const auto table_kind = entity_kind(table.name);
+            if ((table_kind == "database_record" || table_kind == "reference_storage") &&
+                table.name != "FROM REFS" && !table.name.starts_with("FromBigRefList_"))
                 continue;
             // The extraction scan covers database tables in a stable source order; this aggregate record shows which
             // large table is active even when its rows map into several shared entity families.
@@ -1537,10 +1734,12 @@ public:
                     telemetry::SpanKind::internal, "project"};
                 constexpr std::size_t instruction_batch_size{16'384U};
                 const auto transform = [&](const GzfDatabaseRecord& instruction,
-                                           const GzfInstructionDecoder& decoder) -> core::Result<MigrationEntity> {
+                                           const GzfInstructionDecoder& decoder,
+                                           const GzfInstructionBytes& instruction_bytes)
+                    -> core::Result<MigrationEntity> {
                     const auto payload = build_record_payload(
                         table, instruction, *address_decoder, source_index, decoder,
-                        builtin_type_widths, instruction_prototypes);
+                        builtin_type_widths, instruction_prototypes, nullptr, &instruction_bytes);
                     if (!payload)
                         return std::unexpected(payload.error());
                     // Serialize each decoded record beside its worker-owned Sleigh runtime; the owner only commits the
@@ -1553,8 +1752,28 @@ public:
                 if (workers.worker_count() >= 2U) {
                     std::vector<GzfDatabaseRecord> batch;
                     batch.reserve(instruction_batch_size);
+                    std::vector<GzfInstructionBytes> instruction_bytes_batch;
+                    instruction_bytes_batch.reserve(instruction_batch_size);
                     const auto flush_batch = [&]() -> core::Result<void> {
-                        const auto entities = workers.transform_batch(batch);
+                        instruction_bytes_batch.clear();
+                        for (const auto& row : batch) {
+                            const auto encoded_address = parse_signed_key(row.key);
+                            if (!encoded_address)
+                                return std::unexpected(record_error(
+                                    "A saved Ghidra instruction has a nonnumeric address key", table.name, row.key));
+                            const auto decoded_address = address_decoder->decode(
+                                static_cast<std::uint64_t>(*encoded_address));
+                            const auto address_offset = parse_default_space_address(decoded_address);
+                            if (!address_offset) {
+                                instruction_bytes_batch.emplace_back();
+                                continue;
+                            }
+                            auto sample = source_index.instruction_bytes_at(*address_offset);
+                            if (!sample)
+                                return std::unexpected(sample.error());
+                            instruction_bytes_batch.push_back(std::move(*sample));
+                        }
+                        const auto entities = workers.transform_batch(batch, instruction_bytes_batch);
                         if (!entities)
                             return std::unexpected(entities.error());
                         for (auto& entity : *entities) {
@@ -1673,15 +1892,8 @@ public:
                     database_path, table, requested_record_decode_workers,
                     [&](GzfDatabaseRecord row) -> core::Result<void> {
                         try {
-                            // The table decoder already produced a compact, validated JSON fields array. Reusing its
-                            // bytes avoids parsing and dumping 2.95 million reference-list rows a second time.
-                            auto payload_json = serialize_raw_record_payload(table, row);
-                            const auto emitted_record = emit(
-                                MigrationEntity{"reference_storage", source_id(table.name, row.key),
-                                                std::move(payload_json)},
-                                accept, progress);
-                            if (!emitted_record)
-                                return std::unexpected(emitted_record.error());
+                            // FROM REFS is an index representation, not a project entity. Emit its normalized
+                            // reference facts below, without adding a duplicate raw row to history/projection.
                             const auto source_key = parse_signed_key(row.key);
                             if (!source_key)
                                 return std::unexpected(record_error(
@@ -1770,56 +1982,61 @@ public:
 
             const auto row_kind = entity_kind(table.name);
             if (row_kind == "database_record" || row_kind == "reference_storage") {
-                // These source families have no normalized enrichment; keep their already-validated fields JSON
-                // verbatim so a million opaque rows do not each pay for a JSON DOM parse and dump.
-                telemetry::Span raw_record_span{"migration.ghidra.gzf.raw_record_import",
-                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                                "project"};
-                raw_record_span.attribute("recode.migration.source_table", table.name);
-                raw_record_span.attribute("recode.migration.entity_kind", row_kind);
+                // These are Ghidra's persistence/index rows, not canonical project entities. FROM REFS was
+                // normalized above; TO REFS, reverse BigRefList indexes, and unknown records have no independent
+                // projection representation. Only FromBigRefList_* carries additional logical references.
+                if (!table.name.starts_with("FromBigRefList_"))
+                    continue;
+
+                telemetry::Span reference_side_table_span{"migration.ghidra.gzf.reference_side_table_import",
+                                                          telemetry::current_operation_id(),
+                                                          telemetry::SpanKind::internal, "project"};
+                reference_side_table_span.attribute("recode.migration.source_table", table.name);
+                const auto requested_decode_workers = recommended_raw_record_worker_count(table.record_count);
                 std::uint64_t rows_completed{};
-                const auto scanned = GzfDatabaseReader::for_each_table_record(
-                    database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
-                        auto payload_json = serialize_raw_record_payload(table, row);
-                        const auto saved = emit(MigrationEntity{row_kind, source_id(table.name, row.key),
-                                                                std::move(payload_json)},
-                                                accept, progress);
-                        if (!saved)
-                            return std::unexpected(saved.error());
-                        // Ghidra's large outgoing-reference side tables contain targets absent from the inline list.
-                        if (table.name.starts_with("FromBigRefList_")) {
-                            const auto suffix = std::string_view{table.name}.substr(
-                                std::string_view{"FromBigRefList_"}.size());
-                            std::uint64_t source_key{};
-                            const auto [end, error] = std::from_chars(
-                                suffix.data(), suffix.data() + suffix.size(), source_key, 16);
-                            if (error != std::errc{} || end != suffix.data() + suffix.size())
-                                return std::unexpected(record_error(
-                                    "A GZF large source-reference table has an invalid address suffix",
-                                    table.name, row.key));
-                            const auto emitted = emit_big_reference(
-                                row, address_decoder->decode(source_key), row.key,
-                                *address_decoder, accept, progress);
-                            if (!emitted)
-                                return std::unexpected(emitted.error());
-                        }
+                const auto scanned = GzfDatabaseReader::for_each_table_record_parallel(
+                    database_path, table, requested_decode_workers,
+                    [&](GzfDatabaseRecord row) -> core::Result<void> {
+                        const auto suffix = std::string_view{table.name}.substr(
+                            std::string_view{"FromBigRefList_"}.size());
+                        std::uint64_t source_key{};
+                        const auto [end, error] = std::from_chars(
+                            suffix.data(), suffix.data() + suffix.size(), source_key, 16);
+                        if (error != std::errc{} || end != suffix.data() + suffix.size())
+                            return std::unexpected(record_error(
+                                "A GZF large source-reference table has an invalid address suffix",
+                                table.name, row.key));
+                        const auto emitted = emit_big_reference(
+                            row, address_decoder->decode(source_key), row.key,
+                            *address_decoder, accept, progress);
+                        if (!emitted)
+                            return std::unexpected(emitted.error());
                         table_progress.advance(++rows_completed);
                         return {};
                     });
                 if (!scanned) {
-                    raw_record_span.fail(scanned.error(), "scan_source_rows");
+                    reference_side_table_span.fail(scanned.error(), "scan_source_rows");
                     extraction_span.fail(scanned.error(), "scan_source_rows");
                     return std::unexpected(scanned.error());
                 }
                 table_progress.finish(rows_completed);
-                raw_record_span.attribute("recode.migration.source_rows_completed",
-                                          static_cast<std::int64_t>(rows_completed));
-                raw_record_span.result("completed");
+                reference_side_table_span.attribute("recode.migration.reference_side_rows_completed",
+                                                     static_cast<std::int64_t>(rows_completed));
+                reference_side_table_span.attribute("recode.migration.reference_side_decode_worker_count",
+                                                     static_cast<std::int64_t>(scanned->worker_count));
+                reference_side_table_span.attribute("recode.migration.reference_side_decode_duration_ms",
+                                                     scanned->decode_duration_ms);
+                reference_side_table_span.result("completed");
                 telemetry::log_required(
-                    telemetry::Severity::info, "project", "GZF raw-record import completed",
+                    telemetry::Severity::info, "project", "GZF reference side-table import completed",
                     std::array{telemetry::Field{"recode.migration.source_table", table.name},
-                               telemetry::Field{"recode.migration.entity_kind", row_kind},
-                               telemetry::Field{"recode.migration.source_rows_completed",
+                               telemetry::Field{"recode.migration.reference_side_rows_completed",
+                                                static_cast<std::int64_t>(rows_completed)},
+                               telemetry::Field{"recode.migration.reference_side_decode_worker_count",
+                                                static_cast<std::int64_t>(scanned->worker_count)},
+                               telemetry::Field{"recode.migration.reference_side_decode_duration_ms",
+                                                scanned->decode_duration_ms},
+                               telemetry::Field{"recode.migration.reference_entities_completed",
                                                 static_cast<std::int64_t>(rows_completed)}});
                 continue;
             }
@@ -1837,8 +2054,7 @@ public:
                         return std::unexpected(payload.error());
                     auto record_payload = std::move(*payload);
                     if (kind == "data_type") {
-                        // One descriptor per generated file keeps Global Search navigation aligned with Ghidra's
-                        // category tree and lets generated C++ include only the type headers it actually needs.
+                        // Share one generated header across a source category instead of creating one file per type.
                         const auto model = record_payload.find("model");
                         if (model == record_payload.end() || !model->is_object() ||
                             !model->contains("id") || !model->at("id").is_string())
@@ -1846,20 +2062,34 @@ public:
                                 "A normalized GZF datatype has no stable model identity", table.name, row.key));
                         auto& model_value = *model;
                         const auto type_id = model_value["id"].get<std::string>();
-                        auto file = imported_type_file_index.find(type_id);
-                        if (file == imported_type_file_index.end()) {
-                            const auto index = imported_type_files.size();
-                            imported_type_files.push_back(make_type_file(model_value));
-                            file = imported_type_file_index.emplace(type_id, index).first;
+                        auto file_index = imported_type_file_index.find(type_id);
+                        if (file_index == imported_type_file_index.end()) {
+                            const auto namespace_name = model_value.value("namespace_name", std::string{});
+                            const auto root_key = GzfTypeFileGrouping::root_key(namespace_name, table.name);
+                            const auto shard_count = type_file_grouping_plan.shard_count_by_root.find(root_key);
+                            const auto planned_shard_count =
+                                shard_count == type_file_grouping_plan.shard_count_by_root.end() ? 1U
+                                                                                                : shard_count->second;
+                            std::span<std::uint16_t> shard_type_counts;
+                            if (planned_shard_count > 1U) {
+                                auto [occupancy, inserted] = type_shard_occupancy.try_emplace(
+                                    root_key, planned_shard_count, std::uint16_t{});
+                                (void)inserted;
+                                shard_type_counts = std::span<std::uint16_t>{occupancy->second};
+                            }
+                            const auto type_file_group = GzfTypeFileGrouping::assign(
+                                namespace_name, table.name, row.key, planned_shard_count, shard_type_counts);
+                            auto group = imported_type_file_group_index.find(type_file_group.key);
+                            if (group == imported_type_file_group_index.end()) {
+                                const auto index = imported_type_files.size();
+                                imported_type_files.push_back(make_type_file(type_file_group, table.name));
+                                group = imported_type_file_group_index.emplace(type_file_group.key, index).first;
+                            }
+                            const auto index = group->second;
+                            imported_type_files[index].type_ids.push_back(type_id);
+                            file_index = imported_type_file_index.emplace(type_id, index).first;
                         }
-                        model_value["file_id"] = imported_type_files[file->second].id;
-                    }
-                    if (table.name == "File Bytes") {
-                        const auto bytes = source_index.file_bytes_contents(row.key);
-                        if (!bytes)
-                            return std::unexpected(bytes.error());
-                        record_payload["original_bytes_hex"] = hexadecimal_bytes(bytes->original);
-                        record_payload["modified_bytes_hex"] = hexadecimal_bytes(bytes->modified);
+                        model_value["file_id"] = imported_type_files[file_index->second].id;
                     }
                     if (table.name == "Data" && record_payload.contains("data_type_id") &&
                         record_payload.at("data_type_id").is_string()) {
@@ -1892,7 +2122,8 @@ public:
                         if (!literal)
                             return std::unexpected(literal.error());
                         if (literal->has_value()) {
-                            string_payload["string_value"] = **literal;
+                            string_payload["string_value"] = literal->value().first;
+                            string_payload["string_length"] = literal->value().second;
                             string_payload["string_value_status"] = "decoded_from_saved_memory";
                         } else {
                             string_payload["string_value_status"] = "memory_bytes_unavailable";
@@ -1912,6 +2143,131 @@ public:
                         "Unexpected row decoding error: " + std::string{error.what()}, table.name, row.key));
                 }
             };
+
+            const auto row_family = entity_kind(table.name);
+            if (row_family == "data_type" && table.record_count >= 512U) {
+                if (!data_type_worker_setup_attempted) {
+                    data_type_worker_setup_attempted = true;
+                    const auto requested_workers = recommended_data_type_worker_count(table.record_count);
+                    if (requested_workers >= 2U) {
+                        std::vector<SourceRecordIndex> readers;
+                        readers.reserve(requested_workers);
+                        for (std::size_t index{}; index < requested_workers; ++index) {
+                            auto reader = source_index.create_reader();
+                            if (!reader) {
+                                telemetry::log_required(
+                                    telemetry::Severity::warning, "project",
+                                    "GZF parallel datatype import unavailable; using serial source joins",
+                                    std::array{telemetry::Field{"recode.migration.worker_readers_created",
+                                                                static_cast<std::int64_t>(readers.size())},
+                                               telemetry::Field{"recode.migration.worker_reader_failure",
+                                                                reader.error().message}});
+                                readers.clear();
+                                break;
+                            }
+                            readers.push_back(std::move(*reader));
+                        }
+                        if (readers.size() >= 2U) {
+                            data_type_workers = std::make_unique<SourceRecordTransformWorkers<Json>>(
+                                std::move(readers), transform_data_type);
+                            data_type_worker_count = data_type_workers->worker_count();
+                            if (data_type_worker_count < 2U)
+                                data_type_workers.reset();
+                        }
+                    }
+                }
+
+                if (data_type_workers) {
+                    telemetry::Span data_type_span{"migration.ghidra.gzf.data_type_import",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "project"};
+                    data_type_span.attribute("recode.migration.source_table", table.name);
+                    data_type_span.attribute("recode.migration.data_type_worker_count",
+                                             static_cast<std::int64_t>(data_type_worker_count));
+                    active_data_type_table.store(&table, std::memory_order_release);
+                    constexpr std::size_t data_type_batch_row_limit{512U};
+                    constexpr std::size_t data_type_batch_source_byte_limit{2U * 1024U * 1024U};
+                    std::vector<GzfDatabaseRecord> batch;
+                    batch.reserve(data_type_batch_row_limit);
+                    std::size_t batch_source_bytes{};
+                    std::uint64_t table_transform_wall_ms{};
+                    std::uint64_t table_ordered_materialization_ms{};
+                    const auto flush_batch = [&]() -> core::Result<void> {
+                        if (batch.empty())
+                            return {};
+                        const auto transform_started = std::chrono::steady_clock::now();
+                        auto payloads = data_type_workers->transform_batch(batch);
+                        table_transform_wall_ms += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - transform_started)
+                                .count());
+                        if (!payloads)
+                            return std::unexpected(payloads.error());
+                        const auto ordered_started = std::chrono::steady_clock::now();
+                        for (std::size_t index{}; index < batch.size(); ++index) {
+                            auto row_payload = std::move((*payloads)[index]);
+                            const auto processed = process_row(batch[index], &row_payload);
+                            if (!processed)
+                                return processed;
+                        }
+                        table_ordered_materialization_ms += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - ordered_started)
+                                .count());
+                        ++data_type_parallel_batch_count;
+                        data_type_parallel_rows += batch.size();
+                        data_type_parallel_peak_batch_bytes = std::max(
+                            data_type_parallel_peak_batch_bytes, static_cast<std::uint64_t>(batch_source_bytes));
+                        batch.clear();
+                        batch_source_bytes = 0U;
+                        return {};
+                    };
+                    const auto scanned = source_index.for_each_record(
+                        table.name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                            const auto row_bytes = row.key.size() + row.fields_json.size();
+                            if (!batch.empty() &&
+                                (batch.size() >= data_type_batch_row_limit ||
+                                 row_bytes > data_type_batch_source_byte_limit -
+                                                 std::min(batch_source_bytes, data_type_batch_source_byte_limit))) {
+                                const auto flushed = flush_batch();
+                                if (!flushed)
+                                    return flushed;
+                            }
+                            batch.push_back(row);
+                            batch_source_bytes += row_bytes;
+                            return batch.size() >= data_type_batch_row_limit ||
+                                           batch_source_bytes >= data_type_batch_source_byte_limit
+                                       ? flush_batch()
+                                       : core::Result<void>{};
+                        });
+                    if (!scanned) {
+                        data_type_span.fail(scanned.error(), "scan_datatype_rows");
+                        extraction_span.fail(scanned.error(), "scan_datatype_rows");
+                        return std::unexpected(scanned.error());
+                    }
+                    const auto flushed = flush_batch();
+                    if (!flushed) {
+                        data_type_span.fail(flushed.error(), "transform_datatype_rows");
+                        extraction_span.fail(flushed.error(), "transform_datatype_rows");
+                        return std::unexpected(flushed.error());
+                    }
+                    table_progress.finish(table_rows_scanned);
+                    data_type_parallel_transform_wall_ms += table_transform_wall_ms;
+                    data_type_parallel_ordered_materialization_ms += table_ordered_materialization_ms;
+                    data_type_span.attribute("recode.migration.data_type_rows_completed",
+                                             static_cast<std::int64_t>(table_rows_scanned));
+                    data_type_span.attribute("recode.migration.data_type_transform_wall_ms",
+                                             static_cast<std::int64_t>(table_transform_wall_ms));
+                    data_type_span.attribute("recode.migration.data_type_ordered_materialization_ms",
+                                             static_cast<std::int64_t>(table_ordered_materialization_ms));
+                    data_type_span.attribute("recode.migration.data_type_batch_row_limit",
+                                             static_cast<std::int64_t>(data_type_batch_row_limit));
+                    data_type_span.attribute("recode.migration.data_type_batch_source_byte_limit",
+                                             static_cast<std::int64_t>(data_type_batch_source_byte_limit));
+                    data_type_span.result("parallel_completed");
+                    continue;
+                }
+            }
 
             if (table.name == "Data") {
                 const auto requested_workers = recommended_data_worker_count(table.record_count);
@@ -2033,8 +2389,11 @@ public:
 
         std::ranges::sort(imported_type_files, {}, &ImportedTypeFile::relative_path);
         for (const auto& type_file : imported_type_files) {
+            Json type_ids = Json::array();
+            for (const auto& type_id : type_file.type_ids)
+                type_ids.push_back(type_id);
             Json binding{{"id", type_file.id}, {"relative_path", type_file.relative_path},
-                         {"type_ids", Json::array({type_file.type_id})}, {"readonly", true}, {"revision", 0U}};
+                         {"type_ids", std::move(type_ids)}, {"readonly", true}, {"revision", 0U}};
             const auto emitted = emit(MigrationEntity{
                 "data_type_file", "ghidra-type-file." + type_file.id,
                 Json{{"schema_version", 1}, {"model", std::move(binding)}}.dump()},
@@ -2129,6 +2488,40 @@ public:
                                   bounded_cache_count(memory_range_cache_stats.misses));
         extraction_span.attribute("recode.migration.memory_range_cache_peak_bytes",
                                   bounded_cache_count(memory_range_cache_stats.peak_bytes));
+        extraction_span.attribute("recode.migration.instruction_memory_window_hits",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_hits));
+        extraction_span.attribute("recode.migration.instruction_memory_window_misses",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_misses));
+        extraction_span.attribute("recode.migration.instruction_memory_window_peak_bytes",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_peak_bytes));
+        extraction_span.attribute("recode.migration.data_type_worker_count",
+                                  static_cast<std::int64_t>(data_type_worker_count));
+        extraction_span.attribute("recode.migration.data_type_parallel_rows",
+                                  bounded_cache_count(data_type_parallel_rows));
+        extraction_span.attribute("recode.migration.data_type_parallel_batch_count",
+                                  bounded_cache_count(data_type_parallel_batch_count));
+        extraction_span.attribute("recode.migration.data_type_parallel_peak_batch_source_bytes",
+                                  bounded_cache_count(data_type_parallel_peak_batch_bytes));
+        extraction_span.attribute("recode.migration.data_type_parallel_transform_wall_ms",
+                                  bounded_cache_count(data_type_parallel_transform_wall_ms));
+        extraction_span.attribute("recode.migration.data_type_parallel_ordered_materialization_ms",
+                                  bounded_cache_count(data_type_parallel_ordered_materialization_ms));
+        if (data_type_parallel_rows > 0U) {
+            telemetry::log_required(
+                telemetry::Severity::info, "project", "GZF datatype row transforms completed",
+                std::array{telemetry::Field{"recode.migration.data_type_worker_count",
+                                            static_cast<std::int64_t>(data_type_worker_count)},
+                           telemetry::Field{"recode.migration.data_type_parallel_rows",
+                                            bounded_cache_count(data_type_parallel_rows)},
+                           telemetry::Field{"recode.migration.data_type_parallel_batch_count",
+                                            bounded_cache_count(data_type_parallel_batch_count)},
+                           telemetry::Field{"recode.migration.data_type_parallel_peak_batch_source_bytes",
+                                            bounded_cache_count(data_type_parallel_peak_batch_bytes)},
+                           telemetry::Field{"recode.migration.data_type_parallel_transform_wall_ms",
+                                            bounded_cache_count(data_type_parallel_transform_wall_ms)},
+                           telemetry::Field{"recode.migration.data_type_parallel_ordered_materialization_ms",
+                                            bounded_cache_count(data_type_parallel_ordered_materialization_ms)}});
+        }
         telemetry::log_required(
             telemetry::Severity::info, "project", "GZF memory-range cache completed",
             std::array{telemetry::Field{"recode.migration.memory_range_cache_hits",
@@ -2138,7 +2531,15 @@ public:
                        telemetry::Field{"recode.migration.memory_range_cache_peak_bytes",
                                         bounded_cache_count(memory_range_cache_stats.peak_bytes)},
                        telemetry::Field{"recode.migration.memory_range_cache_limit_bytes",
-                                        static_cast<std::int64_t>(maximum_cached_memory_range_bytes)}});
+                                        static_cast<std::int64_t>(maximum_cached_memory_range_bytes)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_hits",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_hits)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_misses",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_misses)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_peak_bytes",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_peak_bytes)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_limit_bytes",
+                                        static_cast<std::int64_t>(instruction_memory_window_capacity_bytes)}});
         extraction_span.result("completed");
         return manifest;
     }
@@ -2178,6 +2579,8 @@ private:
     static constexpr std::size_t maximum_calling_convention_lookup_entries{4'096U};
     /// Keeps repeated string reads from copying large memory rows while bounding retained bytes to one 32 MiB range.
     static constexpr std::size_t maximum_cached_memory_range_bytes{32U * 1024U * 1024U};
+    /// Bounds exact GZF instruction-byte sampling to one 64 KiB rolling window regardless of memory-block size.
+    static constexpr std::size_t instruction_memory_window_capacity_bytes{64U * 1024U};
 
     /// Retains only hot function joins so large imports avoid hundreds of thousands of random SQLite probes.
     /// Symbol fields and body ranges are immutable after source indexing; worker readers share this bounded cache.
@@ -2445,6 +2848,12 @@ private:
             std::uint64_t misses{};
             /// Largest range retained in the cache during this extraction, in bytes.
             std::uint64_t peak_bytes{};
+            /// Instruction rows served from the fixed-size current-memory window.
+            std::uint64_t instruction_window_hits{};
+            /// Instruction rows that loaded a new fixed-size memory window from the staged SQLite index.
+            std::uint64_t instruction_window_misses{};
+            /// Largest instruction-memory window retained by the source index.
+            std::uint64_t instruction_window_peak_bytes{};
         };
 
         /// Creates a unique temporary SQLite database and initializes bounded-cache staging tables.
@@ -2542,6 +2951,10 @@ private:
               function_range_insert_(std::exchange(other.function_range_insert_, nullptr)),
               source_scan_(std::exchange(other.source_scan_, nullptr)),
               nested_source_scan_(std::exchange(other.nested_source_scan_, nullptr)),
+              receiver_class_insert_(std::exchange(other.receiver_class_insert_, nullptr)),
+              receiver_pointer_insert_(std::exchange(other.receiver_pointer_insert_, nullptr)),
+              receiver_class_lookup_(std::exchange(other.receiver_class_lookup_, nullptr)),
+              receiver_pointer_lookup_(std::exchange(other.receiver_pointer_lookup_, nullptr)),
               source_lookup_(std::exchange(other.source_lookup_, nullptr)),
               distinct_source_key_count_(std::exchange(other.distinct_source_key_count_, nullptr)),
               related_scan_(std::exchange(other.related_scan_, nullptr)),
@@ -2552,11 +2965,20 @@ private:
               file_bytes_slice_(std::exchange(other.file_bytes_slice_, nullptr)),
               memory_range_insert_(std::exchange(other.memory_range_insert_, nullptr)),
               memory_range_lookup_(std::exchange(other.memory_range_lookup_, nullptr)),
+              instruction_memory_range_lookup_(std::exchange(other.instruction_memory_range_lookup_, nullptr)),
+              instruction_memory_window_slice_(std::exchange(other.instruction_memory_window_slice_, nullptr)),
               memory_range_cache_bytes_(std::move(other.memory_range_cache_bytes_)),
               memory_range_cache_start_address_(std::exchange(other.memory_range_cache_start_address_, 0U)),
               memory_range_cache_hits_(std::exchange(other.memory_range_cache_hits_, 0U)),
               memory_range_cache_misses_(std::exchange(other.memory_range_cache_misses_, 0U)),
               memory_range_cache_peak_bytes_(std::exchange(other.memory_range_cache_peak_bytes_, 0U)),
+              instruction_memory_window_bytes_(std::move(other.instruction_memory_window_bytes_)),
+              instruction_memory_window_start_address_(
+                  std::exchange(other.instruction_memory_window_start_address_, 0U)),
+              instruction_memory_window_hits_(std::exchange(other.instruction_memory_window_hits_, 0U)),
+              instruction_memory_window_misses_(std::exchange(other.instruction_memory_window_misses_, 0U)),
+              instruction_memory_window_peak_bytes_(
+                  std::exchange(other.instruction_memory_window_peak_bytes_, 0U)),
               function_metadata_cache_(std::move(other.function_metadata_cache_)),
               namespace_path_cache_(std::move(other.namespace_path_cache_)),
               category_path_cache_(std::move(other.category_path_cache_)),
@@ -2702,7 +3124,9 @@ private:
         /// Returns cache activity for repeated strings stored in the same initialized memory range.
         /// @return Lookup hits, misses, and the largest range retained during this extraction.
         [[nodiscard]] MemoryRangeCacheStats memory_range_cache_stats() const noexcept {
-            return {memory_range_cache_hits_, memory_range_cache_misses_, memory_range_cache_peak_bytes_};
+            return {memory_range_cache_hits_, memory_range_cache_misses_, memory_range_cache_peak_bytes_,
+                    instruction_memory_window_hits_, instruction_memory_window_misses_,
+                    instruction_memory_window_peak_bytes_};
         }
 
         /// Returns aggregate function metadata cache counters shared by this connection and all worker readers.
@@ -2984,6 +3408,178 @@ private:
             return {};
         }
 
+        /// Starts one transaction that builds compact indexed receiver metadata from the staged source tables.
+        /// @return Success when receiver rows may be inserted, or a source-index state diagnostic.
+        [[nodiscard]] core::Result<void> begin_receiver_type_index_writes() {
+            if (write_transaction_open_ || !source_indexes_created_)
+                return std::unexpected(storage_error(
+                    "The GZF receiver-type index requires a committed source-row index", database_));
+            const auto begun = execute("BEGIN IMMEDIATE;");
+            if (!begun)
+                return begun;
+            write_transaction_open_ = true;
+            return {};
+        }
+
+        /// Adds one class datatype to the disk-backed receiver-resolution index.
+        [[nodiscard]] core::Result<void> insert_receiver_class_type(
+            std::string_view category_path, std::string_view class_name,
+            std::uint64_t type_id, std::uint64_t category_id) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF receiver-type index is not writable", database_));
+            constexpr std::string_view sql{
+                "INSERT INTO receiver_class_types(category_path,class_name,type_id,category_id) VALUES(?,?,?,?);"};
+            if (!prepare_cached(receiver_class_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF receiver class write", database_));
+            reset_statement(receiver_class_insert_);
+            const auto bound = bind_text(receiver_class_insert_, 1, category_path) &&
+                               bind_text(receiver_class_insert_, 2, class_name) &&
+                               bind_text(receiver_class_insert_, 3, std::to_string(type_id)) &&
+                               bind_text(receiver_class_insert_, 4, std::to_string(category_id));
+            const auto step = bound ? sqlite3_step(receiver_class_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to stage a GZF receiver class", database_);
+                reset_statement(receiver_class_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(receiver_class_insert_);
+            return {};
+        }
+
+        /// Adds one pointer datatype to the disk-backed receiver-resolution index.
+        [[nodiscard]] core::Result<void> insert_receiver_pointer_type(
+            std::uint64_t referenced_type_id, std::uint64_t category_id, std::uint64_t pointer_type_id) {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF receiver-type index is not writable", database_));
+            constexpr std::string_view sql{
+                "INSERT INTO receiver_pointer_types(referenced_type_id,category_id,pointer_type_id) VALUES(?,?,?);"};
+            if (!prepare_cached(receiver_pointer_insert_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF receiver pointer write", database_));
+            reset_statement(receiver_pointer_insert_);
+            const auto bound = bind_text(receiver_pointer_insert_, 1, std::to_string(referenced_type_id)) &&
+                               bind_text(receiver_pointer_insert_, 2, std::to_string(category_id)) &&
+                               bind_text(receiver_pointer_insert_, 3, std::to_string(pointer_type_id));
+            const auto step = bound ? sqlite3_step(receiver_pointer_insert_) : SQLITE_TOOBIG;
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to stage a GZF receiver pointer", database_);
+                reset_statement(receiver_pointer_insert_);
+                return std::unexpected(error);
+            }
+            reset_statement(receiver_pointer_insert_);
+            return {};
+        }
+
+        /// Commits receiver metadata and bulk-builds its two bounded lookup indexes.
+        [[nodiscard]] core::Result<void> finish_receiver_type_index_writes() {
+            if (!write_transaction_open_)
+                return std::unexpected(storage_error("The GZF receiver-type index is not writable", database_));
+            const auto finished = execute(
+                "CREATE INDEX receiver_class_types_by_name ON receiver_class_types(category_path,class_name);"
+                "CREATE INDEX receiver_pointer_types_by_target ON "
+                "receiver_pointer_types(referenced_type_id,category_id);"
+                "COMMIT;");
+            if (!finished)
+                return finished;
+            write_transaction_open_ = false;
+            return {};
+        }
+
+        /// Finds a unique class datatype by its exact normalized category and name; duplicates are ambiguous.
+        [[nodiscard]] core::Result<std::optional<std::pair<std::uint64_t, std::uint64_t>>>
+        receiver_class_type(std::string_view category_path, std::string_view class_name) {
+            constexpr std::string_view sql{
+                "SELECT type_id,category_id FROM receiver_class_types WHERE category_path=? AND class_name=? LIMIT 2;"};
+            if (!prepare_cached(receiver_class_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF receiver class lookup", database_));
+            reset_statement(receiver_class_lookup_);
+            if (!bind_text(receiver_class_lookup_, 1, category_path) ||
+                !bind_text(receiver_class_lookup_, 2, class_name)) {
+                reset_statement(receiver_class_lookup_);
+                return std::unexpected(storage_error("A GZF receiver class key exceeds SQLite's supported size"));
+            }
+            const auto step = sqlite3_step(receiver_class_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(receiver_class_lookup_);
+                return std::optional<std::pair<std::uint64_t, std::uint64_t>>{};
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to query the GZF receiver class index", database_);
+                reset_statement(receiver_class_lookup_);
+                return std::unexpected(error);
+            }
+            const auto type_text = column_text(receiver_class_lookup_, 0);
+            const auto category_text = column_text(receiver_class_lookup_, 1);
+            const auto duplicate_step = sqlite3_step(receiver_class_lookup_);
+            if (duplicate_step == SQLITE_ROW) {
+                reset_statement(receiver_class_lookup_);
+                return std::optional<std::pair<std::uint64_t, std::uint64_t>>{};
+            }
+            if (duplicate_step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to finish the GZF receiver class lookup", database_);
+                reset_statement(receiver_class_lookup_);
+                return std::unexpected(error);
+            }
+            reset_statement(receiver_class_lookup_);
+            if (!type_text || !category_text)
+                return std::unexpected(storage_error("A GZF receiver class index row is malformed", database_));
+            std::uint64_t type_id{};
+            std::uint64_t category_id{};
+            const auto [type_end, type_error] =
+                std::from_chars(type_text->data(), type_text->data() + type_text->size(), type_id);
+            const auto [category_end, category_error] =
+                std::from_chars(category_text->data(), category_text->data() + category_text->size(), category_id);
+            if (type_error != std::errc{} || type_end != type_text->data() + type_text->size() ||
+                category_error != std::errc{} || category_end != category_text->data() + category_text->size())
+                return std::unexpected(storage_error("A GZF receiver class index contains invalid IDs", database_));
+            return std::optional{std::pair{type_id, category_id}};
+        }
+
+        /// Finds a unique pointer datatype for one referenced class and category; duplicate pointers are ambiguous.
+        [[nodiscard]] core::Result<std::optional<std::uint64_t>> receiver_pointer_type(
+            std::uint64_t referenced_type_id, std::uint64_t category_id) {
+            constexpr std::string_view sql{
+                "SELECT pointer_type_id FROM receiver_pointer_types WHERE referenced_type_id=? AND category_id=? "
+                "LIMIT 2;"};
+            if (!prepare_cached(receiver_pointer_lookup_, sql))
+                return std::unexpected(storage_error("Unable to prepare a GZF receiver pointer lookup", database_));
+            reset_statement(receiver_pointer_lookup_);
+            if (!bind_text(receiver_pointer_lookup_, 1, std::to_string(referenced_type_id)) ||
+                !bind_text(receiver_pointer_lookup_, 2, std::to_string(category_id))) {
+                reset_statement(receiver_pointer_lookup_);
+                return std::unexpected(storage_error("A GZF receiver pointer key exceeds SQLite's supported size"));
+            }
+            const auto step = sqlite3_step(receiver_pointer_lookup_);
+            if (step == SQLITE_DONE) {
+                reset_statement(receiver_pointer_lookup_);
+                return std::optional<std::uint64_t>{};
+            }
+            if (step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to query the GZF receiver pointer index", database_);
+                reset_statement(receiver_pointer_lookup_);
+                return std::unexpected(error);
+            }
+            const auto pointer_text = column_text(receiver_pointer_lookup_, 0);
+            const auto duplicate_step = sqlite3_step(receiver_pointer_lookup_);
+            if (duplicate_step == SQLITE_ROW) {
+                reset_statement(receiver_pointer_lookup_);
+                return std::optional<std::uint64_t>{};
+            }
+            if (duplicate_step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to finish the GZF receiver pointer lookup", database_);
+                reset_statement(receiver_pointer_lookup_);
+                return std::unexpected(error);
+            }
+            reset_statement(receiver_pointer_lookup_);
+            if (!pointer_text)
+                return std::unexpected(storage_error("A GZF receiver pointer index row is malformed", database_));
+            std::uint64_t pointer_id{};
+            const auto [end, error] = std::from_chars(pointer_text->data(), pointer_text->data() + pointer_text->size(),
+                                                      pointer_id);
+            if (error != std::errc{} || end != pointer_text->data() + pointer_text->size())
+                return std::unexpected(storage_error("A GZF receiver pointer index contains an invalid ID", database_));
+            return std::optional{pointer_id};
+        }
+
         /// Starts a bounded-cache transaction for reconstructed file and initialized-memory byte blobs.
         /// @return Success when SQLite begins the cache write transaction, or a disk/index diagnostic.
         [[nodiscard]] core::Result<void> begin_artifact_writes() {
@@ -3023,12 +3619,13 @@ private:
             return {};
         }
 
-        /// Loads one FileBytes object for its single lossless migration entity.
+        /// Loads only the original FileBytes view used to materialize the primary input executable.
         /// @param source_key Source FileBytes table primary key.
-        /// @return Original and current byte vectors for that row, or a missing/corrupt-cache diagnostic.
-        [[nodiscard]] core::Result<GzfFileBytesContents> file_bytes_contents(std::string_view source_key) {
+        /// @return Original byte vector for that row, or a missing/corrupt-cache diagnostic.
+        [[nodiscard]] core::Result<std::vector<std::uint8_t>> file_bytes_original_contents(
+            std::string_view source_key) {
             constexpr std::string_view sql{
-                "SELECT original_bytes,modified_bytes FROM file_bytes_content WHERE source_key=?;"};
+                "SELECT original_bytes FROM file_bytes_content WHERE source_key=?;"};
             if (!prepare_cached(file_bytes_lookup_, sql))
                 return std::unexpected(storage_error("Unable to prepare a GZF File Bytes cache lookup", database_));
             reset_statement(file_bytes_lookup_);
@@ -3047,11 +3644,10 @@ private:
                 return std::unexpected(error);
             }
             const auto original = column_blob(file_bytes_lookup_, 0);
-            const auto modified = column_blob(file_bytes_lookup_, 1);
             reset_statement(file_bytes_lookup_);
-            if (!original || !modified)
-                return std::unexpected(storage_error("A staged GZF File Bytes payload contains a null blob"));
-            return GzfFileBytesContents{*original, *modified};
+            if (!original)
+                return std::unexpected(storage_error("A staged GZF File Bytes payload contains a null original blob"));
+            return *original;
         }
 
         /// Reads only the requested portion of one current FileBytes view for an initialized sub-block.
@@ -3116,6 +3712,104 @@ private:
             }
             reset_statement(memory_range_insert_);
             return {};
+        }
+
+        /// Samples up to one maximum instruction from initialized Ghidra memory using a 64 KiB rolling window.
+        /// @param address Default-space address of the saved instruction row.
+        /// @return A bounded exact-byte sample, or a storage diagnostic; missing/uninitialized memory returns empty.
+        [[nodiscard]] core::Result<GzfInstructionBytes> instruction_bytes_at(std::uint64_t address) {
+            constexpr auto instruction_window_bytes = GzfEntityExtractor::instruction_memory_window_capacity_bytes;
+            const auto copy_sample = [&](std::uint64_t window_start,
+                                         std::span<const std::uint8_t> window) noexcept {
+                GzfInstructionBytes sample;
+                if (address < window_start || address - window_start >= window.size())
+                    return sample;
+                const auto offset = static_cast<std::size_t>(address - window_start);
+                const auto count = std::min(GzfInstructionBytes::capacity, window.size() - offset);
+                std::ranges::copy(window.subspan(offset, count), sample.values.begin());
+                sample.size = static_cast<std::uint8_t>(count);
+                return sample;
+            };
+            if (!instruction_memory_window_bytes_.empty() && address >= instruction_memory_window_start_address_ &&
+                address - instruction_memory_window_start_address_ < instruction_memory_window_bytes_.size()) {
+                ++instruction_memory_window_hits_;
+                return copy_sample(instruction_memory_window_start_address_, instruction_memory_window_bytes_);
+            }
+            ++instruction_memory_window_misses_;
+
+            constexpr std::string_view range_sql{
+                "SELECT row_id,start_address,byte_count FROM memory_byte_ranges "
+                "WHERE start_address<=? ORDER BY start_address DESC,row_id DESC LIMIT 1;"};
+            if (!prepare_cached(instruction_memory_range_lookup_, range_sql))
+                return std::unexpected(storage_error("Unable to prepare an exact GZF instruction-memory lookup",
+                                                     database_));
+            reset_statement(instruction_memory_range_lookup_);
+            const auto encoded_address = encode_address(address);
+            if (!bind_blob(instruction_memory_range_lookup_, 1, encoded_address)) {
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(storage_error("Unable to bind an exact GZF instruction-memory lookup",
+                                                     database_));
+            }
+            const auto range_step = sqlite3_step(instruction_memory_range_lookup_);
+            if (range_step == SQLITE_DONE) {
+                reset_statement(instruction_memory_range_lookup_);
+                return GzfInstructionBytes{};
+            }
+            if (range_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read the GZF instruction-memory range index", database_);
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(error);
+            }
+            const auto range_row_id = sqlite3_column_int64(instruction_memory_range_lookup_, 0);
+            const auto range_start = column_blob(instruction_memory_range_lookup_, 1);
+            const auto range_size = sqlite3_column_int64(instruction_memory_range_lookup_, 2);
+            reset_statement(instruction_memory_range_lookup_);
+            if (range_row_id <= 0 || !range_start || range_start->size() != 8U || range_size <= 0)
+                return std::unexpected(storage_error("A GZF instruction-memory range index row is malformed"));
+            const auto start_address = decode_address(*range_start);
+            const auto byte_count = static_cast<std::uint64_t>(range_size);
+            if (address < start_address || address - start_address >= byte_count)
+                return GzfInstructionBytes{};
+
+            const auto relative_address = address - start_address;
+            const auto window_offset = relative_address / instruction_window_bytes * instruction_window_bytes;
+            const auto window_length = static_cast<std::size_t>(
+                std::min<std::uint64_t>(instruction_window_bytes, byte_count - window_offset));
+            constexpr std::string_view slice_sql{
+                "SELECT substr(bytes,?,?) FROM memory_byte_ranges WHERE row_id=?;"};
+            if (!prepare_cached(instruction_memory_window_slice_, slice_sql))
+                return std::unexpected(storage_error("Unable to prepare a bounded GZF instruction-memory slice",
+                                                     database_));
+            reset_statement(instruction_memory_window_slice_);
+            const bool slice_bound =
+                sqlite3_bind_int64(instruction_memory_window_slice_, 1,
+                                   static_cast<sqlite3_int64>(window_offset + 1U)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 2,
+                                   static_cast<sqlite3_int64>(window_length)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 3, range_row_id) == SQLITE_OK;
+            if (!slice_bound) {
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(storage_error("Unable to bind a bounded GZF instruction-memory slice",
+                                                     database_));
+            }
+            const auto slice_step = sqlite3_step(instruction_memory_window_slice_);
+            if (slice_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a bounded GZF instruction-memory slice", database_);
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(error);
+            }
+            auto window = column_blob(instruction_memory_window_slice_, 0);
+            reset_statement(instruction_memory_window_slice_);
+            if (!window || window->size() != window_length)
+                return std::unexpected(storage_error("A bounded GZF instruction-memory slice is incomplete"));
+            if (window_offset > std::numeric_limits<std::uint64_t>::max() - start_address)
+                return std::unexpected(storage_error("A GZF instruction-memory window address overflows"));
+            instruction_memory_window_start_address_ = start_address + window_offset;
+            instruction_memory_window_bytes_ = std::move(*window);
+            instruction_memory_window_peak_bytes_ =
+                std::max(instruction_memory_window_peak_bytes_,
+                         static_cast<std::uint64_t>(instruction_memory_window_bytes_.size()));
+            return copy_sample(instruction_memory_window_start_address_, instruction_memory_window_bytes_);
         }
 
         /// Looks up the initialized range containing one address and loads only that range for string decoding.
@@ -3484,6 +4178,10 @@ private:
                 "CREATE TABLE named_data_symbol_addresses(address_key TEXT PRIMARY KEY) WITHOUT ROWID; "
                 "CREATE TABLE named_data_symbol_types(address_key TEXT PRIMARY KEY,type_identity TEXT NOT NULL) "
                 "WITHOUT ROWID; "
+                "CREATE TABLE receiver_class_types(category_path TEXT NOT NULL,class_name TEXT NOT NULL,"
+                "type_id TEXT NOT NULL,category_id TEXT NOT NULL); "
+                "CREATE TABLE receiver_pointer_types(referenced_type_id TEXT NOT NULL,category_id TEXT NOT NULL,"
+                "pointer_type_id TEXT NOT NULL); "
                 "CREATE TABLE function_body_ranges(row_id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,"
                 "start_key TEXT NOT NULL,end_key TEXT NOT NULL); "
                 "CREATE TABLE file_bytes_content(row_id INTEGER PRIMARY KEY,source_key TEXT NOT NULL UNIQUE,"
@@ -3521,13 +4219,16 @@ private:
 
         /// Finalizes all prepared statements before the connection is closed.
         void finalize_statements() {
-            for (auto* statement : {source_row_insert_, named_data_symbol_address_insert_,
+                for (auto* statement : {source_row_insert_, named_data_symbol_address_insert_,
                                      named_data_symbol_lookup_, named_symbol_data_type_insert_,
                                      named_symbol_data_type_lookup_, function_range_insert_, source_scan_, nested_source_scan_,
+                                     receiver_class_insert_, receiver_pointer_insert_, receiver_class_lookup_,
+                                     receiver_pointer_lookup_,
                                      source_lookup_, distinct_source_key_count_, related_scan_,
                                      function_parameter_scan_, function_range_scan_, file_bytes_insert_,
                                      file_bytes_lookup_, file_bytes_slice_,
-                                     memory_range_insert_, memory_range_lookup_}) {
+                                     memory_range_insert_, memory_range_lookup_,
+                                     instruction_memory_range_lookup_, instruction_memory_window_slice_}) {
                 if (statement != nullptr)
                     static_cast<void>(sqlite3_finalize(statement));
             }
@@ -3660,6 +4361,11 @@ private:
         sqlite3_stmt* source_scan_{};
         /// Independent ordered scan cursor for bounded nested lookups made while the primary row scan stays active.
         sqlite3_stmt* nested_source_scan_{};
+        /// Reused writes and indexed lookups for normalized implicit receiver classes and pointer datatypes.
+        sqlite3_stmt* receiver_class_insert_{};
+        sqlite3_stmt* receiver_pointer_insert_{};
+        sqlite3_stmt* receiver_class_lookup_{};
+        sqlite3_stmt* receiver_pointer_lookup_{};
         /// Reused indexed source-table primary-key lookup for entity joins.
         sqlite3_stmt* source_lookup_{};
         /// Reused covering-index aggregate for exact datatype header progress totals.
@@ -3682,6 +4388,10 @@ private:
         sqlite3_stmt* memory_range_insert_{};
         /// Reused indexed lookup statement for the range containing one string address.
         sqlite3_stmt* memory_range_lookup_{};
+        /// Reused indexed metadata lookup for the initialized-memory range containing an instruction address.
+        sqlite3_stmt* instruction_memory_range_lookup_{};
+        /// Reused bounded substring query that loads a fixed-size window from one staged memory range.
+        sqlite3_stmt* instruction_memory_window_slice_{};
         /// Most recently used memory range; its single-entry budget prevents string rows from copying the same BLOB.
         std::shared_ptr<const std::vector<std::uint8_t>> memory_range_cache_bytes_;
         /// Start address belonging to memory_range_cache_bytes_.
@@ -3691,6 +4401,14 @@ private:
         std::uint64_t memory_range_cache_misses_{};
         /// Largest retained byte count; the single-entry cache never exceeds maximum_cached_memory_range_bytes.
         std::uint64_t memory_range_cache_peak_bytes_{};
+        /// One rolling initialized-memory window used only while copying exact GZF instruction bytes.
+        std::vector<std::uint8_t> instruction_memory_window_bytes_;
+        /// Inclusive starting address of instruction_memory_window_bytes_.
+        std::uint64_t instruction_memory_window_start_address_{};
+        /// Aggregate instruction-memory window outcomes emitted once after extraction.
+        std::uint64_t instruction_memory_window_hits_{};
+        std::uint64_t instruction_memory_window_misses_{};
+        std::uint64_t instruction_memory_window_peak_bytes_{};
         /// Shared immutable function joins within explicit symbol and body-range memory budgets.
         std::shared_ptr<FunctionMetadataCache> function_metadata_cache_;
         /// Bounded namespace ID to resolved path cache; repeated function/symbol namespaces avoid SQLite joins.
@@ -4197,7 +4915,10 @@ private:
             : handler_(handler), totals_(std::move(totals)) {
             started_at_ = std::chrono::steady_clock::now();
             last_telemetry_log_ = started_at_;
-            for (const auto& [kind, count] : totals_)
+            for (const auto& [kind, count] : totals_) {
+                families_.emplace(kind, MigrationEntityProgress{
+                    kind, display_name(kind), 0U, count, count == 0U});
+                order_.push_back(kind);
                 telemetry::log_required(
                     telemetry::Severity::info, "project", "GZF migration entity family planned",
                     std::array{telemetry::Field{"recode.migration.phase", std::string{"entity_extraction"}},
@@ -4207,9 +4928,10 @@ private:
                                                 static_cast<std::int64_t>(std::min<std::uint64_t>(
                                                     count, static_cast<std::uint64_t>(
                                                                std::numeric_limits<std::int64_t>::max())))}});
+            }
             if (handler_)
                 handler_(MigrationProgressSnapshot{"extraction", "Reading saved Ghidra Program tables", {}, 0U,
-                                                   total_work(), {}});
+                                                   total_work(), visible_entities()});
             log_progress("", "started", started_at_);
         }
 
@@ -4388,9 +5110,8 @@ private:
                 {"instruction", "Instructions"}, {"instruction_prototype", "Instruction prototypes"},
                 {"defined_data", "Defined data"}, {"string", "String data"}, {"bookmark", "Bookmarks"},
                 {"comment", "Comments"}, {"comment_history", "Comment history"},
-                {"reference_storage", "Reference tables"},
                 {"source_file", "Source files"}, {"source_location", "Source locations"},
-                {"relocation", "Relocations"}, {"database_record", "Other Ghidra records"},
+                {"relocation", "Relocations"},
             };
             const auto found = labels.find(std::string{kind});
             return found == labels.end() ? std::string{kind} : found->second;
@@ -4507,14 +5228,13 @@ private:
         return "database_record";
     }
 
-    /// Counts staged datatype keys with SQLite's disk-backed DISTINCT query before reporting exact header progress.
-    /// Ghidra datatype table keys encode globally stable IDs, so duplicate keys across managers share one canonical
-    /// ReCode identity; the special void mapping changes that identity's spelling but not its cardinality.
+    /// Counts source-header groups and plans bounded category shards before publishing migration progress.
     /// @param catalog Validated MasterTable descriptors for the source Program database.
     /// @param source_index Disk-backed manager index containing the already staged datatype primary rows.
-    /// @return Unique canonical datatype count, or the first malformed key/index diagnostic.
-    [[nodiscard]] static core::Result<std::uint64_t> count_unique_type_file_bindings(
+    /// @return Stable shard counts and the exact number of generated headers.
+    [[nodiscard]] static core::Result<TypeFileGroupingPlan> count_unique_type_file_groups(
         const std::vector<GzfTableDescriptor>& catalog, SourceRecordIndex& source_index) {
+        static constexpr std::size_t maximum_source_key_cache_entries{131'072U};
         telemetry::Span count_span{"migration.ghidra.gzf.count_type_headers", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "project"};
         static constexpr std::array<std::string_view, 7U> type_tables{
@@ -4532,24 +5252,85 @@ private:
         }
         GzfScanProgress scan_progress{"type_file_count", "datatype source tables", source_rows_total,
                                        "unique_type_headers_found"};
-        const auto count = source_index.count_distinct_source_keys(type_tables);
-        if (!count) {
-            count_span.fail(count.error(), "count_type_headers");
-            return std::unexpected(count.error());
+        std::unordered_set<std::string> seen_type_source_keys;
+        seen_type_source_keys.reserve(
+            static_cast<std::size_t>(std::min<std::uint64_t>(source_rows_total, maximum_source_key_cache_entries)));
+        std::unordered_map<std::string, std::uint64_t> category_type_counts;
+        std::set<std::string> source_header_groups;
+        std::uint64_t source_rows_scanned{};
+        for (const auto& table : catalog) {
+            if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
+                continue;
+            const auto table_name = std::string_view{table.name};
+            const auto scanned = source_index.for_each_record(
+                table_name, [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                    const auto [key_position, first_source_key] = seen_type_source_keys.emplace(row.key);
+                    (void)key_position;
+                    if (first_source_key) {
+                        if (seen_type_source_keys.size() > maximum_source_key_cache_entries)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_mismatch,
+                                "The GZF datatype catalog exceeds the bounded category-grouping prepass",
+                                "Retry with no more than 131,072 distinct datatype manager rows."));
+                        const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                                     .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                                   .value_or(0U));
+                        const auto category_path = resolve_category_path(source_index, category_id);
+                        if (!category_path)
+                            return std::unexpected(category_path.error());
+                        const auto group_root = GzfTypeFileGrouping::root_key(*category_path, table_name);
+                        if (group_root.starts_with("header:"))
+                            source_header_groups.emplace(group_root);
+                        else
+                            ++category_type_counts[group_root];
+                    }
+                    scan_progress.advance(++source_rows_scanned, source_header_groups.size() +
+                                                                        category_type_counts.size());
+                    return {};
+                });
+            if (!scanned) {
+                count_span.fail(scanned.error(), "count_type_headers");
+                return std::unexpected(scanned.error());
+            }
         }
-        scan_progress.finish(source_rows_total, *count);
+        TypeFileGroupingPlan plan;
+        plan.file_count = static_cast<std::uint64_t>(source_header_groups.size());
+        std::uint64_t sharded_group_count{};
+        std::uint64_t occupied_shard_count{};
+        for (const auto& [group_root, type_count] : category_type_counts) {
+            const auto shard_count = GzfTypeFileGrouping::shard_count_for(type_count);
+            if (shard_count == 0U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A GZF datatype group has no planned output header"));
+            plan.shard_count_by_root.emplace(group_root, shard_count);
+            // shard_count is ceil(type_count / 512), so every planned shard must be occupied when no shard may
+            // exceed 512 records. This exact capacity argument avoids retaining all source IDs in RAM.
+            plan.file_count += shard_count;
+            if (shard_count > 1U) {
+                ++sharded_group_count;
+                occupied_shard_count += shard_count;
+            }
+        }
+        scan_progress.finish(source_rows_scanned, plan.file_count);
         count_span.attribute("recode.migration.type_header_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
-            *count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            plan.file_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_source_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            category_type_counts.size() + source_header_groups.size(),
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_sharded_group_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            sharded_group_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        count_span.attribute("recode.migration.type_header_occupied_shard_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+            occupied_shard_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         count_span.result("completed");
-        return *count;
+        return plan;
     }
 
-    /// Computes progress denominators from primary tables, including exact per-type headers and typed strings.
+    /// Computes progress denominators from primary tables, including category-grouped type headers and typed strings.
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
-    /// @param imported_type_file_count Unique canonical data-type headers counted by a streaming manager-table pass.
+    /// @param imported_type_file_count Unique category headers counted by a streaming manager-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
@@ -4558,14 +5339,28 @@ private:
         std::uint64_t saved_reference_count,
         std::uint64_t imported_type_file_count) {
         std::map<std::string, std::uint64_t> totals{{"program", 1U}};
+        std::uint64_t reference_side_rows{};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
                 continue;
-            totals[entity_kind(table.name)] += table.record_count;
+            const auto kind = entity_kind(table.name);
+            if (kind == "database_record" || kind == "reference_storage") {
+                if (table.name.starts_with("FromBigRefList_"))
+                    reference_side_rows = table.record_count > std::numeric_limits<std::uint64_t>::max() -
+                            reference_side_rows
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : reference_side_rows + table.record_count;
+                continue;
+            }
+            totals[kind] = table.record_count > std::numeric_limits<std::uint64_t>::max() - totals[kind]
+                               ? std::numeric_limits<std::uint64_t>::max()
+                               : totals[kind] + table.record_count;
         }
         totals["data_type_file"] = imported_type_file_count;
         totals["string"] = string_record_count;
-        totals["reference"] = saved_reference_count;
+        totals["reference"] = reference_side_rows > std::numeric_limits<std::uint64_t>::max() - saved_reference_count
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : saved_reference_count + reference_side_rows;
         totals["memory_bytes"] = initialized_memory_count;
         return totals;
     }
@@ -4656,26 +5451,6 @@ private:
         case 1U: return core::ReferenceOrigin::user_defined;
         default: return core::ReferenceOrigin::imported;
         }
-    }
-
-    /// Wraps a validated native row's compact fields array without constructing and dumping a JSON DOM.
-    /// @param table MasterTable descriptor carrying the source table name and schema version.
-    /// @param row Decoded source record whose fields array was serialized by the database reader.
-    /// @return Compact normalized raw-record payload retaining the source fields exactly.
-    [[nodiscard]] static std::string serialize_raw_record_payload(
-        const GzfTableDescriptor& table, const GzfDatabaseRecord& row) {
-        std::string payload;
-        payload.reserve(row.fields_json.size() + table.name.size() + row.key.size() + 112U);
-        payload.append("{\"fields\":");
-        payload.append(row.fields_json);
-        payload.append(",\"schema_version\":1,\"source_key\":");
-        append_json_string(payload, row.key);
-        payload.append(",\"source_schema_version\":");
-        append_json_unsigned(payload, table.schema_version);
-        payload.append(",\"source_table\":");
-        append_json_string(payload, table.name);
-        payload.push_back('}');
-        return payload;
     }
 
     /// Builds one provider-neutral directed reference from its checked Ghidra row facts.
@@ -5208,36 +5983,36 @@ private:
     /// @param source_index Disk-backed cache that loads only the range containing this string.
     /// @param string_types On-demand resolver for referenced Ghidra string datatypes.
     /// @param little_endian Whether the source program decodes multibyte characters least-significant byte first.
-    /// @return Decoded UTF-8 text when its complete memory range is available, or an empty optional otherwise.
-    [[nodiscard]] static core::Result<std::optional<std::string>> read_string_literal(
+    /// @return Decoded UTF-8 text and source byte length, or an empty optional when saved memory is unavailable.
+    [[nodiscard]] static core::Result<std::optional<std::pair<std::string, std::size_t>>> read_string_literal(
         const GzfDatabaseRecord& row, const GzfProgramAddressDecoder& address_decoder,
         SourceRecordIndex& source_index, StringTypeResolver& string_types, bool little_endian) {
         const auto type_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
         if (!type_id)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto string_type = string_types.resolve(*type_id);
         if (!string_type)
             return std::unexpected(string_type.error());
         const auto address_key = parse_signed_key(row.key);
         if (!*string_type || !address_key)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto& layout = **string_type;
         const auto address = parse_default_space_address(
             address_decoder.decode(static_cast<std::uint64_t>(*address_key)));
         if (!address)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         const auto segment_result = source_index.memory_byte_range_at(*address);
         if (!segment_result)
             return std::unexpected(segment_result.error());
         if (!*segment_result)
-            return std::optional<std::string>{};
+            return std::optional<std::pair<std::string, std::size_t>>{};
         auto segment = std::move(**segment_result);
         const auto begin = static_cast<std::size_t>(*address - segment.start_address);
         auto available = std::span<const std::uint8_t>{*segment.bytes}.subspan(begin);
         std::size_t unit_count = std::numeric_limits<std::size_t>::max();
         if (layout.length_prefix_bytes > 0U) {
             if (available.size() < layout.length_prefix_bytes)
-                return std::optional<std::string>{};
+                return std::optional<std::pair<std::string, std::size_t>>{};
             std::uint32_t prefix_length{};
             for (std::size_t index{}; index < layout.length_prefix_bytes; ++index) {
                 const auto byte_index = little_endian ? index : layout.length_prefix_bytes - index - 1U;
@@ -5246,15 +6021,21 @@ private:
             available = available.subspan(layout.length_prefix_bytes);
             unit_count = prefix_length;
             if (unit_count > available.size() / layout.code_unit_width)
-                return std::optional<std::string>{};
+                return std::optional<std::pair<std::string, std::size_t>>{};
         }
+        const auto prefix_bytes = layout.length_prefix_bytes;
+        std::size_t consumed_units{};
+        bool terminated{};
         std::string text;
         std::vector<std::uint16_t> code_units;
         if (layout.code_unit_width == 1U) {
             for (const auto byte : available) {
-                if (byte == 0U)
+                if (byte == 0U) {
+                    terminated = true;
                     break;
+                }
                 append_utf8(text, byte);
+                ++consumed_units;
             }
         } else if (layout.code_unit_width == 2U) {
             for (std::size_t offset{}; offset + 1U < available.size() && code_units.size() < unit_count;
@@ -5264,10 +6045,13 @@ private:
                                             static_cast<std::uint16_t>(available[offset + 1U] << 8U)
                                       : static_cast<std::uint16_t>(available[offset + 1U]) |
                                             static_cast<std::uint16_t>(available[offset] << 8U);
-                if (unit == 0U)
+                if (unit == 0U) {
+                    terminated = true;
                     break;
+                }
                 code_units.push_back(unit);
             }
+            consumed_units = code_units.size();
             for (std::size_t index{}; index < code_units.size(); ++index) {
                 std::uint32_t code_point = code_units[index];
                 if (code_point >= 0xd800U && code_point <= 0xdbffU && index + 1U < code_units.size() &&
@@ -5290,18 +6074,28 @@ private:
                     const auto byte_index = little_endian ? index : 3U - index;
                     code_point |= static_cast<std::uint32_t>(available[offset + index]) << (byte_index * 8U);
                 }
-                if (code_point == 0U)
+                if (code_point == 0U) {
+                    terminated = true;
                     break;
+                }
                 if (code_point > 0x10ffffU || (code_point >= 0xd800U && code_point <= 0xdfffU))
                     code_point = 0xfffdU;
                 append_utf8(text, code_point);
                 ++decoded_units;
             }
+            consumed_units = decoded_units;
         } else {
             return std::unexpected(record_error(
                 "A GZF string datatype has an unsupported character width", "Data", row.key));
         }
-        return std::optional<std::string>{std::move(text)};
+        const auto content_bytes = consumed_units * layout.code_unit_width;
+        const auto terminator_bytes = terminated && layout.length_prefix_bytes == 0U ? layout.code_unit_width : 0U;
+        if (content_bytes > std::numeric_limits<std::size_t>::max() - prefix_bytes - terminator_bytes)
+            return std::unexpected(record_error(
+                "A GZF string byte length exceeds the host range", "Data", row.key));
+        const auto source_byte_length = prefix_bytes + content_bytes + terminator_bytes;
+        return std::optional<std::pair<std::string, std::size_t>>{
+            std::pair{std::move(text), source_byte_length}};
     }
 
     /// Appends one Unicode scalar value in UTF-8 without locale-dependent conversions.
@@ -5479,6 +6273,12 @@ private:
         SourceRecordIndex& source_index, const GzfDataTypeLookup& data_type_lookup, std::uint64_t type_id,
         std::atomic<std::uint64_t>& cache_hits, std::atomic<std::uint64_t>& catalog_misses,
         std::atomic<std::uint64_t>& fallback_lookups) {
+        // Ghidra reserves the signed datatype ID -1 for a null type; its unsigned archive representation is not a
+        // missing user datatype and must retain ReCode's canonical void identity in this complete-catalog fast path.
+        if (std::bit_cast<std::int64_t>(type_id) == -1) {
+            source_index.cache_type_identity(type_id, "type.void");
+            return std::string{"type.void"};
+        }
         if (const auto found = data_type_lookup.entries.find(type_id);
             found != data_type_lookup.entries.end()) {
             cache_hits.fetch_add(1U, std::memory_order_relaxed);
@@ -5502,6 +6302,12 @@ private:
         SourceRecordIndex& source_index, std::uint64_t type_id) {
         if (const auto cached = source_index.cached_type_identity(type_id); cached)
             return *cached;
+        // Ghidra's NULL_DATATYPE_ID is signed -1. The archive stores it through unsigned key paths, so normalize it
+        // before probing datatype tables or synthesizing a `ghidra.type.<id>` identity.
+        if (std::bit_cast<std::int64_t>(type_id) == -1) {
+            source_index.cache_type_identity(type_id, "type.void");
+            return std::string{"type.void"};
+        }
         static constexpr std::array<std::string_view, 7U> type_tables{
             "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Composite Data Types",
             "Function Definitions", "Enumeration Data Types"};
@@ -5947,11 +6753,96 @@ private:
         return std::optional<std::string>{};
     }
 
+    /// Counts and timings for the compact receiver metadata built once before function workers start.
+    struct ReceiverTypeIndexBuildStats final {
+        /// Composite class and structure rows accepted into the temporary lookup table.
+        std::uint64_t class_rows{};
+        /// Pointer rows accepted into the temporary lookup table.
+        std::uint64_t pointer_rows{};
+        /// Field rows that needed the general JSON compatibility parser.
+        std::uint64_t field_dom_fallbacks{};
+    };
+
+    /// Builds disk-backed exact-name lookup rows for implicit C++ receiver resolution in two source-table passes.
+    ///
+    /// Previously every cache miss during function conversion rescanned both complete source tables and reparsed
+    /// their JSON rows. With many namespaced functions, this multiplied datatype-table size by function count. The
+    /// staged index adds only two temporary tables and two B-tree indexes in the extraction-scoped SQLite database;
+    /// its retained RAM is bounded by SQLite's existing 64 MiB staging cache.
+    /// @param source_index Committed disk-backed source rows and category lookup cache.
+    /// @return Counts describing the temporary index, or the first source/SQLite diagnostic.
+    [[nodiscard]] static core::Result<ReceiverTypeIndexBuildStats> build_receiver_type_index(
+        SourceRecordIndex& source_index) {
+        ReceiverTypeIndexBuildStats stats;
+        if (const auto begun = source_index.begin_receiver_type_index_writes(); !begun)
+            return std::unexpected(begun.error());
+
+        static constexpr std::array<std::string_view, 3U> class_fields{"Name", "Category ID", "Cat ID"};
+        const auto classes = source_index.for_each_nested_record(
+            "Composite Data Types", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto selected = selected_field_values(row.fields_json, class_fields, row.key);
+                if (!selected)
+                    return std::unexpected(selected.error());
+                stats.field_dom_fallbacks += static_cast<std::uint64_t>(selected->used_dom_fallback);
+                const auto& name = selected->values[0U];
+                if (!name.is_string() || name.get_ref<const std::string&>().empty())
+                    return {};
+                const auto category_id = unsigned_value(selected->values[1U])
+                                             .value_or(unsigned_value(selected->values[2U]).value_or(0U));
+                std::uint64_t type_id{};
+                const auto [type_end, type_error] =
+                    std::from_chars(row.key.data(), row.key.data() + row.key.size(), type_id);
+                if (type_error != std::errc{} || type_end != row.key.data() + row.key.size())
+                    return {};
+                const auto category_path = resolve_category_path(source_index, category_id);
+                if (!category_path)
+                    return std::unexpected(category_path.error());
+                const auto inserted = source_index.insert_receiver_class_type(
+                    *category_path, name.get_ref<const std::string&>(), type_id, category_id);
+                if (!inserted)
+                    return inserted;
+                ++stats.class_rows;
+                return {};
+            });
+        if (!classes)
+            return std::unexpected(classes.error());
+
+        static constexpr std::array<std::string_view, 3U> pointer_fields{"Data Type ID", "Category ID", "Cat ID"};
+        const auto pointers = source_index.for_each_nested_record(
+            "Pointers", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto selected = selected_field_values(row.fields_json, pointer_fields, row.key);
+                if (!selected)
+                    return std::unexpected(selected.error());
+                stats.field_dom_fallbacks += static_cast<std::uint64_t>(selected->used_dom_fallback);
+                const auto referenced_type_id = unsigned_value(selected->values[0U]);
+                if (!referenced_type_id)
+                    return {};
+                const auto category_id = unsigned_value(selected->values[1U])
+                                             .value_or(unsigned_value(selected->values[2U]).value_or(0U));
+                std::uint64_t pointer_type_id{};
+                const auto [pointer_end, pointer_error] =
+                    std::from_chars(row.key.data(), row.key.data() + row.key.size(), pointer_type_id);
+                if (pointer_error != std::errc{} || pointer_end != row.key.data() + row.key.size())
+                    return {};
+                const auto inserted = source_index.insert_receiver_pointer_type(
+                    *referenced_type_id, category_id, pointer_type_id);
+                if (!inserted)
+                    return inserted;
+                ++stats.pointer_rows;
+                return {};
+            });
+        if (!pointers)
+            return std::unexpected(pointers.error());
+        if (const auto finished = source_index.finish_receiver_type_index_writes(); !finished)
+            return std::unexpected(finished.error());
+        return stats;
+    }
+
     /// Finds the saved pointer descriptor for a qualified member's implicit `this` parameter.
     /// @param source_index Disk-backed datatype and category rows from the archive being streamed.
     /// @param function_namespace Qualified namespace of the function, whose final component names its class.
     /// @return Canonical pointer datatype ID when the class and pointer are uniquely represented, otherwise empty.
-    /// @throws core::Error if a required source-table scan or category lookup fails.
+    /// @throws core::Error if an indexed source lookup fails.
     [[nodiscard]] static core::Result<std::optional<std::string>> member_receiver_pointer_type(
         SourceRecordIndex& source_index, std::string_view function_namespace) {
         const auto separator = function_namespace.rfind("::");
@@ -5962,68 +6853,21 @@ private:
             return cached_receiver;
         const auto class_namespace = function_namespace.substr(0U, separator);
         const auto class_name = function_namespace.substr(separator + 2U);
-        std::optional<std::uint64_t> class_type_id;
-        std::optional<std::uint64_t> class_category_id;
-        bool ambiguous_class{};
-        const auto class_scan = source_index.for_each_nested_record(
-            "Composite Data Types", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
-                const auto name = field_value(row.fields_json, "Name");
-                if (!name.is_string() || name.get<std::string>() != class_name)
-                    return {};
-                const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
-                                             .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
-                                                           .value_or(0U));
-                const auto category_path = resolve_category_path(source_index, category_id);
-                if (!category_path)
-                    return std::unexpected(category_path.error());
-                if (*category_path != class_namespace)
-                    return {};
-                std::uint64_t type_id{};
-                const auto [end, error] = std::from_chars(row.key.data(), row.key.data() + row.key.size(), type_id);
-                if (error != std::errc{} || end != row.key.data() + row.key.size())
-                    return {};
-                if (class_type_id)
-                    ambiguous_class = true;
-                else {
-                    class_type_id = type_id;
-                    class_category_id = category_id;
-                }
-                return {};
-            });
-        if (!class_scan)
-            return std::unexpected(class_scan.error());
-        if (!class_type_id || !class_category_id || ambiguous_class) {
+        const auto class_type = source_index.receiver_class_type(class_namespace, class_name);
+        if (!class_type)
+            return std::unexpected(class_type.error());
+        if (!*class_type) {
             source_index.cache_receiver_type(std::string{function_namespace}, std::nullopt);
             return std::optional<std::string>{};
         }
-
-        std::optional<std::uint64_t> pointer_type_id;
-        bool ambiguous_pointer{};
-        const auto pointer_scan = source_index.for_each_nested_record(
-            "Pointers", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
-                const auto referenced_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
-                const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
-                                             .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
-                                                           .value_or(0U));
-                if (!referenced_id || *referenced_id != *class_type_id || category_id != *class_category_id)
-                    return {};
-                std::uint64_t type_id{};
-                const auto [end, error] = std::from_chars(row.key.data(), row.key.data() + row.key.size(), type_id);
-                if (error != std::errc{} || end != row.key.data() + row.key.size())
-                    return {};
-                if (pointer_type_id)
-                    ambiguous_pointer = true;
-                else
-                    pointer_type_id = type_id;
-                return {};
-            });
-        if (!pointer_scan)
-            return std::unexpected(pointer_scan.error());
-        if (!pointer_type_id || ambiguous_pointer) {
+        const auto pointer_type = source_index.receiver_pointer_type((*class_type)->first, (*class_type)->second);
+        if (!pointer_type)
+            return std::unexpected(pointer_type.error());
+        if (!*pointer_type) {
             source_index.cache_receiver_type(std::string{function_namespace}, std::nullopt);
             return std::optional<std::string>{};
         }
-        auto receiver_type = std::optional<std::string>{"ghidra.type." + std::to_string(*pointer_type_id)};
+        auto receiver_type = std::optional<std::string>{"ghidra.type." + std::to_string(**pointer_type)};
         source_index.cache_receiver_type(std::string{function_namespace}, receiver_type);
         return receiver_type;
     }
@@ -7078,7 +7922,10 @@ private:
         range_values.push_back(']');
         const auto return_type_id = unsigned_value(return_type_value);
         std::optional<std::string> canonical_return_type;
-        if (return_type_id) {
+        // Ghidra persists DataType.DEFAULT with the sentinel ID 0 when a function has no authoritative return type.
+        // It is not a real datatype row: publishing it as `ghidra.type.0` turns an inferred prototype into a fixed
+        // unknown type and prevents the native decompiler from recovering the function's actual return and inputs.
+        if (return_type_id && *return_type_id != 0U) {
             const auto resolved_return_type = function_type_identity(
                 source_index, data_type_lookup, *return_type_id, type_lookup_hits,
                 type_lookup_catalog_misses, type_lookup_fallbacks);
@@ -7204,7 +8051,7 @@ private:
     /// @param row Serialized row from the native DB reader.
     /// @param address_decoder Saved Program address map decoder.
     /// @param source_index Disk-backed primary-key index for datatype, prototype, and namespace joins.
-    /// @param instruction_decoder Optional native decoder for persisted prototype bytes and language context.
+    /// @param instruction_decoder Optional native decoder for exact saved memory bytes and language context.
     /// @param builtin_type_widths ABI widths from the source Program, used when built-in rows omit their lengths.
     /// @return Common payload object with lossless typed source columns, or a malformed-field diagnostic.
     [[nodiscard]] static core::Result<Json> build_record_payload(
@@ -7213,7 +8060,8 @@ private:
         SourceRecordIndex& source_index, const GzfInstructionDecoder& instruction_decoder,
         const GzfBuiltinTypeWidths& builtin_type_widths,
         const GzfInstructionPrototypeCache& instruction_prototypes,
-        const GzfDataTypeLookup* data_type_lookup = nullptr) {
+        const GzfDataTypeLookup* data_type_lookup = nullptr,
+        const GzfInstructionBytes* prefetched_instruction_bytes = nullptr) {
         const auto fields = parsed_fields(row);
         if (!fields)
             return std::unexpected(fields.error());
@@ -7349,17 +8197,33 @@ private:
                 return std::unexpected(record_error(
                     "A saved Ghidra instruction has a nonnumeric address key", table.name, row.key));
             const auto decoded_address = address_decoder.decode(static_cast<std::uint64_t>(*encoded_address));
-            payload["length"] = prototype_bytes->size();
-            payload["bytes_hex"] = hexadecimal_bytes(*prototype_bytes);
+            const auto address_offset = parse_default_space_address(decoded_address);
+            GzfInstructionBytes owned_instruction_bytes;
+            const GzfInstructionBytes* instruction_bytes = prefetched_instruction_bytes;
+            if (instruction_bytes == nullptr && address_offset) {
+                auto sampled = source_index.instruction_bytes_at(*address_offset);
+                if (!sampled)
+                    return std::unexpected(sampled.error());
+                owned_instruction_bytes = std::move(*sampled);
+                instruction_bytes = &owned_instruction_bytes;
+            }
+            const auto exact_memory_bytes = instruction_bytes == nullptr
+                                                ? std::span<const std::uint8_t>{}
+                                                : instruction_bytes->view();
+            const bool has_exact_memory_bytes = !exact_memory_bytes.empty();
+            const auto prototype_span = std::span<const std::uint8_t>{*prototype_bytes};
+            const auto initial_bytes = has_exact_memory_bytes ? exact_memory_bytes : prototype_span;
+            const auto initial_length = std::min(prototype_bytes->size(), initial_bytes.size());
+            payload["length"] = initial_length;
+            payload["bytes_hex"] = hexadecimal_bytes(initial_bytes.first(initial_length));
             payload["mnemonic"] = "UNKNOWN";
             payload["operands"] = Json::array();
             payload["flow_type"] = "FALL_THROUGH";
-            payload["decode_status"] = "saved_bytes_only";
+            payload["decode_status"] = has_exact_memory_bytes ? "memory_bytes_only" : "prototype_bytes_only";
 
-            const auto address_offset = parse_default_space_address(decoded_address);
-            if (instruction_decoder.decoder && address_offset) {
+            if (instruction_decoder.decoder && address_offset && initial_length != 0U) {
                 const auto decoded = instruction_decoder.decoder->decode(
-                    *address_offset, *prototype_bytes, instruction_decoder.context);
+                    *address_offset, initial_bytes.first(initial_bytes.size()), instruction_decoder.context);
                 if (decoded) {
                     payload["length"] = decoded->length;
                     payload["bytes_hex"] = hexadecimal_bytes(decoded->bytes);
@@ -7370,11 +8234,14 @@ private:
                     payload["flow_type"] = flow_type_name(decoded->flow.kind);
                     // Only RAM varnodes are concrete project addresses; register and constant varnodes describe
                     // computed flow and must not be misreported as direct references.
-                    if (decoded->flow.target && decoded->flow.target->space == "ram")
+                    // Prototype bytes are instruction templates: their embedded relative displacement is not the
+                    // saved program's address-specific operand. Never derive a control-flow edge from that template.
+                    if (has_exact_memory_bytes && decoded->flow.target && decoded->flow.target->space == "ram")
                         payload["flow_target"] = "0x" + hexadecimal(decoded->flow.target->offset);
                     payload["decode_status"] = "decoded";
                 } else {
-                    payload["decode_status"] = "saved_bytes_only";
+                    payload["decode_status"] = has_exact_memory_bytes ? "memory_bytes_only"
+                                                                         : "prototype_bytes_only";
                 }
             }
         }
@@ -7503,6 +8370,32 @@ private:
     [[nodiscard]] static std::size_t recommended_data_worker_count(std::uint64_t data_row_count) {
         constexpr std::uint64_t parallel_threshold{2'048U};
         if (data_row_count < parallel_threshold)
+            return 1U;
+        const auto available_threads = std::thread::hardware_concurrency();
+        if (available_threads <= 2U)
+            return 1U;
+        return std::min(maximum_source_transform_workers, static_cast<std::size_t>(available_threads - 1U));
+    }
+
+    /// Parallelizes expensive datatype graph joins only for source tables large enough to amortize worker setup.
+    /// @param type_row_count Number of rows in the current datatype manager table.
+    /// @return Up to eight bounded readers for tables with at least 512 rows, or one for smaller/limited hosts.
+    [[nodiscard]] static std::size_t recommended_data_type_worker_count(std::uint64_t type_row_count) {
+        constexpr std::uint64_t parallel_threshold{512U};
+        if (type_row_count < parallel_threshold)
+            return 1U;
+        const auto available_threads = std::thread::hardware_concurrency();
+        if (available_threads <= 2U)
+            return 1U;
+        return std::min(maximum_source_transform_workers, static_cast<std::size_t>(available_threads - 1U));
+    }
+
+    /// Parallelizes opaque GZF row decoding only when a table can amortize worker and bounded-batch setup.
+    /// @param source_row_count Number of rows in a generic database-record or reference-storage table.
+    /// @return Up to eight decoders for tables with at least 2,048 rows, or one for small/limited hosts.
+    [[nodiscard]] static std::size_t recommended_raw_record_worker_count(std::uint64_t source_row_count) {
+        constexpr std::uint64_t parallel_threshold{2'048U};
+        if (source_row_count < parallel_threshold)
             return 1U;
         const auto available_threads = std::thread::hardware_concurrency();
         if (available_threads <= 2U)
@@ -7658,6 +8551,8 @@ private:
     /// @param inspection Canonical selected GZF source and its validated byte size.
     /// @return Stable file-size/timestamp identity for the exact archive observed by extraction.
     [[nodiscard]] static std::string source_snapshot_id(const MigrationSourceInspection& inspection) {
+        if (!inspection.source_snapshot_id.empty())
+            return inspection.source_snapshot_id;
         std::error_code error;
         const auto modified = std::filesystem::last_write_time(inspection.path, error);
         const auto timestamp = error ? 0LL : static_cast<long long>(modified.time_since_epoch().count());

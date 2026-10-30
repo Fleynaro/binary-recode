@@ -45,6 +45,14 @@ public:
         const auto backfill = facade->runtime_dependency_backfill_progress();
         if (!backfill)
             throw RpcError{-32000, backfill.error().message};
+        const auto work = facade->runtime_decompilation_work_summary();
+        if (!work)
+            throw RpcError{-32000, work.error().message};
+        const auto all_task = facade->runtime_decompile_all_task();
+        if (!all_task)
+            throw RpcError{-32000, all_task.error().message};
+        const auto live_query = facade->query();
+        const auto project_revision = live_query ? live_query->current_revision().value : 0U;
         JsonValue backfill_status = object({{"registryInitialized", false},
                                             {"enumerationComplete", false},
                                             {"projectRevision", std::int64_t{0}},
@@ -63,6 +71,21 @@ public:
                                       {"cursorFunctionId", std::move(cursor_function_id)},
                                       {"leaseActive", progress.lease_active}});
         }
+        const bool work_ready = backfill->has_value() && backfill->value().enumeration_complete &&
+                                backfill->value().project_revision == project_revision &&
+                                work->indexed_revision == project_revision &&
+                                work->eligible_functions == backfill->value().total_functions;
+        JsonValue project_task = nullptr;
+        if (all_task->has_value()) {
+            const auto& task = all_task->value();
+            project_task = object({{"taskId", task.task_id},
+                                    {"status", task.status},
+                                    {"paused", task.paused || task.pause_requested},
+                                    {"progressCompleted", bounded_count(task.progress_completed)},
+                                    {"progressTotal", bounded_count(task.progress_total)},
+                                    {"activeRunId", task.active_run_id},
+                                    {"currentRunId", task.current_run_id}});
+        }
         span.attribute("recode.task_queue.pending_count", static_cast<std::int64_t>(counts->pending));
         span.attribute("recode.task_queue.running_count", static_cast<std::int64_t>(counts->running));
         span.attribute("recode.task_queue.concurrency_limit",
@@ -78,17 +101,180 @@ public:
                        {"activeWorkers", bounded_count(counts->running)},
                        {"queueRevision", bounded_count(counts->revision)},
                        {"backfill", std::move(backfill_status)},
+                       {"decompilationWork", object({{"ready", work_ready},
+                                                      {"eligibleFunctions", bounded_count(work->eligible_functions)},
+                                                      {"pendingFunctions", bounded_count(work->pending_functions)},
+                                                      {"indexedRevision", bounded_count(work->indexed_revision)},
+                                                      {"projectRevision", bounded_count(project_revision)}})},
+                       {"projectDecompilationTask", std::move(project_task)},
                        {"counts", object({{"pending", bounded_count(counts->pending)},
                                           {"running", bounded_count(counts->running)},
                                           {"retryWait", bounded_count(counts->retry_wait)},
                                           {"completed", bounded_count(counts->completed)},
                                           {"failed", bounded_count(counts->failed)},
                                           {"cancelled", bounded_count(counts->cancelled)},
-                                          {"superseded", bounded_count(counts->superseded)}})}});
+                                           {"superseded", bounded_count(counts->superseded)},
+                                           {"paused", bounded_count(counts->paused)}})}});
+    }
+
+    /// Starts or reuses the permanent manual project-wide internal-function decompilation task.
+    [[nodiscard]] JsonValue start_decompile_all(const JsonValue& params) const {
+        static_cast<void>(params);
+        const auto facade = require_facade();
+        telemetry::Span span{"rpc.task_queue.start_decompile_all", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        const auto result = facade->start_decompile_all_functions();
+        if (!result) {
+            span.fail(result.error(), "start_project_decompilation");
+            throw RpcError{-32000, result.error().message};
+        }
+        span.attribute("recode.task.id", result->task_id);
+        span.attribute("recode.task_queue.coalesced", result->coalesced);
+        span.attribute("recode.task_queue.new_run", result->new_run);
+        span.result("started");
+        return object({{"queue", "decompilation"}, {"taskId", result->task_id},
+                       {"coalesced", result->coalesced}, {"newRun", result->new_run}});
+    }
+
+    /// Applies pause, resume, stop, or restart to one stable task identity.
+    [[nodiscard]] JsonValue control(const JsonValue& params) const {
+        const auto facade = require_facade();
+        const auto task_id = optional_nonnegative_integer(params, "taskId", 0);
+        if (task_id == 0)
+            throw RpcError{-32602, "taskId must be a positive integer"};
+        const auto action_text = optional_string(params, "action");
+        task_queue::TaskControlAction action;
+        if (action_text == "pause") action = task_queue::TaskControlAction::pause;
+        else if (action_text == "resume") action = task_queue::TaskControlAction::resume;
+        else if (action_text == "stop") action = task_queue::TaskControlAction::stop;
+        else if (action_text == "restart") action = task_queue::TaskControlAction::restart;
+        else throw RpcError{-32602, "action must be pause, resume, stop, or restart"};
+        const auto updated = facade->control_runtime_task(task_id, action);
+        if (!updated)
+            throw RpcError{-32000, updated.error().message};
+        return object({{"taskId", updated->task_id},
+                       {"status", updated->status},
+                       {"paused", updated->paused || updated->pause_requested},
+                       {"progressCompleted", bounded_count(updated->progress_completed)},
+                       {"progressTotal", bounded_count(updated->progress_total)},
+                       {"activeRunId", updated->active_run_id},
+                       {"currentRunId", updated->current_run_id}});
+    }
+
+    /// Returns a bounded history of executions belonging to one permanent task.
+    [[nodiscard]] JsonValue runs(const JsonValue& params) const {
+        const auto facade = require_facade();
+        const auto task_id = optional_nonnegative_integer(params, "taskId", 0);
+        if (task_id == 0)
+            throw RpcError{-32602, "taskId must be a positive integer"};
+        const auto limit = bounded_limit(params, 20U);
+        if (limit > 50U)
+            throw RpcError{-32602, "limit must be an integer from 1 through 50"};
+        const auto records = facade->runtime_task_runs(task_id, limit);
+        if (!records)
+            throw RpcError{-32000, records.error().message};
+        JsonValue::Array result;
+        result.reserve(records->size());
+        for (const auto& run : *records) {
+            JsonValue::Object row{{"runId", run.run_id},
+                                  {"taskId", run.task_id},
+                                  {"status", run.status},
+                                  {"attemptCount", static_cast<std::int64_t>(run.attempt_count)},
+                                  {"inputFingerprint", run.input_fingerprint},
+                                  {"requestedRevision", bounded_count(run.requested_revision)},
+                                  {"createdAtMs", run.created_at_ms},
+                                  {"startedAtMs", run.started_at_ms},
+                                  {"completedAtMs", run.completed_at_ms},
+                                  {"resultKey", run.result_key}};
+            if (!run.operation_id.empty())
+                row.emplace("operationId", run.operation_id);
+            if (!run.last_error.empty())
+                row.emplace("lastError", bounded_error(run.last_error));
+            result.emplace_back(std::move(row));
+        }
+        return object({{"taskId", task_id}, {"runs", std::move(result)}});
+    }
+
+    /// Admits a bounded, explicitly selected batch of local functions to the durable decompilation queue.
+    /// @param params Object with a unique `functionIds` string array containing at most 500 identities and an
+    /// optional `forceNativeDecompilation` Boolean for controlled regeneration/profile requests. Set
+    /// `republishGeneratedSource` to restart terminal tasks and reuse current durable artifacts to restore `.cpp`/`.h`.
+    /// @return Counts for local functions accepted, imported functions skipped, and unknown identities ignored.
+    /// @throws RpcError for malformed input, unavailable project queries, or durable queue failures.
+    [[nodiscard]] JsonValue enqueue_functions(const JsonValue& params) const {
+        const auto facade = require_facade();
+        const auto* requested = params.find("functionIds");
+        if (requested == nullptr || !requested->is_array() || requested->array().empty() ||
+            requested->array().size() > core::contracts::maximum_function_identity_metadata_batch_size)
+            throw RpcError{-32602, "functionIds must be a non-empty array of at most 500 function identities"};
+        bool force_native_decompilation{};
+        if (const auto* force = params.find("forceNativeDecompilation"); force != nullptr) {
+            if (!force->is_boolean())
+                throw RpcError{-32602, "forceNativeDecompilation must be a Boolean when provided"};
+            force_native_decompilation = force->boolean();
+        }
+        bool republish_generated_source{};
+        if (const auto* republish = params.find("republishGeneratedSource"); republish != nullptr) {
+            if (!republish->is_boolean())
+                throw RpcError{-32602, "republishGeneratedSource must be a Boolean when provided"};
+            republish_generated_source = republish->boolean();
+        }
+        if (force_native_decompilation && republish_generated_source)
+            throw RpcError{-32602, "republishGeneratedSource cannot be combined with forceNativeDecompilation"};
+
+        std::vector<std::string> identities;
+        identities.reserve(requested->array().size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(requested->array().size());
+        for (const auto& value : requested->array()) {
+            if (!value.is_string() || value.string().empty() || value.string().size() > 4096U)
+                throw RpcError{-32602, "functionIds must contain non-empty strings of at most 4096 bytes"};
+            if (seen.insert(value.string()).second)
+                identities.push_back(value.string());
+        }
+
+        telemetry::Span span{"rpc.task_queue.enqueue_functions", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.task_queue.requested_function_count", static_cast<std::int64_t>(identities.size()));
+        span.attribute("recode.task_queue.force_native_decompilation", force_native_decompilation);
+        span.attribute("recode.task_queue.republish_generated_source", republish_generated_source);
+        const auto live_query = facade->query();
+        const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!function_query)
+            throw RpcError{-32000, "Unable to query selected functions for durable queue admission"};
+        const auto metadata = function_query->function_metadata_by_identity(identities);
+        if (!metadata)
+            throw RpcError{-32000, metadata.error().message};
+
+        std::vector<std::string> local_functions;
+        local_functions.reserve(metadata->size());
+        std::size_t external_count{};
+        for (const auto& function : *metadata) {
+            if (function.external) {
+                ++external_count;
+                continue;
+            }
+            local_functions.push_back(function.identity.value());
+        }
+        if (const auto queued = facade->enqueue_decompilation_refresh(
+                {}, local_functions, force_native_decompilation, true, 0, {}, republish_generated_source);
+            !queued) {
+            span.fail(queued.error(), "enqueue_selected_functions");
+            throw RpcError{-32000, queued.error().message};
+        }
+        const auto unknown_count = identities.size() - metadata->size();
+        span.attribute("recode.task_queue.accepted_function_count", static_cast<std::int64_t>(local_functions.size()));
+        span.attribute("recode.task_queue.skipped_external_function_count", static_cast<std::int64_t>(external_count));
+        span.attribute("recode.task_queue.unknown_function_count", static_cast<std::int64_t>(unknown_count));
+        span.result("queued");
+        return object({{"queue", "decompilation"},
+                       {"acceptedCount", static_cast<std::int64_t>(local_functions.size())},
+                       {"skippedExternalCount", static_cast<std::int64_t>(external_count)},
+                       {"unknownFunctionCount", static_cast<std::int64_t>(unknown_count)}});
     }
 
     /// Returns a bounded keyset page of queue metadata for the queue view.
-    /// @param params JSON-RPC object with optional afterTaskId, limit, status, functionIdPrefix, and query fields.
+    /// @param params JSON-RPC object with optional afterTaskId, limit, status, taskKind, functionIdPrefix, and query fields.
     /// @return Task state rows and a next cursor when a full page was returned.
     /// @throws RpcError for invalid pagination, missing project state, or storage failures.
     [[nodiscard]] JsonValue list(const JsonValue& params) const {
@@ -96,10 +282,12 @@ public:
         const auto cursor = optional_nonnegative_integer(params, "afterTaskId", 0);
         const auto limit = bounded_limit(params, 100U);
         const auto state_text = optional_string(params, "status");
+        const auto kind_text = optional_string(params, "taskKind");
         const auto function_text = optional_string(params, "functionIdPrefix");
         const auto search_text = optional_string(params, "query");
-        if (state_text.size() > 32U || function_text.size() > 256U || search_text.size() > 256U)
-            throw RpcError{-32602, "Task status, function prefix, and search filters must remain within their size limits"};
+        if (state_text.size() > 32U || kind_text.size() > 128U || function_text.size() > 256U ||
+            search_text.size() > 256U)
+            throw RpcError{-32602, "Task state, kind, function prefix, and search filters exceed their size limits"};
         if (!state_text.empty() && state_text != "all" &&
             !std::ranges::contains(std::array<std::string_view, 7>{"pending", "running", "retry_wait", "completed",
                                                                    "failed", "cancelled", "superseded"},
@@ -114,10 +302,15 @@ public:
         const std::optional<std::string_view> search_filter = search_text.empty()
                                                                   ? std::nullopt
                                                                   : std::optional<std::string_view>{search_text};
+        const std::optional<std::string_view> kind_filter = kind_text.empty()
+                                                                ? std::nullopt
+                                                                : std::optional<std::string_view>{kind_text};
         telemetry::Span span{"rpc.task_queue.list", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
-        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter);
+        span.attribute("recode.task_queue.kind_filter_enabled", kind_filter.has_value());
+        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter,
+                                                       kind_filter);
         if (!records)
             throw RpcError{-32000, records.error().message};
         std::vector<std::string> function_identities;
@@ -168,7 +361,13 @@ public:
                                   {"leaseExpiresAtMs", task.lease_expires_at_ms},
                                   {"stage", task.status == "retry_wait" ? "retry_backoff" : task.status},
                                   {"workerLane", task.status == "running" ? task.queue_name + "-dispatcher" : ""},
-                                  {"resultKey", task.result_key}};
+                                  {"resultKey", task.result_key},
+                                  {"persistent", task.persistent},
+                                  {"paused", task.paused || task.pause_requested},
+                                  {"progressCompleted", bounded_count(task.progress_completed)},
+                                  {"progressTotal", bounded_count(task.progress_total)}};
+            if (task.parent_task_id)
+                row.emplace("parentTaskId", *task.parent_task_id);
             if (!task.operation_id.empty())
                 row.emplace("operationId", task.operation_id);
             if (!task.input_fingerprint.empty())

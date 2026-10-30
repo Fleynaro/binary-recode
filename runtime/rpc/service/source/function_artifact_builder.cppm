@@ -306,6 +306,21 @@ namespace rpc = recode::runtime::rpc;
 
 } // namespace function_artifact_decoder_detail
 
+namespace function_artifact_builder_detail {
+
+/// Locates the contiguous lexicographic range for one function-scoped identity prefix.
+/// These maps retain entries across generated functions, so iterating the whole map per build scales with project size.
+template <typename Map>
+[[nodiscard]] auto prefix_range(const Map& values, const std::string& prefix) {
+    auto first = values.lower_bound(prefix);
+    auto last = first;
+    while (last != values.end() && last->first.starts_with(prefix))
+        ++last;
+    return std::pair{first, last};
+}
+
+} // namespace function_artifact_builder_detail
+
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
@@ -319,6 +334,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_data_type;
     /// Optional interval lookup for typed global references; empty callers scan the borrowed symbol span.
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
+    /// Optional function-scoped lookup for a typed-data object beginning at an exact address.
+    std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object;
+    /// Optional function-scoped lookup for a named data/label symbol at an exact address.
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -412,7 +431,12 @@ public:
         // identities applying the same storage edit to the generated source.
         std::map<std::string, std::string> effective_local_type_overrides;
         std::map<std::string, std::string> current_local_names;
+        const std::string function_scope_prefix = function.key.entity.value() + ".";
         const std::string local_scope_prefix = function.key.entity.value() + ".local.";
+        const auto function_variable_rename_range = function_artifact_builder_detail::prefix_range(
+            context.variable_renames, function_scope_prefix);
+        const auto local_type_binding_range = function_artifact_builder_detail::prefix_range(
+            context.local_variable_type_bindings, local_scope_prefix);
         // A mapped storage address plus first-use scope is the durable fallback when assigning a wider type changes
         // the native HighSymbol entry size, and therefore changes its serialized identity on the next decompilation.
         const auto local_type_override_for = [&](std::string_view symbol_id,
@@ -421,20 +445,20 @@ public:
             if (const auto exact = context.local_type_overrides.find(std::string{symbol_id});
                 exact != context.local_type_overrides.end())
                 return exact->second;
-            for (const auto& [binding_id, binding] : context.local_variable_type_bindings) {
-                if (!binding_id.starts_with(local_scope_prefix))
+            for (auto binding = local_type_binding_range.first; binding != local_type_binding_range.second; ++binding) {
+                const auto& binding_value = binding->second;
+                if (binding_value.first_use_address &&
+                    varnode.symbol_first_use_address != binding_value.first_use_address)
                     continue;
-                if (binding.first_use_address && varnode.symbol_first_use_address != binding.first_use_address)
-                    continue;
-                for (const auto& storage : binding.storage.pieces) {
+                for (const auto& storage : binding_value.storage.pieces) {
                     const bool same_storage = storage.space.name() == varnode.space && varnode.offset >= storage.offset &&
                                               varnode.offset - storage.offset < storage.size;
                     // Without first-use metadata, only the mapped object's base can safely recover the identity;
                     // an expanded type range can otherwise capture a different local that reuses the stack slot.
                     const bool same_legacy_base =
-                        binding.first_use_address.has_value() || varnode.offset == storage.offset;
+                        binding_value.first_use_address.has_value() || varnode.offset == storage.offset;
                     if (same_storage && same_legacy_base)
-                        return binding.type.value();
+                        return binding_value.type.value();
                 }
             }
             return std::nullopt;
@@ -520,12 +544,10 @@ public:
             for (const auto& candidate : function.variables)
                 if (candidate.committed)
                     consider_storage(candidate.id.value(), candidate);
-            for (const auto& [candidate_id, candidate] : context.local_variable_type_bindings)
-                if (candidate_id.starts_with(local_scope_prefix))
-                    consider_storage(candidate_id, candidate);
+            for (auto binding = local_type_binding_range.first; binding != local_type_binding_range.second; ++binding)
+                consider_storage(binding->first, binding->second);
             return ambiguous_storage_match ? nullptr : storage_match;
         };
-        const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
         std::map<std::string, std::string> committed_name_corrections;
@@ -571,9 +593,9 @@ public:
                 const auto global_offset = data_symbol && data_symbol->address
                                                ? data_symbol->address->offset
                                                : varnode.offset;
-                const auto* named_global_symbol = global ? named_global_symbol_for(
-                                                               context.symbols, varnode.space, global_offset)
-                                                         : nullptr;
+                const auto* named_global_symbol = global
+                                                      ? named_global_symbol_for(context, varnode.space, global_offset)
+                                                      : nullptr;
                 std::optional<std::size_t> parameter_ordinal;
                 if (!global && artifact.signature) {
                     for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
@@ -639,10 +661,10 @@ public:
                         symbol_name = rename->second.second;
                     // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
                     else
-                        for (const auto& [renamed_id, rename] : context.variable_renames)
-                            if (renamed_id.starts_with(function.key.entity.value() + ".") &&
-                                rename.first == varnode.high_variable_name) {
-                                symbol_name = rename.second;
+                        for (auto rename = function_variable_rename_range.first;
+                             rename != function_variable_rename_range.second; ++rename)
+                            if (rename->second.first == varnode.high_variable_name) {
+                                symbol_name = rename->second.second;
                                 break;
                             }
                 }
@@ -657,10 +679,8 @@ public:
 
                 std::string type_id;
                 if (global) {
-                    const core::Address address{core::AddressSpaceId{varnode.space}, varnode.offset};
-                    const auto data_object = std::ranges::find_if(
-                        data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
-                    if (data_object != data_objects.end())
+                    const auto* data_object = data_object_for(context, varnode.space, varnode.offset);
+                    if (data_object != nullptr)
                         type_id = data_object->type.value();
                     else if (data_symbol != nullptr && data_symbol->data_type)
                         type_id = data_symbol->data_type->value();
@@ -908,9 +928,9 @@ public:
         }
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
-        for (const auto& [variable_id, rename] : context.variable_renames)
-            if (variable_id.starts_with(function.key.entity.value() + "."))
-                artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        for (auto rename = function_variable_rename_range.first;
+             rename != function_variable_rename_range.second; ++rename)
+            artifact.source = replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
         // Durable edits rebuild native C from the decoder, so reapply only uniquely mapped committed renames.
         for (const auto& [native_name, selected_name] : committed_name_corrections)
             artifact.source = replace_identifier(std::move(artifact.source), native_name, selected_name);
@@ -1036,8 +1056,7 @@ public:
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
-            const auto* named_global_symbol = named_global_symbol_for(
-                context.symbols, varnode->space, global_offset);
+            const auto* named_global_symbol = named_global_symbol_for(context, varnode->space, global_offset);
             const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
             const auto name = rename != context.global_renames.end()
@@ -1046,11 +1065,9 @@ public:
                                   : named_global_symbol != nullptr ? named_global_symbol->name
                                                                    : varnode->high_variable_name;
             std::string type_id;
-            const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
-            const auto data_object = std::ranges::find_if(
-                data_objects, [&](const auto& candidate) { return candidate.range.start == address; });
-            if (data_object != data_objects.end())
+            const auto* data_object = data_object_for(context, varnode->space, varnode->offset);
+            if (data_object != nullptr)
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
@@ -1084,6 +1101,14 @@ public:
         // Markup belongs to the C body; header paths can repeat callee identifiers.
         const auto source_body_offset = includes.size();
         artifact.source = includes + artifact.source;
+        // Preserve the canonical namespace on direct calls whose decompiler spelling omits it. Ghidra can emit
+        // constructor calls such as `Asset::Asset` even when the projected callee belongs to `engine::Asset`.
+        // Qualify only calls resolved to a canonical callee; unresolved and indirect calls keep native spelling.
+        const auto function_body_open = artifact.source.find('{', source_body_offset);
+        if (function_body_open != std::string::npos)
+            for (const auto* callee : callees)
+                if (callee != nullptr && !callee->namespace_name.empty())
+                    qualify_namespaced_calls(artifact.source, function_body_open + 1U, *callee);
         auto function_declaration_search_start = source_body_offset;
         if (artifact.signature) {
             const auto comments = function_comment_text(*artifact.signature);
@@ -1123,9 +1148,20 @@ public:
             if (node.content.empty())
                 continue;
             auto effective_content = node.content;
-            for (const auto& [variable_id, rename] : context.variable_renames)
-                if (variable_id.starts_with(function.key.entity.value() + "."))
-                    effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            if (node.element == "funcname") {
+                const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
+                    return candidate != nullptr && function_name_matches(node.content, *candidate, context);
+                });
+                if (callee != callees.end() && !(*callee)->namespace_name.empty()) {
+                    const auto qualified_name = source_qualified_function_name(**callee);
+                    if (artifact.source.find(qualified_name, search_cursor) != std::string::npos)
+                        effective_content = qualified_name;
+                }
+            }
+            for (auto rename = function_variable_rename_range.first;
+                 rename != function_variable_rename_range.second; ++rename)
+                effective_content = replace_identifier(std::move(effective_content), rename->second.first,
+                                                       rename->second.second);
             for (const auto& [global_id, rename] : context.global_renames) {
                 static_cast<void>(global_id);
                 effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
@@ -1371,14 +1407,15 @@ public:
             if (range == node_ranges.end())
                 continue;
             const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
-                return node.content == context.function_source_name(*candidate) || node.content == candidate->name;
+                return candidate != nullptr && function_name_matches(node.content, *candidate, context);
             });
             if (callee == callees.end())
                 continue;
+            const auto name = source_qualified_function_name(**callee);
             artifact.entries.push_back(object({{"range", range_for(range->second.first, range->second.second)},
                                                {"entityType", "function"},
                                                {"entityId", (*callee)->key.entity.value()},
-                                               {"name", node.content}}));
+                                               {"name", name}}));
         }
         // Some decompiler providers omit `funcname` markup for a direct call
         // even though the generated source and include graph identify it.
@@ -1401,7 +1438,9 @@ public:
         };
         if (body_start != std::string::npos) {
             for (const auto* callee : callees) {
-                const std::array<std::string, 2> candidate_names{context.function_source_name(*callee), callee->name};
+                if (callee == nullptr)
+                    continue;
+                auto candidate_names = function_call_spellings(*callee, context);
                 for (const auto& candidate_name : candidate_names) {
                     if (candidate_name.empty())
                         continue;
@@ -1764,7 +1803,7 @@ public:
                                            ? data_symbol->address->offset
                                            : varnode->offset;
             const auto* named_global_symbol = global ? named_global_symbol_for(
-                                                           context.symbols, varnode->space, global_offset)
+                                                           context, varnode->space, global_offset)
                                                      : nullptr;
             std::string symbol_id;
             if (global) {
@@ -1833,9 +1872,10 @@ public:
                                                   : function_rename->second.second;
         // Native markup commonly tags local uses but omits declaration tokens; give declarations the same editable
         // source-map identity so F2 and context actions work at the variable's first visible occurrence.
-        for (const auto& [symbol_id, symbol_name] : context.local_symbol_names) {
-            if (!symbol_id.starts_with(function.key.entity.value() + ".local."))
-                continue;
+        const auto local_symbol_range = function_artifact_builder_detail::prefix_range(
+            context.local_symbol_names, local_scope_prefix);
+        for (auto local_symbol = local_symbol_range.first; local_symbol != local_symbol_range.second; ++local_symbol) {
+            const auto& [symbol_id, symbol_name] = *local_symbol;
             const auto declaration = find_local_declaration_range(artifact.source, effective_function_name, symbol_name);
             if (!declaration)
                 continue;
@@ -1952,6 +1992,25 @@ private:
                 selected = &symbol;
         }
         return selected;
+    }
+
+    /// Uses the function-scoped symbol lookup when available while preserving span-only utility callers.
+    [[nodiscard]] static const core::Symbol* named_global_symbol_for(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_named_global_symbol)
+            return context.find_named_global_symbol(space, offset);
+        return named_global_symbol_for(context.symbols, space, offset);
+    }
+
+    /// Resolves an exact typed-data root through the bounded callback or the legacy borrowed span.
+    [[nodiscard]] static const core::DataObject* data_object_for(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_data_object)
+            return context.find_data_object(space, offset);
+        const auto object = std::ranges::find_if(context.data_objects, [&](const auto& candidate) {
+            return candidate.range.start.space.name() == space && candidate.range.start.offset == offset;
+        });
+        return object == context.data_objects.end() ? nullptr : std::addressof(*object);
     }
 
     /// Resolves an interior global reference to the most specific imported data object that contains it.
@@ -2264,6 +2323,136 @@ private:
             if (!parameter.comment.empty())
                 result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
         return result;
+    }
+
+    /// Returns the canonical source spelling of a function with its namespace path attached.
+    /// @param function Canonical function whose namespace and leaf name form the source-level qualified name.
+    /// @return Namespace-qualified name without duplicating a prefix already present in the function name.
+    [[nodiscard]] static std::string source_qualified_function_name(const core::FunctionSnapshot& function) {
+        if (function.namespace_name.empty() || function.name.starts_with(function.namespace_name + "::"))
+            return function.name;
+        return function.namespace_name + "::" + function.name;
+    }
+
+    /// Checks whether one decompiler markup spelling identifies the supplied canonical function.
+    /// @param spelling Name token carried by one native `funcname` markup node.
+    /// @param function Canonical candidate resolved from the caller's direct call graph.
+    /// @param context Artifact context supplying the stable address-derived source alias.
+    /// @return True for the leaf, address alias, fully qualified spelling, or a namespace suffix.
+    [[nodiscard]] static bool function_name_matches(std::string_view spelling,
+                                                    const core::FunctionSnapshot& function,
+                                                    const GeneratedFunctionArtifactBuildContext& context) {
+        if (spelling.empty() || spelling == function.name || spelling == context.function_source_name(function))
+            return !spelling.empty();
+        const auto qualified_name = source_qualified_function_name(function);
+        if (spelling == qualified_name)
+            return true;
+        return spelling.size() < qualified_name.size() && qualified_name.ends_with(spelling) &&
+               qualified_name[qualified_name.size() - spelling.size() - 1U] == ':' &&
+               spelling.find("::") != std::string_view::npos;
+    }
+
+    /// Provides longest-first source spellings for recovering source-map ranges after call qualification.
+    /// @param function Canonical resolved callee.
+    /// @param context Artifact context supplying the stable address-derived alias.
+    /// @return Distinct spellings ordered from fully qualified to address-derived forms.
+    [[nodiscard]] static std::vector<std::string>
+    function_call_spellings(const core::FunctionSnapshot& function,
+                            const GeneratedFunctionArtifactBuildContext& context) {
+        std::vector<std::string> spellings;
+        const auto append_unique = [&](std::string value) {
+            if (!value.empty() && std::ranges::find(spellings, value) == spellings.end())
+                spellings.push_back(std::move(value));
+        };
+        append_unique(source_qualified_function_name(function));
+        if (!function.namespace_name.empty()) {
+            const auto separator = function.namespace_name.rfind("::");
+            const auto leaf_namespace = separator == std::string::npos
+                                            ? function.namespace_name
+                                            : function.namespace_name.substr(separator + 2U);
+            append_unique(leaf_namespace + "::" + function.name);
+        }
+        append_unique(context.function_source_name(function));
+        if (function.namespace_name.empty())
+            append_unique(function.name);
+        return spellings;
+    }
+
+    /// Adds the canonical namespace to resolved call spellings while leaving member syntax and existing qualifiers intact.
+    /// @param source Generated C body to update in place.
+    /// @param body_start First byte after the caller's opening brace.
+    /// @param callee Canonical resolved function target.
+    static void qualify_namespaced_calls(std::string& source, std::size_t body_start,
+                                         const core::FunctionSnapshot& callee) {
+        const auto qualified_name = source_qualified_function_name(callee);
+        if (qualified_name == callee.name || body_start >= source.size())
+            return;
+
+        const auto replace_scoped_call = [&](std::string_view spelling) {
+            if (spelling.empty() || spelling == qualified_name)
+                return;
+            std::size_t cursor = body_start;
+            while ((cursor = source.find(spelling, cursor)) != std::string::npos) {
+                const auto end = cursor + spelling.size();
+                const bool left_boundary = cursor == body_start ||
+                                           !(std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) ||
+                                             source[cursor - 1U] == '_');
+                const bool right_boundary = end == source.size() ||
+                                            !(std::isalnum(static_cast<unsigned char>(source[end])) ||
+                                              source[end] == '_');
+                // A matching suffix in an already qualified name starts after `::` and must remain untouched.
+                const bool already_qualified = cursor >= 2U && source[cursor - 1U] == ':' &&
+                                               source[cursor - 2U] == ':';
+                if (left_boundary && right_boundary && !already_qualified) {
+                    source.replace(cursor, spelling.size(), qualified_name);
+                    cursor += qualified_name.size();
+                } else {
+                    cursor = end;
+                }
+            }
+        };
+
+        const auto separator = callee.namespace_name.rfind("::");
+        const auto leaf_namespace = separator == std::string::npos
+                                        ? callee.namespace_name
+                                        : callee.namespace_name.substr(separator + 2U);
+        replace_scoped_call(leaf_namespace + "::" + callee.name);
+
+        // Namespace-scope calls may be emitted as bare `name(...)`; do not alter member calls, already qualified
+        // names, or same-named identifiers that are not being called.
+        if (callee.name.empty() ||
+            !(std::isalpha(static_cast<unsigned char>(callee.name.front())) || callee.name.front() == '_') ||
+            !std::ranges::all_of(callee.name, [](char value) {
+                return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+            }))
+            return;
+        std::size_t cursor = body_start;
+        while ((cursor = source.find(callee.name, cursor)) != std::string::npos) {
+            const auto end = cursor + callee.name.size();
+            const bool left_boundary = cursor == body_start ||
+                                       !(std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) ||
+                                         source[cursor - 1U] == '_');
+            const bool right_boundary = end == source.size() ||
+                                        !(std::isalnum(static_cast<unsigned char>(source[end])) ||
+                                          source[end] == '_');
+            std::size_t call_paren = end;
+            while (call_paren < source.size() && (source[call_paren] == ' ' || source[call_paren] == '\t' ||
+                                                   source[call_paren] == '\r' || source[call_paren] == '\n'))
+                ++call_paren;
+            const bool member_access = cursor > body_start &&
+                                       (source[cursor - 1U] == ':' || source[cursor - 1U] == '.' ||
+                                        source[cursor - 1U] == '>');
+            // A destructor's leaf name follows `~`; it is not a bare constructor or namespace call target.
+            const bool destructor_designator = cursor > body_start && source[cursor - 1U] == '~';
+            const bool qualified_suffix = end < source.size() && source[end] == ':';
+            if (left_boundary && right_boundary && !member_access && !destructor_designator && !qualified_suffix &&
+                call_paren < source.size() && source[call_paren] == '(') {
+                source.replace(cursor, callee.name.size(), qualified_name);
+                cursor += qualified_name.size();
+            } else {
+                cursor = end;
+            }
+        }
     }
 
     /// Replaces identifier tokens without changing strings or longer names.

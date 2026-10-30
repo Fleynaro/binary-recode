@@ -20,6 +20,32 @@ TEST(CoreEventTest, EnvelopePayloadLengthAndChecksumAreDeterministic) {
     EXPECT_EQ(events::decode_fields(draft.payload).at("project"), "codec-project");
 }
 
+/// Verifies ProjectInputsChanged retries key the complete manifest, not only the binary bytes.
+TEST(CoreEventTest, ProjectInputsChangedIdempotencyTracksManifestMetadata) {
+    BinaryArtifact artifact;
+    artifact.id = ArtifactId{"fixture.exe"};
+    artifact.display_name = "fixture.exe";
+    artifact.format = "PE";
+    artifact.locator = "C:/source/fixture.exe";
+    artifact.byte_size = 4096;
+    artifact.sha256 = "same-binary-digest";
+    const auto original =
+        events::project_inputs_changed(ProjectId{"codec-project"}, artifact, CorrelationId{"correlation-one"});
+    const auto retry =
+        events::project_inputs_changed(ProjectId{"codec-project"}, artifact, CorrelationId{"correlation-two"});
+
+    EXPECT_EQ(original.payload, retry.payload);
+    EXPECT_EQ(original.idempotency_key, retry.idempotency_key);
+
+    artifact.locator = "C:/project/.recode/runtime/fixture.exe";
+    const auto changed_locator =
+        events::project_inputs_changed(ProjectId{"codec-project"}, artifact, CorrelationId{"correlation-three"});
+    EXPECT_EQ(events::decode_fields(original.payload).at("sha256"),
+              events::decode_fields(changed_locator.payload).at("sha256"));
+    EXPECT_NE(original.payload, changed_locator.payload);
+    EXPECT_NE(original.idempotency_key, changed_locator.idempotency_key);
+}
+
 /// Verifies a standalone no-return analysis fact survives function-event encoding without a full signature.
 TEST(CoreEventTest, FunctionStateEventPreservesNoReturnFact) {
     FunctionSnapshot function;

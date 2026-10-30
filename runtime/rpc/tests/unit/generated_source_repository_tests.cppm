@@ -135,6 +135,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsPinnedArtifactsChargedAcrossPress
     storage::CacheBudgetLimits limits;
     limits.total_resident_bytes = 1024U * 1024U;
     limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
     const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
     limits.category_limits[generated_category].resident_bytes = 1024U * 1024U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
@@ -169,11 +170,57 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsPinnedArtifactsChargedAcrossPress
     EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
 }
 
+/// Verifies generated cache saturation falls back to an accounted non-retained artifact lease.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesArtifactsTransientlyWhenInteractiveCacheIsFull) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 2U * 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 512U * 1024U;
+    const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
+    const auto transient_generated_category =
+        static_cast<std::size_t>(storage::CacheCategory::transient_generated_artifacts);
+    const auto listing_category = static_cast<std::size_t>(storage::CacheCategory::listing_chunks);
+    limits.category_limits[generated_category].resident_bytes = 600U * 1024U;
+    limits.category_limits[transient_generated_category].resident_bytes = 512U * 1024U;
+    limits.category_limits[listing_category].resident_bytes = 2U * 1024U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+
+    auto generated_pressure = manager->try_reserve(
+        storage::CacheCategory::generated_artifacts, {600U * 1024U, 0U, 0U},
+        storage::CacheAccessPattern::bounded_transient);
+    ASSERT_TRUE(generated_pressure);
+    auto listing_pressure = manager->try_reserve(
+        storage::CacheCategory::listing_chunks, {900U * 1024U, 0U, 0U},
+        storage::CacheAccessPattern::interactive);
+    ASSERT_TRUE(listing_pressure);
+    source::GeneratedArtifactHandle artifact;
+    EXPECT_NO_THROW(artifact = repository.get_or_create_artifact("FUN_PRESSURE:1", [] {
+        source::GeneratedFunctionArtifact value;
+        value.source.assign(400U * 1024U, 'x');
+        return value;
+    }));
+    ASSERT_TRUE(artifact);
+    EXPECT_FALSE(repository.contains_artifact("FUN_PRESSURE:1"))
+        << "A one-shot transient artifact must not occupy the retained source LRU";
+    EXPECT_EQ(manager->snapshot().by_category[generated_category].resident_bytes, 600U * 1024U);
+    EXPECT_EQ(manager->snapshot().by_category[transient_generated_category].resident_bytes,
+              artifact->source.capacity() + artifact->high_pcode.capacity() + sizeof(*artifact) + 512U);
+    EXPECT_LE(manager->snapshot().total.resident_bytes, limits.total_resident_bytes);
+
+    artifact.reset();
+    EXPECT_EQ(manager->snapshot().by_category[transient_generated_category].resident_bytes, 0U);
+    listing_pressure->reset();
+    generated_pressure->reset();
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
+}
+
 /// Verifies global-symbol handles keep derived map storage charged after the repository clears its current view.
 TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderReleasesTheSnapshot) {
     storage::CacheBudgetLimits limits;
     limits.total_resident_bytes = 1024U * 1024U;
     limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
     source::GeneratedSourceRepository repository{manager};
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;

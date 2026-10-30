@@ -68,6 +68,57 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
 }
 
+/// Verifies Ghidra's reserved -1 datatype sentinel renders as void rather than an unsigned pseudo-type identity.
+TEST(RuntimeRpcTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
+    constexpr std::string_view null_datatype_id = "ghidra.type.18446744073709551615";
+    const core::DataTypeDescriptor pointer{
+        .id = "pointer_to_null", .name = "pointer_to_null", .kind = core::DataTypeKind::pointer,
+        .element_type = std::string{null_datatype_id}, .source_archive = "ghidra.gzf"};
+    const auto resolve = [&pointer](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        if (id == pointer.id)
+            return pointer;
+        return std::nullopt;
+    };
+
+    EXPECT_TRUE(source::TypeRendering::is_ghidra_null_type_identity(null_datatype_id));
+    EXPECT_EQ(source::TypeRendering::source_spelling(null_datatype_id, resolve), "void_t");
+    EXPECT_EQ(source::TypeRendering::source_declaration(null_datatype_id, "value", resolve), "void_t value");
+    EXPECT_EQ(source::TypeRendering::source_spelling(pointer.id, resolve), "void_t*");
+    EXPECT_EQ(source::TypeRendering::source_declaration(pointer.id, "value", resolve), "void_t *value");
+    EXPECT_EQ(source::TypeRendering::display_name(null_datatype_id, resolve), "void_t");
+}
+
+/// Verifies a batch spelling cache resolves shared GZF wrapper targets only once.
+TEST(RuntimeRpcTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace("scalar", core::DataTypeDescriptor{.id = "scalar", .name = "int4",
+                                                      .kind = core::DataTypeKind::signed_integer,
+                                                      .source_archive = "ghidra.gzf"});
+    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer", .name = "int4_pointer",
+                                                       .kind = core::DataTypeKind::pointer,
+                                                       .element_type = "scalar",
+                                                       .source_archive = "ghidra.gzf"});
+    types.emplace("array", core::DataTypeDescriptor{.id = "array", .name = "int4_array",
+                                                     .kind = core::DataTypeKind::array,
+                                                     .element_type = "scalar", .element_count = 8U,
+                                                     .source_archive = "ghidra.gzf"});
+    std::map<std::string, std::size_t, std::less<>> resolution_counts;
+    const auto resolve = [&types, &resolution_counts](std::string_view id)
+        -> std::optional<core::DataTypeDescriptor> {
+        ++resolution_counts[std::string{id}];
+        const auto found = types.find(id);
+        return found == types.end() ? std::nullopt : std::optional{found->second};
+    };
+    std::map<std::string, std::string, std::less<>> spellings;
+
+    EXPECT_EQ(source::TypeRendering::source_spelling("pointer", resolve, spellings), "int4*");
+    const auto scalar_resolutions_after_pointer = resolution_counts.at("scalar");
+    EXPECT_EQ(source::TypeRendering::source_spelling("array", resolve, spellings), "int4[8]");
+    EXPECT_EQ(resolution_counts.at("scalar"), scalar_resolutions_after_pointer);
+    EXPECT_EQ(scalar_resolutions_after_pointer, 2U);
+    EXPECT_EQ(spellings.size(), 3U);
+}
+
 /// Verifies preserved GZF built-in spellings remain valid C types even when their archived descriptor kind is unknown.
 TEST(RuntimeRpcTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
@@ -300,6 +351,74 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     EXPECT_NE(function_header.find("#include \"types/pdb/engine/Ped_engine-ped.h\""), std::string::npos)
         << function_header;
     EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
+}
+
+/// Verifies function headers can resolve one referenced type file without copying the project-wide file catalog.
+TEST(RuntimeRpcTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+
+    core::DataTypeDescriptor entity;
+    entity.id = "type.entity";
+    entity.name = "Entity";
+    entity.kind = core::DataTypeKind::structure;
+    entity.size = 8U;
+    entity.alignment = 8U;
+
+    core::DataTypeDescriptor entity_pointer;
+    entity_pointer.id = "type.entity.pointer";
+    entity_pointer.name = "EntityPointer";
+    entity_pointer.kind = core::DataTypeKind::pointer;
+    entity_pointer.size = 8U;
+    entity_pointer.alignment = 8U;
+    entity_pointer.element_type = entity.id;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {integer.id, integer}, {entity.id, entity}, {entity_pointer.id, entity_pointer}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> primitive_files{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = primitive_files,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+        .find_type_file_path = [&entity](std::string_view id) -> std::optional<std::string> {
+            if (id == entity.id)
+                return "types/ghidra/Entity.h";
+            return std::nullopt;
+        },
+    };
+
+    core::FunctionSnapshot function;
+    function.name = "read_entity";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "entity",
+                                                           .type = core::DataTypeId{entity_pointer.id},
+                                                           .ordinal = 0U});
+    function.signature = signature;
+    const std::string body{"int4 read_entity(Entity* entity) { return 1; }"};
+
+    const auto header = source::GeneratedSourceTextBuilder::render_function_header(function, body, function.signature,
+                                                                                    context);
+    EXPECT_NE(header.find("#include \"types/ghidra/Entity.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("Entity* entity"), std::string::npos) << header;
 }
 
 /// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.

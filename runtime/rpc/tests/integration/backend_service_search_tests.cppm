@@ -169,6 +169,18 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         return span.name == "storage.sqlite_entity_query.symbol_text_search";
     });
     EXPECT_EQ(global_sql_search_count, 1U);
+    const auto global_symbol_count_span = std::ranges::find(
+        captured_global_search.spans(), "storage.sqlite_entity_query.symbol_text_search.count",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(global_symbol_count_span, captured_global_search.spans().end());
+    const auto symbol_search_strategy = std::ranges::find_if(global_symbol_count_span->attributes,
+                                                              [](const auto& attribute) {
+                                                                  return attribute.key ==
+                                                                         "recode.search.symbol_search.strategy";
+                                                              });
+    ASSERT_NE(symbol_search_strategy, global_symbol_count_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(symbol_search_strategy->value));
+    EXPECT_EQ(std::get<std::string>(symbol_search_strategy->value), "trigram_global_symbols");
     const auto global_snapshot_count = std::ranges::count_if(captured_global_search.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
@@ -183,6 +195,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     const auto internal_query_offset = std::min<std::size_t>(2U, internal_function_name.size());
     const auto internal_query = internal_function_name.substr(
         internal_query_offset, std::min<std::size_t>(10U, internal_function_name.size() - internal_query_offset));
+    telemetry::SpanCaptureScope captured_internal_search;
     const auto internal_search = service().handle(
         "search/global", object({{"query", internal_query}, {"filter", "functions"}, {"limit", std::int64_t{30}},
                                   {"requestId", "rpc-internal-substring"}}));
@@ -191,6 +204,31 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     })) << "Expected the current internal function name substring to match in SQLite; id=" << internal_function_id
          << ", name=" << internal_function_name << ", query=" << internal_query
          << ", internalCount=" << internal_search.at("categoryCounts").at("internal").integer();
+    const auto indexed_function_count_span = std::ranges::find(
+        captured_internal_search.spans(), "storage.sqlite_entity_query.function_text_search.count",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(indexed_function_count_span, captured_internal_search.spans().end());
+    const auto search_strategy = std::ranges::find_if(indexed_function_count_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.search.function_search.strategy";
+    });
+    ASSERT_NE(search_strategy, indexed_function_count_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(search_strategy->value));
+    EXPECT_EQ(std::get<std::string>(search_strategy->value), "trigram_named_and_unnamed");
+
+    telemetry::SpanCaptureScope captured_function_miss;
+    const auto function_miss = service().handle(
+        "search/global", object({{"query", "__recode_missing_function_76d250__"}, {"filter", "functions"},
+                                  {"requestId", "rpc-internal-miss"}}));
+    EXPECT_TRUE(function_miss.at("results").array().empty());
+    const auto function_search_rpc = std::ranges::find(
+        captured_function_miss.spans(), "rpc.search.global", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(function_search_rpc, captured_function_miss.spans().end());
+    const auto catalog_scan_count = std::ranges::find_if(function_search_rpc->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.search.function_catalog_scan_count";
+    });
+    ASSERT_NE(catalog_scan_count, function_search_rpc->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(catalog_scan_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(catalog_scan_count->value), 0);
 
     const auto type_search = service().handle(
         "search/global", object({{"query", "Player"}, {"filter", "types"}, {"requestId", "rpc-type"}}));
@@ -254,6 +292,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
                          object({{"entryId", listing_entry_id}, {"address", listing_address}, {"enabled", true}}));
     // This persisted marker maps into later debuggee launches, so scope its cleanup to prevent order-dependent stops.
     ListingBreakpointCleanup breakpoint_cleanup{service(), listing_entry_id, listing_address};
+    telemetry::SpanCaptureScope captured_empty_search;
     const auto defaults =
         service().handle("search/global", object({{"query", "   "}, {"filter", "all"}, {"requestId", "rpc-empty"}}));
     EXPECT_EQ(defaults.at("requestId").string(), "rpc-empty");
@@ -281,6 +320,23 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     EXPECT_TRUE(result_kinds.contains("fields"));
     EXPECT_TRUE(result_kinds.contains("bookmarks"));
     EXPECT_TRUE(result_kinds.contains("breakpoints"));
+    const auto empty_search_span = std::ranges::find(
+        captured_empty_search.spans(), "rpc.search.global", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(empty_search_span, captured_empty_search.spans().end());
+    const auto empty_search_cache_scans = std::ranges::find_if(
+        empty_search_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.search.generated_global_cache.scan_count";
+        });
+    ASSERT_NE(empty_search_cache_scans, empty_search_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(empty_search_cache_scans->value));
+    EXPECT_EQ(std::get<std::int64_t>(empty_search_cache_scans->value), 0);
+    const auto empty_search_timestamp_batches = std::ranges::find_if(
+        empty_search_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.search.generated_global_cache.timestamp_batch_count";
+        });
+    ASSERT_NE(empty_search_timestamp_batches, empty_search_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(empty_search_timestamp_batches->value));
+    EXPECT_EQ(std::get<std::int64_t>(empty_search_timestamp_batches->value), 0);
     EXPECT_EQ(default_results.front().at("id").string(), breakpoint.at("id").string());
     for (std::size_t index = 1; index < default_results.size(); ++index)
         EXPECT_GE(default_results[index - 1].at("lastModified").integer(),

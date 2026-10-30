@@ -1,0 +1,49 @@
+# Listing Xref Duplicates and Function Entry Edge Targets
+
+## Task Statement
+
+Trace duplicate cross-reference rows in the Listing back to their source, determine whether duplicates originate in the SQLite `references` projection, multiple instruction candidates, RPC aggregation, or frontend rendering, and remove the duplicates without losing distinct valid references. Correct Listing jump arrows so a transfer to a function points to the function's first instruction rather than its header row. Add focused regression coverage for both fixes.
+
+The user attached three screenshots. The first shows an XREF popover for `0x140001015` with two rows pointing from `0x143C846DB`, labeled `UNCONDITIONAL JUMP` and `UNCONDITIONAL CALL`. The second shows an XREF popover for `0x14018603E` with two identical `CONDITIONAL JUMP` rows from `0x140186036`. The third shows a Listing function header at `0x140001015` and a jump arrow attached to the header instead of the first instruction row.
+
+## Execution Timeline
+
+- 2026-10-29 16:30:16 UTC: Started investigation in the main checkout and created this report before code changes.
+- 2026-10-29: Queried the GTA5 `projection.sqlite` read-only for the two screenshot source/target pairs and checked active Listing chunk publications in the same SQLite projection. Each pair has two stored rows from different producers; each source address is covered by exactly one active `primary-binary` candidate.
+- 2026-10-29: Traced incoming XREF RPC paths through `SqliteReferenceQuery` and found they return raw reference rows and counts. Traced mixed Listing edge mapping and found headers are inserted into the address-to-position map before instructions, with `try_emplace` preventing the instruction row from replacing a header.
+- 2026-10-29: Implemented read-side suppression of analyzer flow rows superseded by a listing-derived flow, and changed mixed edge ID/position selection to prefer instruction rows over function headers. Added focused regressions for conflicting and same-kind reference duplicates, previews, edge batches, and function-entry header resolution.
+- 2026-10-29 16:57 UTC: Verified both final focused tests, ran `EXPLAIN QUERY PLAN` against the GTA5 database, checked the two actual XREF buckets after applying the filter, and updated this report.
+
+## Implementation Details
+
+- The SQLite rows for `0x140001015 <- 0x143C846DB` are an unconditional jump produced by `listing_flow_projection` and an unconditional call imported by `project-migrator.ghidra-gzf.references`. The rows for `0x14018603E <- 0x140186036` are conditional jumps from those same two producers. The XREF query returned both rows because row identity is unique only within a producer set; they are not repeated UI pages.
+- Both source addresses are in Listing scopes with exactly one active candidate, `primary-binary`. This rules out multiple active instruction candidates as the cause for the reported duplicates. For conflicting flow kinds, the listing-derived flow reflects the active decoded instruction and is the canonical display fact.
+- Added an indexed correlated predicate in [`runtime/storage/sqlite_reference_query.cppm`](../runtime/storage/sqlite_reference_query.cppm) to incoming reference counts/pages, batched Listing previews, and control-flow batches. It suppresses a non-user control-flow row from another producer only when a `listing_flow_projection` row has the exact same source and destination. Event-owned rows remain intact; unrelated reference kinds and targets stay visible. The lookup uses `references_projection_source_flow_key` and remains bounded to the source-address bucket.
+- This is an XREF read reconciliation, not a destructive database cleanup: the two producers retain separate rows in SQLite because they own separate event facts. On the existing GTA5 projection database, each screenshot target had two raw incoming rows and one visible row after reconciliation. Both rows came from one active Listing candidate, so multiple instruction candidates were not the cause.
+- Mixed edge assembly in [`runtime/rpc/service/listing.cppm`](../runtime/rpc/service/listing.cppm) now assigns instruction rows higher address-resolution priority than data-symbol rows and function headers. Headers remain a fallback when there is no concrete row at that address. Edge IDs and positions resolve to the first instruction when a function entry shares its address with a header.
+- Focused regressions in [`runtime/project/tests/software_model_reference_tests.cppm`](../runtime/project/tests/software_model_reference_tests.cppm) cover a mismatched imported call, a same-kind imported jump, inbound pages/counts, previews, and source-flow batches. [`runtime/rpc/tests/unit/function_listing_tests.cppm`](../runtime/rpc/tests/unit/function_listing_tests.cppm) verifies that an edge to an entry with both header and instruction rows uses the instruction ID and position.
+
+## Problems and Resolutions
+
+- Initial source reads used the parent directory (`C:\RE`) instead of the repository (`C:\RE\re`) and returned path errors; corrected the working directory before continuing.
+- A first diagnostic queried address text with unindexed `LIKE` against the multi-gigabyte database and did not finish within the initial command window. Switched to read-only `immutable=1` SQLite queries using the packed address indexes; targeted source/target inspection then completed in under one second.
+- Runtime Listing chunks do not populate the legacy `instructions` table for migrated data; active candidate cardinality was verified using `listing_chunk_scopes` and `listing_active_publications` instead.
+
+## Validation
+
+- Final storage/projection regression: `cmd.exe /d /c "build.bat project --test --gtest_filter=SoftwareModelReferenceProjection.ListingXrefsCollapseAnalyzerRowsSupersededByActiveInstructionFlow"` — passed, CTest `1/1`; build command 9.4 s, test 0.28 s.
+- Final edge-mapping regression: `cmd.exe /d /c "build.bat rpc --test --gtest_filter=RuntimeRpcListing.EdgesUseVisibleCandidateFlowAndDeduplicateRoutes"` — passed, CTest `3/3` (the selected RPC test plus two patch-SDK dependency tests); total build/test command about 100.9 s, test suite 0.23 s. The GoogleTest filter restricted the RPC executable to the selected case.
+- The project regression was run three times while iterating: initial pass about 86 s; after removing unrelated formatter churn, pass about 52.8 s; final expanded regression pass 9.4 s. The RPC regression was run twice; the initial pass took about 95 s (estimated from the command's 30-second yield and subsequent completion), and the final pass took about 100.9 s. The final runs cover the exact committed working-tree contents.
+- `git diff --check` passed after final edits.
+- GTA5 `EXPLAIN QUERY PLAN` for the filtered incoming-count shape used `references_projection_target_key` for the requested target and `references_projection_source_flow_key` for the correlated canonical-flow probe. Both lookups are indexed.
+- A read-only verification against the existing GTA5 `projection.sqlite` showed `0x140001015`: raw incoming rows `2`, filtered `1`; and `0x14018603E`: raw `2`, filtered `1`. The retained rows were the `listing_flow_projection` rows (kinds `2` and `1`, respectively). The verification completed in 0.9 s.
+- One preliminary hand-written `EXPLAIN QUERY PLAN` failed with SQLite `no query solution` (0.4 s) because the manually copied partial-index kind list omitted `call_override_unconditional` (`19`). The production SQL derives this list from `control_flow_reference_kind_values_sql`; correcting the diagnostic list produced the indexed plan above. This was a diagnostic query typo, not a production/test failure.
+- The final RPC build printed two CMake module-location disagreement diagnostics during dependency scanning for analyzer modules, then completed linking and CTest successfully with exit code 0. No full backend suite or frontend E2E run was requested or run.
+
+## Performance and Process Reflection
+
+Total elapsed time was approximately 26 minutes 57 seconds (16:30:16-16:57:13 UTC). Estimated allocation: about 12 minutes tracing SQLite producers, active candidate scopes, and query paths; about 6 minutes implementing and reviewing the query/edge fixes; about 7 minutes building and waiting on focused tests; and about 2 minutes final database-plan checks and report updates. The largest final validation was the RPC module build at about 100.9 seconds; it rebuilt 81 Ninja actions after module dependency scanning. Focused checks were run instead of full suites because the behavior change is limited to reference query reconciliation and Listing edge position mapping. A raw unindexed `LIKE` diagnostic took the initial 10-second command window without completing; indexed immutable reads took under one second. A broad `clang-format` invocation reformatted unrelated lines in four large module files; those formatting-only changes were removed, and the final diff contains 159 insertions and 19 deletions across source and test files. No agents, worktrees, concurrent builds, or frontend changes were involved. For similar work, capture packed address keys and use the projection's existing partial-index predicates when preparing `EXPLAIN` probes; format only changed ranges or avoid whole-file formatting on legacy modules.
+
+## Final Outcome
+
+Both reported issues are fixed in the main checkout and have focused passing regressions. The screenshot XREF duplicates are separate producer rows in SQLite, not multiple active instruction candidates; Listing XREF queries now show the canonical active flow once while preserving the underlying event facts. Jump edges to function entries now resolve to the entry instruction row. Remaining limitation: validation used the existing GTA5 SQLite projection and focused backend tests; the full backend suite and frontend E2E were not run for this narrowly scoped fix.

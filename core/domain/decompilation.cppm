@@ -105,6 +105,8 @@ struct DecompilationPrototypeParameter {
     std::vector<StorageLocation> storage_pieces;
     /// Whether the ABI storage contains a pointer to the logical parameter value.
     bool indirect_storage{};
+    /// Whether this parameter is the implicit object receiver for a member function.
+    bool this_pointer{};
 
     /// Compares the exact prototype parameter input sent to native decompilation.
     friend bool operator==(const DecompilationPrototypeParameter&, const DecompilationPrototypeParameter&) = default;

@@ -448,34 +448,84 @@ public:
                            "smaller function artifact or close another project before retrying."};
         }
 
-        auto budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
-                                                 {entry->resident_bytes, 0U, 0U},
-                                                 recode::runtime::storage::CacheAccessPattern::interactive);
+        constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
+        constexpr std::size_t maximum_cached_artifact_count{128U};
+        const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes;
+        const auto footprint = recode::runtime::storage::CacheFootprint{entry->resident_bytes, 0U, 0U};
+        auto budget = local_cache_eligible
+                          ? cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
+                                                       footprint,
+                                                       recode::runtime::storage::CacheAccessPattern::interactive)
+                          : std::optional<recode::runtime::storage::CacheBudgetLease>{};
+        bool transient_admission = !local_cache_eligible;
         // Only cache bookkeeping is serialized during pressure relief; other functions can keep rendering concurrently.
-        if (!budget) {
+        if (!budget && local_cache_eligible) {
             const std::scoped_lock lock{mutex_};
             while (!budget && evict_one_unpinned_artifact())
                 budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
-                                                    {entry->resident_bytes, 0U, 0U},
+                                                    footprint,
                                                     recode::runtime::storage::CacheAccessPattern::interactive);
+        }
+        // Artifacts larger than the retained LRU, or blocked by interactive cache pressure, are still valid outputs.
+        // Account them only for their live publish/decompile handle, using the explicitly bounded transient reserve.
+        if (!budget) {
+            budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::transient_generated_artifacts,
+                                                footprint,
+                                                recode::runtime::storage::CacheAccessPattern::bounded_transient);
+            transient_admission = static_cast<bool>(budget);
         }
         if (!budget) {
             const auto reported_bytes = std::min<std::uint64_t>(
                 entry->resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+            const auto usage = cache_budget_->snapshot();
+            constexpr auto listing_category_index =
+                static_cast<std::size_t>(recode::runtime::storage::CacheCategory::listing_chunks);
+            const auto to_telemetry_integer = [](std::uint64_t value) noexcept {
+                return static_cast<std::int64_t>(std::min<std::uint64_t>(
+                    value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+            };
             telemetry::log(
                 telemetry::Severity::warning, "source", "Generated function artifact was rejected by shared cache pressure",
                 std::array{telemetry::Field{"recode.cache.category", std::string{"generated_artifacts"}},
                            telemetry::Field{"recode.cache.requested_resident_bytes",
-                                            static_cast<std::int64_t>(reported_bytes)}});
+                                            static_cast<std::int64_t>(reported_bytes)},
+                           telemetry::Field{"recode.cache.total_resident_bytes",
+                                            to_telemetry_integer(usage.total.resident_bytes)},
+                           telemetry::Field{"recode.cache.generated_artifacts_resident_bytes",
+                                            to_telemetry_integer(
+                                                usage.by_category[generated_category_index].resident_bytes)},
+                           telemetry::Field{"recode.cache.transient_generated_artifacts_resident_bytes",
+                                            to_telemetry_integer(usage.by_category[static_cast<std::size_t>(
+                                                recode::runtime::storage::CacheCategory::transient_generated_artifacts)]
+                                                                     .resident_bytes)},
+                           telemetry::Field{"recode.cache.listing_chunks_resident_bytes",
+                                            to_telemetry_integer(
+                                                usage.by_category[listing_category_index].resident_bytes)},
+                           telemetry::Field{"recode.cache.total_resident_limit_bytes",
+                                            to_telemetry_integer(limits.total_resident_bytes)},
+                           telemetry::Field{"recode.cache.bounded_transient_reserve_bytes",
+                                            to_telemetry_integer(limits.bounded_transient_reserve_bytes)}});
             throw RpcError{-32001,
                            "The shared runtime cache budget is full for generated function data; finish or cancel "
                            "other large reads, reduce concurrent project activity, or retry this function."};
         }
         entry->budget = std::move(*budget);
 
-        constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
-        constexpr std::size_t maximum_cached_artifact_count{128U};
-        const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes;
+        if (transient_admission) {
+            const auto usage = cache_budget_->snapshot();
+            const auto to_telemetry_integer = [](std::uint64_t value) noexcept {
+                return static_cast<std::int64_t>(std::min<std::uint64_t>(
+                    value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+            };
+            telemetry::log(
+                telemetry::Severity::info, "source", "Generated function artifact uses bounded transient cache admission",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"transient_generated_artifacts"}},
+                           telemetry::Field{"recode.cache.admission", std::string{"bounded_transient"}},
+                           telemetry::Field{"recode.cache.requested_resident_bytes",
+                                            to_telemetry_integer(entry->resident_bytes)},
+                           telemetry::Field{"recode.cache.total_resident_bytes",
+                                            to_telemetry_integer(usage.total.resident_bytes)}});
+        }
         const std::scoped_lock lock{mutex_};
         // A queue publisher or another report worker may have populated this key while the factory ran.
         if (const auto cached = find_artifact_locked(key))
@@ -486,7 +536,7 @@ public:
             if (!evict_one_unpinned_artifact())
                 break;
         }
-        if (local_cache_eligible && artifacts_.size() < maximum_cached_artifact_count &&
+        if (!transient_admission && local_cache_eligible && artifacts_.size() < maximum_cached_artifact_count &&
             cached_artifact_bytes_ <= maximum_cached_artifact_bytes - entry->resident_bytes) {
             recent_artifact_keys_.push_front(key);
             entry->recent_position = recent_artifact_keys_.begin();

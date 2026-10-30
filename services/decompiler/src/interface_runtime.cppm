@@ -17,6 +17,65 @@ import recode.observability.telemetry;
 
 namespace telemetry = recode::observability::telemetry;
 
+namespace {
+
+/// Enables expensive per-rule JSONL and raw-Pcode logging only for targeted native diagnostics.
+/// Aggregate OpenTelemetry spans and counters remain active at TRACE without this opt-in.
+bool decompiler_trace_details_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* configured = std::getenv("RECODE_DECOMPILER_TRACE_DETAILS");
+        if (configured == nullptr)
+            return false;
+        const std::string_view value{configured};
+        const auto equals_ascii_case_insensitive = [](std::string_view candidate, std::string_view expected) {
+            return candidate.size() == expected.size() &&
+                   std::equal(candidate.begin(), candidate.end(), expected.begin(), [](unsigned char left,
+                                                                                       unsigned char right) {
+                       return std::tolower(left) == std::tolower(right);
+                   });
+        };
+        return value == "1" || equals_ascii_case_insensitive(value, "true") ||
+               equals_ascii_case_insensitive(value, "yes") || equals_ascii_case_insensitive(value, "on");
+    }();
+    return enabled;
+}
+
+/// Keeps optional raw-Pcode capture bounded even when an unusually large function is being diagnosed.
+class BoundedDiagnosticStreamBuffer final : public std::streambuf {
+    static constexpr std::size_t maximum_captured_bytes = 64U * 1024U;
+    std::string captured_;
+    std::size_t total_bytes_{};
+
+protected:
+    std::streamsize xsputn(const char* source, std::streamsize count) override {
+        if (count <= 0)
+            return 0;
+        const auto requested = static_cast<std::size_t>(count);
+        total_bytes_ = requested > std::numeric_limits<std::size_t>::max() - total_bytes_
+                           ? std::numeric_limits<std::size_t>::max()
+                           : total_bytes_ + requested;
+        const auto remaining = maximum_captured_bytes - captured_.size();
+        captured_.append(source, std::min(requested, remaining));
+        // This is a sink after the cap: report all bytes as accepted so ostream keeps serialization semantics.
+        return count;
+    }
+
+    int_type overflow(int_type character) override {
+        if (traits_type::eq_int_type(character, traits_type::eof()))
+            return traits_type::not_eof(character);
+        const char byte = traits_type::to_char_type(character);
+        static_cast<void>(xsputn(&byte, 1));
+        return character;
+    }
+
+public:
+    BoundedDiagnosticStreamBuffer() { captured_.reserve(maximum_captured_bytes); }
+    [[nodiscard]] std::string_view captured() const noexcept { return captured_; }
+    [[nodiscard]] std::size_t total_bytes() const noexcept { return total_bytes_; }
+};
+
+} // namespace
+
 export namespace ghidra {
 // Restored declaration source: block.hh; textual includes and guard removed for the aggregate module.
 // Port provenance: mechanically copied from Ghidra/Features/Decompiler/src/decompile/cpp/block.hh.
@@ -1687,6 +1746,8 @@ class ActionPool : public Action {
     std::uint64_t telemetry_rule_events_captured{};
     /// Counts optional rule-record serialization failures that did not interrupt native processing.
     std::uint64_t telemetry_rule_capture_failures{};
+    /// Captures verbose rule/P-code details only when explicitly enabled for a diagnostic run.
+    bool telemetry_rule_details_enabled{};
     /// Emits and clears one ordered bundle of successful rule details.
     void flushTelemetryRuleEvents(Funcdata& data, bool partial);
     int4 processOp(PcodeOp* op, Funcdata& data); ///< Apply the next possible Rule to a PcodeOp
@@ -4795,6 +4856,13 @@ class Funcdata {
     map<VarnodeData, const LanedRegister*> lanedMap; ///< Current storage locations which may be laned registers
     map<ResolveEdge, ResolvedUnion>
         unionMap; ///< A map from data-flow edges to the resolved field of TypeUnion being accessed
+    std::chrono::steady_clock::time_point nativeActionDeadline{}; ///< Optional cooperative deadline for one action pass.
+    std::string_view activeNativeActionName{}; ///< Last action or rule reached before a deadline check.
+    std::uint32_t nativeActionDeadlinePollCount{}; ///< Amortizes clock reads across hot P-Code rule traversal.
+    std::uint64_t activeNativeActionAddress{}; ///< Address of the last P-Code operation offered to a rule.
+    uint4 activeNativeActionOpcode{}; ///< Opcode of the last P-Code operation offered to a rule.
+    bool activeNativeActionHasOperation{}; ///< Whether the retained rule address/opcode identify a live operation.
+    bool nativeActionDeadlineExpired{}; ///< Remains set after scope cleanup so the owning span can report timeout.
 
     // Low level Varnode functions
     void setVarnodeProperties(Varnode* vn) const; ///< Look-up boolean properties and data-type information
@@ -4907,6 +4975,103 @@ public:
     Architecture* getArch(void) const {
         return glb;
     } ///< Get the program/architecture owning \b this function
+    /// Arms the cooperative deadline used only while the owning decompile request runs native actions.
+    void setNativeActionDeadline(std::chrono::steady_clock::time_point deadline) noexcept {
+        nativeActionDeadline = deadline;
+        activeNativeActionName = {};
+        nativeActionDeadlinePollCount = 0;
+        activeNativeActionAddress = 0;
+        activeNativeActionOpcode = 0;
+        activeNativeActionHasOperation = false;
+        nativeActionDeadlineExpired = false;
+    }
+    /// Clears request-local deadline state without discarding the timeout result for telemetry.
+    void clearNativeActionDeadline() noexcept {
+        nativeActionDeadline = {};
+        activeNativeActionName = {};
+        nativeActionDeadlinePollCount = 0;
+    }
+    /// Records the action or rule currently being applied without allocating on the hot path.
+    void setActiveNativeActionName(std::string_view name) noexcept {
+        activeNativeActionName = name;
+        activeNativeActionHasOperation = false;
+    }
+    /// Records the current P-Code operation without allocating or formatting its address.
+    void setActiveNativeActionOperation(std::uint64_t address, uint4 opcode) noexcept {
+        activeNativeActionAddress = address;
+        activeNativeActionOpcode = opcode;
+        activeNativeActionHasOperation = true;
+    }
+    /// Checks the deadline at action boundaries and periodically during P-Code rule traversal.
+    /// @param force Checks immediately at an action boundary instead of using the amortized poll interval.
+    void checkNativeActionDeadline(bool force = false) {
+        if (nativeActionDeadline == std::chrono::steady_clock::time_point{})
+            return;
+        ++nativeActionDeadlinePollCount;
+        if (!force && (nativeActionDeadlinePollCount & 0xffU) != 0U)
+            return;
+        const auto observed_at = std::chrono::steady_clock::now();
+        if (observed_at < nativeActionDeadline)
+            return;
+        nativeActionDeadlineExpired = true;
+        std::string message{"Native decompiler action pipeline exceeded its time budget"};
+        if (!activeNativeActionName.empty()) {
+            message.append(" while applying ");
+            message.append(activeNativeActionName);
+        }
+        if (!displayName.empty()) {
+            message.append(" in ");
+            message.append(displayName);
+        }
+        try {
+            telemetry::Span failure_span{"decompiler.native_action_deadline", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "decompiler"};
+            failure_span.attribute("recode.function.name", displayName.substr(0, 256));
+            failure_span.attribute("recode.function.address", static_cast<std::int64_t>(getAddress().getOffset()));
+            failure_span.attribute("recode.decompiler.action.name", activeNativeActionName);
+            failure_span.attribute("recode.decompiler.action.deadline.poll_count",
+                                   static_cast<std::int64_t>(nativeActionDeadlinePollCount));
+            failure_span.attribute("recode.decompiler.action.deadline.overrun_ms",
+                                   static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                 observed_at - nativeActionDeadline)
+                                                                 .count()));
+            failure_span.attribute("recode.decompiler.action.operation.present", activeNativeActionHasOperation);
+            if (activeNativeActionHasOperation) {
+                failure_span.attribute("recode.decompiler.action.operation.address",
+                                       static_cast<std::int64_t>(activeNativeActionAddress));
+                failure_span.attribute("recode.decompiler.action.operation.opcode",
+                                       static_cast<std::int64_t>(activeNativeActionOpcode));
+            }
+            failure_span.fail(message);
+            std::vector<telemetry::Field> diagnostic_fields{
+                telemetry::Field{"recode.function.name", displayName.substr(0, 256)},
+                telemetry::Field{"recode.function.address", static_cast<std::int64_t>(getAddress().getOffset())},
+                telemetry::Field{"recode.decompiler.action.name", std::string{activeNativeActionName}},
+                telemetry::Field{"recode.decompiler.action.deadline.poll_count",
+                                 static_cast<std::int64_t>(nativeActionDeadlinePollCount)},
+                telemetry::Field{"recode.decompiler.action.deadline.overrun_ms",
+                                 static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                               observed_at - nativeActionDeadline)
+                                                               .count())},
+                telemetry::Field{"recode.decompiler.action.operation.present", activeNativeActionHasOperation}};
+            if (activeNativeActionHasOperation) {
+                diagnostic_fields.emplace_back(
+                    telemetry::Field{"recode.decompiler.action.operation.address",
+                                     static_cast<std::int64_t>(activeNativeActionAddress)});
+                diagnostic_fields.emplace_back(telemetry::Field{"recode.decompiler.action.operation.opcode",
+                                                                 static_cast<std::int64_t>(activeNativeActionOpcode)});
+            }
+            telemetry::log(telemetry::Severity::error, "decompiler", "Native decompiler action deadline exceeded",
+                           diagnostic_fields);
+        } catch (...) {
+            // Deadline diagnostics must preserve the original cooperative timeout.
+        }
+        throw LowlevelError(message);
+    }
+    /// Reports whether a cooperative deadline check interrupted this function's action pipeline.
+    [[nodiscard]] bool nativeActionDeadlineWasExceeded() const noexcept {
+        return nativeActionDeadlineExpired;
+    }
     FunctionSymbol* getSymbol(void) const {
         return functionSymbol;
     } ///< Return the symbol associated with \b this function
@@ -6429,7 +6594,13 @@ PcodeOp* FlowInfo::fallthruOp(PcodeOp* op) const {
     --miter;
     if ((*miter).first + (*miter).second.size <= op->getAddr())
         return (PcodeOp*)0;
-    return target((*miter).first + (*miter).second.size);
+    const Address fallthrough_address = (*miter).first + (*miter).second.size;
+    // Explicit provider bodies can have a one-byte or larger gap between owned ranges. Flow recovery already stops
+    // sequential decoding at that boundary; CFG construction must likewise omit the nonexistent fall-through edge
+    // instead of asking target() for an instruction or a missing-op stub in the excluded gap.
+    if (!flow_ranges.empty() && !isFlowAddressAllowed(fallthrough_address))
+        return (PcodeOp*)0;
+    return target(fallthrough_address);
 }
 
 /// The first p-code op associated with the machine instruction at the
@@ -7013,8 +7184,10 @@ void FlowInfo::fallthru(void) {
         if (addrlist.empty())
             break;
         if (bound <= addrlist.back()) {
-            if (bound == eaddr) {
-                handleOutOfBounds(eaddr, addrlist.back());
+            if (bound == eaddr || (!flow_ranges.empty() && !isFlowAddressAllowed(addrlist.back()))) {
+                // A disjoint provider body ends the same way as the outer body bound: preserve the excluded target
+                // as an unprocessed edge so flow recovery can materialize its missing-instruction halt.
+                handleOutOfBounds(curaddr, addrlist.back());
                 unprocessed.push_back(addrlist.back());
                 addrlist.pop_back();
                 return;
@@ -7399,9 +7572,11 @@ void FlowInfo::collectEdges(void) {
             case CPUI_RETURN:
                 break;
             case CPUI_CBRANCH:
-                targ_op = fallthruOp(op); // Put in fallthru edge
-                block_edge1.push_back(op);
-                block_edge2.push_back(targ_op);
+                targ_op = fallthruOp(op);
+                if (targ_op != (PcodeOp*)0) { // A disjoint body boundary has no sequential successor.
+                    block_edge1.push_back(op);
+                    block_edge2.push_back(targ_op);
+                }
                 targ_op = branchTarget(op);
                 block_edge1.push_back(op);
                 block_edge2.push_back(targ_op);
@@ -7409,8 +7584,10 @@ void FlowInfo::collectEdges(void) {
             default:
                 if (nextstart) { // Put in fallthru edge if new basic block
                     targ_op = fallthruOp(op);
-                    block_edge1.push_back(op);
-                    block_edge2.push_back(targ_op);
+                    if (targ_op != (PcodeOp*)0) {
+                        block_edge1.push_back(op);
+                        block_edge2.push_back(targ_op);
+                    }
                 }
                 break;
         }
@@ -15686,15 +15863,41 @@ JumpTable::RecoveryMode Funcdata::stageJumpTable(Funcdata& partial, JumpTable* j
         }
     }
     PcodeOp* partop = partial.findOp(op->getSeqNum());
-
-    if (partop == (PcodeOp*)0 || partop->code() != CPUI_BRANCHIND || partop->getAddr() != op->getAddr())
-        throw LowlevelError("Error recovering jumptable: Bad partial clone");
-    if (partop->isDead())          // Indirectop we were trying to recover was eliminated as dead code (unreachable)
-        return JumpTable::success; // Return jumptable as
-
+    const bool clone_missing = partop == (PcodeOp*)0;
+    const bool clone_opcode_matches = !clone_missing && partop->code() == CPUI_BRANCHIND;
+    const bool clone_address_matches = !clone_missing && partop->getAddr() == op->getAddr();
+    if (!clone_missing && clone_address_matches && partop->code() == CPUI_RETURN)
+        return JumpTable::fail_return;
+    if (clone_missing) {
+        // The partial "jumptable" action can simplify an indirect return into a RETURN and retire the cloned
+        // BRANCHIND. Treat that as the same return case detected below when the BRANCHIND survives simplification.
+        PcodeOp* partial_return = partial.findPrimaryBranch(op->getAddr(), false, false, false, true);
+        PcodeOp* other_control = partial.findPrimaryBranch(op->getAddr(), true, true, true, false);
+        if (other_control == (PcodeOp*)0)
+            return partial_return == (PcodeOp*)0 ? JumpTable::success : JumpTable::fail_return;
+    }
+    if (clone_missing || !clone_opcode_matches || !clone_address_matches) {
+        // This branch is only reached when the partial clone diverges from the branch selected for recovery.
+        // Keep the expensive diagnostic formatting off the successful jump-table path.
+        const string clone_opcode = clone_missing ? "missing" : string(get_opname(partop->code()));
+        const string clone_address = clone_missing ? "missing" : format_diagnostic_address(partop->getAddr());
+        PcodeOp* same_address_control = partial.findPrimaryBranch(op->getAddr(), true, true, true, true);
+        const string same_address_opcode = same_address_control == (PcodeOp*)0
+                                               ? "none"
+                                               : string(get_opname(same_address_control->code()));
+        const string message =
+            "Error recovering jumptable: Bad partial clone (branch=" + format_diagnostic_address(op->getAddr()) +
+            ", seq_time=" + to_string(op->getSeqNum().getTime()) +
+            ", seq_order=" + to_string(op->getSeqNum().getOrder()) + ", clone_opcode=" + clone_opcode +
+            ", clone_address=" + clone_address + ", same_address_control=" + same_address_opcode + ")";
+        throw LowlevelError(message);
+    }
     // Test if the branch target is copied from the return address.
     if (testForReturnAddress(partop->getIn(0)))
         return JumpTable::fail_return; // Return special failure code.  Switch would not recover anyway.
+
+    if (partop->isDead())          // Indirectop we were trying to recover was eliminated as dead code (unreachable)
+        return JumpTable::success; // Preserve the unreachable branch without inventing destinations.
 
     try {
         jt->setLoadCollect(flow->doesJumpRecord());
@@ -22178,7 +22381,10 @@ Rule* Action::getSubRule(const string& specify) {
 int4 Action::perform(Funcdata& data) {
     int4 res;
 
+    data.setActiveNativeActionName(getName());
+    data.checkNativeActionDeadline(true);
     do {
+        data.checkNativeActionDeadline(true);
         switch (status) {
             case status_start:
                 count = 0; // No changes made yet by this action
@@ -22390,6 +22596,17 @@ int4 ActionGroup::apply(Funcdata& data) {
     const auto group_merge_statistics_before = data.getMerge().statistics();
     std::size_t profiled_action_count{};
     std::size_t profile_truncated_action_count{};
+    const bool capture_failure_action_profile = telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+                                                decompiler_trace_details_enabled();
+    std::string_view slowest_unprofiled_action_name;
+    std::size_t slowest_unprofiled_action_ordinal{};
+    std::int64_t slowest_unprofiled_action_elapsed_ns{};
+    std::int64_t slowest_unprofiled_action_apply_count{};
+    std::int64_t slowest_unprofiled_action_change_count{};
+    std::int64_t slowest_unprofiled_action_varnode_count_before{};
+    std::int64_t slowest_unprofiled_action_varnode_count_after{};
+    std::int64_t slowest_unprofiled_action_pcode_count_before{};
+    std::int64_t slowest_unprofiled_action_pcode_count_after{};
     const auto counter_delta = [](std::uint64_t after, std::uint64_t before) {
         return after >= before ? after - before : std::uint64_t{};
     };
@@ -22452,7 +22669,54 @@ int4 ActionGroup::apply(Funcdata& data) {
             const auto merge_statistics_before = data.getMerge().statistics();
             const int4 varnode_count_before = data.numVarnodes();
             const std::size_t pcode_count_before = data.numAllOps();
-            res = (*state)->perform(data);
+            try {
+                res = (*state)->perform(data);
+            } catch (...) {
+                if (capture_failure_action_profile) {
+                    try {
+                        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - action_started_at)
+                                                    .count();
+                        group_span.attribute("recode.decompiler.action.failure.current_name", (*state)->getName());
+                        group_span.attribute("recode.decompiler.action.failure.current_ordinal",
+                                             static_cast<std::int64_t>(child_ordinal));
+                        group_span.attribute("recode.decompiler.action.failure.current_elapsed_ns", elapsed_ns);
+                        group_span.attribute("recode.decompiler.action.failure.current_varnode_count_before",
+                                             static_cast<std::int64_t>(varnode_count_before));
+                        group_span.attribute("recode.decompiler.action.failure.current_varnode_count_after",
+                                             static_cast<std::int64_t>(data.numVarnodes()));
+                        group_span.attribute("recode.decompiler.action.failure.current_pcode_count_before",
+                                             static_cast<std::int64_t>(pcode_count_before));
+                        group_span.attribute("recode.decompiler.action.failure.current_pcode_count_after",
+                                             static_cast<std::int64_t>(data.numAllOps()));
+                        if (slowest_unprofiled_action_elapsed_ns > 0) {
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_name",
+                                                 slowest_unprofiled_action_name);
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_ordinal",
+                                                 static_cast<std::int64_t>(slowest_unprofiled_action_ordinal));
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_elapsed_ns",
+                                                 slowest_unprofiled_action_elapsed_ns);
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_apply_count",
+                                                 slowest_unprofiled_action_apply_count);
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_change_count",
+                                                 slowest_unprofiled_action_change_count);
+                            group_span.attribute(
+                                "recode.decompiler.action.failure.slowest_unprofiled_varnode_count_before",
+                                slowest_unprofiled_action_varnode_count_before);
+                            group_span.attribute(
+                                "recode.decompiler.action.failure.slowest_unprofiled_varnode_count_after",
+                                slowest_unprofiled_action_varnode_count_after);
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_pcode_count_before",
+                                                 slowest_unprofiled_action_pcode_count_before);
+                            group_span.attribute("recode.decompiler.action.failure.slowest_unprofiled_pcode_count_after",
+                                                 slowest_unprofiled_action_pcode_count_after);
+                        }
+                    } catch (...) {
+                        // Optional action-failure telemetry must preserve the original native exception.
+                    }
+                }
+                throw;
+            }
             if (leaf_action) {
                 const auto merge_statistics_after = data.getMerge().statistics();
                 if (profiled_action_count < action_profile_limit) {
@@ -22484,11 +22748,29 @@ int4 ActionGroup::apply(Funcdata& data) {
                                       merge_statistics_before.required_intersection_rejection_count));
                 } else {
                     ++profile_truncated_action_count;
+                    if (capture_failure_action_profile) {
+                        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - action_started_at)
+                                                    .count();
+                        if (elapsed_ns > slowest_unprofiled_action_elapsed_ns) {
+                            slowest_unprofiled_action_name = (*state)->getName();
+                            slowest_unprofiled_action_ordinal = child_ordinal;
+                            slowest_unprofiled_action_elapsed_ns = elapsed_ns;
+                            slowest_unprofiled_action_apply_count = static_cast<std::int64_t>(
+                                std::max<int4>(0, (*state)->getNumApply() - apply_count_before));
+                            slowest_unprofiled_action_change_count = static_cast<std::int64_t>(std::max<int4>(0, res));
+                            slowest_unprofiled_action_varnode_count_before = varnode_count_before;
+                            slowest_unprofiled_action_varnode_count_after = data.numVarnodes();
+                            slowest_unprofiled_action_pcode_count_before = static_cast<std::int64_t>(pcode_count_before);
+                            slowest_unprofiled_action_pcode_count_after = static_cast<std::int64_t>(data.numAllOps());
+                        }
+                    }
                 }
             }
             if (res > 0) { // A change was made
                 count += res;
                 if (telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+                    decompiler_trace_details_enabled() &&
                     dynamic_cast<ActionGroup*>(*state) == nullptr) {
                     try {
                         telemetry::log(
@@ -22516,7 +22798,8 @@ int4 ActionGroup::apply(Funcdata& data) {
                     return -1;
                 }
             } else if (res < 0) { // Partial completion of member
-                if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+                if (telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+                    decompiler_trace_details_enabled()) {
                     try {
                         telemetry::log(
                             telemetry::Severity::trace, "decompiler",
@@ -23010,6 +23293,9 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
     opc = op->code();
     while (rule_index < perop[opc].size()) {
         rl = perop[opc][rule_index++];
+        data.setActiveNativeActionName(rl->getName());
+        data.setActiveNativeActionOperation(op->getAddr().getOffset(), opc);
+        data.checkNativeActionDeadline();
         if (rl->isDisabled())
             continue;
 #ifdef OPACTION_DEBUG
@@ -23023,7 +23309,7 @@ int4 ActionPool::processOp(PcodeOp* op, Funcdata& data) {
         if (res > 0) {
             rl->count_apply += 1;
             count += res;
-            if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+            if (telemetry_rule_details_enabled) {
                 ++telemetry_rule_events_attempted;
                 try {
                     auto event =
@@ -23100,7 +23386,9 @@ int4 ActionPool::apply(Funcdata& data) {
     pool_span.attribute("recode.decompiler.action_pool.name", getName());
     pool_span.attribute("recode.decompiler.action_pool.rule_count", static_cast<std::int64_t>(allrules.size()));
     const bool trace_enabled = telemetry::enabled(telemetry::Severity::trace, "decompiler");
-    pool_span.attribute("recode.decompiler.action_pool.trace_detail_enabled", trace_enabled);
+    telemetry_rule_details_enabled = trace_enabled && decompiler_trace_details_enabled();
+    pool_span.attribute("recode.decompiler.action_pool.trace_level_enabled", trace_enabled);
+    pool_span.attribute("recode.decompiler.action_pool.trace_detail_enabled", telemetry_rule_details_enabled);
     constexpr std::size_t applied_rule_profile_limit = 16U;
     const auto record_applied_rule_summary = [&] {
         std::size_t applied_rule_count{};
@@ -23140,6 +23428,8 @@ int4 ActionPool::apply(Funcdata& data) {
     try {
         for (; op_state != data.endOpAll();) {
             ++visited_operation_count;
+            if ((visited_operation_count & 0xffU) == 0U)
+                data.checkNativeActionDeadline();
             if (0 != processOp((*op_state).second, data)) {
                 if (trace_enabled) {
                     try {
@@ -23190,27 +23480,27 @@ int4 ActionPool::apply(Funcdata& data) {
     }
     flushTelemetryRuleEvents(data, false);
 
-    if (count > changes_before && trace_enabled) {
+    if (count > changes_before && telemetry_rule_details_enabled) {
         telemetry::Span snapshot_span{"decompiler.action_pool.snapshot", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "decompiler"};
         snapshot_span.attribute("recode.decompiler.action_pool.name", getName());
         try {
             const auto snapshot_started = std::chrono::steady_clock::now();
-            std::ostringstream low_pcode;
+            BoundedDiagnosticStreamBuffer snapshot_buffer;
+            std::ostream low_pcode{&snapshot_buffer};
             data.printRaw(low_pcode);
-            const std::string snapshot = low_pcode.str();
-            constexpr std::size_t snapshot_limit = 64U * 1024U;
-            const std::size_t captured_size = std::min(snapshot.size(), snapshot_limit);
+            const std::size_t total_size = snapshot_buffer.total_bytes();
+            const std::size_t captured_size = snapshot_buffer.captured().size();
             std::string message;
             message.reserve(captured_size + name.size() + 80U);
             message.append("low_pcode after action pool ");
             message.append(name);
             message.push_back('\n');
-            message.append(snapshot.substr(0, captured_size));
-            const bool truncated = captured_size != snapshot.size();
+            message.append(snapshot_buffer.captured());
+            const bool truncated = captured_size != total_size;
             if (truncated) {
                 message.append("\n...[truncated ");
-                message.append(std::to_string(snapshot.size() - captured_size));
+                message.append(std::to_string(total_size - captured_size));
                 message.append(" trailing bytes]");
             }
             telemetry::log(telemetry::Severity::trace, "decompiler", message,
@@ -23221,12 +23511,12 @@ int4 ActionPool::apply(Funcdata& data) {
                                       telemetry::Field{"recode.decompiler.action_pool.change_count",
                                                        static_cast<std::int64_t>(count - changes_before)},
                                       telemetry::Field{"recode.decompiler.snapshot_bytes",
-                                                       static_cast<std::int64_t>(snapshot.size())},
+                                                       static_cast<std::int64_t>(total_size)},
                                       telemetry::Field{"recode.decompiler.snapshot_truncated", truncated}});
             const auto snapshot_elapsed = std::chrono::duration<double, std::milli>(
                                               std::chrono::steady_clock::now() - snapshot_started)
                                               .count();
-            snapshot_span.attribute("recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(snapshot.size()));
+            snapshot_span.attribute("recode.decompiler.snapshot_bytes", static_cast<std::int64_t>(total_size));
             snapshot_span.attribute("recode.decompiler.snapshot_captured_bytes",
                                     static_cast<std::int64_t>(captured_size));
             snapshot_span.attribute("recode.decompiler.snapshot_truncated", truncated);
@@ -23242,7 +23532,9 @@ int4 ActionPool::apply(Funcdata& data) {
                            telemetry::Field{"recode.error.code", std::string{"action_pool_snapshot_failed"}}});
         }
     } else if (!trace_enabled) {
-        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_disabled");
+        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_level_disabled");
+    } else if (!telemetry_rule_details_enabled) {
+        pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "trace_details_not_opted_in");
     } else {
         pool_span.attribute("recode.decompiler.action_pool.snapshot_skipped_reason", "no_changes");
     }

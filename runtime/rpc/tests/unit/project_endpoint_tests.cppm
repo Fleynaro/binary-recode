@@ -51,7 +51,7 @@ TEST(RuntimeRpcProjectEndpoints, ValidatesAndRunsLifecycleCallbacks) {
     service::ProjectRpcContext context{
         .project_open = false,
         .current_project = [&] { return project; },
-        .current_workspace = [] { return service::WorkspaceSnapshot{}; },
+        .current_workspace = [](std::size_t, std::size_t) { return service::WorkspaceSnapshot{}; },
         .open_project =
             [&](const JsonValue&) {
                 ++opens;
@@ -91,7 +91,7 @@ TEST(RuntimeRpcProjectEndpoints, ClosesProjectAndPropagatesCleanupFailure) {
     const service::ProjectRpcContext context{
         .project_open = true,
         .current_project = [&] { return service::ProjectStatusSnapshot{!closed}; },
-        .current_workspace = [] { return service::WorkspaceSnapshot{}; },
+        .current_workspace = [](std::size_t, std::size_t) { return service::WorkspaceSnapshot{}; },
         .open_project = [](const JsonValue&) {},
         .close_project = [&] { closed = true; },
         .take_cleanup_error = [] { return std::string{"Unable to remove generated files"}; },

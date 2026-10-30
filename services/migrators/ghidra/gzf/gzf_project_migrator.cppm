@@ -67,12 +67,16 @@ public:
             {"uncompressedSizeBytes", packed_item->uncompressed_size_bytes},
             {"zipOffset", packed_item->zip_offset},
         };
+        const auto modified = std::filesystem::last_write_time(canonical_path, error);
+        const auto timestamp = error ? 0LL : static_cast<long long>(modified.time_since_epoch().count());
         return MigrationSourceInspection{
             .format = format(),
             .path = canonical_path,
             .source_kind = MigrationSourceKind::file,
             .source_name = packed_item->item_name,
             .source_size_bytes = packed_item->source_size_bytes,
+            .source_snapshot_id = "file:" + std::to_string(packed_item->source_size_bytes) + ":" +
+                                  std::to_string(timestamp),
             .metadata_json = metadata.dump(),
         };
     }

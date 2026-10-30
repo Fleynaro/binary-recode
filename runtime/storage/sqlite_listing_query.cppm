@@ -81,6 +81,47 @@ namespace sqlite_listing_query_detail {
 
 } // namespace sqlite_listing_query_detail
 
+/// One exact count-only Listing address scope selected through the indexed rank table.
+struct ListingScopeRank final {
+    /// Address-space identity ordered before the numeric scope key.
+    std::string address_space;
+    /// Aligned inclusive scope start.
+    std::uint64_t scope_start{};
+    /// Exact local row count in expanded unknown-byte mode.
+    std::uint64_t expanded_rows{};
+    /// Exact local row count in compact unknown-gap mode.
+    std::uint64_t compact_rows{};
+    /// Absolute logical position of this scope's first row.
+    std::uint64_t prefix_rows{};
+};
+
+/// One persisted scope containing active immutable Listing candidates.
+struct ListingCandidateScopeRank final {
+    /// Address-space identity ordered before the numeric scope key.
+    std::string address_space;
+    /// Aligned inclusive scope start.
+    std::uint64_t scope_start{};
+    /// Exact active candidate count after applying instruction overlays.
+    std::uint64_t candidate_rows{};
+    /// Absolute candidate position of this scope's first record.
+    std::uint64_t prefix_rows{};
+};
+
+/// Address-space and aligned key used to batch-resolve compact Listing rank prefixes.
+struct ListingScopeAddress final {
+    std::string address_space;
+    std::uint64_t scope_start{};
+};
+
+/// Minimal canonical address facts used to calculate exact Listing segment positions without hydrating event payloads.
+struct ListingScopeAddressRow final {
+    enum class Kind : std::uint8_t { instruction, function_entry, symbol };
+    Kind kind{Kind::instruction};
+    std::uint64_t address{};
+    std::uint64_t byte_length{};
+    bool imported_external{};
+};
+
 /// Reads chunk-backed listing candidates through a project checkpoint-pinned SQLite transaction.
 /// It keeps a byte-bounded least-recently-used cache of aligned scope groups; positional page callers receive at most
 /// 512 decoded rows, while compatibility materialization visits each active scope once and releases it before moving on.
@@ -99,6 +140,404 @@ public:
         : connection_(std::move(connection)), object_store_(std::move(object_store)), project_(std::move(project)),
           revision_(revision),
           cache_budget_(cache_budget ? std::move(cache_budget) : shared_runtime_cache_budget()) {}
+
+    /// Returns the exact Listing document length from the maintained totals row.
+    /// @param expand_unknown_bytes Select expanded per-byte rows or compact unknown runs.
+    [[nodiscard]] core::Result<std::size_t> view_count(bool expand_unknown_bytes) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const std::vector<std::string> values{project_.value()};
+        const auto rows = connection_->query_text_rows(
+            expand_unknown_bytes
+                ? "SELECT CAST(expanded_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;"
+                : "SELECT CAST(compact_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing rank total has an invalid result shape"));
+        const auto count = sqlite_listing_query_detail::parse_unsigned(rows->front().front(), "Listing row total");
+        if (!count || *count > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(!count ? count.error() : core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing row total exceeds the addressable page range"));
+        return static_cast<std::size_t>(*count);
+    }
+
+    /// Resolves one absolute Listing position by descending the bounded SQLite rank hierarchy.
+    /// @param position Zero-based logical row offset.
+    /// @param expand_unknown_bytes Select the same expanded/compact row layout used by the caller.
+    /// @return The containing scope or an empty optional when the position is outside the Listing.
+    [[nodiscard]] core::Result<std::optional<ListingScopeRank>>
+    view_scope_at_position(std::size_t position, bool expand_unknown_bytes) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        if (position > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing position exceeds SQLite's signed integer range"));
+        const std::vector<std::string> values{project_.value(), expand_unknown_bytes ? "1" : "0",
+                                              std::to_string(position)};
+        const auto rows = connection_->query_text_rows(
+            "WITH params(project_id,expanded,position) AS (VALUES(?,?,?)),"
+            "giga_rank AS (SELECT g.project_id,g.space,g.gigablock_index,g.expanded_rows,g.compact_rows,"
+            "COALESCE(SUM(CASE WHEN p.expanded='1' THEN g.expanded_rows ELSE g.compact_rows END) OVER ("
+            "ORDER BY g.space COLLATE BINARY,g.gigablock_index ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) "
+            "AS global_prefix FROM listing_rank_gigablocks g JOIN params p ON p.project_id=g.project_id),"
+            "selected_giga AS (SELECT g.*,CAST(p.position AS INTEGER)-g.global_prefix AS local_position FROM giga_rank g "
+            "CROSS JOIN params p WHERE CAST(p.position AS INTEGER)>=g.global_prefix AND CAST(p.position AS INTEGER)<"
+            "g.global_prefix+CASE WHEN p.expanded='1' THEN g.expanded_rows ELSE g.compact_rows END LIMIT 1),"
+            "mega_rank AS (SELECT m.project_id,m.space,m.megablock_index,m.expanded_rows,m.compact_rows,"
+            "g.global_prefix,g.local_position,COALESCE(SUM(CASE WHEN p.expanded='1' THEN m.expanded_rows ELSE "
+            "m.compact_rows END) OVER (PARTITION BY m.space,g.gigablock_index ORDER BY m.megablock_index "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_giga g JOIN listing_rank_megablocks m ON m.project_id=g.project_id AND m.space=g.space "
+            "AND m.megablock_index>=g.gigablock_index*1024 AND m.megablock_index<(g.gigablock_index+1)*1024 "
+            "CROSS JOIN params p),"
+            "selected_mega AS (SELECT m.project_id,m.space,m.megablock_index,m.global_prefix+m.local_prefix AS prefix_before,"
+            "m.local_position-m.local_prefix AS child_position FROM mega_rank m CROSS JOIN params p "
+            "WHERE m.local_position>=m.local_prefix AND m.local_position<m.local_prefix+"
+            "CASE WHEN p.expanded='1' THEN m.expanded_rows ELSE m.compact_rows END LIMIT 1),"
+            "super_rank AS (SELECT s.project_id,s.space,s.megablock_index,s.superblock_index,s.expanded_rows,s.compact_rows,"
+            "m.prefix_before,m.child_position AS local_position,COALESCE(SUM(CASE WHEN p.expanded='1' THEN s.expanded_rows ELSE "
+            "s.compact_rows END) OVER (PARTITION BY s.space,s.megablock_index ORDER BY s.superblock_index "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_mega m JOIN listing_rank_superblocks s ON s.project_id=m.project_id AND s.space=m.space "
+            "AND s.megablock_index=m.megablock_index CROSS JOIN params p),"
+            "selected_super AS (SELECT s.project_id,s.space,s.superblock_index,s.prefix_before+s.local_prefix AS prefix_before,"
+            "s.local_position-s.local_prefix AS child_position FROM super_rank s CROSS JOIN params p "
+            "WHERE s.local_position>=s.local_prefix AND s.local_position<s.local_prefix+"
+            "CASE WHEN p.expanded='1' THEN s.expanded_rows ELSE s.compact_rows END LIMIT 1),"
+            "block_rank AS (SELECT b.project_id,b.space,b.superblock_index,b.block_index,b.expanded_rows,b.compact_rows,"
+            "s.prefix_before,s.child_position AS local_position,COALESCE(SUM(CASE WHEN p.expanded='1' THEN b.expanded_rows ELSE "
+            "b.compact_rows END) OVER (PARTITION BY b.space,b.superblock_index ORDER BY b.block_index "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_super s JOIN listing_rank_blocks b ON b.project_id=s.project_id AND b.space=s.space "
+            "AND b.superblock_index=s.superblock_index CROSS JOIN params p),"
+            "selected_block AS (SELECT b.project_id,b.space,b.block_index,b.prefix_before+b.local_prefix AS prefix_before,"
+            "b.local_position-b.local_prefix AS child_position FROM block_rank b CROSS JOIN params p "
+            "WHERE b.local_position>=b.local_prefix AND b.local_position<b.local_prefix+"
+            "CASE WHEN p.expanded='1' THEN b.expanded_rows ELSE b.compact_rows END LIMIT 1),"
+            "scope_rank AS (SELECT c.space,c.scope_start,c.expanded_rows,c.compact_rows,b.prefix_before,b.child_position,"
+            "COALESCE(SUM(CASE WHEN p.expanded='1' THEN c.expanded_rows ELSE c.compact_rows END) OVER ("
+            "ORDER BY c.scope_start_key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_block b JOIN listing_scope_row_counts c ON c.project_id=b.project_id AND c.space=b.space "
+            "AND c.scope_start_key>=printf('%020d',b.block_index*16777216) AND "
+            "(b.block_index>=549755813887 OR c.scope_start_key<printf('%020d',(b.block_index+1)*16777216)) "
+            "CROSS JOIN params p) "
+            "SELECT space,scope_start,CAST(expanded_rows AS TEXT),CAST(compact_rows AS TEXT),"
+            "CAST(prefix_before+local_prefix AS TEXT) FROM scope_rank CROSS JOIN params p WHERE "
+            "child_position>=local_prefix AND child_position<local_prefix+"
+            "CASE WHEN p.expanded='1' THEN expanded_rows ELSE compact_rows END LIMIT 1;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<ListingScopeRank>{};
+        const auto& row = rows->front();
+        if (rows->size() != 1U || row.size() != 5U || row[0].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing rank scope has an invalid result shape"));
+        const auto start = sqlite_listing_query_detail::parse_unsigned(row[1], "Listing scope start");
+        const auto expanded_rows = sqlite_listing_query_detail::parse_unsigned(row[2], "expanded Listing scope rows");
+        const auto compact_rows = sqlite_listing_query_detail::parse_unsigned(row[3], "compact Listing scope rows");
+        const auto prefix = sqlite_listing_query_detail::parse_unsigned(row[4], "Listing scope prefix rows");
+        if (!start || !expanded_rows || !compact_rows || !prefix)
+            return std::unexpected(!start ? start.error()
+                                          : !expanded_rows ? expanded_rows.error()
+                                                           : !compact_rows ? compact_rows.error() : prefix.error());
+        return std::optional<ListingScopeRank>{
+            ListingScopeRank{row[0], *start, *expanded_rows, *compact_rows, *prefix}};
+    }
+
+    /// Selects the next nonempty scope by address without reading preceding candidate metadata.
+    /// @param address_space Last scope's address space.
+    /// @param scope_start Last scope's aligned start.
+    /// @return Next indexed count row or an empty optional at the end of the Listing.
+    [[nodiscard]] core::Result<std::optional<ListingScopeRank>>
+    next_view_scope(std::string_view address_space, std::uint64_t scope_start) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const std::vector<std::string> values{project_.value(), std::string{address_space},
+                                              std::string{address_space},
+                                              sqlite_listing_query_detail::address_sort_key(scope_start)};
+        const auto rows = connection_->query_text_rows(
+            "SELECT space,scope_start,expanded_rows,compact_rows FROM listing_scope_row_counts WHERE project_id=? AND "
+            "(space COLLATE BINARY>? OR (space=? AND scope_start_key>?)) "
+            "ORDER BY space COLLATE BINARY,scope_start_key COLLATE BINARY LIMIT 1;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<ListingScopeRank>{};
+        const auto& row = rows->front();
+        if (rows->size() != 1U || row.size() != 4U || row[0].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Next SQLite Listing rank scope is malformed"));
+        const auto start = sqlite_listing_query_detail::parse_unsigned(row[1], "next Listing scope start");
+        const auto expanded_rows = sqlite_listing_query_detail::parse_unsigned(row[2], "expanded Listing scope rows");
+        const auto compact_rows = sqlite_listing_query_detail::parse_unsigned(row[3], "compact Listing scope rows");
+        if (!start || !expanded_rows || !compact_rows)
+            return std::unexpected(!start ? start.error() : !expanded_rows ? expanded_rows.error() : compact_rows.error());
+        return std::optional<ListingScopeRank>{ListingScopeRank{row[0], *start, *expanded_rows, *compact_rows, 0U}};
+    }
+
+    /// Reports whether the selected scope has any active immutable chunk publication.
+    /// This distinguishes a legacy direct-instruction scope from a chunk scope whose overlays removed every row.
+    [[nodiscard]] core::Result<bool> scope_has_publications(std::string_view address_space,
+                                                             std::uint64_t scope_start) const {
+        std::scoped_lock lock(cache_mutex_);
+        const std::vector<std::string> values{project_.value(), std::string{address_space},
+                                              std::to_string(scope_start)};
+        const auto rows = connection_->query_text_rows(
+            "SELECT 1 FROM listing_active_publications WHERE project_id=? AND space=? AND scope_start=? LIMIT 1;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > 1U || (!rows->empty() && rows->front().size() != 1U))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing scope publication query returned an invalid row"));
+        return !rows->empty();
+    }
+
+    /// Returns exact prefix counts for a bounded batch of rank scopes with one indexed SQLite statement.
+    [[nodiscard]] core::Result<std::vector<std::optional<ListingScopeRank>>>
+    view_scope_prefixes(std::span<const ListingScopeAddress> scopes, bool expand_unknown_bytes) const {
+        if (scopes.size() > contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Listing rank prefix batch exceeds 512 scopes"));
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        std::vector<std::optional<ListingScopeRank>> prefixes(scopes.size());
+        if (scopes.empty())
+            return prefixes;
+        std::string sql{"WITH params(expanded,project_id) AS (VALUES(?,?)),targets(target_index,space,scope_start_key) AS (VALUES "};
+        std::vector<std::string> values;
+        values.reserve(scopes.size() * 3U + 2U);
+        values.push_back(expand_unknown_bytes ? "1" : "0");
+        values.push_back(project_.value());
+        for (std::size_t index{}; index < scopes.size(); ++index) {
+            if (index != 0U)
+                sql += ',';
+            sql += "(?,?,?)";
+            values.push_back(std::to_string(index));
+            values.push_back(scopes[index].address_space);
+            values.push_back(sqlite_listing_query_detail::address_sort_key(scopes[index].scope_start));
+        }
+        sql += "),target_rows AS (SELECT t.target_index,t.space,t.scope_start_key,c.scope_start,c.expanded_rows,c.compact_rows,"
+               "CAST(CAST(c.scope_start AS INTEGER)/16777216 AS INTEGER) AS block_index,"
+               "CAST(CAST(c.scope_start AS INTEGER)/16777216/1024 AS INTEGER) AS superblock_index,"
+               "CAST(CAST(c.scope_start AS INTEGER)/16777216/1024/1024 AS INTEGER) AS megablock_index,"
+               "CAST(CAST(c.scope_start AS INTEGER)/16777216/1024/1024/1024 AS INTEGER) AS gigablock_index "
+               "FROM targets t CROSS JOIN params p LEFT JOIN listing_scope_row_counts c ON c.project_id=p.project_id "
+               "AND c.space=t.space AND c.scope_start_key=t.scope_start_key) "
+               "SELECT t.target_index,CAST(t.scope_start AS TEXT),CAST(t.expanded_rows AS TEXT),"
+               "CAST(t.compact_rows AS TEXT),CAST(COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN g.expanded_rows "
+               "ELSE g.compact_rows END) FROM listing_rank_gigablocks g WHERE g.project_id=p.project_id AND "
+               "(g.space COLLATE BINARY<t.space COLLATE BINARY OR (g.space=t.space AND g.gigablock_index<t.gigablock_index))),0)+"
+               "COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN m.expanded_rows ELSE m.compact_rows END) "
+               "FROM listing_rank_megablocks m WHERE m.project_id=p.project_id AND m.space=t.space "
+               "AND m.megablock_index>=t.gigablock_index*1024 AND m.megablock_index<t.megablock_index),0)+"
+               "COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN s.expanded_rows ELSE s.compact_rows END) "
+               "FROM listing_rank_superblocks s WHERE s.project_id=p.project_id AND s.space=t.space "
+               "AND s.megablock_index=t.megablock_index AND s.superblock_index<t.superblock_index),0)+"
+               "COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN b.expanded_rows ELSE b.compact_rows END) "
+               "FROM listing_rank_blocks b WHERE b.project_id=p.project_id AND b.space=t.space "
+               "AND b.superblock_index=t.superblock_index AND b.block_index<t.block_index),0)+"
+               "COALESCE((SELECT SUM(CASE WHEN p.expanded='1' THEN c.expanded_rows ELSE c.compact_rows END) "
+               "FROM listing_scope_row_counts c WHERE c.project_id=p.project_id AND c.space=t.space "
+               "AND c.scope_start_key>=printf('%020d',t.block_index*16777216) AND c.scope_start_key<t.scope_start_key),0) "
+               "AS TEXT) FROM target_rows t CROSS JOIN params p ORDER BY CAST(t.target_index AS INTEGER);";
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != scopes.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank prefix batch returned an invalid row count"));
+        for (std::size_t row_index{}; row_index < rows->size(); ++row_index) {
+            const auto& row = (*rows)[row_index];
+            if (row.size() != 5U || row[0] != std::to_string(row_index))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Listing rank prefix batch has malformed ordering"));
+            if (row[1].empty())
+                continue;
+            const auto start = sqlite_listing_query_detail::parse_unsigned(row[1], "Listing scope start");
+            const auto expanded_rows = sqlite_listing_query_detail::parse_unsigned(row[2], "expanded Listing rows");
+            const auto compact_rows = sqlite_listing_query_detail::parse_unsigned(row[3], "compact Listing rows");
+            const auto prefix = sqlite_listing_query_detail::parse_unsigned(row[4], "Listing scope prefix");
+            if (!start || !expanded_rows || !compact_rows || !prefix)
+                return std::unexpected(!start ? start.error()
+                                              : !expanded_rows ? expanded_rows.error()
+                                                               : !compact_rows ? compact_rows.error() : prefix.error());
+            prefixes[row_index] = ListingScopeRank{scopes[row_index].address_space, *start, *expanded_rows,
+                                                    *compact_rows, *prefix};
+        }
+        return prefixes;
+    }
+
+    /// Reads only indexed address columns for one direct-entity scope; no events or decoded entities are loaded.
+    [[nodiscard]] core::Result<std::vector<ListingScopeAddressRow>>
+    view_scope_address_rows(std::string_view address_space, std::uint64_t scope_start,
+                            std::uint64_t scope_end, bool include_instruction_rows = true) const {
+        telemetry::Span span{"storage.sqlite_listing_query.scope_address_rows", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.listing.scope_start", static_cast<std::int64_t>(scope_start));
+        const auto start_key = sqlite_listing_query_detail::address_sort_key(scope_start);
+        const auto end_key = sqlite_listing_query_detail::address_sort_key(scope_end);
+        std::vector<ListingScopeAddressRow> result;
+        const auto append_rows = [&](const core::Result<std::vector<std::vector<std::string>>>& rows,
+                                     ListingScopeAddressRow::Kind kind,
+                                     bool has_length, bool has_import_flag) -> core::Result<void> {
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                const auto expected_columns = std::size_t{1U} + (has_length ? 1U : 0U) +
+                                              (has_import_flag ? 1U : 0U);
+                if (row.size() != expected_columns)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "SQLite Listing scope address query returned a malformed row"));
+                const auto address = sqlite_listing_query_detail::parse_unsigned(row[0], "Listing row address");
+                if (!address)
+                    return std::unexpected(address.error());
+                ListingScopeAddressRow item{kind, *address, 0U, false};
+                if (has_length) {
+                    const auto length = sqlite_listing_query_detail::parse_unsigned(row[1], "Listing instruction length");
+                    if (!length)
+                        return std::unexpected(length.error());
+                    item.byte_length = *length;
+                }
+                if (has_import_flag)
+                    item.imported_external = row[1] == "1";
+                result.push_back(item);
+            }
+            return {};
+        };
+
+        std::scoped_lock lock(cache_mutex_);
+        if (!connection_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "SQLite Listing query has no active connection"));
+        const std::vector<std::string> address_parameters{
+            project_.value(), std::string{address_space}, start_key, end_key};
+        if (include_instruction_rows) {
+            const auto instructions = connection_->query_text_rows(
+                "SELECT c.address_key,CAST(i.length AS TEXT) FROM instruction_current_by_address c "
+                "JOIN instructions i ON i.entity_id=c.entity_id WHERE c.project_id=? AND c.space=? "
+                "AND c.address_key BETWEEN ? AND ? ORDER BY c.address_key;",
+                address_parameters);
+            if (const auto appended = append_rows(instructions, ListingScopeAddressRow::Kind::instruction, true, false);
+                !appended)
+                return std::unexpected(appended.error());
+        }
+        const auto functions = connection_->query_text_rows(
+            "SELECT c.entry_key FROM function_current_by_entry c WHERE c.project_id=? AND c.space=? "
+            "AND c.entry_key BETWEEN ? AND ? ORDER BY c.entry_key;",
+            address_parameters);
+        if (const auto appended = append_rows(functions, ListingScopeAddressRow::Kind::function_entry, false, false);
+            !appended)
+            return std::unexpected(appended.error());
+        const std::vector<std::string> symbol_parameters{
+            project_.value(), std::string{address_space}, std::to_string(scope_start), std::to_string(scope_end)};
+        const auto symbols = connection_->query_text_rows(
+            "SELECT CAST(s.address AS TEXT),CASE WHEN s.kind='external' AND s.source='import' THEN '1' ELSE '0' END "
+            "FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
+            "AND c.entity_id=s.entity_id WHERE s.space=? AND s.address IS NOT NULL AND s.address BETWEEN ? AND ? "
+            "ORDER BY s.address,s.entity_id;",
+            symbol_parameters);
+        if (const auto appended = append_rows(symbols, ListingScopeAddressRow::Kind::symbol, false, true);
+            !appended)
+            return std::unexpected(appended.error());
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.kind, left.imported_external) <
+                   std::tie(right.address, right.kind, right.imported_external);
+        });
+        span.attribute("recode.listing.scope_address_row_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_address_facts_loaded");
+        return result;
+    }
+
+    /// Reads one stored scope's row-family counters for diagnosing a mismatch against its bounded rendered rows.
+    [[nodiscard]] core::Result<std::optional<std::array<std::uint64_t, 8U>>>
+    view_scope_row_counts(std::string_view address_space, std::uint64_t scope_start) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const std::vector<std::string> values{
+            project_.value(), std::string{address_space}, std::to_string(scope_start)};
+        const auto rows = connection_->query_text_rows(
+            "SELECT expanded_rows,compact_rows,instruction_rows,function_header_rows,data_rows,unknown_bytes,"
+            "unknown_runs,segment_headers FROM listing_scope_row_counts WHERE project_id=? AND space=? AND scope_start=?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<std::array<std::uint64_t, 8U>>{};
+        if (rows->size() != 1U || rows->front().size() != 8U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing scope counters have an invalid row shape"));
+        std::array<std::uint64_t, 8U> counts{};
+        for (std::size_t index{}; index < counts.size(); ++index) {
+            const auto parsed = sqlite_listing_query_detail::parse_unsigned(
+                rows->front()[index], "Listing scope row-family count");
+            if (!parsed)
+                return std::unexpected(parsed.error());
+            counts[index] = *parsed;
+        }
+        return std::optional<std::array<std::uint64_t, 8U>>{counts};
+    }
+
+    /// Visits effective decoded candidates for one address scope without copying a project-wide manifest or a second
+    /// instruction vector.
+    /// @param address_space Exact address-space identity.
+    /// @param scope_start Aligned 16 KiB scope start.
+    /// @param visitor Receives one decoded active candidate at a time.
+    /// @param cancellation Cooperative cancellation checked between candidate records.
+    /// @param access Cache policy for the bounded scope's immutable objects.
+    [[nodiscard]] core::Result<void> visit_scope_records(
+        std::string_view address_space, std::uint64_t scope_start,
+        const std::function<core::Result<void>(const contracts::ListingQueryRecord&)>& visitor,
+        std::stop_token cancellation = {},
+        contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan) const {
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Listing scope visitor is required"));
+        return visit_scope_candidates(
+            address_space, scope_start,
+            [this, &visitor, access](auto& group, const auto& record) -> core::Result<void> {
+                auto decoded = decode_record(group, record, access);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                return visitor(*decoded);
+            },
+            cancellation, access);
+    }
+
+    /// Visits effective candidate boundaries without parsing or allocating compatibility instruction snapshots.
+    /// @param address_space Exact address-space identity.
+    /// @param scope_start Aligned 16 KiB scope start.
+    /// @param visitor Receives one active candidate's address offset and byte length.
+    /// @param cancellation Cooperative cancellation checked between candidate records.
+    /// @param access Cache policy for the bounded scope's immutable objects.
+    /// @return Success after all boundaries are visited, or a cancellation, storage, or chunk-integrity diagnostic.
+    [[nodiscard]] core::Result<void> visit_scope_boundaries(
+        std::string_view address_space, std::uint64_t scope_start,
+        const std::function<core::Result<void>(std::uint64_t, std::uint32_t)>& visitor,
+        std::stop_token cancellation = {},
+        contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan) const {
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Listing boundary visitor is required"));
+        return visit_scope_candidates(
+            address_space, scope_start,
+            [&visitor](auto& group, const auto& record) {
+                return visitor(record_address(group, record), record_length(group, record));
+            },
+            cancellation, access);
+    }
 
     /// Returns one positional page in stable address order without retaining a project-wide instruction vector.
     /// @param offset Zero-based position in the candidate stream, measured forward from its first row or backward
@@ -120,74 +559,317 @@ public:
                                           "A lazy listing page limit must be from 1 through 512"),
                         "validate_limit");
         if (cancellation.stop_requested())
-            return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_before_manifest");
-        auto manifest = load_manifest(cancellation);
-        if (!manifest)
-            return fail(manifest.error(), "load_manifest");
-        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
-            return fail(overlays.error(), "load_sparse_overlays");
-        const auto total = total_count(*manifest);
-        if (!total)
-            return fail(total.error(), "count_candidates");
-        if (offset > *total)
+            return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_before_rank_query");
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return fail(ready.error(), "candidate_rank_not_ready");
+        const auto totals = connection_->query_text_rows(
+            "SELECT CAST(candidate_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;",
+            std::array<std::string, 1>{project_.value()});
+        if (!totals || totals->size() != 1U || totals->front().size() != 1U)
+            return fail(totals ? core::Error::make(
+                                    core::DiagnosticCode::projection_failure,
+                                    "SQLite candidate rank total has an invalid result shape")
+                              : totals.error(),
+                        "read_candidate_total");
+        const auto parsed_total = sqlite_listing_query_detail::parse_unsigned(totals->front().front(),
+                                                                               "candidate total");
+        if (!parsed_total || *parsed_total > std::numeric_limits<std::size_t>::max())
+            return fail(parsed_total ? core::Error::make(
+                                           core::DiagnosticCode::resource_unavailable,
+                                           "Listing candidate total exceeds the addressable page range")
+                                     : parsed_total.error(),
+                        "validate_candidate_total");
+        const auto total = static_cast<std::size_t>(*parsed_total);
+        if (offset > total)
             return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
                                           "Lazy listing offset exceeds the pinned candidate count"),
                         "validate_offset");
 
         contracts::ListingQueryPage result;
         result.offset = offset;
-        result.total_count = *total;
+        result.total_count = total;
         result.direction = direction;
-        result.records.reserve(std::min(limit, *total - offset));
-        if (offset == *total) {
+        result.records.reserve(std::min(limit, total - offset));
+        if (offset == total) {
             result.has_more = false;
             return result;
         }
-        auto remaining_skip = offset;
-        auto remaining_take = limit;
-        auto group = std::size_t{};
         const bool reverse = direction == contracts::ListingQueryDirection::reverse;
-        while (group < manifest->size() && remaining_take != 0U) {
+        auto logical_position = reverse ? total - 1U - offset : offset;
+        auto selected = candidate_scope_at_position(logical_position);
+        if (!selected)
+            return fail(selected.error(), "select_candidate_scope");
+        while (*selected && result.records.size() < limit) {
             if (cancellation.stop_requested())
                 return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_between_scopes");
-            const auto selected_index = reverse ? manifest->size() - 1U - group : group;
-            const auto group_begin = group_begin_index(*manifest, selected_index, false);
-            const auto group_end = group_end_index(*manifest, selected_index, false);
-            const auto count = scope_group_candidate_count(*manifest, group_begin, group_end);
-            if (!count)
-                return fail(count.error(), "count_scope_group");
-            const auto candidate_count = *count;
-            if (remaining_skip >= candidate_count) {
-                remaining_skip -= candidate_count;
-            } else {
-                // Scope counts in the manifest let positional skips bypass object reads and boundary scans entirely.
-                auto cached = load_group(*manifest, group_begin, group_end, cancellation, access);
-                if (!cached)
-                    return fail(cached.error(), "load_scope_group");
-                if ((*cached)->records.size() != candidate_count)
-                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                  "Listing chunk counts disagree with the active manifest"),
-                                "validate_scope_group_count");
-                auto local_index = remaining_skip;
-                remaining_skip = 0U;
-                while (local_index < candidate_count && remaining_take != 0U) {
-                    if (cancellation.stop_requested())
-                        return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_copying_page");
-                    const auto ordered_index = reverse ? candidate_count - 1U - local_index : local_index;
-                    auto row = decode_record(**cached, (*cached)->records[ordered_index], access);
-                    if (!row)
-                        return fail(row.error(), "decode_page_record");
-                    result.records.push_back(std::move(*row));
-                    ++local_index;
-                    --remaining_take;
+            const auto& scope = **selected;
+            auto manifest = load_scope_manifest(scope.address_space, scope.scope_start, cancellation);
+            if (!manifest)
+                return fail(manifest.error(), "load_scope_manifest");
+            if (manifest->empty())
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Candidate rank references a scope with no active publications"),
+                            "validate_candidate_scope_manifest");
+            auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access);
+            if (!cached)
+                return fail(cached.error(), "load_scope_group");
+            if ((*cached)->records.size() != scope.candidate_rows)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Listing candidate rank disagrees with its active scope"),
+                            "validate_candidate_scope_count");
+            auto local_position = logical_position > scope.prefix_rows
+                                      ? logical_position - scope.prefix_rows
+                                      : 0U;
+            while ((!reverse && local_position < scope.candidate_rows) ||
+                   (reverse && logical_position >= scope.prefix_rows)) {
+                if (result.records.size() == limit)
+                    break;
+                if (cancellation.stop_requested())
+                    return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_copying_page");
+                const auto record_index = static_cast<std::size_t>(local_position);
+                auto row = decode_record(**cached, (*cached)->records[record_index], access);
+                if (!row)
+                    return fail(row.error(), "decode_page_record");
+                result.records.push_back(std::move(*row));
+                if (reverse) {
+                    if (logical_position == 0U)
+                        break;
+                    --logical_position;
+                    if (logical_position >= scope.prefix_rows)
+                        --local_position;
+                    else
+                        local_position = scope.candidate_rows;
+                } else {
+                    ++local_position;
+                    ++logical_position;
                 }
             }
-            group += group_end - group_begin + 1U;
+            if (result.records.size() == limit)
+                break;
+            if (reverse && logical_position == 0U && local_position == 0U)
+                break;
+            selected = candidate_scope_at_position(logical_position);
+            if (!selected)
+                return fail(selected.error(), "select_next_candidate_scope");
         }
         result.has_more = offset + result.records.size() < result.total_count;
         if (const auto valid = contracts::validate_listing_query_page(result, offset, limit); !valid)
             return fail(valid.error(), "validate_page_result");
         return result;
+    }
+
+    /// Returns one bounded keyset page, stopping as soon as the requested rows and one continuation fact are known.
+    /// @param start_address Optional inclusive address anchor for the first page.
+    /// @param cursor Optional exclusive candidate cursor from the preceding page.
+    /// @param limit Maximum candidate rows to return; must be between 1 and 512.
+    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param cancellation Cooperative stop request checked between scopes and records.
+    /// @param access Interactive reads may populate the bounded cache; sequential reads do not promote entries.
+    /// @return At most `limit` rows, the last-row cursor, and whether another candidate exists without a full count.
+    [[nodiscard]] core::Result<contracts::ListingQueryCursorPage>
+    cursor_page(std::optional<core::Address> start_address,
+                std::optional<contracts::ListingQueryCursor> cursor, std::size_t limit,
+                contracts::ListingQueryDirection direction, std::stop_token cancellation = {},
+                contracts::QueryAccessPattern access = contracts::QueryAccessPattern::interactive) const {
+        std::scoped_lock lock(cache_mutex_);
+        const auto fail = [](const core::Error& error, std::string_view)
+            -> core::Result<contracts::ListingQueryCursorPage> { return std::unexpected(error); };
+        if ((start_address && cursor) || limit == 0U || limit > contracts::maximum_listing_query_page_size ||
+            (start_address && start_address->space.empty()) ||
+            (cursor && (cursor->address.space.empty() || cursor->candidate_identity.empty() ||
+                        cursor->candidate_identity.size() > 4096U || cursor->producer_id.size() > 4096U ||
+                        cursor->module_id.size() > 4096U || cursor->provenance.size() > 4096U)))
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "A listing cursor page requires one valid anchor and a limit from 1 through 512"),
+                        "validate_request");
+        if (cancellation.stop_requested())
+            return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_before_manifest");
+        contracts::ListingQueryCursorPage result;
+        result.direction = direction;
+        result.records.reserve(limit);
+        const bool reverse = direction == contracts::ListingQueryDirection::reverse;
+        const auto anchor_address = cursor ? std::optional<core::Address>{cursor->address} : start_address;
+        const auto anchor_scope = anchor_address
+                                      ? anchor_address->offset -
+                                            (anchor_address->offset % listing::instruction_chunk_scope_size)
+                                      : std::uint64_t{};
+        auto scope = next_candidate_scope(anchor_address
+                                              ? std::optional<std::string_view>{anchor_address->space.name()}
+                                              : std::nullopt,
+                                          anchor_scope, direction, true);
+        if (!scope)
+            return fail(scope.error(), "select_initial_candidate_scope");
+
+        const auto location_key = [](std::string_view space, std::uint64_t address) {
+            return std::tuple{space, address};
+        };
+        const auto cursor_key = [&] {
+            return std::tuple{cursor->address.space.name(), cursor->address.offset,
+                              std::string_view{cursor->candidate_identity}, cursor->publication_sequence,
+                              std::string_view{cursor->producer_id}, std::string_view{cursor->module_id},
+                              std::string_view{cursor->provenance}};
+        };
+        const auto record_location_key = [&](const CachedGroup& group, const RecordReference& reference) {
+            return location_key(group.address_space, record_address(group, reference));
+        };
+        const auto record_key = [&](const CachedGroup& group, const RecordReference& reference) {
+            const auto& metadata = group.chunks[reference.chunk_index].first;
+            const auto& record = group.chunks[reference.chunk_index].second.records()[reference.record_index];
+            const auto producer = reference.effective_record
+                                      ? std::string_view{reference.effective_record->producer_id}
+                                      : std::string_view{metadata.producer_id};
+            const auto module = reference.effective_record
+                                   ? std::string_view{reference.effective_record->module_id}
+                                   : std::string_view{metadata.module_id};
+            const auto provenance = reference.effective_record
+                                        ? std::string_view{reference.effective_record->instruction.provenance}
+                                        : std::string_view{record.provenance};
+            return std::tuple{std::string_view{group.address_space}, record_address(group, reference),
+                              record_candidate_identity(group, reference),
+                              record_publication_sequence(group, reference), producer, module, provenance};
+        };
+        const auto matching_begin = [&](const CachedGroup& group) {
+            if (cursor)
+                return std::upper_bound(group.records.begin(), group.records.end(), cursor_key(),
+                                        [&](const auto& key, const RecordReference& reference) {
+                                            return key < record_key(group, reference);
+                                        });
+            if (start_address)
+                return std::lower_bound(group.records.begin(), group.records.end(),
+                                        location_key(start_address->space.name(), start_address->offset),
+                                        [&](const RecordReference& reference, const auto& key) {
+                                            return record_location_key(group, reference) < key;
+                                        });
+            return group.records.begin();
+        };
+        const auto matching_end = [&](const CachedGroup& group) {
+            if (cursor)
+                return std::lower_bound(group.records.begin(), group.records.end(), cursor_key(),
+                                        [&](const RecordReference& reference, const auto& key) {
+                                            return record_key(group, reference) < key;
+                                        });
+            if (start_address)
+                return std::upper_bound(group.records.begin(), group.records.end(),
+                                        location_key(start_address->space.name(), start_address->offset),
+                                        [&](const auto& key, const RecordReference& reference) {
+                                            return key < record_location_key(group, reference);
+                                        });
+            return group.records.end();
+        };
+        while (*scope) {
+            if (cancellation.stop_requested())
+                return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_between_scopes");
+            const auto& selected_scope = **scope;
+            auto manifest = load_scope_manifest(selected_scope.address_space, selected_scope.scope_start, cancellation);
+            if (!manifest)
+                return fail(manifest.error(), "load_scope_manifest");
+            if (manifest->empty())
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Candidate rank references a scope with no active publications"),
+                            "validate_candidate_scope_manifest");
+            auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access);
+            if (!cached)
+                return fail(cached.error(), "load_scope_group");
+            if ((*cached)->records.size() != selected_scope.candidate_rows)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Listing candidate rank disagrees with its active scope"),
+                            "validate_candidate_scope_count");
+
+            if (!reverse) {
+                auto iterator = matching_begin(**cached);
+                for (; iterator != (*cached)->records.end(); ++iterator) {
+                    if (cancellation.stop_requested())
+                        return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_copying_page");
+                    if (result.records.size() == limit) {
+                        result.has_more = true;
+                        break;
+                    }
+                    auto row = decode_record(**cached, *iterator, access);
+                    if (!row)
+                        return fail(row.error(), "decode_cursor_record");
+                    result.records.push_back(std::move(*row));
+                }
+                if (result.records.size() == limit) {
+                    if (iterator != (*cached)->records.end()) {
+                        result.has_more = true;
+                    } else {
+                        auto next = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                                         contracts::ListingQueryDirection::forward, false);
+                        if (!next)
+                            return fail(next.error(), "check_continuation");
+                        result.has_more = next->has_value();
+                    }
+                    break;
+                }
+            } else {
+                auto iterator = matching_end(**cached);
+                while (iterator != (*cached)->records.begin()) {
+                    --iterator;
+                    if (cancellation.stop_requested())
+                        return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_copying_page");
+                    if (result.records.size() == limit) {
+                        result.has_more = true;
+                        break;
+                    }
+                    auto row = decode_record(**cached, *iterator, access);
+                    if (!row)
+                        return fail(row.error(), "decode_cursor_record");
+                    result.records.push_back(std::move(*row));
+                }
+                if (result.records.size() == limit) {
+                    if (iterator != (*cached)->records.begin()) {
+                        result.has_more = true;
+                    } else {
+                        auto next = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                                         contracts::ListingQueryDirection::reverse, false);
+                        if (!next)
+                            return fail(next.error(), "check_continuation");
+                        result.has_more = next->has_value();
+                    }
+                    break;
+                }
+            }
+
+            scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start, direction, false);
+            if (!scope)
+                return fail(scope.error(), "select_next_candidate_scope");
+        }
+
+        if (!result.records.empty()) {
+            const auto& last = result.records.back();
+            result.next_cursor = contracts::ListingQueryCursor{last.instruction.key.address,
+                                                               last.candidate_identity,
+                                                               last.publication_sequence,
+                                                               last.producer_id,
+                                                               last.module_id,
+                                                               last.instruction.provenance};
+        }
+        return result;
+    }
+
+    /// Returns the active candidate total without loading or deserializing any instruction object.
+    /// @param cancellation Cooperative stop request checked before reading the manifest and counts.
+    /// @return Exact candidate count for this pinned listing revision, or a storage/cancellation diagnostic.
+    [[nodiscard]] core::Result<std::size_t> candidate_count(std::stop_token cancellation = {}) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const auto rows = connection_->query_text_rows(
+            "SELECT CAST(candidate_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;",
+            std::array<std::string, 1>{project_.value()});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite candidate rank total has an invalid result shape"));
+        const auto count = sqlite_listing_query_detail::parse_unsigned(rows->front().front(), "candidate total");
+        if (!count || *count > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(!count ? count.error() : core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Listing candidate total exceeds the addressable page range"));
+        return static_cast<std::size_t>(*count);
     }
 
     /// Visits the complete active candidate stream while loading each scope group only once.
@@ -204,33 +886,42 @@ public:
                                                      "A full Listing scan requires a candidate visitor"));
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-        auto manifest = load_manifest(cancellation);
-        if (!manifest)
-            return std::unexpected(manifest.error());
-        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
-            return std::unexpected(overlays.error());
-        const auto expected_total = total_count(*manifest);
-        if (!expected_total)
-            return std::unexpected(expected_total.error());
-
+        if (const auto ready = require_rank_index_ready(); !ready)
+            return std::unexpected(ready.error());
+        const auto total_rows = connection_->query_text_rows(
+            "SELECT CAST(candidate_rows AS TEXT) FROM listing_rank_totals WHERE project_id=?;",
+            std::array<std::string, 1>{project_.value()});
+        if (!total_rows || total_rows->size() != 1U || total_rows->front().size() != 1U)
+            return std::unexpected(total_rows ? core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite candidate rank total has an invalid result shape")
+                                              : total_rows.error());
+        const auto parsed_total = sqlite_listing_query_detail::parse_unsigned(total_rows->front().front(),
+                                                                                "candidate total");
+        if (!parsed_total || *parsed_total > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(parsed_total ? core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing candidate total exceeds the addressable index")
+                                                : parsed_total.error());
+        const auto expected_total = static_cast<std::size_t>(*parsed_total);
         std::size_t visited_count{};
-        std::size_t group_index{};
-        while (group_index < manifest->size()) {
+        auto scope = next_candidate_scope(std::nullopt, 0U, contracts::ListingQueryDirection::forward, true);
+        if (!scope)
+            return std::unexpected(scope.error());
+        while (*scope) {
             if (cancellation.stop_requested())
                 return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-            const auto group_begin = group_begin_index(*manifest, group_index, false);
-            const auto group_end = group_end_index(*manifest, group_index, false);
-            const auto expected_group_count = scope_group_candidate_count(*manifest, group_begin, group_end);
-            if (!expected_group_count)
-                return std::unexpected(expected_group_count.error());
-
+            auto manifest = load_scope_manifest((*scope)->address_space, (*scope)->scope_start, cancellation);
+            if (!manifest)
+                return std::unexpected(manifest.error());
+            if (manifest->empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Candidate rank references a scope with no active publications"));
             // A complete snapshot needs one active group at a time; page-by-page scans otherwise reload a dense group
             // for every 512 rows because sequential reads intentionally bypass the interactive LRU.
-            auto group = load_group(*manifest, group_begin, group_end, cancellation,
+            auto group = load_group(*manifest, 0U, manifest->size() - 1U, cancellation,
                                     contracts::QueryAccessPattern::sequential_scan);
             if (!group)
                 return std::unexpected(group.error());
-            if ((*group)->records.size() != *expected_group_count)
+            if ((*group)->records.size() != (*scope)->candidate_rows)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Listing chunk counts disagree with the active manifest"));
 
@@ -248,9 +939,12 @@ public:
                                                              "Listing candidate count exceeds the supported index"));
                 ++visited_count;
             }
-            group_index = group_end + 1U;
+            scope = next_candidate_scope((*scope)->address_space, (*scope)->scope_start,
+                                         contracts::ListingQueryDirection::forward, false);
+            if (!scope)
+                return std::unexpected(scope.error());
         }
-        if (visited_count != *expected_total)
+        if (visited_count != expected_total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Listing full scan did not visit its advertised candidate count"));
         return {};
@@ -274,11 +968,6 @@ public:
                         "validate_range");
         if (cancellation.stop_requested())
             return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_before_manifest");
-        auto manifest = load_manifest(cancellation);
-        if (!manifest)
-            return fail(manifest.error(), "load_manifest");
-        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
-            return fail(overlays.error(), "load_sparse_overlays");
         std::size_t total{};
         contracts::ListingQueryPage result;
         result.offset = range.offset;
@@ -286,8 +975,9 @@ public:
         result.records.reserve(range.limit);
         std::size_t skipped{};
         const bool reverse = range.direction == contracts::ListingQueryDirection::reverse;
-        constexpr auto maximum_lookahead = static_cast<std::uint64_t>(
+        constexpr auto maximum_record_lookahead = static_cast<std::uint64_t>(
             listing::instruction_chunk_maximum_instruction_length - 1U);
+        const auto maximum_lookahead = range.include_candidates_overlapping_start ? maximum_record_lookahead : 0U;
         const auto earliest_relevant_address = range.start_offset > maximum_lookahead
                                                    ? range.start_offset - maximum_lookahead
                                                    : 0U;
@@ -295,39 +985,43 @@ public:
             earliest_relevant_address - earliest_relevant_address % listing::instruction_chunk_scope_size;
         const auto last_relevant_scope =
             range.end_offset_inclusive - range.end_offset_inclusive % listing::instruction_chunk_scope_size;
-        // The address index jumps over unrelated spaces and earlier scopes before range scanning begins.
-        auto next_forward_group = lower_bound_scope_group(*manifest, range.address_space.name(), first_relevant_scope);
-        const auto after_last_relevant_group =
-            upper_bound_scope_group(*manifest, range.address_space.name(), last_relevant_scope);
-        auto next_reverse_group = after_last_relevant_group == 0U ? 0U : after_last_relevant_group - 1U;
-        bool has_reverse_group = after_last_relevant_group != 0U;
-        while (reverse ? has_reverse_group : next_forward_group < manifest->size()) {
+        // The indexed scope key jumps over unrelated address-space rows before any chunk object is read.
+        auto scope = next_candidate_scope(range.address_space.name(),
+                                          reverse ? last_relevant_scope : first_relevant_scope,
+                                          range.direction, true);
+        if (!scope)
+            return fail(scope.error(), "select_initial_range_scope");
+        while (*scope && (**scope).address_space == range.address_space.name() &&
+               (**scope).scope_start >= first_relevant_scope && (**scope).scope_start <= last_relevant_scope) {
             if (cancellation.stop_requested())
                 return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_between_scopes");
-            const auto selected_index = reverse ? next_reverse_group : next_forward_group;
-            const auto group_start_index = group_begin_index(*manifest, selected_index, false);
-            const auto group_end = group_end_index(*manifest, selected_index, false);
-            const auto& metadata = manifest->at(group_start_index);
+            const auto& selected_scope = **scope;
+            auto manifest = load_scope_manifest(selected_scope.address_space, selected_scope.scope_start, cancellation);
+            if (!manifest)
+                return fail(manifest.error(), "load_scope_manifest");
+            if (manifest->empty())
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Candidate rank references a scope with no active publications"),
+                            "validate_candidate_scope_manifest");
+            const auto& metadata = manifest->front();
             const auto scope_overlap_end = metadata.scope_end >
                                                    std::numeric_limits<std::uint64_t>::max() - maximum_lookahead
                                                ? std::numeric_limits<std::uint64_t>::max()
                                                : metadata.scope_end + maximum_lookahead;
-            if (metadata.address_space != range.address_space.name() || metadata.scope_start < first_relevant_scope ||
-                metadata.scope_start > last_relevant_scope)
-                break;
             if (scope_overlap_end < range.start_offset) {
-                if (reverse) {
-                    has_reverse_group = group_start_index != 0U;
-                    if (has_reverse_group)
-                        next_reverse_group = group_start_index - 1U;
-                } else {
-                    next_forward_group = group_end + 1U;
-                }
+                scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                             range.direction, false);
+                if (!scope)
+                    return fail(scope.error(), "select_next_range_scope");
                 continue;
             }
-            auto cached = load_group(*manifest, group_start_index, group_end, cancellation, access);
+            auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access);
             if (!cached)
                 return fail(cached.error(), "load_scope_group");
+            if ((*cached)->records.size() != selected_scope.candidate_rows)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Listing candidate rank disagrees with its active scope"),
+                            "validate_candidate_scope_count");
             const auto record_address = [&](const RecordReference& reference) {
                 return SqliteListingQuery::record_address(**cached, reference);
             };
@@ -380,13 +1074,10 @@ public:
                                                            : "count_range");
                 }
             }
-            if (reverse) {
-                has_reverse_group = group_start_index != 0U;
-                if (has_reverse_group)
-                    next_reverse_group = group_start_index - 1U;
-            } else {
-                next_forward_group = group_end + 1U;
-            }
+            scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                         range.direction, false);
+            if (!scope)
+                return fail(scope.error(), "select_next_range_scope");
         }
         if (range.offset > total)
             return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -414,11 +1105,6 @@ public:
         result.address = address;
         if (cancellation.stop_requested())
             return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_before_manifest");
-        auto manifest = load_manifest(cancellation);
-        if (!manifest)
-            return fail(manifest.error(), "load_manifest");
-        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
-            return fail(overlays.error(), "load_sparse_overlays");
         std::optional<std::uint64_t> known_scope_start;
         std::optional<std::uint64_t> known_scope_end;
         std::optional<std::uint64_t> previous_end;
@@ -428,19 +1114,32 @@ public:
         const auto first_relevant_scope =
             earliest_scope_end - earliest_scope_end % listing::instruction_chunk_scope_size;
         const auto last_relevant_scope = address.offset - address.offset % listing::instruction_chunk_scope_size;
-        // Point resolution consults only the at most five aligned scopes a maximum-length instruction can cross.
-        std::size_t group_index = lower_bound_scope_group(*manifest, address.space.name(), first_relevant_scope);
-        while (group_index < manifest->size()) {
-            const auto group_end = group_end_index(*manifest, group_index, false);
-            const auto& metadata = manifest->at(group_index);
-            if (metadata.address_space != address.space.name() || metadata.scope_start > last_relevant_scope)
-                break;
+        // Point resolution consults only the aligned scopes a maximum-length instruction can cross.
+        auto scope = next_candidate_scope(address.space.name(), first_relevant_scope,
+                                          contracts::ListingQueryDirection::forward, true);
+        if (!scope)
+            return fail(scope.error(), "select_initial_lookup_scope");
+        while (*scope && (**scope).address_space == address.space.name() &&
+               (**scope).scope_start <= last_relevant_scope) {
+            const auto& selected_scope = **scope;
+            auto manifest = load_scope_manifest(selected_scope.address_space, selected_scope.scope_start, cancellation);
+            if (!manifest)
+                return fail(manifest.error(), "load_scope_manifest");
+            if (manifest->empty())
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Candidate rank references a scope with no active publications"),
+                            "validate_candidate_scope_manifest");
+            const auto& metadata = manifest->front();
             if (metadata.scope_end >= earliest_scope_end) {
                 if (cancellation.stop_requested())
                     return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_between_scopes");
-                auto cached = load_group(*manifest, group_index, group_end, cancellation, access);
+                auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access);
                 if (!cached)
                     return fail(cached.error(), "load_scope_group");
+                if ((*cached)->records.size() != selected_scope.candidate_rows)
+                    return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                  "Listing candidate rank disagrees with its active scope"),
+                                "validate_candidate_scope_count");
                 const auto record_address = [&](const RecordReference& reference) {
                     return SqliteListingQuery::record_address(**cached, reference);
                 };
@@ -499,7 +1198,10 @@ public:
                                                       : metadata.scope_end;
                 }
             }
-            group_index = group_end + 1U;
+            scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                         contracts::ListingQueryDirection::forward, false);
+            if (!scope)
+                return fail(scope.error(), "select_next_lookup_scope");
         }
         if (result.candidates.empty() && known_scope_start && known_scope_end) {
             const auto gap_start = previous_end && *previous_end < std::numeric_limits<std::uint64_t>::max()
@@ -522,29 +1224,36 @@ public:
         std::scoped_lock lock(cache_mutex_);
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-        auto manifest = load_manifest(cancellation);
-        if (!manifest)
-            return std::unexpected(manifest.error());
-        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
-            return std::unexpected(overlays.error());
         constexpr auto lookback = static_cast<std::uint64_t>(listing::instruction_chunk_maximum_instruction_length - 1U);
         const auto earliest_scope_end = address.offset > lookback ? address.offset - lookback : 0U;
         const auto first_relevant_scope =
             earliest_scope_end - earliest_scope_end % listing::instruction_chunk_scope_size;
         const auto last_relevant_scope = address.offset - address.offset % listing::instruction_chunk_scope_size;
-        auto group_index = lower_bound_scope_group(*manifest, address.space.name(), first_relevant_scope);
+        auto scope = next_candidate_scope(address.space.name(), first_relevant_scope,
+                                          contracts::ListingQueryDirection::forward, true);
+        if (!scope)
+            return std::unexpected(scope.error());
         std::optional<std::uint64_t> latest_sequence;
-        while (group_index < manifest->size()) {
-            const auto group_end = group_end_index(*manifest, group_index, false);
-            const auto& metadata = manifest->at(group_index);
-            if (metadata.address_space != address.space.name() || metadata.scope_start > last_relevant_scope)
-                break;
+        while (*scope && (**scope).address_space == address.space.name() &&
+               (**scope).scope_start <= last_relevant_scope) {
+            const auto& selected_scope = **scope;
+            auto manifest = load_scope_manifest(selected_scope.address_space, selected_scope.scope_start, cancellation);
+            if (!manifest)
+                return std::unexpected(manifest.error());
+            if (manifest->empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Candidate rank references a scope with no active publications"));
+            const auto& metadata = manifest->front();
             if (metadata.scope_end >= earliest_scope_end) {
                 if (cancellation.stop_requested())
                     return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-                auto cached = load_group(*manifest, group_index, group_end, cancellation);
+                auto cached = load_group(*manifest, 0U, manifest->size() - 1U, cancellation);
                 if (!cached)
                     return std::unexpected(cached.error());
+                if ((*cached)->records.size() != selected_scope.candidate_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Listing candidate rank disagrees with its active scope"));
                 const auto record_address = [&](const RecordReference& reference) {
                     return (*cached)->chunks[reference.chunk_index].second.records()[reference.record_index].address_offset;
                 };
@@ -570,12 +1279,137 @@ public:
                                                                 .first.publication_sequence;
                 }
             }
-            group_index = group_end + 1U;
+            scope = next_candidate_scope(selected_scope.address_space, selected_scope.scope_start,
+                                         contracts::ListingQueryDirection::forward, false);
+            if (!scope)
+                return std::unexpected(scope.error());
         }
         return latest_sequence;
     }
 
 private:
+    /// Prevents positional callers from observing partial ranks while a resumable compatibility rebuild is running.
+    [[nodiscard]] core::Result<void> require_rank_index_ready() const {
+        const std::vector<std::string> values{project_.value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT ready FROM listing_rank_backfill_state WHERE project_id=?;", values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U ||
+            (rows->front().front() != "0" && rows->front().front() != "1"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite Listing rank readiness row is malformed"));
+        if (rows->front().front() == "0")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The exact Listing index is being built for this existing project"));
+        return {};
+    }
+
+    /// Selects an active-candidate scope and its exact absolute prefix using only the maintained rank hierarchy.
+    [[nodiscard]] core::Result<std::optional<ListingCandidateScopeRank>>
+    candidate_scope_at_position(std::size_t position) const {
+        if (position > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing candidate position exceeds SQLite integer range"));
+        const std::vector<std::string> values{project_.value(), std::to_string(position)};
+        const auto rows = connection_->query_text_rows(
+            "WITH params(project_id,position) AS (VALUES(?,?)),"
+            "giga_rank AS (SELECT g.project_id,g.space,g.gigablock_index,g.candidate_rows,"
+            "COALESCE(SUM(g.candidate_rows) OVER (ORDER BY g.space COLLATE BINARY,g.gigablock_index "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS global_prefix "
+            "FROM listing_rank_gigablocks g JOIN params p ON p.project_id=g.project_id),"
+            "selected_giga AS (SELECT g.*,CAST(p.position AS INTEGER)-g.global_prefix AS local_position "
+            "FROM giga_rank g CROSS JOIN params p WHERE CAST(p.position AS INTEGER)>=g.global_prefix AND "
+            "CAST(p.position AS INTEGER)<g.global_prefix+g.candidate_rows LIMIT 1),"
+            "mega_rank AS (SELECT m.project_id,m.space,m.megablock_index,m.candidate_rows,g.global_prefix,g.local_position,"
+            "COALESCE(SUM(m.candidate_rows) OVER (PARTITION BY m.space,g.gigablock_index ORDER BY m.megablock_index "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_giga g JOIN listing_rank_megablocks m ON m.project_id=g.project_id AND m.space=g.space "
+            "AND m.megablock_index>=g.gigablock_index*1024 AND m.megablock_index<(g.gigablock_index+1)*1024),"
+            "selected_mega AS (SELECT m.project_id,m.space,m.megablock_index,m.global_prefix+m.local_prefix AS prefix_before,"
+            "m.local_position-m.local_prefix AS child_position FROM mega_rank m CROSS JOIN params p "
+            "WHERE m.local_position>=m.local_prefix AND m.local_position<m.local_prefix+m.candidate_rows LIMIT 1),"
+            "super_rank AS (SELECT s.project_id,s.space,s.megablock_index,s.superblock_index,s.candidate_rows,"
+            "m.prefix_before,m.child_position AS local_position,COALESCE(SUM(s.candidate_rows) OVER (PARTITION BY s.space,s.megablock_index "
+            "ORDER BY s.superblock_index ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_mega m JOIN listing_rank_superblocks s ON s.project_id=m.project_id AND s.space=m.space "
+            "AND s.megablock_index=m.megablock_index),"
+            "selected_super AS (SELECT s.project_id,s.space,s.superblock_index,s.prefix_before+s.local_prefix AS prefix_before,"
+            "s.local_position-s.local_prefix AS child_position FROM super_rank s CROSS JOIN params p "
+            "WHERE s.local_position>=s.local_prefix AND s.local_position<s.local_prefix+s.candidate_rows LIMIT 1),"
+            "block_rank AS (SELECT b.project_id,b.space,b.superblock_index,b.block_index,b.candidate_rows,"
+            "s.prefix_before,s.child_position AS local_position,COALESCE(SUM(b.candidate_rows) OVER (PARTITION BY b.space,b.superblock_index "
+            "ORDER BY b.block_index ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_super s JOIN listing_rank_blocks b ON b.project_id=s.project_id AND b.space=s.space "
+            "AND b.superblock_index=s.superblock_index),"
+            "selected_block AS (SELECT b.project_id,b.space,b.block_index,b.prefix_before+b.local_prefix AS prefix_before,"
+            "b.local_position-b.local_prefix AS child_position FROM block_rank b CROSS JOIN params p "
+            "WHERE b.local_position>=b.local_prefix AND b.local_position<b.local_prefix+b.candidate_rows LIMIT 1),"
+            "scope_rank AS (SELECT c.project_id,c.space,c.scope_start,c.scope_start_key,c.candidate_rows,b.prefix_before,"
+            "b.child_position,COALESCE(SUM(c.candidate_rows) OVER (ORDER BY c.scope_start_key "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS local_prefix "
+            "FROM selected_block b JOIN listing_scope_row_counts c ON c.project_id=b.project_id AND c.space=b.space "
+            "AND c.scope_start_key>=printf('%020d',b.block_index*16777216) AND "
+            "(b.block_index>=549755813887 OR c.scope_start_key<printf('%020d',(b.block_index+1)*16777216))) "
+            "SELECT space,scope_start,CAST(candidate_rows AS TEXT),CAST(prefix_before+local_prefix AS TEXT) "
+            "FROM scope_rank WHERE child_position>=local_prefix AND child_position<local_prefix+candidate_rows LIMIT 1;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<ListingCandidateScopeRank>{};
+        if (rows->size() != 1U || rows->front().size() != 4U || rows->front()[0].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite candidate rank scope has an invalid result shape"));
+        const auto start = sqlite_listing_query_detail::parse_unsigned(rows->front()[1], "candidate scope start");
+        const auto count = sqlite_listing_query_detail::parse_unsigned(rows->front()[2], "scope candidate count");
+        const auto prefix = sqlite_listing_query_detail::parse_unsigned(rows->front()[3], "candidate scope prefix");
+        if (!start || !count || !prefix)
+            return std::unexpected(!start ? start.error() : !count ? count.error() : prefix.error());
+        return std::optional<ListingCandidateScopeRank>{
+            ListingCandidateScopeRank{rows->front()[0], *start, *count, *prefix}};
+    }
+
+    /// Reads the next non-empty candidate scope using the address-key rank index and a one-row SQL limit.
+    [[nodiscard]] core::Result<std::optional<ListingCandidateScopeRank>>
+    next_candidate_scope(std::optional<std::string_view> address_space, std::uint64_t scope_start,
+                         contracts::ListingQueryDirection direction, bool inclusive) const {
+        const bool reverse = direction == contracts::ListingQueryDirection::reverse;
+        const auto scope_key = sqlite_listing_query_detail::address_sort_key(scope_start);
+        std::vector<std::string> values{project_.value()};
+        std::string sql{"SELECT space,scope_start,CAST(candidate_rows AS TEXT) FROM listing_scope_row_counts "
+                        "WHERE project_id=? AND candidate_rows>0"};
+        if (address_space) {
+            if (reverse) {
+                sql += " AND (space<? OR (space=? AND scope_start_key";
+            } else {
+                sql += " AND (space>? OR (space=? AND scope_start_key";
+            }
+            sql += inclusive ? (reverse ? "<=" : ">=") : (reverse ? "<" : ">");
+            sql += "?))";
+            values.emplace_back(*address_space);
+            values.emplace_back(*address_space);
+            values.emplace_back(scope_key);
+        }
+        sql += reverse ? " ORDER BY space COLLATE BINARY DESC,scope_start_key DESC LIMIT 1;"
+                       : " ORDER BY space COLLATE BINARY,scope_start_key LIMIT 1;";
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<ListingCandidateScopeRank>{};
+        if (rows->size() != 1U || rows->front().size() != 3U || rows->front()[0].empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite candidate scope lookup has an invalid result shape"));
+        const auto start = sqlite_listing_query_detail::parse_unsigned(rows->front()[1], "candidate scope start");
+        const auto count = sqlite_listing_query_detail::parse_unsigned(rows->front()[2], "scope candidate count");
+        if (!start || !count)
+            return std::unexpected(!start ? start.error() : count.error());
+        return std::optional<ListingCandidateScopeRank>{
+            ListingCandidateScopeRank{rows->front()[0], *start, *count, 0U}};
+    }
+
     /// Address-space and scope key shared by base chunks and their sparse instruction overlays.
     using ScopeCacheKey = std::pair<std::string, std::uint64_t>;
 
@@ -660,14 +1494,16 @@ private:
         bool admitted_to_lru{};
     };
 
-    /// Reads active object references in address order and caches only their compact manifest metadata.
-    /// @param cancellation Cooperative stop request checked for each manifest row.
-    /// @return Ordered active chunk references or a cancellation, SQLite, or malformed-row diagnostic.
+    /// Reads active object references for one indexed address scope and validates their compact metadata.
+    /// @param address_space Exact address-space identity for the requested scope.
+    /// @param scope_start Aligned scope start in that address space.
+    /// @param cancellation Cooperative stop request checked for every selected metadata row.
+    /// @return At most 64 active object references for the scope, or a cancellation, SQLite, or malformed-row error.
     [[nodiscard]] core::Result<std::vector<ChunkMetadata>>
-    load_manifest(std::stop_token cancellation) const {
-        if (manifest_)
-            return *manifest_;
-        const std::vector<std::string> values{project_.value()};
+    load_scope_manifest(std::string_view address_space, std::uint64_t scope_start,
+                        std::stop_token cancellation) const {
+        const auto scope_key = sqlite_listing_query_detail::address_sort_key(scope_start);
+        const std::vector<std::string> values{project_.value(), std::string{address_space}, scope_key};
         const auto rows = connection_->query_text_rows(
             "SELECT s.space,s.module_id,s.producer_id,c.candidate_id,s.scope_start,s.scope_end,s.scope_version,"
             "s.provenance,c.object_id,c.object_namespace,c.object_schema,c.object_byte_length,c.entry_count,"
@@ -675,268 +1511,99 @@ private:
             "JOIN listing_scopes s ON s.project_id=a.project_id AND s.space=a.space AND s.module_id=a.module_id AND "
             "s.producer_id=a.producer_id AND s.scope_start=a.scope_start "
             "JOIN listing_chunks c ON c.project_id=a.project_id AND c.publication_id=a.publication_id "
-            "WHERE a.project_id=? AND s.visible=1 ORDER BY s.space COLLATE BINARY,s.scope_start_key COLLATE BINARY,"
-            "c.candidate_id COLLATE BINARY,c.publication_sequence,c.publication_id COLLATE BINARY;",
+            "WHERE a.project_id=? AND a.space=? AND a.scope_start_key=? AND s.visible=1 "
+            "ORDER BY s.space COLLATE BINARY,s.scope_start_key COLLATE BINARY,c.candidate_id COLLATE BINARY,"
+            "c.publication_sequence,c.publication_id COLLATE BINARY;",
             values);
         if (!rows)
             return std::unexpected(rows.error());
+        constexpr std::size_t maximum_active_scope_objects{64U};
+        if (rows->size() > maximum_active_scope_objects)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One listing scope has more than 64 active instruction candidate objects"));
         std::vector<ChunkMetadata> parsed;
         parsed.reserve(rows->size());
         for (const auto& row : *rows) {
             if (cancellation.stop_requested())
                 return std::unexpected(sqlite_listing_query_detail::cancelled_error());
             if (row.size() != 15U)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                         "SQLite listing manifest returned an unexpected row shape"));
-            const auto scope_start = sqlite_listing_query_detail::parse_unsigned(row[4], "scope start");
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "SQLite scope manifest returned an unexpected row shape"));
+            const auto row_start = sqlite_listing_query_detail::parse_unsigned(row[4], "scope start");
             const auto scope_end = sqlite_listing_query_detail::parse_unsigned(row[5], "scope end");
             const auto scope_version = sqlite_listing_query_detail::parse_unsigned(row[6], "scope version");
             const auto object_schema = sqlite_listing_query_detail::parse_unsigned(row[10], "object schema");
             const auto object_length = sqlite_listing_query_detail::parse_unsigned(row[11], "object length");
             const auto entry_count = sqlite_listing_query_detail::parse_unsigned(row[12], "entry count");
             const auto sequence = sqlite_listing_query_detail::parse_unsigned(row[14], "publication sequence");
-            if (!scope_start || !scope_end || !scope_version || !object_schema || !object_length || !entry_count ||
+            if (!row_start || !scope_end || !scope_version || !object_schema || !object_length || !entry_count ||
                 !sequence || row[0].empty() || row[1].empty() || row[2].empty() || row[3].empty() || row[7].empty() ||
-                row[8].empty() || row[9].empty() || row[13].empty() || *scope_start > *scope_end ||
-                *object_schema == 0U || *object_schema > std::numeric_limits<std::uint32_t>::max() ||
-                *object_length == 0U || *entry_count > listing::instruction_chunk_maximum_record_count ||
+                row[8].empty() || row[9].empty() || row[13].empty() || *row_start != scope_start ||
+                *row_start > *scope_end || *object_schema == 0U ||
+                *object_schema > std::numeric_limits<std::uint32_t>::max() || *object_length == 0U ||
+                *entry_count > listing::instruction_chunk_maximum_record_count ||
                 *entry_count > std::numeric_limits<std::uint32_t>::max())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "SQLite listing manifest contains malformed publication metadata"));
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "SQLite listing scope metadata is malformed"));
             parsed.push_back(ChunkMetadata{
-                row[0], row[1], row[2], row[3], *scope_start, *scope_end, *scope_version, row[7],
+                row[0], row[1], row[2], row[3], *row_start, *scope_end, *scope_version, row[7],
                 objects::ObjectReference{objects::ObjectId{row[8]}, row[9], static_cast<std::uint32_t>(*object_schema),
                                          *object_length},
                 static_cast<std::uint32_t>(*entry_count), row[13], *sequence});
         }
-        manifest_ = std::move(parsed);
-        return *manifest_;
+        return parsed;
     }
 
-    /// Loads only sparse active override facts and builds per-scope count deltas for this pinned SQLite snapshot.
-    /// @param manifest Ordered immutable candidate publications that remain active in this reader.
-    /// @param cancellation Cooperative stop request checked while sparse event rows are decoded.
-    /// @return Success after indexing overlays, or a cancellation, SQLite, or malformed-event diagnostic.
-    [[nodiscard]] core::Result<void> ensure_overlay_index(const std::vector<ChunkMetadata>& manifest,
-                                                           std::stop_token cancellation) const {
-        if (overlay_index_loaded_)
-            return {};
-        const std::vector<std::string> project_value{project_.value()};
+    /// Loads active overlay facts for a single scope and ignores edits based on superseded immutable publications.
+    /// @param manifest Active object references for the target scope.
+    /// @param cancellation Cooperative stop request checked while decoding overlay events.
+    /// @return Success after the one-scope overlay index is cached, or a SQLite/corruption diagnostic.
+    [[nodiscard]] core::Result<std::vector<OverlayRecord>>
+    load_scope_overlays(const std::vector<ChunkMetadata>& manifest, std::stop_token cancellation) const {
+        if (manifest.empty())
+            return std::vector<OverlayRecord>{};
+        const auto& first = manifest.front();
+        const ScopeCacheKey key{first.address_space, first.scope_start};
+        const auto last_address = first.scope_start > std::numeric_limits<std::uint64_t>::max() -
+                                                       (listing::instruction_chunk_scope_size - 1U)
+                                      ? std::numeric_limits<std::uint64_t>::max()
+                                      : first.scope_start + listing::instruction_chunk_scope_size - 1U;
+        const std::vector<std::string> values{project_.value(), first.address_space,
+                                              sqlite_listing_query_detail::address_sort_key(first.scope_start),
+                                              sqlite_listing_query_detail::address_sort_key(last_address)};
         const auto rows = connection_->query_text_rows(
             "SELECT space,module_id,address,candidate_id,base_producer_id,base_candidate_id,base_publication_id,"
             "override_id,operation,event_sequence,payload FROM listing_instruction_overlays "
-            "WHERE project_id=? AND active=1 ORDER BY event_sequence;",
-            project_value);
+            "WHERE project_id=? AND space=? AND address_key BETWEEN ? AND ? AND active=1 ORDER BY event_sequence;",
+            values);
         if (!rows)
             return std::unexpected(rows.error());
+        std::vector<OverlayRecord> scope_overlays;
         using PublicationKey = std::tuple<std::string, std::string, std::string, std::string, std::string>;
         std::set<PublicationKey> active_publications;
         for (const auto& metadata : manifest)
             active_publications.emplace(metadata.address_space, metadata.module_id, metadata.producer_id,
                                          metadata.candidate_identity, metadata.publication_identity);
-        using CandidateKey = std::tuple<std::string, std::string, std::uint64_t, std::string, std::string,
-                                        std::string, std::string>;
-        std::map<CandidateKey, std::vector<OverlayRecord>> target_operations;
-        std::map<ScopeCacheKey, std::vector<OverlayRecord>> parsed_scope_overlays;
-        std::map<ScopeCacheKey, std::int64_t> parsed_count_deltas;
-        constexpr auto scope_size = listing::instruction_chunk_scope_size;
         for (const auto& row : *rows) {
             if (cancellation.stop_requested())
                 return std::unexpected(sqlite_listing_query_detail::cancelled_error());
             if (row.size() != 11U || row[0].empty() || row[1].empty() || row[3].empty() || row[4].empty() ||
                 row[5].empty() || row[6].empty() || row[7].empty() || row[8].empty())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "SQLite sparse listing overlay row is malformed"));
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "SQLite Listing scope overlay row is malformed"));
             const auto address = sqlite_listing_query_detail::parse_unsigned(row[2], "overlay address");
-            const auto sequence = sqlite_listing_query_detail::parse_unsigned(row[9], "overlay event sequence");
+            const auto sequence = sqlite_listing_query_detail::parse_unsigned(row[9], "overlay sequence");
             if (!address || !sequence)
                 return std::unexpected(!address ? address.error() : sequence.error());
-            // A publication replacement makes older edits historical only; those rows remain in the event log.
             if (!active_publications.contains(PublicationKey{row[0], row[1], row[4], row[5], row[6]}))
                 continue;
             auto fields = core::events::decode_fields(row[10]);
-            OverlayRecord overlay{row[0], row[1], *address, row[3], row[4], row[5], row[6], row[7], row[8],
-                                  *sequence, std::move(fields)};
-            const auto scope_start = *address - (*address % scope_size);
-            parsed_scope_overlays[ScopeCacheKey{row[0], scope_start}].push_back(overlay);
-            target_operations[CandidateKey{row[0], row[1], *address, row[4], row[5], row[6], row[3]}]
-                .push_back(std::move(overlay));
+            scope_overlays.push_back(OverlayRecord{row[0], row[1], *address, row[3], row[4], row[5], row[6], row[7],
+                                                   row[8], *sequence, std::move(fields)});
         }
-        for (const auto& [key, operations] : target_operations) {
-            const auto& space = std::get<0>(key);
-            const auto& module = std::get<1>(key);
-            const auto address = std::get<2>(key);
-            const auto& producer = std::get<3>(key);
-            const auto& base_candidate = std::get<4>(key);
-            const auto& publication = std::get<5>(key);
-            const auto& candidate = std::get<6>(key);
-            bool visible = candidate == base_candidate;
-            for (const auto& operation : operations) {
-                if (operation.operation == "undefine")
-                    visible = false;
-                else if (operation.operation == "replace" || operation.operation == "alternative")
-                    visible = true;
-            }
-            const auto baseline = candidate == base_candidate ? std::int64_t{1} : std::int64_t{0};
-            const auto effective = visible ? std::int64_t{1} : std::int64_t{0};
-            const auto delta = effective - baseline;
-            if (delta != 0) {
-                const auto scope_start = address - (address % scope_size);
-                auto& scope_delta = parsed_count_deltas[ScopeCacheKey{space, scope_start}];
-                if ((delta > 0 && scope_delta == std::numeric_limits<std::int64_t>::max()) ||
-                    (delta < 0 && scope_delta == std::numeric_limits<std::int64_t>::min()))
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                             "Sparse listing overlay count exceeds the supported range"));
-                scope_delta += delta;
-            }
-            (void)module;
-            (void)producer;
-            (void)publication;
-        }
-        // Publish both indexes together so cancellation or malformed rows cannot leave a half-counted cache.
-        overlay_records_by_scope_ = std::move(parsed_scope_overlays);
-        overlay_count_deltas_ = std::move(parsed_count_deltas);
-        overlay_index_loaded_ = true;
-        return {};
-    }
-
-    /// Sums active candidate counts with overflow checks after applying sparse per-scope visibility deltas.
-    /// @param manifest Ordered active chunk metadata in the pinned snapshot.
-    /// @return Exact effective candidate count or a bounded-resource diagnostic.
-    [[nodiscard]] core::Result<std::size_t> total_count(const std::vector<ChunkMetadata>& manifest) const {
-        std::size_t total{};
-        for (const auto& chunk : manifest) {
-            if (chunk.entry_count > std::numeric_limits<std::size_t>::max() - total)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Active listing candidate count exceeds the supported page index"));
-            total += chunk.entry_count;
-        }
-        for (const auto& [scope, delta] : overlay_count_deltas_) {
-            (void)scope;
-            if (delta < 0) {
-                const auto removed = static_cast<std::size_t>(-(delta + 1)) + 1U;
-                if (removed > total)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "Sparse listing overlays hide more candidates than the base manifest contains"));
-                total -= removed;
-            } else if (static_cast<std::uint64_t>(delta) > std::numeric_limits<std::size_t>::max() - total) {
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Effective listing candidate count exceeds the supported page index"));
-            } else {
-                total += static_cast<std::size_t>(delta);
-            }
-        }
-        return total;
-    }
-
-    /// Applies one address-space/scope overlay count delta to its active manifest candidate count.
-    /// @param manifest Ordered active chunk metadata in the pinned snapshot.
-    /// @param begin First manifest row in the scope group.
-    /// @param end Last manifest row in the scope group.
-    /// @return Exact effective scope count or a bounded-resource diagnostic.
-    [[nodiscard]] core::Result<std::size_t> scope_group_candidate_count(const std::vector<ChunkMetadata>& manifest,
-                                                                         std::size_t begin,
-                                                                         std::size_t end) const {
-        std::size_t total{};
-        for (auto index = begin; index <= end; ++index) {
-            if (manifest[index].entry_count > std::numeric_limits<std::size_t>::max() - total)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "One listing scope group exceeds the supported page index"));
-            total += manifest[index].entry_count;
-        }
-        const auto delta = overlay_count_deltas_.find(
-            ScopeCacheKey{manifest[begin].address_space, manifest[begin].scope_start});
-        if (delta != overlay_count_deltas_.end()) {
-            if (delta->second < 0) {
-                const auto removed = static_cast<std::size_t>(-(delta->second + 1)) + 1U;
-                if (removed > total)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                             "Sparse listing overlays hide more candidates than their scope contains"));
-                total -= removed;
-            } else if (static_cast<std::uint64_t>(delta->second) > std::numeric_limits<std::size_t>::max() - total) {
-                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "Effective listing scope count exceeds the supported page index"));
-            } else {
-                total += static_cast<std::size_t>(delta->second);
-            }
-        }
-        return total;
-    }
-
-    /// Finds the first manifest row at or after one address-space and aligned-scope key.
-    /// @param manifest Complete manifest ordered by binary address-space name and aligned scope start.
-    /// @param address_space Exact address-space identity to constrain the search.
-    /// @param scope_start First aligned scope start that may overlap the requested lookup.
-    /// @return Index of the lower-bound row, or the manifest size when no row can match.
-    [[nodiscard]] static std::size_t lower_bound_scope_group(const std::vector<ChunkMetadata>& manifest,
-                                                              std::string_view address_space,
-                                                              std::uint64_t scope_start) {
-        const auto found = std::lower_bound(
-            manifest.begin(), manifest.end(), scope_start,
-            [address_space](const ChunkMetadata& entry, std::uint64_t start) {
-                return entry.address_space < address_space ||
-                       (entry.address_space == address_space && entry.scope_start < start);
-            });
-        return static_cast<std::size_t>(found - manifest.begin());
-    }
-
-    /// Finds the first manifest row strictly after one address-space and aligned-scope key.
-    /// @param manifest Complete manifest ordered by binary address-space name and aligned scope start.
-    /// @param address_space Exact address-space identity to constrain the search.
-    /// @param scope_start Last aligned scope start allowed in a reverse range query.
-    /// @return Index after the upper-bound row, or the manifest size when no later row exists.
-    [[nodiscard]] static std::size_t upper_bound_scope_group(const std::vector<ChunkMetadata>& manifest,
-                                                              std::string_view address_space,
-                                                              std::uint64_t scope_start) {
-        const auto found = std::upper_bound(
-            manifest.begin(), manifest.end(), scope_start,
-            [address_space](std::uint64_t start, const ChunkMetadata& entry) {
-                return address_space < entry.address_space ||
-                       (address_space == entry.address_space && start < entry.scope_start);
-            });
-        return static_cast<std::size_t>(found - manifest.begin());
-    }
-
-    /// Finds the inclusive end of one contiguous address-space/scope group in either traversal direction.
-    /// @param manifest Complete ordered active manifest.
-    /// @param index First row in the requested group.
-    /// @param reverse True when the caller starts from the final row of a group.
-    /// @return Last forward index belonging to the same address-space/scope group.
-    [[nodiscard]] static std::size_t group_end_index(const std::vector<ChunkMetadata>& manifest, std::size_t index,
-                                                      bool reverse) {
-        const auto& selected = manifest[index];
-        auto end = index;
-        if (!reverse) {
-            while (end + 1U < manifest.size() && manifest[end + 1U].address_space == selected.address_space &&
-                   manifest[end + 1U].scope_start == selected.scope_start)
-                ++end;
-        } else {
-            while (end > 0U && manifest[end - 1U].address_space == selected.address_space &&
-                   manifest[end - 1U].scope_start == selected.scope_start)
-                --end;
-        }
-        return end;
-    }
-
-    /// Finds the inclusive beginning of one contiguous address-space/scope group in either traversal direction.
-    /// @param manifest Complete ordered active manifest.
-    /// @param index Last row in a reverse-selected group or first row in a forward-selected group.
-    /// @param reverse True when the group was selected from its final row.
-    /// @return First forward index belonging to the same address-space/scope group.
-    [[nodiscard]] static std::size_t group_begin_index(const std::vector<ChunkMetadata>& manifest, std::size_t index,
-                                                        bool reverse) {
-        const auto& selected = manifest[index];
-        auto begin = index;
-        if (reverse) {
-            while (begin + 1U < manifest.size() && manifest[begin + 1U].address_space == selected.address_space &&
-                   manifest[begin + 1U].scope_start == selected.scope_start)
-                ++begin;
-        } else {
-            while (begin > 0U && manifest[begin - 1U].address_space == selected.address_space &&
-                   manifest[begin - 1U].scope_start == selected.scope_start)
-                --begin;
-        }
-        return begin;
+        (void)key;
+        return scope_overlays;
     }
 
     /// Returns an effective candidate's unsigned start without decoding an unchanged chunk record.
@@ -957,6 +1624,47 @@ private:
         if (reference.effective_record)
             return static_cast<std::uint32_t>(reference.effective_record->instruction.length);
         return group.chunks[reference.chunk_index].second.records()[reference.record_index].length;
+    }
+
+    /// Loads one bounded effective scope and dispatches its compact candidate references to a purpose-specific visitor.
+    /// @param address_space Exact address-space identity.
+    /// @param scope_start Aligned 16 KiB scope start.
+    /// @param visitor Receives the loaded group and one ordered candidate boundary reference at a time.
+    /// @param cancellation Cooperative cancellation checked before IO and between candidates.
+    /// @param access Cache policy for the bounded scope's immutable objects.
+    /// @return Success after the active scope is visited, or a cancellation, storage, or chunk-integrity diagnostic.
+    template <class Visitor>
+    [[nodiscard]] core::Result<void> visit_scope_candidates(
+        std::string_view address_space, std::uint64_t scope_start, Visitor&& visitor,
+        std::stop_token cancellation, contracts::QueryAccessPattern access) const {
+        std::scoped_lock lock{cache_mutex_};
+        if (cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        auto manifest = load_scope_manifest(address_space, scope_start, cancellation);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        if (manifest->empty())
+            return {};
+        const ScopeCacheKey cache_key{std::string{address_space}, scope_start};
+        const bool already_cached = cached_groups_.contains(cache_key);
+        std::vector<OverlayRecord> scope_overlays;
+        if (!already_cached) {
+            auto overlays = load_scope_overlays(*manifest, cancellation);
+            if (!overlays)
+                return std::unexpected(overlays.error());
+            scope_overlays = std::move(*overlays);
+        }
+        auto group = load_group(*manifest, 0U, manifest->size() - 1U, cancellation, access,
+                                already_cached ? nullptr : std::addressof(scope_overlays));
+        if (!group)
+            return std::unexpected(group.error());
+        for (const auto& record : (*group)->records) {
+            if (cancellation.stop_requested())
+                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+            if (auto accepted = std::invoke(visitor, **group, record); !accepted)
+                return accepted;
+        }
+        return {};
     }
 
     /// Returns the stable candidate identity used for deterministic ordering and overlay lookup.
@@ -1120,14 +1828,14 @@ private:
     /// Applies all sparse edits associated with one loaded scope to its verified immutable candidates.
     /// @param group Decoded scope group whose original boundary references are already indexed.
     /// @return Success after replacements, deletions, and alternatives are materialized, or a corrupt-state error.
-    [[nodiscard]] core::Result<void> apply_scope_overlays(CachedGroup& group) const {
-        const auto indexed = overlay_records_by_scope_.find(ScopeCacheKey{group.address_space, group.scope_start});
-        if (indexed == overlay_records_by_scope_.end())
+    [[nodiscard]] core::Result<void> apply_scope_overlays(
+        CachedGroup& group, std::span<const OverlayRecord> scope_records) const {
+        if (scope_records.empty())
             return {};
         using BaseKey = std::tuple<std::string, std::string, std::uint64_t, std::string, std::string, std::string>;
         using CandidateOperations = std::map<std::string, std::vector<OverlayRecord>>;
         std::map<BaseKey, CandidateOperations> grouped;
-        for (const auto& operation : indexed->second) {
+        for (const auto& operation : scope_records) {
             grouped[BaseKey{operation.address_space, operation.module_id, operation.address,
                             operation.base_producer_id, operation.base_candidate_id,
                             operation.base_publication_id}][operation.candidate_id]
@@ -1174,12 +1882,13 @@ private:
     /// @param begin First forward manifest row in the scope group.
     /// @param end Last forward manifest row in the scope group.
     /// @param cancellation Cooperative stop request checked before each object and record indexing pass.
-    /// @param access Interactive reads may populate the local LRU; sequential scans hold only transient scope data.
+    /// @param access Interactive reads may populate the local LRU; bounded and sequential scans keep transient data.
     /// @return Shared decoded scope data, or a cancellation, storage, validation, or decode error.
     [[nodiscard]] core::Result<std::shared_ptr<CachedGroup>>
     load_group(const std::vector<ChunkMetadata>& manifest, std::size_t begin, std::size_t end,
                std::stop_token cancellation,
-               contracts::QueryAccessPattern access = contracts::QueryAccessPattern::interactive) const {
+               contracts::QueryAccessPattern access = contracts::QueryAccessPattern::interactive,
+               const std::vector<OverlayRecord>* scope_overlay_records = nullptr) const {
         const auto& first = manifest[begin];
         const ScopeCacheKey cache_key{first.address_space, first.scope_start};
         if (const auto cached = cached_groups_.find(cache_key); cached != cached_groups_.end()) {
@@ -1191,6 +1900,19 @@ private:
                 recent_scope_keys_.push_front(cache_key);
             }
             return cached->second;
+        }
+        telemetry::Span load_span{"storage.sqlite_listing_query.group_load", telemetry::current_operation_id(),
+                                  telemetry::SpanKind::internal, "storage"};
+        load_span.attribute("recode.listing.scope_start", static_cast<std::int64_t>(first.scope_start));
+        load_span.attribute("recode.listing.scope_candidate_chunk_count",
+                            static_cast<std::int64_t>(end - begin + 1U));
+        std::vector<OverlayRecord> local_overlay_records;
+        if (scope_overlay_records == nullptr) {
+            auto selected_overlays = load_scope_overlays(manifest, cancellation);
+            if (!selected_overlays)
+                return std::unexpected(selected_overlays.error());
+            local_overlay_records = std::move(*selected_overlays);
+            scope_overlay_records = &local_overlay_records;
         }
         CachedGroup replacement;
         replacement.address_space = first.address_space;
@@ -1226,6 +1948,15 @@ private:
                                                          "Listing scope size exceeds cache accounting limits"));
             estimated_resident_bytes += metadata.object.byte_length * resident_bytes_per_encoded_byte;
         }
+        load_span.attribute("recode.listing.scope_encoded_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                total_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        load_span.attribute("recode.listing.scope_candidate_record_count",
+                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                record_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        load_span.attribute("recode.listing.scope_estimated_resident_bytes",
+                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                estimated_resident_bytes,
+                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         if (record_count >
             (std::numeric_limits<std::uint64_t>::max() - estimated_resident_bytes) /
                 estimated_bytes_per_record_reference)
@@ -1235,14 +1966,19 @@ private:
         constexpr std::size_t maximum_cached_scope_groups{64U};
         constexpr std::uint64_t maximum_cached_scope_bytes{64ULL * 1024ULL * 1024ULL};
         const bool eligible_for_local_cache = total_bytes <= maximum_cached_scope_bytes;
-        const auto cache_access = access == contracts::QueryAccessPattern::sequential_scan
-                                      ? CacheAccessPattern::sequential_scan
-                                      : CacheAccessPattern::interactive;
-        // A one-shot compatibility snapshot has no subsequent UI retry, so sequential reads get a bounded two-second
-        // window for concurrent decompiler leases to drain; interactive pages retain their shorter latency bound.
-        constexpr std::size_t maximum_interactive_cache_admission_retries{12U};
+        const auto cache_access =
+            access == contracts::QueryAccessPattern::sequential_scan
+                ? CacheAccessPattern::sequential_scan
+                : access == contracts::QueryAccessPattern::bounded_transient
+                      ? CacheAccessPattern::bounded_transient
+                      : CacheAccessPattern::interactive;
+        bool retain_interactive_cache = cache_access == CacheAccessPattern::interactive;
+        // Interactive reads evict their own cold scopes and make one immediate retry; waiting for another reader to
+        // release a lease would serialize independent decompiler workers. Sequential scans retain their cancellation-
+        // aware retry window because their results are required to complete a bulk materialization.
+        constexpr std::size_t maximum_interactive_cache_admission_retries{1U};
         constexpr std::size_t maximum_sequential_cache_admission_retries{80U};
-        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{25};
+        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{5};
         const auto maximum_cache_admission_retries =
             access == contracts::QueryAccessPattern::sequential_scan
                 ? maximum_sequential_cache_admission_retries
@@ -1267,40 +2003,87 @@ private:
             cache_access);
         const auto limits = cache_budget_->limits();
         const auto listing_category_index = static_cast<std::size_t>(CacheCategory::listing_chunks);
-        const auto sequential_reserve = access == contracts::QueryAccessPattern::sequential_scan
-                                           ? limits.interactive_reserve_bytes
-                                           : std::uint64_t{};
+        const auto reserved_bytes =
+            access == contracts::QueryAccessPattern::sequential_scan
+                ? limits.interactive_reserve_bytes
+                : access == contracts::QueryAccessPattern::interactive
+                      ? limits.bounded_transient_reserve_bytes
+                      : std::uint64_t{};
         const bool can_fit_when_other_leases_release =
             estimated_resident_bytes <= limits.category_limits[listing_category_index].resident_bytes &&
-            sequential_reserve <= limits.total_resident_bytes &&
-            estimated_resident_bytes <= limits.total_resident_bytes - sequential_reserve;
+            reserved_bytes <= limits.total_resident_bytes &&
+            estimated_resident_bytes <= limits.total_resident_bytes - reserved_bytes;
         // Decompiler workers and interactive Listing pages share one process budget. If another revision briefly
         // owns the available leases, wait for that bounded work to release them instead of converting contention
         // into an apparently successful but instruction-empty compatibility snapshot.
         while (!resident_budget && can_fit_when_other_leases_release &&
                cache_admission_retry_count < maximum_cache_admission_retries && !cancellation.stop_requested()) {
-            if (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache)
+            if (access != contracts::QueryAccessPattern::interactive || eligible_for_local_cache)
                 evict_cold_local_groups();
-            std::this_thread::sleep_for(cache_admission_retry_delay);
+            if (cache_admission_retry_count != 0U)
+                std::this_thread::sleep_for(cache_admission_retry_delay);
             if (cancellation.stop_requested())
                 break;
             ++cache_admission_retry_count;
             resident_budget = cache_budget_->try_reserve(
                 CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U}, cache_access);
         }
+        std::size_t transient_fallback_attempt_count{};
+        if (!resident_budget && access == contracts::QueryAccessPattern::interactive && !cancellation.stop_requested()) {
+            // Keep a requested page usable when retained caches occupy the interactive share. One bounded scope can
+            // borrow the reserved transient share, then its lease is released with the query instead of entering the
+            // LRU; the rendered RPC page still owns only its bounded response rows.
+            constexpr std::size_t maximum_transient_fallback_attempts{1U};
+            const auto& listing_limit = limits.category_limits[listing_category_index];
+            const bool transient_request_can_fit =
+                estimated_resident_bytes <= listing_limit.resident_bytes &&
+                estimated_resident_bytes <= limits.total_resident_bytes;
+            while (transient_request_can_fit && !resident_budget &&
+                   transient_fallback_attempt_count < maximum_transient_fallback_attempts &&
+                   !cancellation.stop_requested()) {
+                ++transient_fallback_attempt_count;
+                resident_budget = cache_budget_->try_reserve(
+                    CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
+                    CacheAccessPattern::bounded_transient);
+                break;
+            }
+            if (resident_budget) {
+                retain_interactive_cache = false;
+                telemetry::log(
+                    telemetry::Severity::info, "storage",
+                    "Listing scope used bounded transient capacity under retained-cache pressure",
+                    std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
+                               telemetry::Field{"recode.cache.access_pattern", std::string{"bounded_transient"}},
+                               telemetry::Field{"recode.cache.requested_resident_bytes",
+                                                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                    estimated_resident_bytes,
+                                                    static_cast<std::uint64_t>(
+                                                        std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"recode.cache.admission_retry_count",
+                                                static_cast<std::int64_t>(cache_admission_retry_count +
+                                                                          transient_fallback_attempt_count)}});
+            }
+        }
         if (!resident_budget && cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
         const auto admission_wait = std::chrono::steady_clock::now() - retry_started;
         const auto admission_wait_ms = static_cast<std::int64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(admission_wait).count());
-        if (resident_budget && cache_admission_retry_count != 0U)
+        load_span.attribute("recode.listing.scope_cache_admission_retry_count",
+                            static_cast<std::int64_t>(cache_admission_retry_count));
+        load_span.attribute("recode.listing.scope_transient_fallback_attempt_count",
+                            static_cast<std::int64_t>(transient_fallback_attempt_count));
+        load_span.attribute("recode.listing.scope_cache_admission_wait_ms", admission_wait_ms);
+        if (resident_budget && cache_admission_retry_count != 0U && retain_interactive_cache)
             telemetry::log(telemetry::Severity::debug, "storage",
                            "Listing scope admitted after shared cache pressure cleared",
                            std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
                                       telemetry::Field{"recode.cache.access_pattern",
                                                        std::string{access == contracts::QueryAccessPattern::sequential_scan
                                                                        ? "sequential_scan"
-                                                                       : "interactive"}},
+                                                                       : access == contracts::QueryAccessPattern::bounded_transient
+                                                                             ? "bounded_transient"
+                                                                             : "interactive"}},
                                       telemetry::Field{"recode.cache.admission_retry_count",
                                                        static_cast<std::int64_t>(cache_admission_retry_count)},
                                       telemetry::Field{"recode.cache.admission_wait_ms", admission_wait_ms}});
@@ -1322,7 +2105,9 @@ private:
                            telemetry::Field{"recode.cache.access_pattern",
                                             std::string{access == contracts::QueryAccessPattern::sequential_scan
                                                             ? "sequential_scan"
-                                                            : "interactive"}}});
+                                                            : access == contracts::QueryAccessPattern::bounded_transient
+                                                                  ? "bounded_transient"
+                                                                  : "interactive"}}});
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 std::format("The shared runtime cache budget cannot admit this listing scope (requested {} resident "
@@ -1332,7 +2117,7 @@ private:
                 "Finish or cancel other large reads, reduce concurrent project activity, or retry a smaller listing page."));
         }
         replacement.resident_budget = std::move(*resident_budget);
-        if (eligible_for_local_cache && access == contracts::QueryAccessPattern::interactive) {
+        if (eligible_for_local_cache && retain_interactive_cache) {
             // Keep this reader's encoded-byte and group-count caps independent from the shared process budget.
             while (!recent_scope_keys_.empty() &&
                    (cached_groups_.size() >= maximum_cached_scope_groups ||
@@ -1376,8 +2161,7 @@ private:
             }
             replacement.chunks.emplace_back(metadata, std::move(*chunk));
         }
-        const auto sort_records = [&](std::vector<RecordReference>& records) {
-            std::ranges::sort(records, [&](const RecordReference& left, const RecordReference& right) {
+        const auto record_less = [&](const RecordReference& left, const RecordReference& right) {
             const auto& left_chunk = replacement.chunks[left.chunk_index];
             const auto& right_chunk = replacement.chunks[right.chunk_index];
             const auto& left_record = left_chunk.second.records()[left.record_index];
@@ -1402,27 +2186,38 @@ private:
                    std::tuple{record_address(replacement, right), record_candidate_identity(replacement, right),
                               record_publication_sequence(replacement, right), right_producer, right_module,
                               right_provenance};
-            });
         };
-        sort_records(replacement.records);
-        if (const auto overlays_applied = apply_scope_overlays(replacement); !overlays_applied)
+        // Sparse overlays locate their base candidates by identity and address, not vector position. Defer ordering
+        // until overlays are applied so a newly decoded scope pays at most one full candidate-order pass.
+        const auto overlays_applied = apply_scope_overlays(replacement, *scope_overlay_records);
+        if (!overlays_applied)
             return std::unexpected(overlays_applied.error());
-        sort_records(replacement.records);
+        const auto sort_started = std::chrono::steady_clock::now();
+        const bool sort_needed = !std::ranges::is_sorted(replacement.records, record_less);
+        if (sort_needed)
+            std::ranges::sort(replacement.records, record_less);
+        const auto sort_elapsed = std::chrono::steady_clock::now() - sort_started;
+        load_span.attribute("recode.listing.scope_ordering_required", sort_needed);
+        load_span.attribute("recode.listing.scope_ordering_elapsed_us",
+                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          sort_elapsed)
+                                                          .count()));
         replacement.encoded_byte_length = total_bytes;
         auto loaded_group = std::make_shared<CachedGroup>(std::move(replacement));
-        if (eligible_for_local_cache && access == contracts::QueryAccessPattern::interactive) {
+        if (eligible_for_local_cache && retain_interactive_cache) {
             recent_scope_keys_.push_front(cache_key);
             cached_scope_bytes_ += loaded_group->encoded_byte_length;
             loaded_group->admitted_to_lru = true;
             cached_groups_.emplace(cache_key, loaded_group);
         }
+        load_span.result("scope_loaded");
         return loaded_group;
     }
 
     /// Decodes or reuses one candidate's compatibility value from its already verified chunk record.
     /// @param group Cached immutable objects and record index for the candidate.
     /// @param reference Small index selecting a chunk and its canonical record.
-    /// @param access Sequential scans decode without memoizing results in the interactive LRU.
+    /// @param access Non-interactive scans decode without memoizing results in the interactive LRU.
     /// @return Candidate value annotated with scope and publication identity, or a record-decode diagnostic.
     /// @post Repeated reads reuse decoded values while the owning scope remains within the byte-bounded LRU.
     [[nodiscard]] core::Result<contracts::ListingQueryRecord>
@@ -1501,14 +2296,6 @@ private:
     std::shared_ptr<CacheBudgetManager> cache_budget_;
     /// Mutex protecting the pinned SQLite connection, manifest, and bounded scope-cache recency index.
     mutable std::mutex cache_mutex_;
-    /// Ordered scope and candidate metadata decoded once from the pinned manifest.
-    mutable std::optional<std::vector<ChunkMetadata>> manifest_;
-    /// Indicates that active overlay history has been indexed from this reader's pinned SQLite snapshot.
-    mutable bool overlay_index_loaded_{};
-    /// Active event rows grouped by address scope so a page loads only edits near its selected chunk.
-    mutable std::map<ScopeCacheKey, std::vector<OverlayRecord>> overlay_records_by_scope_;
-    /// Effective candidate-count adjustments that allow positional skips without scanning immutable records.
-    mutable std::map<ScopeCacheKey, std::int64_t> overlay_count_deltas_;
     /// Recent scope keys, newest first, for bounded least-recently-used eviction.
     mutable std::list<ScopeCacheKey> recent_scope_keys_;
     /// Immutable decoded groups retained up to the fixed encoded-byte and scope-count bounds.

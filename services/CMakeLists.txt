@@ -10,6 +10,7 @@ add_subdirectory(debugger)
 add_subdirectory(test_snapshots)
 add_subdirectory(pcode_emulator)
 add_subdirectory(migrators)
+add_subdirectory(trace_analysis)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
@@ -33,6 +34,7 @@ add_dependencies(recode_services
     recode_test_snapshots
     recode_pcode_emulator
     recode_migrators
+    recode_trace_analysis
 )
 if(BUILD_TESTING)
     add_dependencies(recode_services recode_migrator_tests)

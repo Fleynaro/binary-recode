@@ -8792,7 +8792,11 @@ int4 RulePropagateCopy::applyOp(PcodeOp* op, Funcdata& data) {
         return 0; // Don't propagate free's away from their first use
     list<PcodeOp*>::const_iterator iter = vn->beginDescend();
     int4 count = 0;
+    std::uint32_t descendant_count{};
     while (iter != vn->endDescend()) {
+        // A high-fan-out COPY can keep one applyOp call busy long enough to bypass the outer rule polls.
+        if ((++descendant_count & 0xffU) == 0U)
+            data.checkNativeActionDeadline(true);
         PcodeOp* otherOp = *iter;
         ++iter;
         if (otherOp->isReturnCopy())
@@ -31846,6 +31850,10 @@ int4 ActionConditionalConst::apply(Funcdata& data) {
 int4 ActionSwitchNorm::apply(Funcdata& data) {
     for (int4 i = 0; i < data.numJumpTables(); ++i) {
         JumpTable* jt = data.getJumpTable(i);
+        // Partial flow recovery can retain a table for an indirect branch that was eliminated as unreachable.
+        // It has no destinations to label or normalize, so keep its terminal-flow semantics and skip it here.
+        if (jt->numEntries() == 0)
+            continue;
         if (!jt->isLabelled()) {
             jt->matchModel(&data);
             jt->recoverLabels(&data); // Recover case statement labels

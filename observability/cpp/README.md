@@ -45,6 +45,10 @@ The first `telemetry::initialize` call may disable all three providers for a
 process-local benchmark that should preserve local progress while bypassing
 collector backpressure; later calls cannot re-enable providers in that process.
 
+`SpanCaptureScope` keeps a 4,096-record cap for tests and accepts an optional
+exact span-name filter. High-volume integration tests can capture a specific
+operation boundary without retaining every nested per-entity span.
+
 `RECODE_DISABLE_TELEMETRY=1` (also `true`, `yes`, or `on`, case-insensitive)
 disables backend spans, structured telemetry logs, and metrics before any SDK
 provider or exporter thread is created. The hot span path checks one process-wide

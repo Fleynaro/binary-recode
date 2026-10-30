@@ -28,6 +28,8 @@ import std;
 namespace recode::runtime::tests {
 namespace {
 
+namespace telemetry = recode::observability::telemetry;
+
 /// @return Number of regular files below the root, or an I/O diagnostic if enumeration fails.
 [[nodiscard]] core::Result<std::size_t> count_retained_store_files(const std::filesystem::path& root) {
     std::error_code error;
@@ -319,6 +321,130 @@ TEST(RuntimeInfrastructureTest, EventLogCommittedRetainedPayloadRequiresIntegrit
         "- **LIMIT**: the diagnostic identifies the broken committed closure category, not a physical device fault.\n";
     const auto report_write_error = write_runtime_test_report("retained-blob-integrity.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
+}
+
+/// Allows a project to defer cold retained-payload reads while preserving checksum validation on selected reads.
+TEST(RuntimeInfrastructureTest, EventLogCanDeferRetainedPayloadValidationUntilRead) {
+    const auto directory = temporary_project_path("retained-blob-lazy-open");
+    const auto log_path = directory / "events.log";
+    const core::ProjectId project{"retained-blob-lazy-open-project"};
+    const core::events::EventDraft draft{project,
+                                         "runtime_test",
+                                         "payload",
+                                         "RetainedPayloadPublished",
+                                         1U,
+                                         core::CorrelationId{"retained-blob-lazy-open-correlation"},
+                                         std::nullopt,
+                                         "test",
+                                         "retained-lazy-open",
+                                         std::string(4096U, 'L')};
+    event_store::AppendOnlyLogOptions eager_options;
+    eager_options.inline_payload_limit_bytes = 32U;
+    auto created = event_store::AppendOnlyLog::open(log_path, eager_options);
+    ASSERT_TRUE(created);
+    const auto committed = (*created)->append(project, std::span{&draft, 1});
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(committed->batch.events.front().payload_reference);
+    const auto event_id = committed->batch.events.front().event_id;
+    const auto reference = *committed->batch.events.front().payload_reference;
+    (*created)->close();
+
+    auto blob_store = storage::RetainedBlobStore::open(directory / "event-blobs");
+    ASSERT_TRUE(blob_store);
+    const auto blob_path = (*blob_store)->blob_path(reference);
+    std::fstream bytes(blob_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(bytes);
+    char first{};
+    bytes.read(&first, 1);
+    ASSERT_EQ(bytes.gcount(), 1);
+    first ^= 0x01;
+    bytes.seekp(0);
+    bytes.write(&first, 1);
+    bytes.close();
+    ASSERT_TRUE(bytes);
+
+    event_store::AppendOnlyLogOptions lazy_options;
+    lazy_options.inline_payload_limit_bytes = 32U;
+    lazy_options.verify_retained_payloads_on_open = false;
+    telemetry::SpanCaptureScope captured_open;
+    auto reopened = event_store::AppendOnlyLog::open(log_path, lazy_options);
+    ASSERT_TRUE(reopened);
+    EXPECT_EQ(std::ranges::count(captured_open.spans(), "event_store.recover.verify_retained_payload_batch",
+                                 &telemetry::CapturedSpanRecord::name),
+              0);
+
+    const auto selected = (*reopened)->read_event(project, event_id);
+    ASSERT_FALSE(selected);
+    EXPECT_EQ(selected.error().code, core::DiagnosticCode::event_corrupt);
+    (*reopened)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ASSERT_FALSE(cleanup_error);
+}
+
+/// Verifies recovery checks every retained payload concurrently within its fixed read-memory budget.
+TEST(RuntimeInfrastructureTest, EventLogRecoveryVerifiesRetainedPayloadsWithBoundedWorkers) {
+    const auto directory = temporary_project_path("retained-blob-parallel-recovery");
+    const auto log_path = directory / "events.log";
+    const core::ProjectId project{"retained-blob-parallel-project"};
+    const core::CorrelationId correlation{"retained-blob-parallel-correlation"};
+    event_store::AppendOnlyLogOptions options;
+    options.inline_payload_limit_bytes = 32U;
+    auto opened = event_store::AppendOnlyLog::open(log_path, options);
+    ASSERT_TRUE(opened);
+
+    std::vector<std::string> payloads;
+    std::vector<core::events::EventDraft> drafts;
+    payloads.reserve(4U);
+    drafts.reserve(4U);
+    for (std::size_t index{}; index < 4U; ++index) {
+        const auto suffix = std::to_string(index);
+        payloads.emplace_back(512U * 1024U, static_cast<char>('A' + index));
+        drafts.emplace_back(project, "test", "retained-parallel-" + suffix, "RetainedPayloadPublished", 1U,
+                            correlation, std::nullopt, "runtime-test", "retained-parallel-key-" + suffix,
+                            payloads.back());
+    }
+    const auto appended = (*opened)->append(project, drafts);
+    ASSERT_TRUE(appended);
+    ASSERT_EQ(appended->batch.events.size(), payloads.size());
+    for (const auto& event : appended->batch.events)
+        ASSERT_TRUE(event.payload_reference);
+    (*opened)->close();
+    opened->reset();
+
+    telemetry::SpanCaptureScope captured_recovery;
+    auto recovered = event_store::AppendOnlyLog::open(log_path, options);
+    ASSERT_TRUE(recovered);
+    const auto verification_span = std::ranges::find(
+        captured_recovery.spans(), "event_store.recover.verify_retained_payload_batch",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(verification_span, captured_recovery.spans().end());
+    const auto find_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(verification_span->attributes, key, &telemetry::Field::key);
+        if (attribute == verification_span->attributes.end() ||
+            !std::holds_alternative<std::int64_t>(attribute->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(attribute->value);
+    };
+    const auto reported_concurrency = std::thread::hardware_concurrency();
+    const auto expected_workers = std::min<std::size_t>(4U, reported_concurrency == 0U ? 4U : reported_concurrency);
+    EXPECT_EQ(find_count("recode.storage.retained_payload.verification.batch_count"), 4);
+    EXPECT_EQ(find_count("recode.storage.retained_payload.verification.verified_count"), 4);
+    EXPECT_EQ(find_count("recode.storage.retained_payload.verification.worker_count"),
+              static_cast<std::int64_t>(expected_workers));
+    EXPECT_EQ(find_count("recode.storage.retained_payload.verification.memory_budget_bytes"),
+              static_cast<std::int64_t>(storage::maximum_retained_payload_bytes));
+
+    for (std::size_t index{}; index < payloads.size(); ++index) {
+        const auto event = (*recovered)->read_event(project, appended->batch.events[index].event_id);
+        ASSERT_TRUE(event);
+        ASSERT_TRUE(event->has_value());
+        EXPECT_EQ(event->value().payload, payloads[index]);
+    }
+    (*recovered)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ASSERT_FALSE(cleanup_error);
 }
 
 #ifdef _WIN32

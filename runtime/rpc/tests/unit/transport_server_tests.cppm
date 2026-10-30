@@ -104,6 +104,9 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"search/delete"},
         std::string_view{"traceTestSnapshot/create"},
         std::string_view{"traceTestSnapshot/createAll"},
+        std::string_view{"taskQueue/enqueueFunctions"},
+        std::string_view{"taskQueue/control"},
+        std::string_view{"taskQueue/startDecompileAll"},
         std::string_view{"runtimePatch/editFunction"},
         std::string_view{"runtimePatch/createTests"},
     };

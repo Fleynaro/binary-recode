@@ -44,21 +44,90 @@ struct MemoryProviderStatistics final {
     return text.str();
 }
 
+/// Tracks bounded listing-query work for one exact function body.
+struct FunctionInstructionQueryStatistics final {
+    /// Exact body ranges submitted to the listing query.
+    std::uint64_t body_range_count{};
+    /// Sum of requested body-range lengths, saturated instead of wrapping.
+    std::uint64_t body_byte_count{};
+    /// Bounded listing pages returned while reading the exact body ranges.
+    std::uint64_t listing_page_count{};
+    /// Candidate rows returned by those pages before effective-publication deduplication.
+    std::uint64_t listing_candidate_row_count{};
+};
+
+/// Provides bounded-memory exact instruction-start membership for one function snapshot.
+/// The common persisted representation is sorted, so a function with many rows avoids linear membership scans.
+class FunctionInstructionStartLookup final {
+public:
+    explicit FunctionInstructionStartLookup(const std::vector<std::uint64_t>& starts)
+        : starts_(starts), sorted_(std::ranges::is_sorted(starts_)) {}
+
+    [[nodiscard]] bool contains(std::uint64_t address) const {
+        if (sorted_)
+            return std::ranges::binary_search(starts_, address);
+        return std::ranges::find(starts_, address) != starts_.end();
+    }
+
+    [[nodiscard]] bool sorted() const noexcept { return sorted_; }
+
+private:
+    std::span<const std::uint64_t> starts_;
+    bool sorted_{};
+};
+
+/// Checks all authoritative starts against one address-ordered bounded instruction list.
+/// @tparam InstructionRange Vector of instruction values or pointers in ascending address order.
+/// @param starts Exact function starts to validate against the listing snapshot.
+/// @param instructions Address-ordered bounded listing records already selected for the function.
+/// @return True when every expected function instruction is present in the snapshot.
+template <typename InstructionRange>
+[[nodiscard]] bool contains_all_instruction_starts(const std::vector<std::uint64_t>& starts,
+                                                   const InstructionRange& instructions) {
+    const auto address_of = [](const auto& instruction) -> std::uint64_t {
+        if constexpr (std::is_pointer_v<std::remove_reference_t<decltype(instruction)>>)
+            return instruction->key.address.offset;
+        else
+            return instruction.key.address.offset;
+    };
+    return std::ranges::all_of(starts, [&](std::uint64_t expected) {
+        const auto found = std::ranges::lower_bound(instructions, expected, std::ranges::less{}, address_of);
+        return found != instructions.end() && address_of(*found) == expected;
+    });
+}
+
+/// Adds a nonnegative metric without wrapping its aggregate counter.
+/// @param total Aggregate destination.
+/// @param amount Value to add.
+void add_saturated(std::uint64_t& total, std::uint64_t amount) noexcept {
+    total = amount > std::numeric_limits<std::uint64_t>::max() - total
+                ? std::numeric_limits<std::uint64_t>::max()
+                : total + amount;
+}
+
 /// Reads the active instruction view through bounded chunk-backed listing pages.
 /// @param query Revision-pinned project query whose instruction and candidate rows must agree.
 /// @param ranges Exact normalized function ranges that bound this listing scan.
-/// @param access Cache policy appropriate for the decompiler's one-pass body inspection.
+/// @param access Cache policy used for the bounded scope data read.
+/// @param statistics Optional aggregate counters for bounded body-query diagnostics.
 /// @return Address-ordered instructions with the latest published candidate selected per boundary, or a diagnostic.
 [[nodiscard]] core::Result<std::vector<core::Instruction>>
 query_instructions_in(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
                       const core::AddressRangeSet& ranges,
                       core::contracts::QueryAccessPattern access =
-                          core::contracts::QueryAccessPattern::sequential_scan) {
+                          core::contracts::QueryAccessPattern::sequential_scan,
+                      FunctionInstructionQueryStatistics* statistics = nullptr) {
     if (!query)
         return std::vector<core::Instruction>{};
 
     std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
     for (const auto& range : ranges.ranges()) {
+        if (statistics != nullptr) {
+            add_saturated(statistics->body_range_count, 1U);
+            const auto difference = range.end.offset - range.start.offset;
+            add_saturated(statistics->body_byte_count,
+                          difference == std::numeric_limits<std::uint64_t>::max() ? difference : difference + 1U);
+        }
         std::size_t offset{};
         std::optional<std::size_t> expected_total;
         for (;;) {
@@ -69,10 +138,18 @@ query_instructions_in(const std::shared_ptr<const core::contracts::IProjectQuery
                 .offset = offset,
                 .limit = core::contracts::maximum_listing_query_page_size,
                 .direction = core::contracts::ListingQueryDirection::forward,
+                // Function body ranges begin at instruction boundaries. Looking for a maximum-sized data record that
+                // starts before the function would scan up to 1 MiB of unrelated scopes for every small function.
+                .include_candidates_overlapping_start = false,
             };
             const auto page = query->listing_range_page(request, {}, access);
             if (!page)
                 return std::unexpected(page.error());
+            if (statistics != nullptr) {
+                add_saturated(statistics->listing_page_count, 1U);
+                add_saturated(statistics->listing_candidate_row_count,
+                              static_cast<std::uint64_t>(page->records.size()));
+            }
             const auto valid_page = core::contracts::validate_listing_query_page(
                 *page, offset, request.limit, expected_total);
             if (!valid_page)
@@ -112,6 +189,14 @@ struct InstructionSnapshotCacheStatistics final {
     std::size_t retained_bytes{};
     /// Bodies returned to the current caller but not retained because the budget was full.
     std::uint64_t budget_bypass_count{};
+    /// Indexed body-range probes for persisted p-code candidates.
+    std::uint64_t pcode_candidate_query_count{};
+    /// Body scopes whose complete p-code-candidate result was retained for negative lookup filtering.
+    std::uint64_t pcode_candidate_scope_count{};
+    /// Candidate addresses retained within the request-local p-code cache budget.
+    std::uint64_t pcode_candidate_address_count{};
+    /// Successful candidate queries skipped because their scope or address budget was exhausted.
+    std::uint64_t pcode_candidate_budget_bypass_count{};
 };
 
 /// Reuses root and direct-child listing pages across symbol, function, and flow providers for one task.
@@ -122,8 +207,9 @@ class QueryInstructionSnapshotCache final {
 public:
     /// Captures the pinned project query used by this task's instruction evidence providers.
     /// @param query Immutable project query that owns the revision-bound listing pages.
-    explicit QueryInstructionSnapshotCache(std::shared_ptr<const core::contracts::IProjectQuery> query)
-        : query_(std::move(query)) {}
+    explicit QueryInstructionSnapshotCache(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                                           bool cache_pcode_candidates = false)
+        : query_(std::move(query)), cache_pcode_candidates_(cache_pcode_candidates) {}
 
     /// Returns a cached listing snapshot or reads the exact function body once for this request.
     /// @param function Revision-pinned function whose body ranges bound the listing query.
@@ -137,10 +223,42 @@ public:
         }
 
         ++statistics_.query_count;
-        auto queried = query_instructions_in(query_, function.body);
-        if (!queried)
+        telemetry::Span query_span{"decompiler.provider.instruction_snapshot", telemetry::current_operation_id(),
+                                   telemetry::SpanKind::internal, "decompiler"};
+        query_span.attribute("recode.function.id", function.key.entity.value());
+        query_span.attribute("recode.function.address", core::format_address(function.key.entry));
+        query_span.attribute("recode.decompiler.instruction_snapshot.body_range_count",
+                             static_cast<std::int64_t>(std::min<std::size_t>(
+                                 function.body.ranges().size(),
+                                 static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        FunctionInstructionQueryStatistics query_statistics;
+        // Function bodies may contain many discontiguous ranges inside the same listing scope. Retain only scopes
+        // admitted by the existing bounded listing LRU while this task reads the body, so each range reuses the
+        // verified instruction-chunk object instead of decompressing and deserializing it again. The reader and shared
+        // process cache budgets still cap retained scope data; the function DTO cache below remains capped at 1 MiB.
+        auto queried = query_instructions_in(query_, function.body,
+                                             core::contracts::QueryAccessPattern::interactive, &query_statistics);
+        query_span.attribute("recode.decompiler.instruction_snapshot.body_byte_count",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 query_statistics.body_byte_count,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        query_span.attribute("recode.decompiler.instruction_snapshot.listing_page_count",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 query_statistics.listing_page_count,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        query_span.attribute("recode.decompiler.instruction_snapshot.listing_candidate_row_count",
+                             static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                 query_statistics.listing_candidate_row_count,
+                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        if (!queried) {
+            query_span.fail(queried.error().message);
             return std::unexpected(queried.error());
+        }
         auto snapshot = std::make_shared<const std::vector<core::Instruction>>(std::move(*queried));
+        query_span.attribute("recode.decompiler.instruction_snapshot.instruction_count",
+                             static_cast<std::int64_t>(snapshot->size()));
+        prime_pcode_candidates(function);
+        query_span.result("body_instructions_loaded");
         const std::size_t estimated_bytes = estimate_snapshot_bytes(*snapshot);
         if (estimated_bytes <= maximum_retained_bytes - statistics_.retained_bytes) {
             instructions_by_entry_.emplace(function.key.entry, snapshot);
@@ -158,7 +276,119 @@ public:
         return statistics_;
     }
 
+    /// Returns whether an indexed body probe proved persisted p-code impossible for this exact code address.
+    /// @param address Code address requested by the native decompiler.
+    /// @return True/false for a covered address, or no value when the candidate snapshot is unavailable.
+    [[nodiscard]] std::optional<bool> has_pcode_candidate(const core::Address& address) const {
+        std::shared_lock lock{pcode_candidate_mutex_};
+        if (pcode_candidate_offsets_.contains(address.offset))
+            return true;
+        if (std::ranges::any_of(pcode_candidate_coverage_,
+                                [&](const core::AddressRange& range) { return range.contains(address); }))
+            return false;
+        return std::nullopt;
+    }
+
 private:
+    /// Reads and retains a complete indexed p-code-candidate set for a bounded body scope.
+    ///
+    /// The projection's current instruction address index is range-scanned only inside this function body. A p-code
+    /// candidate still goes through the original point lookup, which checks whether a newer compact Listing chunk
+    /// shadows the old event. Addresses absent from the candidate query can safely bypass that point lookup.
+    /// @param function Function whose already requested body bounds the optional candidate query.
+    void prime_pcode_candidates(const core::FunctionSnapshot& function) {
+        constexpr std::size_t maximum_candidate_addresses{16'384U};
+        constexpr std::size_t maximum_coverage_ranges{256U};
+        constexpr std::size_t maximum_candidate_scopes{64U};
+        if (!cache_pcode_candidates_ || !query_ || function.body.empty() ||
+            function.body.ranges().size() > 256U)
+            return;
+        {
+            std::shared_lock lock{pcode_candidate_mutex_};
+            if (pcode_candidate_primed_entries_.contains(function.key.entry.offset) ||
+                pcode_candidate_primed_entries_.size() >= maximum_candidate_scopes)
+                return;
+        }
+
+        ++statistics_.pcode_candidate_query_count;
+        telemetry::Span candidate_span{"decompiler.provider.pcode_candidate_snapshot",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                       "decompiler"};
+        candidate_span.attribute("recode.function.id", function.key.entity.value());
+        candidate_span.attribute("recode.function.address", core::format_address(function.key.entry));
+        candidate_span.attribute("recode.decompiler.pcode_candidate.range_count",
+                                 static_cast<std::int64_t>(function.body.ranges().size()));
+        auto candidates = query_->instruction_pcode_candidates_in(function.body);
+        if (!candidates) {
+            candidate_span.attribute("recode.decompiler.pcode_candidate.snapshot_available", false);
+            candidate_span.result(candidates.error().code == core::DiagnosticCode::unsupported
+                                      ? "point_lookup_fallback_unsupported"
+                                      : "point_lookup_fallback_query_error");
+            return;
+        }
+        candidate_span.attribute("recode.decompiler.pcode_candidate.address_count",
+                                 static_cast<std::int64_t>(candidates->size()));
+
+        std::unique_lock lock{pcode_candidate_mutex_};
+        if (pcode_candidate_primed_entries_.contains(function.key.entry.offset)) {
+            candidate_span.result("candidate_scope_already_primed");
+            return;
+        }
+        if (candidates->size() > maximum_candidate_addresses) {
+            pcode_candidate_primed_entries_.insert(function.key.entry.offset);
+            ++statistics_.pcode_candidate_budget_bypass_count;
+            candidate_span.attribute("recode.decompiler.pcode_candidate.snapshot_available", false);
+            candidate_span.result("point_lookup_fallback_candidate_limit");
+            return;
+        }
+        std::vector<std::uint64_t> candidate_offsets;
+        candidate_offsets.reserve(std::min(candidates->size(), maximum_candidate_addresses));
+        for (const auto& address : *candidates) {
+            if (!function.body.contains(address)) {
+                candidate_span.fail("Indexed p-code candidates escaped the requested function body");
+                return;
+            }
+            if (address.space == function.key.entry.space)
+                candidate_offsets.push_back(address.offset);
+        }
+        pcode_candidate_primed_entries_.insert(function.key.entry.offset);
+        if (candidate_offsets.size() > maximum_candidate_addresses ||
+            pcode_candidate_scope_count_ >= maximum_candidate_scopes ||
+            pcode_candidate_coverage_.size() + function.body.ranges().size() > maximum_coverage_ranges) {
+            ++statistics_.pcode_candidate_budget_bypass_count;
+            candidate_span.attribute("recode.decompiler.pcode_candidate.snapshot_available", false);
+            candidate_span.result("point_lookup_fallback_budget");
+            return;
+        }
+
+        std::size_t additional_candidates{};
+        for (const auto offset : candidate_offsets) {
+            if (!pcode_candidate_offsets_.contains(offset))
+                ++additional_candidates;
+        }
+        if (additional_candidates > maximum_candidate_addresses - pcode_candidate_offsets_.size()) {
+            ++statistics_.pcode_candidate_budget_bypass_count;
+            candidate_span.attribute("recode.decompiler.pcode_candidate.snapshot_available", false);
+            candidate_span.result("point_lookup_fallback_address_budget");
+            return;
+        }
+
+        for (const auto offset : candidate_offsets)
+            pcode_candidate_offsets_.insert(offset);
+        for (const auto& range : function.body.ranges())
+            if (range.start.space == function.key.entry.space)
+                pcode_candidate_coverage_.push_back(range);
+        ++pcode_candidate_scope_count_;
+        statistics_.pcode_candidate_scope_count = pcode_candidate_scope_count_;
+        statistics_.pcode_candidate_address_count = pcode_candidate_offsets_.size();
+        candidate_span.attribute("recode.decompiler.pcode_candidate.snapshot_available", true);
+        candidate_span.attribute("recode.decompiler.pcode_candidate.retained_scope_count",
+                                 static_cast<std::int64_t>(pcode_candidate_scope_count_));
+        candidate_span.attribute("recode.decompiler.pcode_candidate.retained_address_count",
+                                 static_cast<std::int64_t>(pcode_candidate_offsets_.size()));
+        candidate_span.result(candidate_offsets.empty() ? "body_has_no_persisted_pcode" : "indexed_candidates_cached");
+    }
+
     /// Adds a dynamic allocation size while saturating on overflow.
     /// @param total Current estimated snapshot size.
     /// @param amount Additional allocation capacity in bytes.
@@ -232,8 +462,16 @@ private:
 
     /// Immutable query pinned to the task's project revision.
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Candidate preflight is useful only when a p-code provider is active for this decompilation.
+    bool cache_pcode_candidates_{};
     /// Request-local listing bodies keyed by their unique project function entry.
     std::map<core::Address, std::shared_ptr<const std::vector<core::Instruction>>> instructions_by_entry_;
+    /// P-code candidate ranges and addresses are shared with provider callbacks within this one request only.
+    mutable std::shared_mutex pcode_candidate_mutex_;
+    std::vector<core::AddressRange> pcode_candidate_coverage_;
+    std::unordered_set<std::uint64_t> pcode_candidate_offsets_;
+    std::unordered_set<std::uint64_t> pcode_candidate_primed_entries_;
+    std::size_t pcode_candidate_scope_count_{};
     /// Hard ceiling for instruction-vector capacity retained across providers in one request.
     static constexpr std::size_t maximum_retained_bytes = 1U * 1024U * 1024U;
     /// Aggregate request-local cache telemetry updated only by the worker executing this request.
@@ -421,6 +659,8 @@ struct PcodeProviderStatistics final {
     std::uint64_t project_snapshot_hit_count{};
     /// Number of project instructions that were missing or had no p-code.
     std::uint64_t project_snapshot_miss_count{};
+    /// Number of per-address project p-code lookups skipped by a complete indexed body candidate snapshot.
+    std::uint64_t project_snapshot_negative_cache_hit_count{};
     /// Number of fallback memory reads attempted for decoder input.
     std::uint64_t memory_read_count{};
     /// Number of fallback memory reads that failed.
@@ -450,8 +690,10 @@ public:
     ContractPcodeProvider(std::shared_ptr<const core::contracts::IPCodeDecoder> decoder,
                           std::shared_ptr<const core::contracts::IMemoryProvider> memory,
                           std::shared_ptr<const core::contracts::IProjectQuery> query,
+                          std::shared_ptr<const QueryInstructionSnapshotCache> instruction_snapshot_cache,
                           core::AddressSpaceId address_space)
         : decoder_(std::move(decoder)), memory_(std::move(memory)), query_(std::move(query)),
+          instruction_snapshot_cache_(std::move(instruction_snapshot_cache)),
           address_space_(std::move(address_space)) {}
 
     /// Reuses analyzed p-code and falls back to the shared Sleigh decoder for missing instructions.
@@ -465,6 +707,15 @@ public:
         // Reuse that result before probing SQLite again; the query is revision-pinned for this complete request.
         if (auto cached = cached_decoder_instruction(address))
             return std::move(*cached);
+        const auto pcode_candidate =
+            instruction_snapshot_cache_
+                ? instruction_snapshot_cache_->has_pcode_candidate(core::Address{address_space_, address})
+                : std::optional<bool>{};
+        if (pcode_candidate && !*pcode_candidate) {
+            project_snapshot_miss_count_.fetch_add(1U, std::memory_order_relaxed);
+            project_snapshot_negative_cache_hit_count_.fetch_add(1U, std::memory_order_relaxed);
+            return decode_memory(address);
+        }
         if (query_) {
             // Compact listing chunks do not persist p-code, so ask the provider for a p-code-bearing legacy row
             // directly instead of reconstructing a full listing Instruction before the normal memory fallback.
@@ -509,6 +760,7 @@ public:
             decode_request_count_.load(std::memory_order_relaxed),
             project_snapshot_hit_count_.load(std::memory_order_relaxed),
             project_snapshot_miss_count_.load(std::memory_order_relaxed),
+            project_snapshot_negative_cache_hit_count_.load(std::memory_order_relaxed),
             memory_read_count_.load(std::memory_order_relaxed),
             memory_read_failure_count_.load(std::memory_order_relaxed),
             decoder_fallback_count_.load(std::memory_order_relaxed),
@@ -620,7 +872,19 @@ private:
         if (auto cached = cached_decoder_instruction(address))
             return std::move(*cached);
         memory_read_count_.fetch_add(1U, std::memory_order_relaxed);
-        auto bytes = memory_->read(core::Address{address_space_, address}, 16);
+        constexpr std::size_t maximum_x86_instruction_window{16U};
+        std::size_t read_size = maximum_x86_instruction_window;
+        // A decoder needs at most fifteen bytes for one x86 instruction, but the immutable image provider
+        // requires every read to stay inside a single mapped region. Clip only this missing-row fallback window
+        // at the current region end instead of rejecting a valid final instruction because the sixteenth lookahead
+        // byte crosses into an unmapped gap. Keep the provider's exact-size read contract unchanged.
+        if (const auto region = memory_->region_at(core::Address{address_space_, address});
+            region && region->range.end.offset >= address) {
+            const auto available_after_first = region->range.end.offset - address;
+            if (available_after_first < maximum_x86_instruction_window - 1U)
+                read_size = static_cast<std::size_t>(available_after_first + 1U);
+        }
+        auto bytes = memory_->read(core::Address{address_space_, address}, read_size);
         if (!bytes) {
             memory_read_failure_count_.fetch_add(1U, std::memory_order_relaxed);
             return std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
@@ -654,6 +918,7 @@ private:
     std::shared_ptr<const core::contracts::IPCodeDecoder> decoder_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    std::shared_ptr<const QueryInstructionSnapshotCache> instruction_snapshot_cache_;
     core::AddressSpaceId address_space_;
     /// Number of p-code requests observed at this provider boundary.
     mutable std::atomic<std::uint64_t> decode_request_count_{};
@@ -661,6 +926,8 @@ private:
     mutable std::atomic<std::uint64_t> project_snapshot_hit_count_{};
     /// Number of absent or p-code-empty project snapshots.
     mutable std::atomic<std::uint64_t> project_snapshot_miss_count_{};
+    /// Per-address queries skipped after one complete indexed function-body candidate read.
+    mutable std::atomic<std::uint64_t> project_snapshot_negative_cache_hit_count_{};
     /// Number of memory reads used to seed shared-decoder fallbacks.
     mutable std::atomic<std::uint64_t> memory_read_count_{};
     /// Number of memory reads that could not provide decoder bytes.
@@ -733,8 +1000,9 @@ decode_function_transfer_candidates(const core::FunctionSnapshot& function,
                 return operation.opcode == core::PcodeOpcode::branch_ind ||
                        operation.opcode == core::PcodeOpcode::call_ind;
             });
-            // Conditional direct edges must reach function discovery too: migrated snapshots may lack listing rows,
-            // and a Jcc into a known local tail helper needs that exact body available to the native flow builder.
+            // Conditional direct branches must reach function discovery too: migrated snapshots may lack listing
+            // rows, and a Jcc into a known local tail helper needs its exact body for the native flow builder. Calls
+            // are kept here for symbol/prototype recovery, but QueryFunctionProvider does not load their bodies.
             const bool has_direct_transfer = decoded->flow.kind == core::FlowKind::branch ||
                                              decoded->flow.kind == core::FlowKind::conditional_branch ||
                                              decoded->flow.kind == core::FlowKind::call ||
@@ -772,6 +1040,8 @@ struct FunctionDiscoveryStatistics final {
     std::uint64_t indirect_dispatcher_skipped_count{};
     /// Number of repeated function targets collapsed into one child body.
     std::uint64_t duplicate_target_count{};
+    /// Number of direct calls whose signatures are resolved separately without loading their target bodies.
+    std::uint64_t direct_call_target_body_skipped_count{};
     /// Number of child bodies accepted by all discovery filters.
     std::uint64_t child_body_accepted_count{};
     /// Number of accepted snapshots later rejected because native half-open ranges cannot be represented.
@@ -782,6 +1052,10 @@ struct FunctionDiscoveryStatistics final {
 /// The later implementation is shared with imported tail-call handling, where its full diagnostics are documented.
 [[nodiscard]] bool is_unconditional_jump_mnemonic(std::string_view mnemonic);
 
+/// Determines whether a transfer can require a child body for cross-function control-flow recovery.
+/// Direct calls use the symbol and prototype providers and must not load/decode the callee body.
+[[nodiscard]] bool is_function_body_transfer_candidate(const core::Instruction& instruction);
+
 /// Reads exact project-computed destinations for one indirect branch without guessing from instruction bytes.
 /// @param query Pinned project view that owns the persisted reference index.
 /// @param instruction Instruction whose flow metadata identifies an indirect branch.
@@ -791,7 +1065,7 @@ struct FunctionDiscoveryStatistics final {
     const core::contracts::IProjectQuery& query, const core::Instruction& instruction,
     const core::AddressSpaceId& code_space) {
     std::vector<core::Address> targets;
-    // Older compact imports may preserve the `JMP` spelling and computed edges while omitting flow classification.
+    // Imported listing facts may preserve the `JMP` spelling and computed edges without flow classification.
     if (instruction.flow.kind != core::FlowKind::indirect_branch &&
         !is_unconditional_jump_mnemonic(instruction.mnemonic))
         return targets;
@@ -859,6 +1133,23 @@ public:
         std::vector<core::Instruction> fallback_instructions;
         const auto& cached_root_instructions = **root_instructions;
         const std::vector<core::Instruction>* instructions = std::addressof(cached_root_instructions);
+        const FunctionInstructionStartLookup root_instruction_starts{root_.instruction_starts};
+        std::set<core::Address> queried_targets;
+        const bool debug_memset_root = root_.key.entry.offset == 0x140005C80U;
+        if (debug_memset_root) {
+            std::clog << "provider-root instructions=" << cached_root_instructions.size()
+                      << " starts=" << root_.instruction_starts.size() << std::endl;
+            for (const auto& candidate : cached_root_instructions) {
+                if (candidate.key.address.offset == 0x140005D6CU || candidate.key.address.offset == 0x140005F40U) {
+                    std::clog << "provider-transfer address=" << core::format_address(candidate.key.address)
+                              << " mnemonic=" << candidate.mnemonic
+                              << " kind=" << static_cast<unsigned>(candidate.flow.kind)
+                              << " target="
+                              << (candidate.flow.target ? core::format_address(*candidate.flow.target) : "none")
+                              << std::endl;
+                }
+            }
+        }
         if (pcode_ &&
             (cached_root_instructions.empty() ||
              (root_.analysis_status == "migrated" && root_.instruction_starts.empty()))) {
@@ -869,9 +1160,15 @@ public:
         }
         for (const auto& instruction : *instructions) {
             if (!root_.instruction_starts.empty() &&
-                std::ranges::find(root_.instruction_starts, instruction.key.address.offset) ==
-                    root_.instruction_starts.end()) {
+                !root_instruction_starts.contains(instruction.key.address.offset)) {
                 instruction_evidence_excluded_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            }
+            if (!is_function_body_transfer_candidate(instruction)) {
+                if (instruction.flow.kind == core::FlowKind::call ||
+                    instruction.flow.kind == core::FlowKind::conditional_call ||
+                    instruction.mnemonic.starts_with("CALL") || instruction.mnemonic.starts_with("call"))
+                    direct_call_target_body_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
             }
             std::vector<core::Address> targets;
@@ -895,11 +1192,21 @@ public:
                 continue;
             }
             for (const auto& target : targets) {
+                if (target.space != root_.key.entry.space)
+                    continue;
                 if (target == root_.key.entry) {
                     root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
+                if (!queried_targets.insert(target).second) {
+                    duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
                 auto child = query_->function_at(target);
+                if (debug_memset_root && target.offset == 0x140005C60U) {
+                    std::clog << "provider-child found=" << static_cast<unsigned>(!!child)
+                              << " range_count=" << (child ? child->body.ranges().size() : 0U) << std::endl;
+                }
                 if (!child) {
                     child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
@@ -922,7 +1229,7 @@ public:
                     child_ranges.front().end == child->key.entry;
                 bool child_instruction_fits_body{};
                 if (child_is_one_byte_migrated_record && (**child_instructions).empty() && pcode_) {
-                    // A compact migration may omit a listing row while preserving executable bytes. Accept a complete
+                    // An imported function may omit a listing row while executable bytes remain. Accept a complete
                     // one-byte instruction, but never use the next function's bytes to complete a truncated opcode.
                     const auto decoded_entry = pcode_->decode_from_memory(child->key.entry.offset);
                     child_instruction_fits_body = decoded_entry && decoded_entry->length == 1U;
@@ -937,8 +1244,7 @@ public:
                 if (!root_.instruction_starts.empty() &&
                     std::ranges::any_of(**child_instructions, [&](const auto& child_instruction) {
                         return root_.body.contains(child_instruction.key.address) &&
-                               std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
-                                   root_.instruction_starts.end();
+                               !root_instruction_starts.contains(child_instruction.key.address.offset);
                     })) {
                     conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
@@ -954,6 +1260,8 @@ public:
                         return candidate.flow.kind == core::FlowKind::indirect_branch;
                     });
                 if (child_has_indirect_dispatch) {
+                    if (debug_memset_root && target.offset == 0x140005C60U)
+                        std::clog << "provider-child rejected indirect dispatcher" << std::endl;
                     indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
@@ -963,6 +1271,9 @@ public:
                     duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
                 else
                     child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
+                if (debug_memset_root && target.offset == 0x140005C60U)
+                    std::clog << "provider-child accepted=" << static_cast<unsigned>(inserted)
+                              << " instructions=" << (**child_instructions).size() << std::endl;
             }
         }
         std::vector<recode::decompiler::FunctionDescription> result;
@@ -995,6 +1306,8 @@ public:
                 description.instruction_starts.push_back(start);
             result.push_back(std::move(description));
         }
+        if (debug_memset_root)
+            std::clog << "provider-root accepted-children=" << result.size() << std::endl;
         return result;
     }
 
@@ -1011,6 +1324,7 @@ public:
             conflicting_evidence_skipped_count_.load(std::memory_order_relaxed),
             indirect_dispatcher_skipped_count_.load(std::memory_order_relaxed),
             duplicate_target_count_.load(std::memory_order_relaxed),
+            direct_call_target_body_skipped_count_.load(std::memory_order_relaxed),
             child_body_accepted_count_.load(std::memory_order_relaxed),
             unsafe_range_skipped_count_.load(std::memory_order_relaxed),
         };
@@ -1040,6 +1354,8 @@ private:
     mutable std::atomic<std::uint64_t> indirect_dispatcher_skipped_count_{};
     /// Number of duplicate function targets collapsed by the ordered map.
     mutable std::atomic<std::uint64_t> duplicate_target_count_{};
+    /// Direct call targets whose bodies were correctly omitted in favor of symbol/prototype metadata.
+    mutable std::atomic<std::uint64_t> direct_call_target_body_skipped_count_{};
     /// Number of unique child bodies that passed discovery filters.
     mutable std::atomic<std::uint64_t> child_body_accepted_count_{};
     /// Number of child bodies whose inclusive ranges cannot become native half-open intervals.
@@ -1095,6 +1411,25 @@ struct ImportedTailCallEvidence final {
     const auto separator = mnemonic.find_first_of(" \t");
     const auto token = mnemonic.substr(0U, separator);
     return token == "JMP" || token == "jmp";
+}
+
+/// Keeps function bodies limited to control-flow edges that may cross a function boundary.
+/// @param instruction Candidate transfer from the root or another recovered body.
+/// @return True for direct/verified computed branches; calls are represented by symbols and prototypes only.
+[[nodiscard]] bool is_function_body_transfer_candidate(const core::Instruction& instruction) {
+    const auto separator = instruction.mnemonic.find_first_of(" \t");
+    const auto mnemonic = std::string_view{instruction.mnemonic}.substr(0U, separator);
+    const bool call_mnemonic = mnemonic.starts_with("CALL") || mnemonic.starts_with("call");
+    if (call_mnemonic || instruction.flow.kind == core::FlowKind::call ||
+        instruction.flow.kind == core::FlowKind::conditional_call ||
+        instruction.flow.kind == core::FlowKind::indirect_call ||
+        instruction.flow.kind == core::FlowKind::return_op)
+        return false;
+    if (instruction.flow.kind == core::FlowKind::branch ||
+        instruction.flow.kind == core::FlowKind::conditional_branch ||
+        instruction.flow.kind == core::FlowKind::indirect_branch)
+        return true;
+    return instruction.flow.target.has_value() || is_unconditional_jump_mnemonic(instruction.mnemonic);
 }
 
 /// Finds one exact direct target from listing flow or a decoded direct CALL/BRANCH operation.
@@ -1209,6 +1544,7 @@ template <typename FunctionResolver, typename DecodedResolver, typename SymbolRe
     std::span<const core::Instruction* const> root_instructions, const core::AddressSpaceId& code_space,
     FunctionResolver&& resolve_function, DecodedResolver&& resolve_decoded, SymbolResolver&& resolve_symbol) {
     std::map<std::uint64_t, recode::decompiler::SymbolDescription> symbols_by_entry;
+    std::set<std::uint64_t> resolved_entries;
     for (const core::Instruction* instruction : root_instructions) {
         if (instruction == nullptr || instruction->flow.kind == core::FlowKind::indirect_branch ||
             instruction->flow.kind == core::FlowKind::indirect_call) {
@@ -1227,6 +1563,8 @@ template <typename FunctionResolver, typename DecodedResolver, typename SymbolRe
         if (!target && (direct_call_candidate || direct_jump_candidate))
             target = direct_transfer_target(*instruction, code_space, std::invoke(resolve_decoded, *instruction));
         if (!target)
+            continue;
+        if (!resolved_entries.insert(target->offset).second)
             continue;
 
         // Exact function-entry lookup excludes direct branches into the middle of a function body.
@@ -1549,16 +1887,210 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     });
 }
 
-/// Owns one revision's type descriptors and direct lookup indexes shared by project decompilers.
+/// Resolves only the canonical type descriptors referenced by active decompilation requests.
 struct ProjectTypeSnapshot final {
-    std::map<std::string, core::DataTypeDescriptor> by_id;
-    std::map<std::string, std::string> id_by_name;
+    /// Small seed map retained for focused provider tests and explicitly supplied descriptors.
+    mutable std::map<std::string, core::DataTypeDescriptor> by_id;
+    /// Exact names already associated with a stable identity, including provider test seeds.
+    mutable std::map<std::string, std::string> id_by_name;
+    /// Scalar sizes hydrated in batches for access-scoped project globals.
+    mutable std::map<std::string, std::uint64_t> size_by_id;
+    /// Guards the bounded descriptor/name caches shared by concurrent queue workers.
+    mutable std::mutex cache_mutex;
+    /// IDs known to be absent, capped separately so misses cannot grow with arbitrary native spellings.
+    mutable std::set<std::string> missing_ids;
+    /// Exact names known to be absent, capped separately from successful type descriptors.
+    mutable std::set<std::string> missing_names;
+    /// Estimated retained descriptor bytes, bounded below eight mebibytes per type-family revision.
+    mutable std::size_t cached_descriptor_bytes{};
+    /// Largest declared type extent used to bound indexed predecessor-symbol queries.
+    std::uint64_t maximum_type_size{1U};
+
+    /// Returns the bounded number of canonical descriptors retained for this type-family revision.
+    [[nodiscard]] std::size_t cached_type_count() const {
+        std::scoped_lock lock{cache_mutex};
+        return by_id.size();
+    }
+
+    /// Resolves one canonical descriptor by stable identity, retaining only a small shared working set.
+    /// @param id Stable canonical type ID.
+    /// @return A descriptor copy, or no value if the query has no such type.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> type_by_id(
+        std::string_view id, const core::contracts::IProjectQuery* query) const {
+        if (id.empty())
+            return std::nullopt;
+        const std::string key{id};
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (const auto found = by_id.find(key); found != by_id.end())
+                return found->second;
+            if (missing_ids.contains(key))
+                return std::nullopt;
+        }
+        if (query == nullptr)
+            return std::nullopt;
+        auto loaded = query->data_type(id);
+        if (!loaded) {
+            std::scoped_lock lock{cache_mutex};
+            if (missing_ids.size() < 4096U)
+                missing_ids.emplace(key);
+            return std::nullopt;
+        }
+        remember(*loaded);
+        return loaded;
+    }
+
+    /// Resolves bounded scalar type sizes in set-oriented batches and reuses the type-family-local size cache.
+    /// @param type_ids Type identities referenced by the current access-scoped project symbols.
+    /// @return Existing sizes by canonical type identity; full type events are not loaded by this path.
+    [[nodiscard]] std::map<std::string, std::uint64_t, std::less<>>
+    type_sizes_by_ids(std::span<const std::string> type_ids,
+                      const core::contracts::IProjectQuery* query) const {
+        std::vector<std::string> unique_missing;
+        std::set<std::string, std::less<>> seen;
+        std::map<std::string, std::uint64_t, std::less<>> result;
+        {
+            std::scoped_lock lock{cache_mutex};
+            for (const auto& type_id : type_ids) {
+                if (type_id.empty() || !seen.emplace(type_id).second)
+                    continue;
+                if (const auto descriptor = by_id.find(type_id); descriptor != by_id.end()) {
+                    result.emplace(type_id, descriptor->second.size);
+                } else if (const auto size = size_by_id.find(type_id); size != size_by_id.end()) {
+                    result.emplace(type_id, size->second);
+                } else {
+                    unique_missing.push_back(type_id);
+                }
+            }
+        }
+        if (unique_missing.empty())
+            return result;
+
+        constexpr std::size_t batch_size{400U};
+        for (std::size_t offset{}; offset < unique_missing.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, unique_missing.size() - offset);
+            const auto batch = std::span<const std::string>{unique_missing}.subspan(offset, count);
+            std::map<std::string, std::uint64_t, std::less<>> loaded_sizes;
+            if (query != nullptr) {
+                auto loaded = query->data_type_sizes_checked(batch);
+                if (loaded) {
+                    for (const auto& type_size : *loaded)
+                        loaded_sizes.insert_or_assign(type_size.type_id, type_size.size);
+                } else if (loaded.error().code == core::DiagnosticCode::unsupported) {
+                    // Preserve compatibility with non-SQLite adapters while the production projection uses one batch.
+                    for (const auto& type_id : batch)
+                        if (const auto descriptor = type_by_id(type_id, query))
+                            loaded_sizes.insert_or_assign(type_id, descriptor->size);
+                } else {
+                    throw std::runtime_error("Unable to batch-resolve project data-type sizes: " +
+                                             loaded.error().message);
+                }
+            } else {
+                for (const auto& type_id : batch)
+                    if (const auto descriptor = type_by_id(type_id, query))
+                        loaded_sizes.insert_or_assign(type_id, descriptor->size);
+            }
+            {
+                std::scoped_lock lock{cache_mutex};
+                constexpr std::size_t maximum_cached_sizes{4096U};
+                for (const auto& [type_id, size] : loaded_sizes) {
+                    result.insert_or_assign(type_id, size);
+                    if (size_by_id.size() < maximum_cached_sizes || size_by_id.contains(type_id))
+                        size_by_id.insert_or_assign(type_id, size);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Resolves an exact C++-style name, falling back to the indexed namespace/name query.
+    /// @param source_name Unqualified type name or `namespace::type` spelling.
+    /// @return The matching descriptor, or no value when no exact type exists.
+    [[nodiscard]] std::optional<core::DataTypeDescriptor> type_by_name(
+        std::string_view source_name, const core::contracts::IProjectQuery* query) const {
+        if (source_name.empty())
+            return std::nullopt;
+        const std::string key{source_name};
+        std::optional<std::string> cached_id;
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (const auto found = id_by_name.find(key); found != id_by_name.end())
+                cached_id = found->second;
+            if (missing_names.contains(key))
+                return std::nullopt;
+        }
+        if (cached_id)
+            return type_by_id(*cached_id, query);
+        if (query == nullptr)
+            return std::nullopt;
+        const auto separator = source_name.rfind("::");
+        const auto name_space = separator == std::string_view::npos ? std::string_view{} : source_name.substr(0, separator);
+        const auto name = separator == std::string_view::npos ? source_name : source_name.substr(separator + 2U);
+        if (name.empty())
+            return std::nullopt;
+        auto loaded = query->data_type_by_name(name_space, name);
+        if (!loaded)
+            throw std::runtime_error("Unable to resolve a canonical data type by exact name: " +
+                                     loaded.error().message);
+        if (!*loaded) {
+            std::scoped_lock lock{cache_mutex};
+            if (missing_names.size() < 4096U)
+                missing_names.emplace(key);
+            return std::nullopt;
+        }
+        {
+            std::scoped_lock lock{cache_mutex};
+            if (id_by_name.size() < 4096U)
+                id_by_name.try_emplace(key, (**loaded).id);
+        }
+        remember(**loaded);
+        return std::move(**loaded);
+    }
+
+private:
+    /// Estimates the owned strings and child rows retained for one decoded type descriptor.
+    [[nodiscard]] static std::size_t estimate_bytes(const core::DataTypeDescriptor& type) {
+        std::size_t bytes = sizeof(type) + type.id.size() + type.path.size() + type.name.size() +
+                            type.namespace_name.size() + type.element_type.size() + type.declaration.size() +
+                            type.comment.size() + (type.source_archive ? type.source_archive->size() : 0U) +
+                            type.file_id.size();
+        for (const auto& field : type.fields)
+            bytes += sizeof(field) + field.id.size() + field.name.size() + field.type_id.size() + field.comment.size();
+        for (const auto& value : type.enum_values)
+            bytes += sizeof(value) + value.id.size() + value.name.size() + value.comment.size();
+        if (type.function_signature) {
+            const auto& signature = *type.function_signature;
+            bytes += sizeof(signature) + signature.return_type.size() + signature.calling_convention.size() +
+                     signature.return_storage.size();
+            for (const auto& parameter : signature.parameters)
+                bytes += sizeof(parameter) + parameter.id.size() + parameter.name.size() + parameter.type_id.size() +
+                         parameter.storage.size() + parameter.comment.size();
+        }
+        return bytes;
+    }
+
+    /// Adds a descriptor only when it fits the fixed project-revision cache budget.
+    void remember(const core::DataTypeDescriptor& type) const {
+        constexpr std::size_t maximum_cached_bytes{8U * 1024U * 1024U};
+        constexpr std::size_t maximum_cached_types{4096U};
+        const auto bytes = estimate_bytes(type);
+        if (bytes > maximum_cached_bytes)
+            return;
+        std::scoped_lock lock{cache_mutex};
+        if (by_id.contains(type.id) || by_id.size() >= maximum_cached_types ||
+            bytes > maximum_cached_bytes - cached_descriptor_bytes)
+            return;
+        by_id.emplace(type.id, type);
+        if (size_by_id.size() < maximum_cached_types || size_by_id.contains(type.id))
+            size_by_id.insert_or_assign(type.id, type.size);
+        cached_descriptor_bytes += bytes;
+    }
 };
 
-/// Retains the compact project symbol view needed by native decompilation for one project revision.
+/// Retains the compact project symbol view needed by native decompilation for one symbol-family revision.
 struct ProjectSymbolCatalogSnapshot final {
-    /// Project-model revision that produced this immutable catalog.
-    std::uint64_t revision{};
+    /// Last symbol-family event sequence represented by this immutable catalog.
+    std::uint64_t family_revision{};
     /// Native code/data address space used to select relevant symbols.
     std::string address_space;
     /// Relevant function, global-data, and imported symbol rows from the pinned project snapshot.
@@ -1573,8 +2105,8 @@ struct ProjectSymbolCatalogSnapshot final {
     std::vector<std::size_t> named_function_symbol_indices_by_address;
     /// Exact Windows CFG dispatcher entries from function symbols.
     std::set<std::uint64_t> guard_dispatch_function_entries;
-    /// Full project symbol count retained for aggregate telemetry.
-    std::uint64_t project_symbol_count{};
+    /// Number of external import symbols selected through the classification index.
+    std::uint64_t import_catalog_symbol_count{};
     /// Import-provenance symbols in the full project symbol catalog.
     std::uint64_t import_source_symbol_count{};
     /// External-kind symbols in the full project symbol catalog.
@@ -1603,8 +2135,16 @@ struct ProjectSymbolCatalogAccess final {
 /// @return One deterministic native data symbol per address, preferring the strongest primary project name.
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
     std::span<const core::Symbol> symbols, const ProjectTypeSnapshot& data_types,
-    std::span<const core::DataObject> data_objects,
+    const core::contracts::IProjectQuery* query, std::span<const core::DataObject> data_objects,
     const core::AddressSpaceId& address_space) {
+    std::vector<std::string> referenced_type_ids;
+    referenced_type_ids.reserve(symbols.size());
+    for (const auto& symbol : symbols)
+        if (symbol.kind == core::SymbolKind::data && symbol.address && symbol.address->space == address_space &&
+            symbol.data_type)
+            referenced_type_ids.push_back(symbol.data_type->value());
+    const auto type_sizes = data_types.type_sizes_by_ids(referenced_type_ids, query);
+
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
     std::map<core::Address, const core::DataObject*> data_objects_by_start;
     for (const auto& data_object : data_objects)
@@ -1628,9 +2168,9 @@ struct ProjectSymbolCatalogAccess final {
         // A typed PDB symbol carries its whole declared extent, allowing the native symbol table to map array slots.
         if (symbol.data_type) {
             description.type_name = symbol.data_type->value();
-            const auto type = data_types.by_id.find(symbol.data_type->value());
-            if (type != data_types.by_id.end())
-                description.size = type->second.size;
+            if (const auto type_size = type_sizes.find(symbol.data_type->value()); type_size != type_sizes.end())
+                description.size = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    type_size->second, std::numeric_limits<std::uint32_t>::max()));
         }
         // Legacy project symbol events may omit type identity; reuse only an exact data object in that case.
         const auto data_object = data_objects_by_start.find(*symbol.address);
@@ -1696,8 +2236,10 @@ public:
                                   std::shared_ptr<ContractPcodeProvider> pcode,
                                   core::AddressSpaceId address_space, core::FunctionSnapshot root,
                                   std::string& exception_stage,
-                                  std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {})
+                                   std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {},
+                                   std::shared_ptr<const ProjectTypeSnapshot> data_types = {})
         : address_space_(std::move(address_space)),
+          query_(query), data_types_(std::move(data_types)),
           instruction_cache_(instruction_cache ? std::move(instruction_cache)
                                                : std::make_shared<QueryInstructionSnapshotCache>(query)) {
         if (!query || !project_catalog)
@@ -1707,7 +2249,7 @@ public:
         const auto& project_symbols = project_catalog->symbols;
         guard_dispatch_function_entries_ = project_catalog->guard_dispatch_function_entries;
         project_catalog_ = project_catalog;
-        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.project_symbol_count = project_catalog->import_catalog_symbol_count;
         evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
         evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
         evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
@@ -1721,6 +2263,7 @@ public:
         std::size_t root_instruction_count{};
         if (!root.body.empty()) {
             exception_stage = "imported_root_instruction_query";
+            const FunctionInstructionStartLookup root_instruction_starts{root.instruction_starts};
             const auto root_instruction_result = instruction_cache_->instructions_for(root);
             if (root_instruction_result) {
                 root_body_instructions = *root_instruction_result;
@@ -1729,8 +2272,7 @@ public:
             }
             for (const auto& instruction : *root_body_instructions) {
                 if (!root.instruction_starts.empty() &&
-                    std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
-                        root.instruction_starts.end())
+                    !root_instruction_starts.contains(instruction.key.address.offset))
                     continue;
                 scoped_instructions.push_back(std::addressof(instruction));
             }
@@ -1738,13 +2280,8 @@ public:
             const auto short_body_length = small_function_body_length(root);
             const bool migrated_instruction_boundaries_missing =
                 root.analysis_status == "migrated" && root.instruction_starts.empty();
-            const bool transient_starts_are_missing =
-                !root.instruction_starts.empty() &&
-                std::ranges::any_of(root.instruction_starts, [&](std::uint64_t expected_start) {
-                    return std::ranges::none_of(scoped_instructions, [&](const core::Instruction* instruction) {
-                        return instruction->key.address.offset == expected_start;
-                    });
-                });
+            const bool transient_starts_are_missing = !root.instruction_starts.empty() &&
+                !contains_all_instruction_starts(root.instruction_starts, scoped_instructions);
             const bool listing_has_control_transfer = std::ranges::any_of(
                 scoped_instructions, [](const core::Instruction* instruction) {
                     return instruction->flow.kind != core::FlowKind::none;
@@ -1775,12 +2312,7 @@ public:
                 std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
                 [&](core::Address target) { return query->function_at(std::move(target)); },
                 [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
-                [&](core::Address target) {
-                    if (auto identity = project_function_identity_symbol_description(
-                            query->function_at(target), target))
-                        return identity;
-                    return project_function_symbol_description(project_symbols, target);
-                });
+                [&](core::Address target) { return project_function_symbol_description(project_symbols, target); });
             return;
         }
         std::map<std::uint64_t, std::optional<core::DecodedInstruction>> decoded_instruction_cache;
@@ -1804,12 +2336,7 @@ public:
             std::span<const core::Instruction* const>{scoped_instructions}, address_space_,
             [&](core::Address target) { return query->function_at(std::move(target)); },
             [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); },
-            [&](core::Address target) {
-                if (auto identity =
-                        project_function_identity_symbol_description(query->function_at(target), target))
-                    return identity;
-                return project_function_symbol_description(project_symbols, target);
-            });
+            [&](core::Address target) { return project_function_symbol_description(project_symbols, target); });
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
                 ? std::nullopt
@@ -1874,7 +2401,7 @@ public:
             indirect_calls_.push_back(std::move(*target));
         }
         // The candidate scanners count only their relevant catalog view; keep the original project-wide evidence.
-        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.project_symbol_count = project_catalog->import_catalog_symbol_count;
         evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
         evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
         evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
@@ -1886,9 +2413,9 @@ public:
     /// @return A named project function/global or verified import, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
-        const auto target = target_at(address);
-        if (target)
-            return function_symbol(*target);
+        const auto imported_target = target_at(address);
+        if (imported_target)
+            return function_symbol(*imported_target);
         const auto call = std::ranges::find_if(indirect_calls_, [&](const ImportedTailCallTarget& candidate) {
             return candidate.imported_symbol.address && candidate.imported_symbol.address->offset == address;
         });
@@ -1906,32 +2433,68 @@ public:
                              });
         if (direct_callee != direct_callee_symbols_.end() && direct_callee->address == address)
             return *direct_callee;
-        if (!project_catalog_)
-            return std::nullopt;
-        const auto& function_indices = project_catalog_->named_function_symbol_indices_by_address;
-        const auto& project_symbols = project_catalog_->symbols;
-        const auto project_function = std::lower_bound(
-            function_indices.begin(), function_indices.end(), address,
-            [&](std::size_t symbol_index, std::uint64_t requested_address) {
-                return project_symbols[symbol_index].address->offset < requested_address;
-            });
-        if (project_function != function_indices.end()) {
-            const core::Symbol& symbol = project_symbols[*project_function];
-            if (symbol.address->offset == address)
-                return recode::decompiler::SymbolDescription{.address = address,
-                                                              .name = symbol.name,
-                                                              .namespace_name = symbol.namespace_name,
-                                                              .kind = recode::decompiler::SymbolKind::function,
-                                                              .space = address_space_.name()};
+        if (project_catalog_) {
+            const auto& function_indices = project_catalog_->named_function_symbol_indices_by_address;
+            const auto& project_symbols = project_catalog_->symbols;
+            const auto project_function = std::lower_bound(
+                function_indices.begin(), function_indices.end(), address,
+                [&](std::size_t symbol_index, std::uint64_t requested_address) {
+                    return project_symbols[symbol_index].address->offset < requested_address;
+                });
+            if (project_function != function_indices.end()) {
+                const core::Symbol& symbol = project_symbols[*project_function];
+                if (symbol.address->offset == address)
+                    return recode::decompiler::SymbolDescription{.address = address,
+                                                                  .name = symbol.name,
+                                                                  .namespace_name = symbol.namespace_name,
+                                                                  .kind = recode::decompiler::SymbolKind::function,
+                                                                  .space = address_space_.name()};
+            }
+            const auto& named_data_symbols = project_catalog_->named_data_symbols;
+            const auto data_symbol = std::lower_bound(named_data_symbols.begin(), named_data_symbols.end(), address,
+                                                      [](const auto& candidate, std::uint64_t requested_address) {
+                                                          return candidate.address < requested_address;
+                                                      });
+            if (data_symbol != named_data_symbols.end() && data_symbol->address == address)
+                return *data_symbol;
         }
-        const auto& named_data_symbols = project_catalog_->named_data_symbols;
-        const auto data_symbol = std::lower_bound(named_data_symbols.begin(), named_data_symbols.end(), address,
-                                                  [](const auto& candidate, std::uint64_t requested_address) {
-                                                      return candidate.address < requested_address;
-                                                  });
-        return data_symbol == named_data_symbols.end() || data_symbol->address != address
-                   ? std::nullopt
-                   : std::optional{*data_symbol};
+        const auto scoped_data = std::ranges::find_if(scoped_data_symbols_, [&](const auto& candidate) {
+            return candidate.address == address && candidate.space == address_space_.name();
+        });
+        if (scoped_data != scoped_data_symbols_.end())
+            return *scoped_data;
+        if (!query_)
+            return std::nullopt;
+        if (const auto cached = exact_symbol_cache_.find(address); cached != exact_symbol_cache_.end())
+            return cached->second;
+
+        const core::Address target{address_space_, address};
+        if (auto function = project_function_identity_symbol_description(query_->function_at(target), target)) {
+            exact_symbol_cache_.emplace(address, function);
+            return function;
+        }
+        const std::array<core::AddressRange, 1U> exact_range{core::AddressRange{target, target}};
+        const auto symbols = query_->symbols_of_kind_in_address_ranges(core::SymbolKind::data, exact_range);
+        if (!symbols)
+            throw_listing_query_error("Unable to resolve an exact project data symbol", symbols.error());
+        std::vector<core::DataObject> data_objects;
+        const std::array<core::Address, 1U> exact_address{target};
+        const auto objects = query_->data_objects_starting_at(exact_address);
+        if (!objects)
+            throw_listing_query_error("Unable to resolve an exact project data-object extent", objects.error());
+        data_objects = *objects;
+        static const ProjectTypeSnapshot empty_types;
+        const auto& types = data_types_ ? *data_types_ : empty_types;
+        auto descriptions = project_data_symbol_descriptions(
+            *symbols, types, query_.get(), data_objects, address_space_);
+        const auto selected = std::ranges::find_if(descriptions, [&](const auto& candidate) {
+            return candidate.address == address && candidate.space == address_space_.name();
+        });
+        std::optional<recode::decompiler::SymbolDescription> result;
+        if (selected != descriptions.end())
+            result = *selected;
+        exact_symbol_cache_.emplace(address, result);
+        return result;
     }
 
     /// Returns names for project data, direct callees, and verified import targets.
@@ -1952,6 +2515,10 @@ public:
     /// @return Relevant data symbols and all direct/imported function symbols in stable address order.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription>
     symbols_for_data_accesses(std::span<const recode::decompiler::DataAccessDescription> accesses) const override {
+        telemetry::Span span{"decompiler.provider.symbols.data_access_scope", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        span.attribute("recode.decompiler.provider.symbols.access_count",
+                       static_cast<std::int64_t>(accesses.size()));
         using Access = recode::decompiler::DataAccessDescription;
         std::vector<Access> sorted_accesses;
         sorted_accesses.reserve(accesses.size());
@@ -1985,54 +2552,131 @@ public:
         static const std::vector<std::uint64_t> empty_prefix;
         const auto& data_symbols = project_catalog_ ? project_catalog_->named_data_symbols : empty_symbols;
         const auto& prefix_max_end = project_catalog_ ? project_catalog_->named_data_symbol_prefix_max_end : empty_prefix;
-        std::vector<std::size_t> matching_data_indices;
-        for (const Access& access : normalized_accesses) {
-            if (data_symbols.empty())
-                break;
-            const auto first_candidate = prefix_max_end.size() == data_symbols.size()
-                                             ? static_cast<std::size_t>(std::distance(
-                                                   prefix_max_end.begin(),
-                                                   std::lower_bound(prefix_max_end.begin(), prefix_max_end.end(),
-                                                                    access.first)))
-                                             : 0U;
-            for (std::size_t index = first_candidate; index < data_symbols.size(); ++index) {
-                const auto& symbol = data_symbols[index];
-                if (symbol.address > access.last)
-                    break;
+        std::vector<recode::decompiler::SymbolDescription> matching_data_symbols;
+        if (!data_symbols.empty()) {
+            std::vector<std::size_t> matching_data_indices;
+            for (const Access& access : normalized_accesses) {
+                const auto first_candidate = prefix_max_end.size() == data_symbols.size()
+                                                 ? static_cast<std::size_t>(std::distance(
+                                                       prefix_max_end.begin(),
+                                                       std::lower_bound(prefix_max_end.begin(), prefix_max_end.end(),
+                                                                        access.first)))
+                                                 : 0U;
+                for (std::size_t index = first_candidate; index < data_symbols.size(); ++index) {
+                    const auto& symbol = data_symbols[index];
+                    if (symbol.address > access.last)
+                        break;
+                    const bool matching_space = access.address_space_unresolved
+                                                    ? symbol.space == address_space_.name()
+                                                    : symbol.space == access.space;
+                    if (!matching_space)
+                        continue;
+                    const std::uint64_t extent =
+                        symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+                    const std::uint64_t symbol_last = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                          ? std::numeric_limits<std::uint64_t>::max()
+                                                          : symbol.address + extent;
+                    if (symbol_last >= access.first)
+                        matching_data_indices.push_back(index);
+                }
+            }
+            std::ranges::sort(matching_data_indices);
+            matching_data_indices.erase(std::unique(matching_data_indices.begin(), matching_data_indices.end()),
+                                        matching_data_indices.end());
+            matching_data_symbols.reserve(matching_data_indices.size());
+            for (const std::size_t index : matching_data_indices)
+                matching_data_symbols.push_back(data_symbols[index]);
+        } else if (query_ && data_types_ && !normalized_accesses.empty()) {
+            const std::uint64_t lookback = data_types_->maximum_type_size > 0U
+                                               ? data_types_->maximum_type_size - 1U
+                                               : 0U;
+            std::vector<core::AddressRange> ranges;
+            ranges.reserve(normalized_accesses.size());
+            for (const Access& access : normalized_accesses) {
                 const bool matching_space = access.address_space_unresolved
-                                                ? symbol.space == address_space_.name()
-                                                : symbol.space == access.space;
+                                                ? true
+                                                : access.space == address_space_.name();
                 if (!matching_space)
                     continue;
-                const std::uint64_t extent =
-                    symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
-                const std::uint64_t symbol_last = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
-                                                      ? std::numeric_limits<std::uint64_t>::max()
-                                                      : symbol.address + extent;
-                if (symbol_last >= access.first)
-                    matching_data_indices.push_back(index);
+                const auto first = access.first > lookback ? access.first - lookback : 0U;
+                if (!ranges.empty() && ranges.back().start.space == address_space_ &&
+                    (ranges.back().end.offset == std::numeric_limits<std::uint64_t>::max() ||
+                     first <= ranges.back().end.offset + 1U)) {
+                    ranges.back().end.offset = std::max(ranges.back().end.offset, access.last);
+                } else {
+                    ranges.push_back(core::AddressRange{core::Address{address_space_, first},
+                                                        core::Address{address_space_, access.last}});
+                }
+            }
+            span.attribute("recode.decompiler.provider.symbols.range_count",
+                           static_cast<std::int64_t>(ranges.size()));
+            span.attribute("recode.decompiler.provider.symbols.lookback_bytes",
+                           static_cast<std::int64_t>(lookback));
+            if (!ranges.empty()) {
+                const auto selected_symbols = query_->symbols_of_kind_in_address_ranges(core::SymbolKind::data, ranges);
+                if (!selected_symbols)
+                    throw_listing_query_error("Unable to query access-scoped global symbols", selected_symbols.error());
+
+                std::vector<core::Address> untyped_symbol_addresses;
+                untyped_symbol_addresses.reserve(selected_symbols->size());
+                for (const auto& symbol : *selected_symbols)
+                    if (symbol.kind == core::SymbolKind::data && !symbol.data_type && symbol.address)
+                        untyped_symbol_addresses.push_back(*symbol.address);
+                std::ranges::sort(untyped_symbol_addresses);
+                untyped_symbol_addresses.erase(
+                    std::unique(untyped_symbol_addresses.begin(), untyped_symbol_addresses.end()),
+                    untyped_symbol_addresses.end());
+
+                std::vector<core::DataObject> exact_data_objects;
+                constexpr std::size_t data_object_page_size{512U};
+                for (std::size_t offset{}; offset < untyped_symbol_addresses.size(); offset += data_object_page_size) {
+                    const auto count = std::min(data_object_page_size, untyped_symbol_addresses.size() - offset);
+                    const auto selected_objects = query_->data_objects_starting_at(
+                        std::span<const core::Address>{untyped_symbol_addresses}.subspan(offset, count));
+                    if (!selected_objects)
+                        throw_listing_query_error("Unable to query exact data-object extents", selected_objects.error());
+                    exact_data_objects.insert(exact_data_objects.end(), selected_objects->begin(), selected_objects->end());
+                }
+                static const ProjectTypeSnapshot empty_types;
+                const auto& types = data_types_ ? *data_types_ : empty_types;
+                auto projected_symbols = project_data_symbol_descriptions(
+                    *selected_symbols, types, query_.get(), exact_data_objects, address_space_);
+                matching_data_symbols.reserve(projected_symbols.size());
+                for (auto& symbol : projected_symbols) {
+                    const auto symbol_extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+                    const auto symbol_last = symbol_extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                 ? std::numeric_limits<std::uint64_t>::max()
+                                                 : symbol.address + symbol_extent;
+                    const bool overlaps = std::ranges::any_of(normalized_accesses, [&](const Access& access) {
+                        const bool same_space = access.address_space_unresolved || access.space == symbol.space;
+                        return same_space && symbol.address <= access.last && symbol_last >= access.first;
+                    });
+                    if (overlaps)
+                        matching_data_symbols.push_back(std::move(symbol));
+                }
             }
         }
-        std::ranges::sort(matching_data_indices);
-        matching_data_indices.erase(std::unique(matching_data_indices.begin(), matching_data_indices.end()),
-                                    matching_data_indices.end());
-
+        scoped_data_symbols_ = matching_data_symbols;
         std::vector<recode::decompiler::SymbolDescription> result;
-        result.reserve(matching_data_indices.size() + direct_callee_symbols_.size() + targets_.size() +
+        result.reserve(matching_data_symbols.size() + direct_callee_symbols_.size() + targets_.size() +
                        indirect_calls_.size() + branch_calls_.size());
-        for (const std::size_t index : matching_data_indices)
-            result.push_back(data_symbols[index]);
+        result.insert(result.end(), matching_data_symbols.begin(), matching_data_symbols.end());
         append_function_symbols(result);
         std::ranges::sort(result, [](const auto& left, const auto& right) {
             return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
         });
+        span.attribute("recode.decompiler.provider.symbols.returned_data_count",
+                       static_cast<std::int64_t>(matching_data_symbols.size()));
+        span.attribute("recode.decompiler.provider.symbols.returned_function_count",
+                       static_cast<std::int64_t>(result.size() - matching_data_symbols.size()));
+        span.result("access_scoped_symbols_loaded");
         return result;
     }
 
     /// Returns how many semantic globals are retained by the shared project revision catalog.
     /// @return Number of named data symbols available to access-scoped lookup.
     [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
-        return project_catalog_ ? project_catalog_->named_data_symbols.size() : 0U;
+        return scoped_data_symbols_.size();
     }
 
     /// Returns how many distinct named direct callees were captured from the root body.
@@ -2169,6 +2813,10 @@ private:
 
     /// Address space shared by the function entry and matching import table slots.
     core::AddressSpaceId address_space_;
+    /// Revision-pinned query used for bounded per-function symbol lookups.
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Shared project type facts used to compute extents for only the selected global symbols.
+    std::shared_ptr<const ProjectTypeSnapshot> data_types_;
     /// Verified call-site/slot mappings, immutable for the native decompilation request.
     std::vector<ImportedTailCallTarget> targets_;
     /// Root-bounded CALLIND targets whose import identity and no-return evidence were resolved independently.
@@ -2181,6 +2829,10 @@ private:
     std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache_;
     /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
     std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
+    /// Data symbols selected for this function's observed accesses and retained for exact later lookups.
+    mutable std::vector<recode::decompiler::SymbolDescription> scoped_data_symbols_;
+    /// One-request exact positive/negative symbol lookups for native providers not covered by the access batch.
+    mutable std::unordered_map<std::uint64_t, std::optional<recode::decompiler::SymbolDescription>> exact_symbol_cache_;
     /// Pins the shared global symbol index for the same SQLite revision used by the rest of this request.
     std::shared_ptr<const ProjectSymbolCatalogSnapshot> project_catalog_;
     /// Exact CFG dispatcher identities derived from the same pinned project symbol query, avoiding another full copy.
@@ -2192,26 +2844,62 @@ private:
 /// Converts projected canonical data types into the provider descriptions used by native decompilation.
 class QueryTypeProvider final : public recode::decompiler::TypeProvider {
 public:
-    /// Retains the immutable type snapshot shared by every function in the current project revision.
-    explicit QueryTypeProvider(std::shared_ptr<const ProjectTypeSnapshot> types) : types_(std::move(types)) {}
+    /// Retains the shared bounded type cache and this request's immutable query for cache misses.
+    QueryTypeProvider(std::shared_ptr<const ProjectTypeSnapshot> types,
+                      std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint32_t pointer_size = 8U)
+        : types_(std::move(types)), query_(std::move(query)), pointer_size_(pointer_size) {}
 
     /// Resolves a canonical type ID or source name to native type metadata.
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
         if (!types_)
             return std::nullopt;
-        auto found = types_->by_id.find(std::string{name});
-        if (found == types_->by_id.end()) {
-            const auto named_id = types_->id_by_name.find(std::string{name});
-            if (named_id == types_->id_by_name.end())
-                return std::nullopt;
-            found = types_->by_id.find(named_id->second);
-        }
-        if (found == types_->by_id.end())
+        if (const auto pointer = synthetic_pointer_type(name))
+            return pointer;
+        auto found = types_->type_by_id(name, query_.get());
+        if (!found)
+            found = types_->type_by_name(name, query_.get());
+        if (!found)
             return std::nullopt;
-        return describe(found->second);
+        return describe(*found);
     }
 
 private:
+    /// Creates a structural pointer description for receiver spellings that have no stored pointer row.
+    /// The underlying class lookup uses the shared bounded type cache and an indexed query only on a cache miss.
+    /// @param source_name Qualified C++ type spelling ending in one pointer marker.
+    /// @return Pointer metadata, using void as a safe pointee fallback when no class descriptor exists.
+    [[nodiscard]] std::optional<recode::decompiler::TypeDescription>
+    synthetic_pointer_type(std::string_view source_name) const {
+        const auto is_space = [](char value) {
+            return value == ' ' || value == '\t' || value == '\r' || value == '\n';
+        };
+        while (!source_name.empty() && is_space(source_name.back()))
+            source_name.remove_suffix(1U);
+        if (source_name.empty() || source_name.back() != '*')
+            return std::nullopt;
+        source_name.remove_suffix(1U);
+        while (!source_name.empty() && is_space(source_name.back()))
+            source_name.remove_suffix(1U);
+        while (!source_name.empty() && is_space(source_name.front()))
+            source_name.remove_prefix(1U);
+        if (source_name.empty() || source_name.find('*') != std::string_view::npos || pointer_size_ == 0U)
+            return std::nullopt;
+
+        std::optional<core::DataTypeDescriptor> pointee;
+        if (source_name != "void") {
+            pointee = types_->type_by_id(source_name, query_.get());
+            if (!pointee)
+                pointee = types_->type_by_name(source_name, query_.get());
+        }
+        recode::decompiler::TypeDescription pointer;
+        pointer.name = std::string{source_name} + " *";
+        pointer.size = pointer_size_;
+        pointer.alignment = pointer_size_;
+        pointer.kind = recode::decompiler::TypeKind::pointer;
+        pointer.element_type = pointee ? qualified_name(*pointee) : "void";
+        return pointer;
+    }
+
     /// Produces the source lookup key for a namespaced canonical declaration.
     /// @param type Canonical descriptor whose namespace and basename form its C++ qualified-id.
     /// @return Unqualified name for global declarations, otherwise `namespace::name`.
@@ -2225,10 +2913,10 @@ private:
     [[nodiscard]] std::string source_name(std::string_view type_id, std::set<std::string>& active) const {
         if (!types_)
             return std::string{type_id};
-        const auto found = types_->by_id.find(std::string{type_id});
-        if (found == types_->by_id.end())
+        const auto found = types_->type_by_id(type_id, query_.get());
+        if (!found)
             return std::string{type_id};
-        const auto& type = found->second;
+        const auto& type = *found;
         if (!active.insert(type.id).second)
             return qualified_name(type);
         if (type.kind == core::DataTypeKind::pointer) {
@@ -2297,7 +2985,7 @@ private:
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        // CodeView and Ghidra migration records both carry authoritative member offsets and sizeof values, including
+        // CodeView and Ghidra import records both carry authoritative member offsets and sizeof values, including
         // packed layouts that do not match this host compiler's natural member or tail padding.
         const bool has_authoritative_member_layout = source.source_archive == "PDB Universal" ||
                                                      source.source_archive == "ghidra.gzf";
@@ -2362,6 +3050,9 @@ private:
     }
 
     std::shared_ptr<const ProjectTypeSnapshot> types_;
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Target ABI pointer width used when a qualified receiver pointer must be synthesized.
+    std::uint32_t pointer_size_{8U};
 };
 
 /// Builds the Windows x64 CFG dispatcher fixup from the processor contract's RAX storage.
@@ -2661,12 +3352,29 @@ public:
         result.no_return = result.no_return || found->signature->no_return;
         result.inline_function = found->signature->inline_hint;
         result.variadic = found->signature->variadic;
+        const auto& signature = *found->signature;
+        const bool uses_this_pointer = signature.this_call || signature.calling_convention.name == "__thiscall";
+        const bool named_receiver = std::ranges::any_of(signature.parameters, [](const auto& parameter) {
+            return parameter.name == "this";
+        });
+        const bool add_receiver = uses_this_pointer && !named_receiver && !signature.this_call;
+        if (uses_this_pointer && (signature.parameters.empty() || add_receiver)) {
+            // GZF stores a method receiver outside ordinary parameter rows. Reconstruct it before explicit
+            // parameters so Windows x64 ABI assignment places it in RCX and shifts arguments to RDX/R8/R9.
+            result.parameters.push_back(recode::decompiler::PrototypeParameterDescription{
+                .name = "this",
+                .type_name = receiver_pointer_type_name(*found),
+                .this_pointer = true,
+            });
+        }
         for (std::size_t parameter_index = 0; parameter_index < found->signature->parameters.size(); ++parameter_index) {
             const auto& parameter = found->signature->parameters[parameter_index];
             recode::decompiler::PrototypeParameterDescription native_parameter;
             native_parameter.name = parameter.name;
             native_parameter.type_name = parameter.type.value();
             native_parameter.indirect_storage = parameter.indirect;
+            native_parameter.this_pointer =
+                parameter.name == "this" || (signature.this_call && parameter_index == 0U);
             native_parameter.storage_pieces.reserve(parameter.storage.size());
             for (const auto& location : parameter.storage)
                 native_parameter.storage_pieces.push_back(
@@ -2711,6 +3419,15 @@ public:
     }
 
 private:
+    /// Produces the source spelling of a class receiver without requiring a pointer datatype row in the GZF archive.
+    /// @param function Member function whose namespace identifies its owning class.
+    /// @return A qualified class pointer spelling, or `void *` when the function has no namespace.
+    [[nodiscard]] static std::string receiver_pointer_type_name(const core::FunctionSnapshot& function) {
+        if (function.namespace_name.empty())
+            return "void *";
+        return function.namespace_name + " *";
+    }
+
     /// Resolves an omitted Windows x64 scalar-float parameter to its positional XMM argument register.
     /// @param type_id Canonical identity of the parameter's source type.
     /// @param parameter_index Zero-based ABI slot; only the four register-passed slots are considered.
@@ -2719,19 +3436,18 @@ private:
     windows_float_parameter_storage(const core::DataTypeId& type_id, std::size_t parameter_index) const {
         if (!types_ || architecture_.pointer_size != 8U || parameter_index >= 4U)
             return std::nullopt;
-        const core::DataTypeDescriptor* type = nullptr;
+        std::optional<core::DataTypeDescriptor> type;
         std::set<std::string> visited;
         std::string current_id = type_id.value();
         while (visited.insert(current_id).second) {
-            const auto found = types_->by_id.find(current_id);
-            if (found == types_->by_id.end())
+            type = types_->type_by_id(current_id, query_.get());
+            if (!type)
                 return std::nullopt;
-            type = std::addressof(found->second);
             if (type->kind != core::DataTypeKind::typedef_type)
                 break;
             current_id = type->element_type;
         }
-        if (type == nullptr || type->kind != core::DataTypeKind::floating_point ||
+        if (!type || type->kind != core::DataTypeKind::floating_point ||
             (type->size != 4U && type->size != 8U))
             return std::nullopt;
 
@@ -2768,6 +3484,7 @@ private:
                 captured_parameter.name = parameter.name;
                 captured_parameter.type_name = parameter.type_name;
                 captured_parameter.indirect_storage = parameter.indirect_storage;
+                captured_parameter.this_pointer = parameter.this_pointer;
                 if (parameter.storage)
                     captured_parameter.storage = capture_storage(*parameter.storage);
                 for (const auto& storage : parameter.storage_pieces)
@@ -2868,11 +3585,11 @@ private:
     if (!query || root.body.empty() || !root.signature)
         return result;
 
+    const FunctionInstructionStartLookup root_instruction_starts{root.instruction_starts};
     for (const auto& table : tables) {
         const core::Address branch_address{code_space, table.branch_address};
         if (!root.body.contains(branch_address) ||
-            (!root.instruction_starts.empty() &&
-             std::ranges::find(root.instruction_starts, table.branch_address) == root.instruction_starts.end()))
+            (!root.instruction_starts.empty() && !root_instruction_starts.contains(table.branch_address)))
             continue;
         const auto instruction = query->instruction_at(branch_address);
         if (!instruction)
@@ -3157,13 +3874,15 @@ struct IndexedTailDispatchEvidence {
             result.push_back(std::move(*target));
     }
     evidence.target_function_count = result.size();
+    // The mask and bounded memory read prove the selector order, including duplicate slots. That proof is separate
+    // from whether the destinations can safely be expanded as child function bodies: keep the exact table for the
+    // native switch model even when ABI validation rejects one or more child snapshots.
+    evidence.verified_table = recode::decompiler::JumpTableDescription{
+        table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
     evidence.complete_compatible_targets =
         has_compatible_indirect_tail_targets(root, *instruction, references, result, code_space);
     if (!evidence.complete_compatible_targets) {
         result.clear();
-    } else {
-        evidence.verified_table = recode::decompiler::JumpTableDescription{
-            table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
     }
     return result;
 }
@@ -3285,10 +4004,10 @@ public:
                     instruction.key.address.offset, std::move(target_offsets), std::nullopt, 0U, 0U});
             };
             if (root_instructions && !(*root_instructions)->empty()) {
+                const FunctionInstructionStartLookup root_instruction_starts{root->instruction_starts};
                 for (const auto& instruction : **root_instructions) {
                     if (!root->instruction_starts.empty() &&
-                        std::ranges::find(root->instruction_starts, instruction.key.address.offset) ==
-                            root->instruction_starts.end())
+                        !root_instruction_starts.contains(instruction.key.address.offset))
                         continue;                    consider_direct_tail(instruction);
                     if (instruction.flow.kind != core::FlowKind::indirect_branch &&
                         (instruction.flow.target || !is_unconditional_jump_mnemonic(instruction.mnemonic)))
@@ -3503,9 +4222,10 @@ public:
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
         std::string exception_stage{"request_setup"};
         std::shared_ptr<const core::contracts::IProjectQuery> provider_project;
+        std::shared_ptr<QueryInstructionSnapshotCache> instruction_snapshot_cache;
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
-            auto result = fallback(request, provider_project, std::move(diagnostic));
+            auto result = fallback(request, provider_project, instruction_snapshot_cache, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
@@ -3576,7 +4296,8 @@ public:
                 log_failure("project_query_snapshot_unavailable");
                 return std::unexpected(error);
             }
-            auto instruction_snapshot_cache = std::make_shared<QueryInstructionSnapshotCache>(provider_project);
+            instruction_snapshot_cache = std::make_shared<QueryInstructionSnapshotCache>(
+                provider_project, static_cast<bool>(request.providers.pcode));
             if (provider_project)
                 span.attribute("recode.decompiler.provider.project_revision",
                                static_cast<std::int64_t>(provider_project->current_revision().value));
@@ -3584,7 +4305,7 @@ public:
                 request.providers.architecture && !request.providers.architecture->registers.empty()
                     ? make_native_architecture(*request.providers.architecture)
                     : default_native_architecture();
-            // The symbol catalog is revision-cached and page-backed. Reuse its import rows here instead of asking
+            // The symbol catalog is family-revision-cached and page-backed. Reuse its import rows instead of asking
             // the project query to materialize the complete symbol table independently for every active worker.
             exception_stage = "project_type_snapshot";
             const auto project_types = project_type_snapshot(provider_project);
@@ -3593,8 +4314,8 @@ public:
                 project_symbol_catalog(provider_project, project_types, address_space, exception_stage);
             span.attribute("recode.decompiler.provider.symbols.cache_hit", symbol_catalog.cache_hit);
             if (symbol_catalog.snapshot) {
-                span.attribute("recode.decompiler.provider.symbols.revision",
-                               static_cast<std::int64_t>(symbol_catalog.snapshot->revision));
+                span.attribute("recode.decompiler.provider.symbols.family_revision",
+                               static_cast<std::int64_t>(symbol_catalog.snapshot->family_revision));
                 span.attribute("recode.decompiler.provider.symbols.retained_count",
                                static_cast<std::int64_t>(symbol_catalog.snapshot->symbols.size()));
                 span.attribute("recode.decompiler.provider.symbols.named_data_count",
@@ -3603,7 +4324,8 @@ public:
             std::shared_ptr<ContractPcodeProvider> legacy_pcode;
             if (request.providers.pcode)
                 legacy_pcode = std::make_shared<ContractPcodeProvider>(
-                    request.providers.pcode, provider_memory, provider_project, address_space);
+                    request.providers.pcode, provider_memory, provider_project, instruction_snapshot_cache,
+                    address_space);
             std::vector<std::uint64_t> import_slots =
                 symbol_catalog.snapshot ? symbol_catalog.snapshot->import_slot_addresses
                                         : std::vector<std::uint64_t>{};
@@ -3634,12 +4356,12 @@ public:
                         throw_listing_query_error("Unable to query decompiler memory-provider instructions",
                                                   body_instructions.error());
                     } else {
+                        const FunctionInstructionStartLookup function_instruction_starts{
+                            request.function.instruction_starts};
                         scoped_instructions.reserve((*body_instructions)->size());
                         for (const auto& instruction : **body_instructions) {
                             if (!request.function.instruction_starts.empty() &&
-                                std::ranges::find(request.function.instruction_starts,
-                                                  instruction.key.address.offset) ==
-                                    request.function.instruction_starts.end())
+                                !function_instruction_starts.contains(instruction.key.address.offset))
                                 continue;
                             scoped_instructions.push_back(instruction);
                             // Durable listing events keep the indirect-branch kind but omit its exact operand and p-code.
@@ -3662,11 +4384,7 @@ public:
                         const auto short_body_length = small_function_body_length(request.function);
                         const bool transient_starts_are_missing =
                             !request.function.instruction_starts.empty() &&
-                            std::ranges::any_of(request.function.instruction_starts, [&](std::uint64_t expected_start) {
-                                return std::ranges::none_of(scoped_instructions, [&](const core::Instruction& instruction) {
-                                    return instruction.key.address.offset == expected_start;
-                                });
-                            });
+                            !contains_all_instruction_starts(request.function.instruction_starts, scoped_instructions);
                         const bool has_no_transfer_or_unresolved_short_indirect =
                             short_body_length &&
                             (std::ranges::none_of(scoped_instructions, [](const core::Instruction& instruction) {
@@ -3747,7 +4465,7 @@ public:
             exception_stage = "imported_tail_call_provider_setup";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
                 provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
-                exception_stage, instruction_snapshot_cache);
+                exception_stage, instruction_snapshot_cache, project_types);
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -3780,7 +4498,7 @@ public:
                            static_cast<std::int64_t>(imported_tail_evidence.decoded_jump_count));
             span.attribute("recode.decompiler.imported_tail_decoded_pcode_operation_count",
                            static_cast<std::int64_t>(imported_tail_evidence.decoded_pcode_operation_count));
-            span.attribute("recode.decompiler.imported_tail_project_symbol_count",
+            span.attribute("recode.decompiler.imported_tail_catalog_symbol_count",
                            static_cast<std::int64_t>(imported_tail_evidence.project_symbol_count));
             span.attribute("recode.decompiler.imported_tail_import_source_symbol_count",
                            static_cast<std::int64_t>(imported_tail_evidence.import_source_symbol_count));
@@ -3801,7 +4519,8 @@ public:
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
-            native_context.types = std::make_shared<QueryTypeProvider>(project_types);
+                native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,
+                                                                           architecture.pointer_size);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
             span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
@@ -3856,6 +4575,23 @@ public:
             const auto native_end = body_end->end.offset + 1U;
             recode::decompiler::FunctionDescription native_function{
                 request.function.name, request.function.key.entry.offset, native_end, true};
+            // Keep the exact disjoint ownership ranges on the root description. Passing only the outer start/end
+            // makes native decode_body walk every byte in large gaps between Ghidra body blocks, which both decodes
+            // unrelated functions and can hit invalid instruction boundaries before reaching a later block.
+            native_function.body_ranges.reserve(ranges.size());
+            for (const auto& range : ranges) {
+                if (range.start.space != request.function.key.entry.space ||
+                    range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
+                    span.fail("Function body range cannot be represented by the native code-space contract");
+                    log_failure("function_body_range_unrepresentable");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Function body range is outside the native function address space"));
+                }
+                native_function.body_ranges.push_back(
+                    recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
+            }
+            native_function.instruction_starts = request.function.instruction_starts;
             exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
             exception_stage = "post_decompilation_recovery";
@@ -3914,7 +4650,7 @@ public:
             span.attribute("recode.decompiler.indexed_tail_complete_compatible_targets",
                            static_cast<std::int64_t>(indexed_tail_evidence.complete_compatible_targets));
             std::size_t expanded_tail_body_range_count{};
-            if (!tail_dispatch_functions.empty()) {
+            if (!tail_dispatch_functions.empty() || indexed_tail_evidence.verified_table) {
                 auto expanded_function = native_function;
                 std::vector<recode::decompiler::FunctionCodeRange> expanded_ranges;
                 std::vector<std::uint64_t> expanded_instruction_starts;
@@ -3987,12 +4723,22 @@ public:
                            static_cast<std::int64_t>(instruction_cache_statistics.retained_bytes));
             span.attribute("recode.decompiler.provider.instruction_snapshot.budget_bypass_count",
                            static_cast<std::int64_t>(instruction_cache_statistics.budget_bypass_count));
+            span.attribute("recode.decompiler.provider.pcode_candidate_snapshot.query_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.pcode_candidate_query_count));
+            span.attribute("recode.decompiler.provider.pcode_candidate_snapshot.scope_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.pcode_candidate_scope_count));
+            span.attribute("recode.decompiler.provider.pcode_candidate_snapshot.address_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.pcode_candidate_address_count));
+            span.attribute("recode.decompiler.provider.pcode_candidate_snapshot.budget_bypass_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.pcode_candidate_budget_bypass_count));
             span.attribute("recode.decompiler.provider.decode_request_count",
                            static_cast<std::int64_t>(pcode_statistics.decode_request_count));
             span.attribute("recode.decompiler.provider.project_snapshot_hit_count",
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_hit_count));
             span.attribute("recode.decompiler.provider.project_snapshot_miss_count",
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_miss_count));
+            span.attribute("recode.decompiler.provider.project_snapshot_negative_cache_hit_count",
+                           static_cast<std::int64_t>(pcode_statistics.project_snapshot_negative_cache_hit_count));
             span.attribute("recode.decompiler.provider.memory_read_count",
                            static_cast<std::int64_t>(pcode_statistics.memory_read_count));
             span.attribute("recode.decompiler.provider.memory_read_failure_count",
@@ -4027,6 +4773,8 @@ public:
                            static_cast<std::int64_t>(function_statistics.indirect_dispatcher_skipped_count));
             span.attribute("recode.decompiler.provider.duplicate_target_count",
                            static_cast<std::int64_t>(function_statistics.duplicate_target_count));
+            span.attribute("recode.decompiler.provider.direct_call_target_body_skipped_count",
+                           static_cast<std::int64_t>(function_statistics.direct_call_target_body_skipped_count));
             span.attribute("recode.decompiler.provider.child_body_accepted_count",
                            static_cast<std::int64_t>(function_statistics.child_body_accepted_count));
             span.attribute("recode.decompiler.provider.unsafe_range_skipped_count",
@@ -4430,27 +5178,33 @@ private:
     /// @param types Revision-cached type index used to size typed global symbols.
     /// @param address_space Native code/data space whose symbol aliases can affect this decompilation.
     /// @param exception_stage Bounded stage label updated before each storage phase for failure diagnostics.
-    /// @return Shared catalog plus a hit marker; catalogs above 64 MiB remain request-scoped rather than retained.
+    /// @return Shared catalog plus a hit marker; unrelated function artifact revisions do not invalidate it.
     [[nodiscard]] ProjectSymbolCatalogAccess project_symbol_catalog(
         const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
         const std::shared_ptr<const ProjectTypeSnapshot>& types, const core::AddressSpaceId& address_space,
         std::string& exception_stage) const {
+        static_cast<void>(types); // Data types are used only after a function's data accesses are known.
         constexpr std::size_t maximum_shared_catalog_bytes{64U * 1024U * 1024U};
+        constexpr std::size_t maximum_import_catalog_rows{16'384U};
         telemetry::Span span{"decompiler.provider.symbols.snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "decompiler"};
         if (!project_query) {
             span.result("provider_unavailable");
             return {};
         }
-        const auto revision = project_query->current_revision().value;
+        const auto family_revision = project_query->project_model_family_revision(
+            core::contracts::ProjectModelFamily::symbols);
+        const auto revision = family_revision ? *family_revision : project_query->current_revision().value;
         const auto address_name = address_space.name();
-        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
+        span.attribute("recode.decompiler.provider.symbols.family_revision", static_cast<std::int64_t>(revision));
+        span.attribute("recode.decompiler.provider.symbols.family_revision_fallback", !family_revision.has_value());
+        span.attribute("recode.decompiler.provider.symbols.catalog_kind", "external_import_symbols");
         std::scoped_lock cache_lock{project_symbol_catalog_mutex_};
-        if (project_symbol_catalog_ && project_symbol_catalog_->revision == revision &&
+        if (project_symbol_catalog_ && project_symbol_catalog_->family_revision == revision &&
             project_symbol_catalog_->address_space == address_name) {
             span.attribute("recode.decompiler.provider.symbols.cache_hit", true);
-            span.attribute("recode.decompiler.provider.symbols.count",
-                           static_cast<std::int64_t>(project_symbol_catalog_->project_symbol_count));
+            span.attribute("recode.decompiler.provider.symbols.import_count",
+                           static_cast<std::int64_t>(project_symbol_catalog_->symbols.size()));
             span.attribute("recode.decompiler.provider.symbols.retained_bytes",
                            static_cast<std::int64_t>(project_symbol_catalog_->estimated_heap_bytes));
             span.result("cache_hit");
@@ -4459,194 +5213,76 @@ private:
 
         project_symbol_catalog_.reset();
         auto catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
-        catalog->revision = revision;
+        catalog->family_revision = revision;
         catalog->address_space = address_name;
-        // Serialize the cold page walk across workers. Keeping only relevant identities bounds both SQLite decoding
-        // work and the revision cache; type descriptors remain in the existing shared ProjectTypeSnapshot.
-        const auto append_symbol = [&](core::Symbol symbol) {
-            catalog->import_source_symbol_count += static_cast<std::uint64_t>(symbol.source == core::SymbolSource::import);
-            catalog->external_kind_symbol_count += static_cast<std::uint64_t>(symbol.kind == core::SymbolKind::external);
-            const bool imported = symbol.kind == core::SymbolKind::external &&
-                                  symbol.source == core::SymbolSource::import && !symbol.name.empty();
-            catalog->imported_symbol_count += static_cast<std::uint64_t>(imported);
-            catalog->same_space_import_count += static_cast<std::uint64_t>(
-                imported && symbol.address && symbol.address->space == address_space);
-            if (symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
-                symbol.address && symbol.address->space == address_space)
-                catalog->import_slot_addresses.push_back(symbol.address->offset);
-            // GZF references point from an IAT cell to an external program key. Keep those named API identities
-            // even though the external endpoint is not a RAM address; the callsite resolver assigns the exact IAT
-            // slot only after following that saved reference.
-            const bool opaque_import_identity = imported && !symbol.external_identity.empty();
-            const bool local_address = symbol.address && symbol.address->space == address_space;
-            if ((!local_address && !opaque_import_identity) || symbol.name.empty())
-                return;
-            const bool needed = symbol.kind == core::SymbolKind::function || symbol.kind == core::SymbolKind::data ||
-                                (symbol.kind == core::SymbolKind::external &&
-                                 symbol.source == core::SymbolSource::import);
-            if (needed)
-                catalog->symbols.push_back(std::move(symbol));
-        };
         using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
         constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
-        exception_stage = "imported_symbol_query";
+        exception_stage = "project_import_symbol_query";
         std::size_t symbol_offset{};
+        std::size_t symbol_page_count{};
         std::optional<std::size_t> symbol_total;
-        bool symbol_paging_unsupported{};
         while (!symbol_total || symbol_offset < *symbol_total) {
-            const auto page = project_query->project_model_enumeration_page(
-                {EnumerationKind::symbols}, symbol_offset, page_size);
+            const auto page = project_query->project_symbol_classification_page(
+                core::SymbolKind::external, core::SymbolSource::import, symbol_offset, page_size);
             if (!page) {
-                if (page.error().code == core::DiagnosticCode::unsupported && symbol_offset == 0U) {
-                    symbol_paging_unsupported = true;
-                    break;
-                }
-                span.fail(page.error(), "read_symbol_page");
-                throw std::runtime_error("Unable to read project symbol page: " + page.error().message);
+                span.fail(page.error(), "read_import_symbol_page");
+                throw std::runtime_error("Unable to read indexed imported symbol page: " + page.error().message);
             }
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
                     *page, EnumerationKind::symbols, symbol_offset, page_size, symbol_total);
                 !valid) {
-                span.fail(valid.error(), "validate_symbol_page");
-                throw std::runtime_error("Invalid project symbol page: " + valid.error().message);
+                span.fail(valid.error(), "validate_import_symbol_page");
+                throw std::runtime_error("Invalid indexed imported symbol page: " + valid.error().message);
             }
+            ++symbol_page_count;
             const auto* rows = std::get_if<std::vector<core::Symbol>>(&page->rows);
             if (rows == nullptr)
-                throw std::runtime_error("Project symbol page returned a different row family");
+                throw std::runtime_error("Imported symbol page returned a different row family");
             symbol_total = page->total_count;
-            for (const auto& row : *rows)
-                append_symbol(row);
+            if (*symbol_total > maximum_import_catalog_rows) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Imported symbol catalog exceeds the 16,384-row bounded decompiler metadata limit");
+                span.fail(error, "validate_import_catalog_size");
+                throw std::runtime_error(error.message);
+            }
+            for (const auto& symbol : *rows) {
+                if (symbol.kind != core::SymbolKind::external || symbol.source != core::SymbolSource::import)
+                    continue;
+                ++catalog->import_source_symbol_count;
+                ++catalog->external_kind_symbol_count;
+                ++catalog->imported_symbol_count;
+                if (symbol.address && symbol.address->space == address_space) {
+                    ++catalog->same_space_import_count;
+                    catalog->import_slot_addresses.push_back(symbol.address->offset);
+                }
+                // Opaque GZF external identities need their retained import spelling even when no native slot address
+                // exists on the symbol row. Address-only slots are kept separately for memory volatility handling.
+                if (!symbol.name.empty() &&
+                    ((symbol.address && symbol.address->space == address_space) ||
+                     !symbol.external_identity.empty()))
+                    catalog->symbols.push_back(symbol);
+            }
             if (rows->empty())
                 break;
             symbol_offset += rows->size();
         }
-        if (symbol_paging_unsupported) {
-            exception_stage = "imported_symbol_query_fallback";
-            const auto all_symbols = project_query->symbols();
-            for (const auto& symbol : all_symbols)
-                append_symbol(symbol);
-            symbol_total = all_symbols.size();
-        }
-        catalog->project_symbol_count = symbol_total.value_or(0U);
+        catalog->import_catalog_symbol_count = symbol_total.value_or(0U);
+        span.attribute("recode.decompiler.provider.symbols.page_count", static_cast<std::int64_t>(symbol_page_count));
+        span.attribute("recode.decompiler.provider.symbols.page_size", static_cast<std::int64_t>(page_size));
+        span.attribute("recode.decompiler.provider.symbols.page_mode", "symbols_by_classification_index");
         std::ranges::sort(catalog->import_slot_addresses);
         catalog->import_slot_addresses.erase(
             std::unique(catalog->import_slot_addresses.begin(), catalog->import_slot_addresses.end()),
             catalog->import_slot_addresses.end());
 
-        // Native child bodies can discover direct calls beyond the root's captured edges. Keep a compact index into
-        // the retained catalog so those lookups stay logarithmic without duplicating every function name in RAM.
-        catalog->named_function_symbol_indices_by_address.reserve(catalog->symbols.size());
-        for (std::size_t index = 0U; index < catalog->symbols.size(); ++index) {
-            const auto& symbol = catalog->symbols[index];
-            if (symbol.kind == core::SymbolKind::function && symbol.address &&
-                symbol.address->space == address_space && !symbol.name.empty())
-                catalog->named_function_symbol_indices_by_address.push_back(index);
-        }
-        std::ranges::sort(catalog->named_function_symbol_indices_by_address,
-                          [&](std::size_t left_index, std::size_t right_index) {
-                              const auto& left = catalog->symbols[left_index];
-                              const auto& right = catalog->symbols[right_index];
-                              if (left.address->offset != right.address->offset)
-                                  return left.address->offset < right.address->offset;
-                              if (left.primary != right.primary)
-                                  return left.primary;
-                              if (left.source_priority != right.source_priority)
-                                  return left.source_priority > right.source_priority;
-                              return std::tie(left.namespace_name, left.name) <
-                                     std::tie(right.namespace_name, right.name);
-                          });
-        catalog->named_function_symbol_indices_by_address.erase(
-            std::unique(catalog->named_function_symbol_indices_by_address.begin(),
-                        catalog->named_function_symbol_indices_by_address.end(),
-                        [&](std::size_t left_index, std::size_t right_index) {
-                            return catalog->symbols[left_index].address->offset ==
-                                   catalog->symbols[right_index].address->offset;
-                        }),
-            catalog->named_function_symbol_indices_by_address.end());
-
-        std::vector<core::DataObject> exact_data_objects;
-        std::set<core::Address> untyped_symbol_addresses;
-        for (const auto& symbol : catalog->symbols)
-            if (symbol.kind == core::SymbolKind::data && !symbol.data_type && symbol.address)
-                untyped_symbol_addresses.insert(*symbol.address);
-        if (!untyped_symbol_addresses.empty()) {
-            std::vector<core::Address> addresses(untyped_symbol_addresses.begin(), untyped_symbol_addresses.end());
-            exact_data_objects.reserve(addresses.size());
-            bool address_lookup_unsupported{};
-            for (std::size_t offset = 0; offset < addresses.size(); offset += page_size) {
-                const auto count = std::min(page_size, addresses.size() - offset);
-                exception_stage = "imported_data_object_query";
-                const auto page = project_query->data_objects_starting_at(
-                    std::span<const core::Address>{addresses}.subspan(offset, count));
-                if (!page) {
-                    if (page.error().code == core::DiagnosticCode::unsupported) {
-                        address_lookup_unsupported = true;
-                        break;
-                    }
-                    span.fail(page.error(), "read_exact_data_objects");
-                    throw std::runtime_error("Unable to read exact typed-data roots: " + page.error().message);
-                }
-                exact_data_objects.insert(exact_data_objects.end(), page->begin(), page->end());
-            }
-            if (address_lookup_unsupported) {
-                exception_stage = "imported_data_object_page_fallback";
-                std::size_t offset{};
-                std::optional<std::size_t> total;
-                while (!total || offset < *total) {
-                    const auto page = project_query->project_model_enumeration_page(
-                        {EnumerationKind::data_objects}, offset, page_size);
-                    if (!page)
-                        throw std::runtime_error("Unable to read project data-object page: " + page.error().message);
-                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                            *page, EnumerationKind::data_objects, offset, page_size, total);
-                        !valid)
-                        throw std::runtime_error("Invalid project data-object page: " + valid.error().message);
-                    const auto* rows = std::get_if<std::vector<core::DataObject>>(&page->rows);
-                    if (rows == nullptr)
-                        throw std::runtime_error("Project data-object page returned a different row family");
-                    total = page->total_count;
-                    for (const auto& row : *rows)
-                        if (untyped_symbol_addresses.contains(row.range.start))
-                            exact_data_objects.push_back(row);
-                    if (rows->empty())
-                        break;
-                    offset += rows->size();
-                }
-            }
-        }
-
-        exception_stage = "imported_global_symbol_projection";
-        if (types)
-            catalog->named_data_symbols = project_data_symbol_descriptions(
-                catalog->symbols, *types, exact_data_objects, address_space);
-        catalog->named_data_symbol_prefix_max_end.reserve(catalog->named_data_symbols.size());
-        std::uint64_t prefix_max_end{};
-        bool first_data_symbol = true;
-        for (const auto& symbol : catalog->named_data_symbols) {
-            const std::uint64_t extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
-            const std::uint64_t symbol_end = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
-                                                 ? std::numeric_limits<std::uint64_t>::max()
-                                                 : symbol.address + extent;
-            prefix_max_end = first_data_symbol ? symbol_end : std::max(prefix_max_end, symbol_end);
-            first_data_symbol = false;
-            catalog->named_data_symbol_prefix_max_end.push_back(prefix_max_end);
-        }
-        catalog->guard_dispatch_function_entries =
-            guard_dispatch_function_entries(catalog->symbols, address_space);
-
-        // Estimate every retained dynamic name plus the native map/vector structures before shared-cache admission.
         std::size_t estimated_bytes = sizeof(ProjectSymbolCatalogSnapshot) +
                                       catalog->symbols.capacity() * sizeof(core::Symbol) +
-                                      catalog->import_slot_addresses.capacity() * sizeof(std::uint64_t) +
-                                      catalog->named_data_symbols.capacity() *
-                                          sizeof(recode::decompiler::SymbolDescription) +
-                                      catalog->named_data_symbol_prefix_max_end.capacity() * sizeof(std::uint64_t) +
-                                      catalog->named_function_symbol_indices_by_address.capacity() *
-                                          sizeof(std::size_t);
+                                      catalog->import_slot_addresses.capacity() * sizeof(std::uint64_t);
         const auto add_estimate = [&estimated_bytes](std::size_t amount) {
             estimated_bytes = amount > std::numeric_limits<std::size_t>::max() - estimated_bytes
-                                   ? std::numeric_limits<std::size_t>::max()
-                                   : estimated_bytes + amount;
+                                  ? std::numeric_limits<std::size_t>::max()
+                                  : estimated_bytes + amount;
         };
         for (const auto& symbol : catalog->symbols) {
             add_estimate(symbol.id.value().capacity() + symbol.external_identity.capacity() + symbol.name.capacity() +
@@ -4654,34 +5290,28 @@ private:
             if (symbol.data_type)
                 add_estimate(symbol.data_type->value().capacity());
         }
-        for (const auto& symbol : catalog->named_data_symbols)
-            add_estimate(symbol.name.capacity() + symbol.namespace_name.capacity() + symbol.space.capacity() +
-                         3U * sizeof(void*));
-        add_estimate(catalog->guard_dispatch_function_entries.size() * (sizeof(std::uint64_t) + 48U));
         catalog->estimated_heap_bytes = estimated_bytes;
         span.attribute("recode.decompiler.provider.symbols.cache_hit", false);
-        span.attribute("recode.decompiler.provider.symbols.count",
-                       static_cast<std::int64_t>(catalog->project_symbol_count));
+        span.attribute("recode.decompiler.provider.symbols.import_count",
+                       static_cast<std::int64_t>(catalog->import_catalog_symbol_count));
         span.attribute("recode.decompiler.provider.symbols.retained_count",
                        static_cast<std::int64_t>(catalog->symbols.size()));
-        span.attribute("recode.decompiler.provider.symbols.named_data_count",
-                       static_cast<std::int64_t>(catalog->named_data_symbols.size()));
         span.attribute("recode.decompiler.provider.symbols.estimated_bytes",
                        static_cast<std::int64_t>(std::min<std::size_t>(
                            estimated_bytes, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         if (estimated_bytes <= maximum_shared_catalog_bytes) {
             project_symbol_catalog_ = catalog;
-            span.result("revision_snapshot_cached");
+            span.result("indexed_import_catalog_cached");
         } else {
-            span.result("request_snapshot_over_budget");
+            span.result("indexed_import_catalog_over_budget");
         }
         return ProjectSymbolCatalogAccess{std::move(catalog), false};
     }
 
-    /// Builds or reuses the immutable type index matching the supplied pinned project revision.
+    /// Builds or reuses a lightweight resolver for one type-family revision without enumerating all types.
     /// @param project_query Immutable project view shared by all queries in this decompilation, or null when no
     /// project metadata provider is available.
-    /// @return Immutable type index for the pinned revision, or an empty pointer when project metadata is unavailable.
+    /// @return Immutable bounded type cache, or an empty pointer when project metadata is unavailable.
     [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot(
         const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) const {
         telemetry::Span snapshot_span{"decompiler.provider.types.snapshot", telemetry::current_operation_id(),
@@ -4691,42 +5321,53 @@ private:
             snapshot_span.result("provider_unavailable");
             return {};
         }
+        const auto family_revision = project_query->project_model_family_revision(
+            core::contracts::ProjectModelFamily::types);
+        const auto revision = family_revision ? *family_revision : project_query->current_revision().value;
+        snapshot_span.attribute("recode.decompiler.provider.types.family_revision",
+                                static_cast<std::int64_t>(revision));
+        snapshot_span.attribute("recode.decompiler.provider.types.family_revision_fallback", !family_revision);
         std::scoped_lock lock(type_snapshot_mutex_);
-        std::uint64_t revision_retry_count{};
-        for (;;) {
-            const auto revision = project_query->current_revision().value;
-            if (type_snapshot_ && type_snapshot_revision_ == revision) {
-                snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
-                snapshot_span.attribute("recode.decompiler.provider.types.type_count",
-                                        static_cast<std::int64_t>(type_snapshot_->by_id.size()));
-                snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
-                                        static_cast<std::int64_t>(revision_retry_count));
-                snapshot_span.result("cache_hit");
-                return type_snapshot_;
-            }
-            const auto descriptors = project_query->data_types();
-            if (project_query->current_revision().value != revision) {
-                ++revision_retry_count;
-                continue;
-            }
-            auto snapshot = std::make_shared<ProjectTypeSnapshot>();
-            for (auto type : descriptors) {
-                const auto qualified = type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
-                snapshot->id_by_name.try_emplace(qualified, type.id);
-                if (type.namespace_name.empty())
-                    snapshot->id_by_name.try_emplace(type.name, type.id);
-                snapshot->by_id.emplace(type.id, std::move(type));
-            }
-            type_snapshot_revision_ = revision;
-            type_snapshot_ = std::move(snapshot);
-            snapshot_span.attribute("recode.decompiler.provider.types.source", "project_revision_snapshot");
-            snapshot_span.attribute("recode.decompiler.provider.types.type_count",
-                                    static_cast<std::int64_t>(type_snapshot_->by_id.size()));
-            snapshot_span.attribute("recode.decompiler.provider.types.revision_retry_count",
-                                    static_cast<std::int64_t>(revision_retry_count));
-            snapshot_span.result("rebuilt");
+        if (type_snapshot_ && type_snapshot_family_revision_ == revision) {
+            snapshot_span.attribute("recode.decompiler.provider.types.source", "type_family_revision_cache");
+            snapshot_span.attribute("recode.decompiler.provider.types.cached_type_count",
+                                    static_cast<std::int64_t>(type_snapshot_->cached_type_count()));
+            snapshot_span.attribute("recode.decompiler.provider.types.type_family_revision",
+                                    static_cast<std::int64_t>(revision));
+            snapshot_span.result("cache_hit");
             return type_snapshot_;
         }
+        auto snapshot = std::make_shared<ProjectTypeSnapshot>();
+        if (const auto maximum_size = project_query->maximum_data_type_size_checked(); maximum_size) {
+            snapshot->maximum_type_size = std::max<std::uint64_t>(1U, *maximum_size);
+        } else if (maximum_size.error().code != core::DiagnosticCode::unsupported) {
+            snapshot_span.fail(maximum_size.error(), "read_maximum_type_size");
+            throw std::runtime_error("Unable to read indexed maximum type size: " + maximum_size.error().message);
+        }
+        const auto validated_family_revision = project_query->project_model_family_revision(
+            core::contracts::ProjectModelFamily::types);
+        const bool family_revision_changed = family_revision
+                                                 ? (!validated_family_revision ||
+                                                    *validated_family_revision != revision)
+                                                 : project_query->current_revision().value != revision;
+        if (family_revision_changed) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned project type-family resolver changed revision during setup");
+            snapshot_span.fail(error, "validate_project_revision");
+            throw std::runtime_error(error.message);
+        }
+        type_snapshot_family_revision_ = revision;
+        type_snapshot_ = std::move(snapshot);
+        snapshot_span.attribute("recode.decompiler.provider.types.source", "lazy_indexed_family_resolver");
+        snapshot_span.attribute("recode.decompiler.provider.types.type_family_revision",
+                                static_cast<std::int64_t>(revision));
+        snapshot_span.attribute("recode.decompiler.provider.types.maximum_size",
+                                static_cast<std::int64_t>(type_snapshot_->maximum_type_size));
+        snapshot_span.attribute("recode.decompiler.provider.types.cache_budget_bytes",
+                                static_cast<std::int64_t>(8U * 1024U * 1024U));
+        snapshot_span.result("resolver_ready");
+        return type_snapshot_;
     }
 
     /// Converts canonical architecture facts into the native frontend description without inventing x86 metadata.
@@ -4771,24 +5412,47 @@ private:
     /// @return A failed-status decompilation containing bounded listing text and the diagnostic.
     [[nodiscard]] core::Result<core::Decompilation> fallback(
         const core::contracts::DecompileRequest& request,
-        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query, std::string diagnostic) const {
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+        const std::shared_ptr<QueryInstructionSnapshotCache>& instruction_snapshot_cache,
+        std::string diagnostic) const {
         core::Decompilation result;
         result.function = request.function.key;
         result.read_revision = request.read_revision;
         result.status = core::DecompilationStatus::failed;
         result.c_source =
             "void " + (request.function.name.empty() ? std::string("entry") : request.function.name) + "() {\n";
-        if (project_query) {
-            for (const auto& instruction : project_query->instructions()) {
-                const auto ranges = request.function.body.ranges();
-                if (ranges.empty() || instruction.key.address.offset < request.function.key.entry.offset ||
-                    instruction.key.address.offset > ranges.front().end.offset)
-                    continue;
+        telemetry::Span fallback_span{"decompiler.listing_fallback", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "decompiler"};
+        fallback_span.attribute("recode.function.id", request.function.key.entity.value());
+        fallback_span.attribute("recode.function.address", core::format_address(request.function.key.entry));
+        fallback_span.attribute("recode.decompiler.fallback.body_range_count",
+                                static_cast<std::int64_t>(request.function.body.ranges().size()));
+        bool have_cached_snapshot{};
+        if (instruction_snapshot_cache) {
+            const auto cached = instruction_snapshot_cache->instructions_for(request.function);
+            if (cached) {
+                have_cached_snapshot = true;
+                fallback_span.attribute("recode.decompiler.fallback.instruction_source", "request_snapshot");
+                for (const auto& instruction : **cached) {
+                    result.raw_instructions.push_back(instruction);
+                    result.c_source += "  /* " + instruction.assembly + " */\n";
+                }
+            }
+        }
+        if (!have_cached_snapshot && project_query) {
+            // Fallback output is for one function, so resolve only its indexed body ranges. Calling instructions()
+            // here silently materialized the complete project listing (6.3M candidates in a GTA5 trace) after a
+            // native failure, adding seconds to the failed task and walking unrelated functions.
+            fallback_span.attribute("recode.decompiler.fallback.instruction_source", "project_query_range");
+            for (const auto& instruction : project_query->instructions_in(request.function.body)) {
                 result.raw_instructions.push_back(instruction);
                 result.c_source += "  /* " + instruction.assembly + " */\n";
             }
         }
         result.c_source += "}\n";
+        fallback_span.attribute("recode.decompiler.fallback.instruction_count",
+                                static_cast<std::int64_t>(result.raw_instructions.size()));
+        fallback_span.result("returned");
         result.diagnostics.push_back(
             core::Diagnostic{core::Severity::warning, core::DiagnosticCode::parse_failure, std::move(diagnostic),
                              std::nullopt, "Refine the function body or provide complete architecture metadata."});
@@ -4799,7 +5463,7 @@ private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     mutable std::mutex type_snapshot_mutex_;
-    mutable std::optional<std::uint64_t> type_snapshot_revision_;
+    mutable std::optional<std::uint64_t> type_snapshot_family_revision_;
     mutable std::shared_ptr<const ProjectTypeSnapshot> type_snapshot_;
     /// Serializes the bounded cold symbol-page walk and protects the single-revision native global catalog.
     mutable std::mutex project_symbol_catalog_mutex_;

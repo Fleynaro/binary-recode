@@ -160,10 +160,12 @@ struct Reference {
 struct ReferencePage final {
     /// Zero-based position of the first returned row in the complete indexed result.
     std::size_t offset{};
-    /// Total number of active references matching the indexed address.
+    /// Exact active-reference count, or a lower bound when the bounded preview found more rows than it returns.
     std::size_t total_count{};
     /// References returned in deterministic projection insertion order.
     std::vector<Reference> references;
+    /// Whether total_count is exact. Listing previews can leave this false for high-fan-in addresses.
+    bool total_count_is_exact{true};
 };
 
 /// Resolves legacy data-plus-access rows to their precise Ghidra-compatible data reference kind.

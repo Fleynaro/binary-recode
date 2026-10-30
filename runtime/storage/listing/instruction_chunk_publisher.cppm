@@ -23,6 +23,9 @@ namespace format_versions = recode::runtime::storage::format_versions;
 /// Stores one bounded record extension containing exact typed listing facts for the current query reader.
 inline constexpr std::uint16_t instruction_chunk_listing_snapshot_extension{
     std::to_underlying(InstructionChunkExtensionKind::listing_projection_snapshot)};
+/// Compact projection-only flow facts avoid parsing every instruction's JSON listing snapshot during replay.
+inline constexpr std::uint16_t instruction_chunk_listing_flow_extension{
+    std::to_underlying(InstructionChunkExtensionKind::listing_flow_projection_snapshot)};
 /// Versioned object namespace separating canonical listing chunks from other project objects.
 inline constexpr std::string_view instruction_chunk_object_namespace{"instruction-chunk"};
 /// Schema version of the immutable listing chunk object.
@@ -110,6 +113,106 @@ public:
 
 } // namespace publisher_detail
 
+/// Holds the compact subset of listing flow needed to derive direct call/jump reference rows.
+struct ListingChunkFlowSnapshot final {
+    /// Decoded architectural flow classification recorded by the source instruction.
+    core::FlowKind kind{core::FlowKind::none};
+    /// Direct flow destination, absent for instructions without a direct destination.
+    std::optional<core::Address> target;
+};
+
+/// Encodes one versioned compact direct-flow snapshot stored beside the full listing JSON snapshot.
+/// @param instruction Source instruction whose exact decoder flow is retained.
+/// @return Compact extension for a direct call/jump target, empty when no direct edge is projected, or an error.
+[[nodiscard]] core::Result<std::optional<std::vector<std::byte>>> encode_listing_flow_projection_snapshot(
+    const core::Instruction& instruction) {
+    const auto kind = instruction.flow.kind;
+    if (std::to_underlying(kind) > std::to_underlying(core::FlowKind::return_op))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument, "Listing flow kind is outside its compact wire range"));
+    const bool direct_flow = kind == core::FlowKind::branch || kind == core::FlowKind::conditional_branch ||
+                             kind == core::FlowKind::conditional_call || kind == core::FlowKind::call;
+    if (!direct_flow || !instruction.flow.target)
+        return std::optional<std::vector<std::byte>>{};
+    const auto target_space = instruction.flow.target->space.name();
+    if (target_space.empty() || target_space.size() > std::numeric_limits<std::uint16_t>::max())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "Listing flow target address space is empty or exceeds its compact wire bound"));
+    std::vector<std::byte> payload;
+    payload.reserve(5U + sizeof(std::uint64_t) + target_space.size());
+    payload.push_back(std::byte{1U});
+    payload.push_back(static_cast<std::byte>(std::to_underlying(kind)));
+    payload.push_back(std::byte{1U});
+    for (std::size_t index{}; index < sizeof(std::uint64_t); ++index) {
+        const auto shift = static_cast<unsigned>(index * 8U);
+        payload.push_back(static_cast<std::byte>((instruction.flow.target->offset >> shift) & 0xffU));
+    }
+    const auto encoded_space_size = static_cast<std::uint16_t>(target_space.size());
+    payload.push_back(static_cast<std::byte>(encoded_space_size & 0xffU));
+    payload.push_back(static_cast<std::byte>((encoded_space_size >> 8U) & 0xffU));
+    for (const auto value : target_space)
+        payload.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+    return std::optional<std::vector<std::byte>>{std::move(payload)};
+}
+
+/// Reads the optional compact flow snapshot while preserving old chunks that predate this extension.
+/// @param record Decoded listing boundary and extension set.
+/// @param source_space Address space used when the target-space string was elided as equal to the source.
+/// @return Snapshot when present, empty optional for a legacy JSON-only chunk, or an integrity diagnostic.
+[[nodiscard]] core::Result<std::optional<ListingChunkFlowSnapshot>> decode_listing_flow_projection_snapshot(
+    const InstructionChunkRecord& record, std::string_view source_space) {
+    const auto extension = std::ranges::find(record.extensions, instruction_chunk_listing_flow_extension,
+                                              &std::pair<std::uint16_t, std::vector<std::byte>>::first);
+    if (extension == record.extensions.end())
+        return std::optional<ListingChunkFlowSnapshot>{};
+    const auto& bytes = extension->second;
+    if (bytes.size() < 5U || std::to_integer<std::uint8_t>(bytes[0]) != 1U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Listing chunk compact flow snapshot has an invalid version or length"));
+    const auto kind_value = std::to_integer<std::uint8_t>(bytes[1]);
+    if (kind_value > std::to_underlying(core::FlowKind::return_op))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Listing chunk compact flow snapshot has an unsupported flow kind"));
+    const auto target_present = std::to_integer<std::uint8_t>(bytes[2]);
+    if (target_present > 1U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Listing chunk compact flow snapshot has an invalid target flag"));
+    std::size_t position{3U};
+    std::uint64_t target_offset{};
+    if (target_present != 0U) {
+        if (bytes.size() < position + sizeof(target_offset) + sizeof(std::uint16_t))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing chunk compact flow target is truncated"));
+        for (std::size_t index{}; index < sizeof(target_offset); ++index)
+            target_offset |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(bytes[position + index]))
+                             << static_cast<unsigned>(index * 8U);
+        position += sizeof(target_offset);
+    }
+    if (bytes.size() < position + sizeof(std::uint16_t))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Listing chunk compact flow target-space length is truncated"));
+    const auto target_space_size = static_cast<std::size_t>(std::to_integer<std::uint8_t>(bytes[position])) |
+                                   (static_cast<std::size_t>(std::to_integer<std::uint8_t>(bytes[position + 1U])) << 8U);
+    position += sizeof(std::uint16_t);
+    if (bytes.size() != position + target_space_size || (target_present == 0U && target_space_size != 0U))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Listing chunk compact flow target-space payload is malformed"));
+    ListingChunkFlowSnapshot result;
+    result.kind = static_cast<core::FlowKind>(kind_value);
+    if (target_present != 0U) {
+        const auto target_space = target_space_size == 0U
+                                      ? source_space
+                                      : std::string_view{reinterpret_cast<const char*>(bytes.data() + position),
+                                                         target_space_size};
+        if (target_space.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Listing chunk compact flow target has no address space"));
+        result.target = core::Address{core::AddressSpaceId{std::string{target_space}}, target_offset};
+    }
+    return std::optional<ListingChunkFlowSnapshot>{std::move(result)};
+}
+
 /// Publishes one already bounded scope object and then returns its durable event draft.
 /// @param store Project object store that atomically publishes and verifies the chunk bytes.
 /// @param project Project whose scope is being materialized.
@@ -141,6 +244,8 @@ publish_instruction_chunk(objects::ObjectStore& store, const core::ProjectId& pr
         return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
                                       "Listing chunk publication exceeds the 16 KiB scope record capacity"),
                     "validate_record_count");
+    auto chunk_header = header;
+    chunk_header.feature_flags |= instruction_chunk_feature_compact_flow_projection;
     std::vector<InstructionChunkRecord> records;
     records.reserve(instructions.size());
     for (const auto& instruction : instructions) {
@@ -166,9 +271,14 @@ publish_instruction_chunk(objects::ObjectStore& store, const core::ProjectId& pr
         for (const auto value : snapshot)
             encoded_snapshot.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
         record.extensions.emplace_back(instruction_chunk_listing_snapshot_extension, std::move(encoded_snapshot));
+        const auto compact_flow = encode_listing_flow_projection_snapshot(instruction);
+        if (!compact_flow)
+            return fail(compact_flow.error(), "encode_flow_projection_snapshot");
+        if (*compact_flow)
+            record.extensions.emplace_back(instruction_chunk_listing_flow_extension, std::move(**compact_flow));
         records.push_back(std::move(record));
     }
-    auto chunk = InstructionChunk::create(header, {}, std::move(records));
+    auto chunk = InstructionChunk::create(std::move(chunk_header), {}, std::move(records));
     if (!chunk)
         return fail(chunk.error(), "validate_chunk");
     auto bytes = chunk->serialize();

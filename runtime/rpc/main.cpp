@@ -6,12 +6,10 @@ import recode.runtime.rpc.backend_service;
 import recode.runtime.rpc.http_server;
 import recode.runtime.rpc.server;
 import recode.runtime.rpc.transport;
-import recode.runtime.rpc.service.source.tree;
 import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
-namespace source = recode::runtime::rpc::service::source;
 namespace storage = recode::runtime::storage;
 
 /// Runs stdio JSON-RPC and the authenticated HTTP RPC listener in one backend process.
@@ -32,33 +30,7 @@ int main(int argc, char** argv) {
     }
     // Resolve backend telemetry before service construction so its kill switch and local logging settings apply.
     initialize("recode-backend", environment_file);
-    const auto function_generation_configuration = source::load_function_generation_configuration(environment_file);
     const auto sqlite_configuration = storage::load_sqlite_runtime_configuration(environment_file);
-    {
-        telemetry::Span span{"backend.configuration.function_generation_limit", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "rpc"};
-        span.attribute("recode.source.tree.generation_limit_source",
-                       source::function_generation_limit_source_name(function_generation_configuration.source));
-        span.attribute("recode.source.tree.generation_limit_invalid_override",
-                       function_generation_configuration.invalid_override);
-        span.result(function_generation_configuration.invalid_override ? "invalid_fallback"
-                     : function_generation_configuration.source == source::FunctionGenerationLimitSource::default_value
-                         ? "default"
-                         : "configured");
-    }
-    if (function_generation_configuration.invalid_override) {
-        // Do not log the malformed raw value; the fixed key and fallback are sufficient for local repair.
-        telemetry::log(telemetry::Severity::warning, "rpc",
-                       "Invalid automatic function-generation limit; the default threshold will be used",
-                       std::array{telemetry::Field{"recode.configuration.key",
-                                                    std::string{source::automatic_function_generation_limit_environment_variable}},
-                                  telemetry::Field{"recode.configuration.source",
-                                                   std::string{source::function_generation_limit_source_name(
-                                                       function_generation_configuration.source)}},
-                                  telemetry::Field{"recode.configuration.fallback",
-                                                   static_cast<std::int64_t>(
-                                                       source::automatic_function_generation_limit)}});
-    }
     {
         telemetry::Span span{"backend.configuration.sqlite", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
@@ -115,7 +87,7 @@ int main(int argc, char** argv) {
 
     Transport::configure_binary_stdio();
     Transport transport{std::cin, std::cout, std::cerr};
-    BackendService service{function_generation_configuration, sqlite_configuration};
+    BackendService service{DebuggerSessionHosting::managed_workers, sqlite_configuration};
     Server* active_server = nullptr;
     Server server{transport,
                   [&](std::string_view method, const JsonValue& params) { return service.handle(method, params); }};
@@ -139,11 +111,20 @@ int main(int argc, char** argv) {
     });
     HttpServer http_server{server};
     int exit_code = 1;
+    std::string lifecycle_result = "startup_failed";
     try {
         http_server.start();
         exit_code = server.run();
+        lifecycle_result = "rpc_server_returned";
     } catch (const std::exception& error) {
         transport.log(error.what());
+        lifecycle_result = "exception";
+    }
+    {
+        telemetry::Span span{"backend.rpc_lifecycle.exit", telemetry::make_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.backend.exit_code", static_cast<std::int64_t>(exit_code));
+        span.result(lifecycle_result);
     }
     http_server.stop();
     service.shutdown_trace_recording();

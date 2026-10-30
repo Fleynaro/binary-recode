@@ -67,7 +67,7 @@ $expected = [ordered]@{
     CMAKE_TOOLCHAIN_FILE = $vcpkgToolchain
     VCPKG_TARGET_TRIPLET = 'x64-windows'
     CMAKE_BUILD_TYPE = $env:BUILD_CONFIG
-    BUILD_TESTING = $env:RUN_TESTS
+    BUILD_TESTING = $env:BUILD_TESTING_VALUE
     RECODE_ENABLE_VTUNE_PROFILING = $env:PROFILE_CMAKE_OPTION
     RECODE_DISABLE_PDB = Get-RecodeDisablePdbValue
 }

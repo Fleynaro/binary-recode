@@ -25,6 +25,8 @@ struct GeneratedSourceTextContext final {
     std::function<std::string(std::string_view)> source_type_spelling;
     /// Callback that builds a declaration for the selected data type.
     std::function<std::string(std::string_view, std::string)> source_type_declaration;
+    /// Callback that resolves one type's generated header through its stable file identity.
+    std::function<std::optional<std::string>(std::string_view)> find_type_file_path;
 };
 
 /// Produces deterministic C++ text for canonical type files and generated global declarations.
@@ -50,14 +52,16 @@ public:
     /// @param context Rendering context containing bindings and an optional prebuilt identity index.
     /// @param type_id Stable canonical data-type identity to locate.
     /// @return Project-relative path when the type owns a generated header, or an empty optional otherwise.
-    [[nodiscard]] static std::optional<std::string_view> type_file_path(
+    [[nodiscard]] static std::optional<std::string> type_file_path(
         const GeneratedSourceTextContext& context, std::string_view type_id) {
         if (!context.type_file_paths_by_id.empty()) {
             const auto found = context.type_file_paths_by_id.find(std::string{type_id});
-            if (found == context.type_file_paths_by_id.end())
-                return std::nullopt;
-            return found->second;
+            if (found != context.type_file_paths_by_id.end())
+                return found->second;
         }
+        if (context.find_type_file_path)
+            if (const auto path = context.find_type_file_path(type_id))
+                return path;
         for (const auto& binding : context.data_type_files)
             if (std::ranges::find(binding.type_ids, type_id) != binding.type_ids.end())
                 return binding.relative_path;
@@ -553,7 +557,8 @@ public:
     [[nodiscard]] static std::vector<std::string>
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
                                   const GeneratedSourceTextContext& context) {
-        if (context.data_type_files.empty())
+        if (context.data_type_files.empty() && context.type_file_paths_by_id.empty() &&
+            !context.find_type_file_path)
             return {};
 
         std::set<std::string> referenced_types;
@@ -608,9 +613,10 @@ public:
                 include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
-        for (const auto& binding : bindings) {
-            if (binding.id != "type-file.primitives")
-                continue;
+        const auto primitive_binding = std::ranges::find(bindings, "type-file.primitives",
+                                                          &core::DataTypeFileBinding::id);
+        if (primitive_binding != bindings.end()) {
+            const auto& binding = *primitive_binding;
             const bool used_in_declaration = std::ranges::any_of(binding.type_ids, [&](const auto& type_id) {
                 const auto type = context.find_type(type_id);
                 return type && contains_identifier(source_declaration, type->name);

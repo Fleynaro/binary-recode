@@ -9,6 +9,7 @@ export module recode.runtime.project.software_model_reference_tests;
 import recode.core;
 import recode.core.events.code;
 import recode.core.events.function;
+import recode.core.events.reference;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.projection;
@@ -205,6 +206,89 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     EXPECT_EQ(projection.references_from(call_source).size(), 1U);
 }
 
+/// Verifies XREF views prefer the active decoded flow over an analyzer-imported duplicate route.
+TEST(SoftwareModelReferenceProjection, ListingXrefsCollapseAnalyzerRowsSupersededByActiveInstructionFlow) {
+    constexpr std::string_view producer{"legacy.ghidra-reference-import"};
+    const auto project = core::ProjectId{"listing-xref-canonical-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto source = core::Address{ram, 0x1000U};
+    const auto target = core::Address{ram, 0x2000U};
+    const auto same_kind_source = core::Address{ram, 0x3000U};
+    const auto same_kind_target = core::Address{ram, 0x4000U};
+    const auto listing_event = commit_envelope(
+        core::events::listing_state_changed(project, make_listing(source, core::FlowKind::branch, target, false, 5U),
+                                            core::CorrelationId{"listing-xref-canonical-flow"}),
+        1U);
+    const auto same_kind_listing_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(same_kind_source, core::FlowKind::conditional_branch, same_kind_target, false, 2U),
+            core::CorrelationId{"listing-xref-same-kind-flow"}),
+        2U);
+    // Imported analysis can either misclassify a route or duplicate the selected decode exactly.
+    const std::vector<core::Reference> imported_references{
+        make_analyzer_reference("xref-resource", producer, source, target, core::ReferenceKind::unconditional_call,
+                                core::ReferenceAccess::unspecified, std::nullopt),
+        make_analyzer_reference("xref-resource", producer, same_kind_source, same_kind_target,
+                                core::ReferenceKind::conditional_jump, core::ReferenceAccess::unspecified,
+                                std::nullopt)};
+    const auto reference_draft = core::events::analyzer_reference_set_state_changed(
+        project, "xref-resource", std::string{producer}, "ghidra-reference-import.v1", "xref-readset",
+        imported_references, core::CorrelationId{"listing-xref-canonical-import"});
+    ASSERT_TRUE(reference_draft) << (reference_draft ? "" : reference_draft.error().message);
+    const auto reference_event = commit_envelope(std::move(*reference_draft), 3U);
+
+    const auto directory = reference_test_directory("listing-xref-canonical");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, listing_event));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, same_kind_listing_event));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, reference_event));
+
+    const auto query = projection_store->reference_query();
+    ASSERT_NE(query, nullptr);
+    const auto stored_routes = query->page_from(source, 0U, 8U);
+    ASSERT_TRUE(stored_routes);
+    EXPECT_EQ(stored_routes->total_count, 2U);
+    const auto incoming = query->page_to(target, 0U, 8U);
+    ASSERT_TRUE(incoming);
+    ASSERT_EQ(incoming->total_count, 1U);
+    ASSERT_EQ(incoming->references.size(), 1U);
+    EXPECT_TRUE(incoming->references.front().id.value().starts_with("listing-flow-reference.v1:"));
+    EXPECT_EQ(incoming->references.front().kind, core::ReferenceKind::unconditional_jump);
+    const auto same_kind_incoming = query->page_to(same_kind_target, 0U, 8U);
+    ASSERT_TRUE(same_kind_incoming);
+    ASSERT_EQ(same_kind_incoming->total_count, 1U);
+    ASSERT_EQ(same_kind_incoming->references.size(), 1U);
+    EXPECT_EQ(same_kind_incoming->references.front().kind, core::ReferenceKind::conditional_jump);
+
+    const std::array targets{target, same_kind_target};
+    const auto previews = query->pages_to(targets, 0U, 8U);
+    ASSERT_TRUE(previews);
+    ASSERT_EQ(previews->size(), 2U);
+    ASSERT_TRUE(previews->front().total_count_is_exact);
+    ASSERT_EQ(previews->front().total_count, 1U);
+    ASSERT_EQ(previews->front().references.size(), 1U);
+    EXPECT_EQ(previews->front().references.front().kind, core::ReferenceKind::unconditional_jump);
+    ASSERT_EQ(previews->back().total_count, 1U);
+    ASSERT_EQ(previews->back().references.size(), 1U);
+    EXPECT_EQ(previews->back().references.front().kind, core::ReferenceKind::conditional_jump);
+
+    const std::array sources{source, same_kind_source};
+    const auto flow_pages = query->flow_pages_from(sources, 0U, 8U);
+    ASSERT_TRUE(flow_pages);
+    ASSERT_EQ(flow_pages->size(), 2U);
+    ASSERT_EQ(flow_pages->front().total_count, 1U);
+    ASSERT_EQ(flow_pages->front().references.size(), 1U);
+    EXPECT_EQ(flow_pages->front().references.front().kind, core::ReferenceKind::unconditional_jump);
+    ASSERT_EQ(flow_pages->back().total_count, 1U);
+    ASSERT_EQ(flow_pages->back().references.size(), 1U);
+    EXPECT_EQ(flow_pages->back().references.front().kind, core::ReferenceKind::conditional_jump);
+    const auto incoming_count = query->count_to(target);
+    ASSERT_TRUE(incoming_count);
+    EXPECT_EQ(*incoming_count, 1U);
+}
+
 /// Verifies a retained live-query facade opens current SQLite state without keeping a reader transaction across commits.
 TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProjectionCommits) {
     const auto project = core::ProjectId{"live-reference-reader-project"};
@@ -239,6 +323,66 @@ TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProj
     ASSERT_TRUE(second_page);
     ASSERT_EQ(second_page->total_count, 1U);
     EXPECT_EQ(second_page->references.front().kind, core::ReferenceKind::unconditional_call);
+
+    const std::array source_batch{first_source, second_source};
+    const auto source_pages = live_query->pages_from(source_batch, 0U, 8U);
+    ASSERT_TRUE(source_pages);
+    ASSERT_EQ(source_pages->size(), source_batch.size());
+    EXPECT_EQ((*source_pages)[0U].total_count, 1U);
+    EXPECT_EQ((*source_pages)[0U].references.front().kind, core::ReferenceKind::unconditional_jump);
+    EXPECT_EQ((*source_pages)[1U].total_count, 1U);
+    EXPECT_EQ((*source_pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
+}
+
+/// Verifies incoming Listing previews return bounded counts and the first eight references in stable event order.
+TEST(SoftwareModelReferenceProjection, BatchedTargetPreviewsReturnBoundedCountsAndStableTopEight) {
+    const auto project = core::ProjectId{"target-reference-preview-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto target = core::Address{ram, 0x9000U};
+    const auto second_target = core::Address{ram, 0x9100U};
+    const auto directory = reference_test_directory("target-preview");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+
+    for (std::uint64_t index{}; index < 10U; ++index) {
+        const auto source = core::Address{ram, 0x8000U + index * 0x10U};
+        const auto event = commit_envelope(
+            core::events::listing_state_changed(
+                project, make_listing(source, core::FlowKind::branch, target, false, 2U),
+                core::CorrelationId{"target-reference-preview-" + std::to_string(index)}),
+            index + 1U);
+        ASSERT_TRUE(persist_and_apply(*projection_store, projection, event));
+    }
+    const auto second_target_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(core::Address{ram, 0x8200U}, core::FlowKind::call, second_target, false, 5U),
+            core::CorrelationId{"target-reference-preview-second-target"}),
+        11U);
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, second_target_event));
+
+    const auto query = projection_store->reference_query();
+    ASSERT_NE(query, nullptr);
+    const std::array targets{target, second_target, target};
+    const auto pages = query->pages_to(targets, 0U, 8U);
+    ASSERT_TRUE(pages);
+    ASSERT_EQ(pages->size(), targets.size());
+    EXPECT_EQ((*pages)[0U].total_count, 8U);
+    EXPECT_FALSE((*pages)[0U].total_count_is_exact);
+    EXPECT_EQ((*pages)[0U].references.size(), 8U);
+    EXPECT_EQ((*pages)[1U].total_count, 1U);
+    EXPECT_EQ((*pages)[1U].references.size(), 1U);
+    EXPECT_EQ((*pages)[2U].total_count, 8U);
+    EXPECT_FALSE((*pages)[2U].total_count_is_exact);
+    EXPECT_EQ((*pages)[2U].references.size(), 8U);
+
+    const auto all_references = projection.references_to(target);
+    ASSERT_EQ(all_references.size(), 10U);
+    for (std::size_t index{}; index < 8U; ++index) {
+        EXPECT_EQ((*pages)[0U].references[index].id, all_references[index].id);
+        EXPECT_EQ((*pages)[2U].references[index].id, all_references[index].id);
+    }
+    EXPECT_EQ((*pages)[1U].references.front().kind, core::ReferenceKind::unconditional_call);
 }
 
 /// Verifies schema-one analyzer reference history is rejected instead of being upcast into the active typed model.
@@ -514,6 +658,25 @@ TEST(SoftwareModelReferenceProjection, MultipartReferenceManifestKeepsOldRowsVis
         project, set_id, 0U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
         "readset-new", first_rows, correlation);
     ASSERT_TRUE(first_part) << (first_part ? "" : first_part.error().message);
+    const auto compatibility_base = core::events::analyzer_reference_set_state_changed(
+        project, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new", "readset-new",
+        first_rows, correlation);
+    ASSERT_TRUE(compatibility_base) << (compatibility_base ? "" : compatibility_base.error().message);
+    auto compatibility_fields = core::events::decode_fields(compatibility_base->payload);
+    compatibility_fields["payload_schema"] = "analyzer-reference-set-part.v1";
+    compatibility_fields["publication_id"] = set_id;
+    compatibility_fields["part_index"] = "0";
+    compatibility_fields["part_count"] = "2";
+    EXPECT_EQ(first_part->payload, core::events::encode_fields(compatibility_fields));
+    const auto decoded_first_part = core::events::decode_analyzer_reference_set_part(
+        core::events::analyzer_reference_set_part_event_type,
+        core::events::analyzer_reference_part_event_schema_version, first_part->payload);
+    ASSERT_TRUE(decoded_first_part) << (decoded_first_part ? "" : decoded_first_part.error().message);
+    EXPECT_EQ(decoded_first_part->set_id, set_id);
+    EXPECT_EQ(decoded_first_part->part_index, 0U);
+    EXPECT_EQ(decoded_first_part->part_count, 2U);
+    ASSERT_EQ(decoded_first_part->rows.references.size(), 1U);
+    EXPECT_EQ(decoded_first_part->rows.references.front().id, first_reference.id);
     const auto second_part = core::events::analyzer_reference_set_part(
         project, set_id, 1U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
         "readset-new", second_rows, correlation);

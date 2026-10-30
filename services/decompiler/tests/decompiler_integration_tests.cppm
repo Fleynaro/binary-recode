@@ -3204,6 +3204,33 @@ TEST(DecompilerExamples, X64FastcallAndThiscallUseDifferentSmallAggregateRules) 
     EXPECT_EQ(thiscall_result.recovered_prototype.return_storage->offset, 0U); // Small returns stay in RAX here.
 }
 
+/// Preserves an explicit receiver marker when the selected native calling-convention model has no this-pointer rule.
+TEST(DecompilerLowPcode, RetainsExplicitThisPointerRoleInRecoveredPrototype) {
+    constexpr std::uint64_t entry = 0x140001180U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription object_type;
+    object_type.name = "Object";
+    object_type.size = 8U;
+    object_type.alignment = 8U;
+    object_type.kind = TypeKind::structure;
+    auto receiver = parameter("this", "Object *", Storage{"registers", 0x10U, 8U});
+    receiver.this_pointer = true;
+    ProviderContext metadata = MetadataBuilder{}
+                                   .type(std::move(object_type))
+                                   .type(pointer_type("Object *", "Object"))
+                                   .prototype(entry, make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                                                    {std::move(receiver)}))
+                                   .build();
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "receiver_marker", std::move(metadata));
+
+    ASSERT_TRUE(run.has_value());
+    ASSERT_EQ(run->result.recovered_prototype.parameters.size(), 1U);
+    EXPECT_TRUE(run->result.recovered_prototype.parameters.front().this_pointer);
+}
+
 /// Verifies Windows x64 uses its two-byte wchar_t size when selecting wide string-copy recovery.
 TEST(DecompilerExamples, X64WindowsWcharWidthMatchesCompilerSpecification) {
     constexpr std::uint64_t entry = 0x140001190;

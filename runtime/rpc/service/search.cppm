@@ -241,21 +241,12 @@ public:
         };
         std::map<std::string, std::vector<SearchCandidate>> pages;
         std::map<std::string, std::int64_t> category_counts;
-        // Timestamp lookups otherwise open one SQLite read snapshot per matching entity. Pin one revision for the
-        // complete search so ranking and type enumeration share a single transaction and do not serialize thousands
-        // of tiny connection/snapshot setups through the RPC dispatcher.
+        // Pin one revision for the complete search so ranking, entity pages, and derived-global timestamps share one
+        // stable projection view.
         const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
-        std::unordered_map<std::string, std::uint64_t> modified_at_by_entity;
-        const auto entity_last_modified = [&query_view, &modified_at_by_entity](std::string_view id) {
-            if (!query_view)
-                return std::uint64_t{};
-            // Fields share their owning type's timestamp; memoizing it keeps empty-query counts from issuing one SQL
-            // history lookup per field while preserving the same stable ordering value for every field result.
-            const auto [timestamp, inserted] = modified_at_by_entity.try_emplace(std::string{id}, 0U);
-            if (inserted)
-                timestamp->second = query_view->last_modified_at(id).value_or(0);
-            return timestamp->second;
-        };
+        std::size_t generated_global_cache_scan_count{};
+        std::size_t generated_global_cache_match_count{};
+        std::size_t generated_global_timestamp_batch_count{};
         const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
                                     bool record_category_count = true) {
             const auto& kind = result.at("kind").string();
@@ -282,56 +273,6 @@ public:
         };
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
-        };
-        /// Streams a complete imported entity family while retaining only one bounded page at a time.
-        /// @param kind Normalized migration family to search, such as `string` or `bookmark`.
-        /// @param visit Consumer receiving one source identity and parsed normalized payload at a time.
-        /// @throws RpcError if a page, import identity, or payload violates the migration query contract.
-        const auto for_each_migration_entity = [&](std::string_view kind, auto&& visit) {
-            if (!query_view)
-                return;
-            std::string after_source_id;
-            std::size_t consumed{};
-            std::optional<std::size_t> expected_total;
-            std::optional<std::string> expected_import;
-            std::optional<std::string> expected_format;
-            while (!expected_total || consumed < *expected_total) {
-                const auto page = query_view->migration_entity_page_after_source_id(
-                    kind, after_source_id, core::contracts::maximum_migration_entity_page_size);
-                if (!page)
-                    throw RpcError{-32001, "Global " + std::string{kind} + " search failed: " + page.error().message};
-                if (page->kind != kind || page->after_source_id != after_source_id ||
-                    (expected_total && page->total_count != *expected_total) ||
-                    (expected_import && page->import_id != *expected_import) ||
-                    (expected_format && page->format_id != *expected_format))
-                    throw RpcError{-32001, "The imported " + std::string{kind} + " page changed during search."};
-                expected_total = page->total_count;
-                expected_import = page->import_id;
-                expected_format = page->format_id;
-                if (page->entities.empty()) {
-                    if (consumed != *expected_total)
-                        throw RpcError{-32001, "The imported " + std::string{kind} +
-                                                   " keyset ended before its declared total."};
-                    break;
-                }
-                if (page->entities.size() > *expected_total - consumed)
-                    throw RpcError{-32001, "The imported " + std::string{kind} + " keyset exceeds its total."};
-                for (const auto& entity : page->entities) {
-                    if (entity.kind != kind || entity.source_id.empty() || entity.source_id <= after_source_id)
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has invalid identity."};
-                    JsonValue payload;
-                    try {
-                        payload = JsonValue::parse(entity.payload_json);
-                    } catch (const std::exception&) {
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has malformed JSON."};
-                    }
-                    if (!payload.is_object())
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " payload is not an object."};
-                    std::invoke(visit, entity.source_id, payload, *expected_format);
-                    after_source_id = entity.source_id;
-                }
-                consumed += page->entities.size();
-            }
         };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
@@ -393,75 +334,33 @@ public:
             auto selected = query_view->project_model_function_text_search_page(request);
             if (selected) {
                 const auto total = static_cast<std::int64_t>(selected->total_count);
-                // Compact imports keep function payloads in the migration projection, outside SQLite's native-event search index.
-                if (total == 0 && !context_.functions.empty()) {
-                    for (const auto& function : context_.functions) {
-                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                        if (!query_matches(name + " " + function.key.entity.value()))
-                            continue;
-                        const auto last_modified = entity_last_modified(function.key.entity.value());
-                        // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
-                        add_result(object({{"id", function.key.entity.value()},
-                                           {"kind", "functions"},
-                                           {"entityKind", "functions"},
-                                           {"category", "internal"},
-                                           {"name", name},
-                                           {"detail", "native function"},
-                                           {"lastModified", static_cast<std::int64_t>(last_modified)},
-                                           {"navigation", object({{"kind", "listing"},
-                                                                  {"imageId", context_.image_id},
-                                                                  {"address", context_.address_string(function.key.entry)}})}}));
-                    }
-                } else {
-                    category_counts[std::string{function_bucket}] += total;
-                    for (const auto& match : selected->rows) {
-                        const auto& function = match.function;
-                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-                        // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
-                        add_result(object(
-                                       {{"id", function.key.entity.value()},
-                                        {"kind", "functions"},
-                                        {"entityKind", "functions"},
-                                        {"category", "internal"},
-                                        {"name", name},
-                                        {"detail", "native function"},
-                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                                        {"navigation", object({{"kind", "listing"},
-                                                               {"imageId", context_.image_id},
-                                                               {"address", context_.address_string(function.key.entry)}})}}),
-                                   {}, {}, false);
-                    }
+                // Function names, qualified names, and IDs are represented by the SQLite history FTS projection.
+                // Keep empty-result searches on that index too; walking the retained catalog made a miss O(functions).
+                span.attribute("recode.search.function_catalog_scan_count", std::int64_t{0});
+                span.attribute("recode.search.function_search_source", "sqlite_projection");
+                category_counts[std::string{function_bucket}] += total;
+                for (const auto& match : selected->rows) {
+                    const auto& function = match.function;
+                    const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                    // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                    add_result(object(
+                                   {{"id", function.key.entity.value()},
+                                    {"kind", "functions"},
+                                    {"entityKind", "functions"},
+                                    {"category", "internal"},
+                                    {"name", name},
+                                    {"detail", "native function"},
+                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                    {"navigation", object({{"kind", "listing"},
+                                                           {"imageId", context_.image_id},
+                                                           {"address", context_.address_string(function.key.entry)}})}}),
+                               {}, {}, false);
                 }
             } else {
                 throw RpcError{-32001, "Global function search failed: " + selected.error().message};
             }
         } else if (filter == "all" || filter == "functions") {
             throw RpcError{-32001, "Global function search requires a pinned SQLite project query"};
-        }
-        if (filter == "all" || filter == "globals") {
-            const auto generated_globals = context_.generated_global_symbols();
-            if (generated_globals) {
-                // A retained handle keeps the global-symbol map and its budget lease alive through response assembly.
-                for (const auto& [id, global] : *generated_globals) {
-                    const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
-                    const auto address_text = context_.address_string(address);
-                    const auto key = global_location_key(global.space, global.address);
-                    if (!query_matches(global.name + " " + id + " " + address_text))
-                        continue;
-                    if (!indexed_global_locations.insert(key).second)
-                        continue;
-                    add_result(object({{"id", id},
-                                       {"kind", "globals"},
-                                       {"entityKind", "globals"},
-                                       {"dependencyEntityId", "global." + global.space + "." + address_text},
-                                       {"name", global.name},
-                                       {"detail", "global variable at " + address_text},
-                                       {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", context_.image_id},
-                                                              {"address", address_text}})}}), {}, {}, false);
-                }
-            }
         }
         if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
             core::contracts::ProjectModelSymbolTextSearchRequest request;
@@ -520,16 +419,93 @@ public:
         } else if (filter == "all" || filter == "functions" || filter == "globals") {
             throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
         }
+        if ((filter == "all" || filter == "globals") && (page_category.empty() || page_category == "globals") &&
+            !lowered_query.empty()) {
+            // Empty-query pages already come from the indexed canonical symbol tables. Walking the derived artifact
+            // cache there would duplicate those rows and used to issue one event-history query per cached global.
+            // Text searches retain artifact-only aliases, but resolve timestamps in bounded set-oriented batches.
+            const auto generated_globals = context_.generated_global_symbols();
+            if (generated_globals) {
+                using GeneratedGlobal = recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+                constexpr auto timestamp_batch_limit =
+                    core::contracts::maximum_entity_last_modified_batch_size;
+                std::vector<const GeneratedGlobal*> pending_globals;
+                pending_globals.reserve(timestamp_batch_limit);
+                const auto flush_generated_globals = [&] {
+                    if (pending_globals.empty())
+                        return;
+                    std::vector<std::string> entity_ids;
+                    entity_ids.reserve(pending_globals.size());
+                    for (const auto* global : pending_globals)
+                        entity_ids.push_back(global->id);
+
+                    std::vector<std::uint64_t> timestamps(pending_globals.size(), 0U);
+                    ++generated_global_timestamp_batch_count;
+                    const auto selected_timestamps = query_view->last_modified_at_batch(entity_ids, "symbol");
+                    if (selected_timestamps) {
+                        timestamps = std::move(*selected_timestamps);
+                    } else {
+                        // Derived globals remain searchable even if optional history timestamps are unavailable.
+                        telemetry::log(telemetry::Severity::warning, "search",
+                                       "Generated global timestamps could not be loaded as a batch",
+                                       std::array{telemetry::Field{"recode.error.category",
+                                                                   std::string{"generated_global_timestamps"}},
+                                                  telemetry::Field{"recode.search.generated_global.batch_size",
+                                                                   static_cast<std::int64_t>(pending_globals.size())}});
+                    }
+
+                    for (std::size_t index{}; index < pending_globals.size(); ++index) {
+                        const auto& global = *pending_globals[index];
+                        const auto address_text = context_.address_string(
+                            core::Address{core::AddressSpaceId{global.space}, global.address});
+                        add_result(object({{"id", global.id},
+                                           {"kind", "globals"},
+                                           {"entityKind", "globals"},
+                                           {"dependencyEntityId", "global." + global.space + "." + address_text},
+                                           {"name", global.name},
+                                           {"detail", "global variable at " + address_text},
+                                           {"lastModified", static_cast<std::int64_t>(timestamps[index])},
+                                           {"navigation", object({{"kind", "listing"},
+                                                                  {"imageId", context_.image_id},
+                                                                  {"address", address_text}})}}), {}, {}, false);
+                    }
+                    pending_globals.clear();
+                };
+
+                // The retained snapshot is admitted through the shared runtime cache budget, and additional
+                // discoveries come only from the repository's 128-artifact/64-MiB LRU. Keep each timestamp request
+                // under the query contract's 500-identity cap while reusing the pinned SQLite snapshot.
+                for (const auto& [id, global] : *generated_globals) {
+                    ++generated_global_cache_scan_count;
+                    const auto address_text = context_.address_string(
+                        core::Address{core::AddressSpaceId{global.space}, global.address});
+                    if (!query_matches(global.name + " " + id + " " + address_text))
+                        continue;
+                    const auto key = global_location_key(global.space, global.address);
+                    if (!indexed_global_locations.insert(key).second)
+                        continue;
+                    ++generated_global_cache_match_count;
+                    pending_globals.push_back(&global);
+                    if (pending_globals.size() == timestamp_batch_limit)
+                        flush_generated_globals();
+                }
+                flush_generated_globals();
+            }
+        }
         if (filter == "all" || filter == "bookmarks") {
                 for (const auto& bookmark : context_.bookmarks) {
+                    const auto* bookmark_name = bookmark.find("name");
+                    const auto& name = bookmark_name != nullptr && bookmark_name->is_string()
+                                           ? bookmark_name->string()
+                                           : bookmark.at("id").string();
                     if (!lowered_query.empty() &&
-                        !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
-                                       bookmark.at("address").string()))
+                        !query_matches(bookmark.at("id").string() + " " + name + " " +
+                                       bookmark.at("comment").string() + " " + bookmark.at("address").string()))
                         continue;
                     add_result(object({{"id", bookmark.at("id")},
                                        {"kind", "bookmarks"},
                                        {"entityKind", "bookmarks"},
-                                       {"name", bookmark.at("id")},
+                                       {"name", name},
                                        {"detail", bookmark.at("address")},
                                        {"comment", bookmark.at("comment")},
                                        {"lastModified", bookmark.at("lastModified")},
@@ -537,50 +513,7 @@ public:
                                                               {"imageId", context_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
                 }
-            // Imported bookmarks belong to the immutable source snapshot, so expose them as read-only search results.
-            for_each_migration_entity("bookmark", [&](std::string_view source_id, const JsonValue& payload,
-                                                        std::string_view format_id) {
-                const auto string_value = [](const JsonValue& object_value, std::string_view key) {
-                    const auto* value = object_value.find(key);
-                    return value != nullptr && value->is_string() ? value->string() : std::string{};
-                };
-                std::string category = string_value(payload, "category");
-                std::string comment = string_value(payload, "comment");
-                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
-                    for (const auto& field : fields->array()) {
-                        if (!field.is_object())
-                            continue;
-                        const auto name = string_value(field, "name");
-                        const auto* values = field.find("value");
-                        if (values == nullptr || !values->is_array() || values->array().empty() ||
-                            !values->array().front().is_string())
-                            continue;
-                        if (name == "Category")
-                            category = values->array().front().string();
-                        else if (name == "Comment")
-                            comment = values->array().front().string();
-                    }
-                }
-                const auto address = string_value(payload, "address");
-                const std::string visible_name = !comment.empty() ? comment
-                                                : !category.empty() ? category
-                                                                    : std::string{source_id};
-                if (!query_matches(std::string{source_id} + " " + visible_name + " " + category + " " + address))
-                    return;
-                const auto id = "migration:" + std::string{format_id} + ":bookmark:" + std::string{source_id};
-                add_result(object({{"id", id},
-                                   {"kind", "bookmarks"},
-                                   {"entityKind", "bookmarks"},
-                                   {"name", visible_name},
-                                   {"detail", (category.empty() ? std::string{} : category + " | ") + address},
-                                   {"comment", comment},
-                                   {"readOnly", true},
-                                   {"lastModified", std::int64_t{0}},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address}})}}));
-            });
-            }
+        }
         if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
                     if (!lowered_query.empty() &&
@@ -789,30 +722,6 @@ public:
                                                           {"address", address_text}})}}),
                            {}, {}, false);
             }
-            // Imported string values do not create native event-index rows, so stream them through the bounded
-            // candidate sorter while preserving source identity and listing navigation.
-            for_each_migration_entity("string", [&](std::string_view source_id, const JsonValue& payload,
-                                                      std::string_view format_id) {
-                const auto* value = payload.find("string_value");
-                const auto* address_value = payload.find("address");
-                if (value == nullptr || !value->is_string() || address_value == nullptr ||
-                    !address_value->is_string() || value->string().empty())
-                    return;
-                const auto& text = value->string();
-                const auto& address = address_value->string();
-                if (!query_matches(text + " " + address + " " + std::string{source_id}))
-                    return;
-                const auto id = "migration:" + std::string{format_id} + ":string:" + std::string{source_id};
-                add_result(object({{"id", id},
-                                   {"kind", "strings"},
-                                   {"entityKind", "strings"},
-                                   {"name", text},
-                                   {"detail", "string at " + address},
-                                   {"lastModified", std::int64_t{0}},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address}})}}));
-            });
         }
         for (auto& [bucket, page] : pages) {
             static_cast<void>(bucket);
@@ -847,6 +756,12 @@ public:
             span.attribute("recode.search.category." + category + ".matched_count", count);
         span.attribute("recode.search.watchpoint_source_available", !missing_source);
         span.attribute("recode.search.scan_complete", !missing_source);
+        span.attribute("recode.search.generated_global_cache.scan_count",
+                       static_cast<std::int64_t>(generated_global_cache_scan_count));
+        span.attribute("recode.search.generated_global_cache.match_count",
+                       static_cast<std::int64_t>(generated_global_cache_match_count));
+        span.attribute("recode.search.generated_global_cache.timestamp_batch_count",
+                       static_cast<std::int64_t>(generated_global_timestamp_batch_count));
         if (missing_source)
             span.result("missing_source");
         return object({{"requestId", request_id},
@@ -904,6 +819,137 @@ public:
         if (!context_.query) {
             span.result("no_project");
             throw RpcError{-32001, "No project is open"};
+        }
+        // Function references can be resolved from the target's reverse-reference index. Avoid building type/global
+        // catalogs or walking every function and generated artifact for this common CodeLens operation.
+        const auto function_lookup = context_.query->function_by_identity(symbol_id);
+        if (!function_lookup)
+            throw RpcError{-32001, "Unable to resolve function identity: " + function_lookup.error().message};
+        if (*function_lookup) {
+            const auto& target_function = **function_lookup;
+            const auto root = std::filesystem::path(context_.project_root) / "recode";
+            JsonValue::Array references;
+            std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
+            std::set<std::string, std::less<>> visited_function_ids;
+            std::size_t incoming_reference_count{};
+            std::size_t caller_function_count{};
+            std::size_t function_artifact_count{};
+            std::size_t function_header_map_count{};
+            telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
+                                                    telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                    "search"};
+
+            const auto append_function_references = [&](std::string_view document_path, std::string_view kind,
+                                                        const JsonValue::Array& entries) {
+                for (const auto& entry : entries) {
+                    if (entry.at("entityType").string() != "function" ||
+                        entry.at("entityId").string() != symbol_id)
+                        continue;
+                    const auto& range = entry.at("range");
+                    const auto name = entry.at("name").string();
+                    const auto* edit_target = entry.find("editTarget");
+                    const bool prototype = edit_target != nullptr && edit_target->string() == "prototype";
+                    if (prototype &&
+                        (range.at("startLine").integer() != range.at("endLine").integer() ||
+                         range.at("endCharacter").integer() - range.at("startCharacter").integer() !=
+                             static_cast<std::int64_t>(name.size())))
+                        continue;
+                    const auto path = std::string{document_path};
+                    const auto key = std::tuple{path, range.at("startLine").integer(),
+                                                range.at("startCharacter").integer(),
+                                                range.at("endLine").integer(), range.at("endCharacter").integer()};
+                    if (!seen_ranges.insert(key).second)
+                        continue;
+                    references.push_back(object({{"documentPath", path},
+                                                 {"range", range},
+                                                 {"entityType", "function"},
+                                                 {"entityId", symbol_id},
+                                                 {"name", name},
+                                                 {"isDeclaration", prototype || kind == "function-header"}}));
+                }
+            };
+
+            const auto process_function = [&](const core::FunctionSnapshot& function) {
+                const auto& function_id = function.key.entity.value();
+                if (!visited_function_ids.emplace(function_id).second)
+                    return;
+                ++caller_function_count;
+                // Reference browsing is observational. Inspect files already published by the queue; do not enqueue
+                // missing artifacts or make Go to References block on decompilation.
+                if (!context_.function_source_materialized || !context_.function_source_materialized(function_id) ||
+                    !context_.generated_function_artifact)
+                    return;
+                const auto artifact = context_.generated_function_artifact(function);
+                if (!artifact)
+                    return;
+                ++function_artifact_count;
+                const auto source_path =
+                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
+                append_function_references(source_path, "function-source", artifact->entries);
+
+                if (function_id != symbol_id || !context_.generated_function_source_map)
+                    return;
+                const auto header_path =
+                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
+                const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
+                ++function_header_map_count;
+                append_function_references(header_path, "function-header", header_map.at("entries").array());
+            };
+
+            process_function(target_function);
+            constexpr std::size_t reference_page_size{core::contracts::maximum_listing_query_page_size};
+            constexpr std::size_t owner_batch_size{core::contracts::maximum_listing_query_page_size};
+            std::size_t reference_offset{};
+            std::size_t reference_total{};
+            bool first_page{true};
+            while (first_page || reference_offset < reference_total) {
+                first_page = false;
+                const auto page = context_.query->references_to_page_checked(
+                    target_function.key.entry, reference_offset, reference_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Unable to read function references: " + page.error().message};
+                reference_total = page->total_count;
+                incoming_reference_count += page->references.size();
+                if (page->references.empty())
+                    break;
+
+                // Keep only one bounded address page and one bounded owner page live at a time. Distinct source
+                // addresses avoid resolving several operand references from the same instruction repeatedly.
+                std::vector<core::Address> source_addresses;
+                source_addresses.reserve(page->references.size());
+                std::set<std::pair<std::string, std::uint64_t>> unique_addresses;
+                for (const auto& reference : page->references) {
+                    if (reference.source.space != target_function.key.entry.space)
+                        continue;
+                    if (unique_addresses.emplace(reference.source.space.name(), reference.source.offset).second)
+                        source_addresses.push_back(reference.source);
+                }
+                for (std::size_t address_offset{}; address_offset < source_addresses.size();
+                     address_offset += owner_batch_size) {
+                    const auto batch_count = std::min(owner_batch_size, source_addresses.size() - address_offset);
+                    const auto owners = context_.query->function_candidates_containing_batch(
+                        std::span<const core::Address>{source_addresses}.subspan(address_offset, batch_count));
+                    if (!owners)
+                        throw RpcError{-32001, "Unable to resolve function reference owners: " + owners.error().message};
+                    for (const auto& owner : *owners)
+                        process_function(owner.function);
+                }
+                reference_offset += page->references.size();
+            }
+
+            function_documents_span.attribute("recode.rpc.symbol_references.function_count",
+                                              static_cast<std::int64_t>(caller_function_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.function_artifact_count",
+                                              static_cast<std::int64_t>(function_artifact_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.function_header_map_count",
+                                              static_cast<std::int64_t>(function_header_map_count));
+            function_documents_span.attribute("recode.rpc.symbol_references.incoming_reference_count",
+                                              static_cast<std::int64_t>(incoming_reference_count));
+            function_documents_span.result("indexed_function_candidates");
+            span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
+            span.attribute("recode.rpc.symbol_references.function_target_count", std::int64_t{1});
+            span.result("ok");
+            return references;
         }
         // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
         auto known_symbol = context_.query->symbol_by_identity(symbol_id).has_value();

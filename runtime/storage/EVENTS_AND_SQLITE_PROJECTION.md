@@ -87,7 +87,7 @@ Before append, an event is an EventDraft. After append, it is an EventEnvelope w
 
 Most built-in payloads use a deterministic compact key=value; encoding. Backslash, semicolon, and equals signs inside values are escaped. Lists and nested structures use indexed keys such as field.0.name or block.1.range.0.start. AnalyzerReferenceSet uses the same low-level field encoding but has its own schema validation and row/byte limits. The event-log envelope is separately encoded as length-delimited binary fields; it does not serialize C++ object layout.
 
-Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. The payload is read and verified before reduction. SQLite event_history stores only bounded search and presentation metadata. An inspector resolves a selected event by stable event ID through the event log's recovered local identity index, verifies its containing frame and retained payload, and returns the complete canonical payload; no physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
+Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. Standalone `AppendOnlyLog` opens verify every committed reference by default, in batches of at most 128 references and at most four concurrent readers, with a 64 MiB combined payload-read budget. Project sessions defer this cold-payload scan on open: a current SQLite checkpoint can be reused without reading every event body, and each selected event detail still verifies its frame and retained payload. If the checkpoint is stale and recovery replays history, replay hydrates and verifies payloads before applying them. This trades eager detection of an unused damaged blob for a fast, bounded-memory open; the first operation that needs that blob reports its integrity error. Read-only blob verification uses independent file handles and can overlap safely because published payload objects are immutable. SQLite event_history stores only bounded search and presentation metadata. No physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
 
 correlation_id connects an event to its request or run. causation_id optionally identifies an earlier cause; they are distinct. operation_id is optional in event history: the presenter reads it from a payload field when a writer supplies one. It is not automatically the same as correlation_id.
 
@@ -196,7 +196,7 @@ TypeFileStateChanged records ID, relative_path, readonly, DTO revision, type cou
 
 TypeRemoved and TypeFileRemoved are tombstone events: the history retains the deletion fact while the current row is removed. SQLite TypeRemoved deletes from data_types; TypeFileRemoved deletes from data_type_files. SQLite TypeRemoved deletes matching current_type_file_members rows; SoftwareModelProjection applies the matching in-memory binding update.
 
-Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and each field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. The SQLite query returns exact grouped totals and only bounded matching identities. It hydrates unique parent type events for those result pages, so search never materializes the entire type catalog or all fields in process memory. Type and file removal events update the derived index in the same projection transaction.
+Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. GZF migration emits ordinary `TypeStateChanged` events, so migrated types use these same indexes and bounded query pages. The indexes live in the disposable SQLite projection and are rebuilt from `events.log`. FTS postings and searchable text grow in proportion to imported types and fields; query memory remains limited to one bounded result page and its unique parent descriptors.
 
 ### 5.11. AnalysisRunStateChanged
 
@@ -215,6 +215,7 @@ The tables have different roles: envelope/audit tables support recovery and even
 | projection_checkpoint | PK project_id; sequence | SQLite projection sequence. Upsert takes the maximum old/new sequence |
 | applied_events | PK event_id; sequence; event_type | Records application of each envelope ID and its order/type |
 | project_metadata | PK project_id; state | Project bootstrap row; open() creates state=ready independently of ProjectCreated |
+| projection_runtime_metadata | PK key; value | Small idempotent markers for one-time repair/backfill of disposable projection accelerators |
 
 applied_events records application, not payload. event_history stores searchable summary metadata without payload bytes. Event details are resolved on demand from the authoritative event log by stable event identity.
 
@@ -245,8 +246,19 @@ applied_events records application, not payload. event_history stores searchable
 | listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
 | listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
 | listing_chunk_scopes | Producer/candidate scope-to-object ownership and publication identity | Publication reducers replace the indexed object reference with the active scope contents |
+| listing_scope_row_counts | One count-only row per occupied 16 KiB scope, including expanded/compact row totals and candidate count | Exact Listing positions, local scope boundaries, and dirty-scope rank maintenance; stores no instruction/function/reference payload |
+| listing_rank_blocks, listing_rank_superblocks, listing_rank_megablocks, listing_rank_gigablocks, listing_rank_totals | Count aggregates over bounded groups of 1,024 children, ending in one exact project total | Absolute Listing position selection and exact scrollbar size; every direct change updates only affected parent groups |
+| listing_rank_backfill_state, `listing_rank_backfill_scopes`, `listing_rank_schema_state` | Rank compatibility version, readiness/progress, and an indexed bounded work queue | Existing SQLite projections rebuild missing rank metadata in cancellable background batches without blocking project open |
 | data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
 | data_object_string_search_fts | External-content trigram postings for the display and value columns of current string-valued data objects | DataObjectStateChanged maintains postings atomically with the row; DataObjectRemoved removes them |
+
+When an interactive listing page needs function ownership for several instruction addresses, the query contract accepts
+the bounded address batch and the SQLite provider resolves the earliest-entry containing function for each address in
+one set-oriented statement. It uses `function_current_by_range_address` for exact body-range containment and
+`function_current_by_entry` for the stable owner tie-break. The request is capped at 512 addresses and the SQL is split
+into batches of at most 300 addresses to remain below SQLite builds with the 999-variable limit. This avoids issuing a
+separate function lookup for every instruction in the visible page; the point-query API remains available for singular
+interactive lookups.
 
 Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
 
@@ -263,13 +275,47 @@ clear direct-flow references in the same write transaction. RPC exposes the cand
 `listing/candidatePage`, `listing/candidateRange`,
 and `listing/candidateAddress`, and writes edits through `instruction/override`.
 
+The project-model address cursor API continues direct instruction events, function entries, and symbols by their
+indexed `(space, address_key, entity_id)` keys. Each request reads at most 513 index rows (512 results and one
+continuation probe) and returns at most 512 typed rows; it does not count or offset through the remaining project.
+Function and address-scoped instruction pages seek through their project/space/address primary indexes, while symbol
+pages use `symbols_by_address` and join only the selected current event identities. A separate global instruction
+cursor follows `(space, address_key)` across every address space. `SoftwareModelProjection::instructions()` uses that
+cursor to stream direct events while merging chunk candidates, instead of first building a project-sized address map.
+This is still a compatibility materializer: it retains the final complete instruction vector. The primary WebView
+Listing reads indexed mixed rows from SQLite and does not build or retain that compatibility vector.
+
+The WebView Listing's exact global row positions come from the count-only `listing_scope_row_counts` table. Each row
+summarizes one occupied 16 KiB address scope; it stores row counts and boundaries, never instruction, function, or
+reference payloads. Expanded and compact row counts are aggregated through 1,024-scope blocks, 1,024-block
+superblocks, 1,024-superblock megablocks, and 1,024-megablock gigablocks. Since supported addresses use SQLite's
+nonnegative signed 64-bit range, at most 512 top-level gigablock summaries exist per address space. An absolute
+position lookup scans at most that top set and at most 1,024 child summaries at each lower level, then materializes
+only the selected 16 KiB scope. Exact totals are stored once per project. Rank rows and their parent summaries are
+updated in the same SQLite transaction as directly affected entities; existing projections backfill missing ranks
+in cancellable bounded batches after they become interactive. Persistent growth is one count row per occupied
+16 KiB scope plus progressively smaller parent summaries; RAM use for the index is independent of project size. At
+the 200,000-function/10-million-instruction planning baseline, a layout with one occupied scope per function has
+about 200,000 scope rows; the pathological one-scope-per-instruction case reaches 10 million rows. A rough SQLite
+table-plus-index estimate is 200-300 bytes per scope row (about 40-60 MiB for 200,000 rows, or 2-3 GiB for 10
+million), plus under 0.2% parent summaries. This is a schema-based estimate, not a measured GTA 5 result; the actual
+occupied-scope count and database-size delta must be measured on representative projects before claiming a disk
+budget.
+
+The exact PE section catalog reads only each loader-owned region's start and end scope (at most 512 regions per
+request). These metadata reads use bounded-transient cache admission: they may use the shared interactive capacity for
+one scope at a time, do not add newly loaded groups to the per-reader Listing LRU, and release the scope when its
+segment positions and final row address have been computed. Broad rank backfills and sequential compatibility scans
+continue to preserve the configured 64 MiB interactive reserve; viewport pages use the regular interactive cache.
+This keeps `listing/info` from filling the page cache with every segment boundary before the first viewport request.
+
 ### 6.3. History, search, and payload inspection
 
 event_history has one card per (project_id,event_id). Its columns are project_id, event_id, sequence_key, created_key, aggregate_kind, aggregate_id, event_type, schema_version, correlation_id, causation_id, source_service, idempotency_key, payload_length, checksum, search_text, title, summary, description, and operation_id. It does not contain payload bytes.
 
 The event_history_recent, event_history_kind_recent, event_history_source_recent, event_history_target_recent, and event_history_operation_recent B-tree indexes support newest-first pages and exact filters. sequence_key and created_key are zero-padded decimal text, preserving exact unsigned 64-bit ordering without relying on signed SQLite INTEGER range.
 
-event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
+event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text. A projection_runtime_metadata marker makes the key-table backfill idempotent across crashes and prevents reopening an already indexed history from scanning the full FTS table again; ordinary event writes maintain the key table with each FTS row.
 
 data_type_search_fts is a separate FTS5 trigram index because event-history search text intentionally omits nested type-field names and should not dictate current-catalog search semantics. Its rowids match data_type_search_documents rowids. Both the document rows and FTS entries are replaceable projections rebuilt from authoritative current type events.
 
@@ -334,7 +380,7 @@ When opening a project, ProjectSession opens the authoritative event log and the
 
 For a regular commit, SQLite persists the whole batch in `BEGIN IMMEDIATE`, writes event/history/entity rows, advances `projection_checkpoint` once to the exact batch-end history position, and commits one transaction. The authoritative event log was flushed first. The coordinator then applies the batch to the in-memory model and publishes it to EventBus; it does not issue a redundant PASSIVE WAL checkpoint after each batch. SQLite's default 1000-page PASSIVE auto-checkpoint remains enabled, and recovery requests one final PASSIVE checkpoint after replay or rebuild.
 
-Ordinary project projections keep `journal_mode=WAL` and `synchronous=FULL`, allowing readers to proceed while a writer applies an event batch. GZF migration projections use `journal_mode=DELETE` and `synchronous=FULL` for their project lifetime so SQLite does not retain a multi-gigabyte WAL beside the already-large projection. SQLite removes each rollback journal after commit; a short write transaction may briefly serialize a reader, while the one large snapshot transaction completes before the migration window becomes interactive. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. FULL syncs the active rollback journal and database pages, preserving transaction durability when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. Tuning runs may select `EXTRA`, which is no weaker than FULL, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
+Ordinary project projections keep `journal_mode=WAL` and `synchronous=FULL`, allowing readers to proceed while a writer applies an event batch. GZF migration projects use `journal_mode=DELETE` and `synchronous=FULL` for their project lifetime so SQLite does not retain a multi-gigabyte WAL beside the growing canonical projection. Each bounded event batch or listing-chunk publication commits through the same coordinator used by ordinary project changes; SQLite removes its rollback journal after each commit, and a write transaction may briefly serialize a reader. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. FULL syncs the active rollback journal and database pages, preserving transaction durability when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. Tuning runs may select `EXTRA`, which is no weaker than FULL, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
 
 Practical consequences:
 

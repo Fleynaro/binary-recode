@@ -1,5 +1,5 @@
 // Module purpose: This test-only module checks that the SQLite event-history projection explains complete type
-// snapshot deltas and reference-set history. It exercises the
+// state changes and reference-set history. It exercises the
 // same public persistence and history-query boundary used by project replay while keeping fixtures out of the large
 // runtime infrastructure test module.
 module;
@@ -12,6 +12,7 @@ import std;
 import recode.core;
 import recode.core.data_type;
 import recode.core.events.event;
+import recode.core.events.reference;
 import recode.core.events.type;
 import recode.runtime.event_store.log;
 import recode.runtime.storage.projection;
@@ -51,57 +52,6 @@ namespace event_store = recode::runtime::event_store;
 }
 
 } // namespace
-
-/// Verifies the low-allocation migration envelope scanner preserves nested JSON and rejects malformed payloads.
-TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerKeepsRawPayloadAndValidatesStructure) {
-    constexpr std::string_view valid_line{
-        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"name":"qsort","nested":[{"value":"brace } inside string"}]}})"};
-    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(valid_line);
-    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
-    EXPECT_EQ(parsed->kind, "function");
-    EXPECT_EQ(parsed->source_id, "fn-1");
-    EXPECT_EQ(parsed->payload_json,
-              R"({"name":"qsort","nested":[{"value":"brace } inside string"}]})");
-
-    // Escape-bearing identities retain the full JSON decoder path; the common unescaped path above remains byte exact.
-    constexpr std::string_view escaped_identity_line{
-        R"({"record":"entity","schema_version":1,"kind":"fun\u0063tion","source_id":"fn\u002d1","payload":{}})"};
-    const auto escaped_identity = storage::migration_projection_detail::parse_migration_snapshot_entity(
-        escaped_identity_line);
-    ASSERT_TRUE(escaped_identity) << (escaped_identity ? "" : escaped_identity.error().message);
-    EXPECT_EQ(escaped_identity->kind, "function");
-    EXPECT_EQ(escaped_identity->source_id, "fn-1");
-
-    constexpr std::string_view malformed_line{
-        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"nested":[}})"};
-    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_line));
-    constexpr std::string_view malformed_identity_line{
-        R"({"record":"entity","schema_version":1,"kind":"fun\qction","source_id":"fn-1","payload":{}})"};
-    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_identity_line));
-}
-
-/// Verifies saved-memory records larger than the former 16 MiB cap remain parseable within the explicit memory ceiling.
-TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerAcceptsLargeSavedBytesRecords) {
-    constexpr std::size_t previous_record_limit{16U * 1024U * 1024U};
-    constexpr std::size_t large_payload_bytes{previous_record_limit + 1U};
-    std::string line{
-        R"({"record":"entity","schema_version":1,"kind":"memory_file_bytes","source_id":"file-bytes:1","payload":{"bytes_hex":")"};
-    line.append(large_payload_bytes, 'a');
-    line.append(R"("}})");
-
-    EXPECT_GT(line.size(), previous_record_limit);
-    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(line.size()));
-    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
-        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes));
-    EXPECT_FALSE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
-        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes + 1U));
-
-    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(line);
-    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
-    EXPECT_EQ(parsed->kind, "memory_file_bytes");
-    EXPECT_EQ(parsed->source_record_bytes, line.size());
-    EXPECT_EQ(parsed->payload_json.size(), large_payload_bytes + std::string_view{R"({"bytes_hex":""})"}.size());
-}
 
 /// Verifies type-history prose reports stable-ID member edits and remains tied to event order during replay.
 TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChanges) {
@@ -292,8 +242,8 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
 
     // Large selected events must remain exact even though paginated metadata and decoded samples stay compact.
     std::vector<core::Reference> large_scope;
-    large_scope.reserve(1200U);
-    for (std::uint64_t index = 0U; index < 1200U; ++index)
+    large_scope.reserve(2049U);
+    for (std::uint64_t index = 0U; index < 2049U; ++index)
         large_scope.push_back(make_reference("resource-c", 0x100000U + index));
     const auto large_draft = core::events::analyzer_reference_set_state_changed(
         project, "resource-c", std::string{producer}, "legacy-reference-profile.v1:large", "readset-large",
@@ -307,9 +257,9 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
     ASSERT_TRUE(large_projection_rows) << (large_projection_rows ? "" : large_projection_rows.error().message);
     ASSERT_EQ(large_projection_rows->size(), 1U);
     ASSERT_EQ(large_projection_rows->front().size(), 3U);
-    EXPECT_EQ(large_projection_rows->front()[0], "1200");
+    EXPECT_EQ(large_projection_rows->front()[0], "2049");
     EXPECT_EQ(large_projection_rows->front()[1], "0");
-    EXPECT_EQ(large_projection_rows->front()[2], "1199")
+    EXPECT_EQ(large_projection_rows->front()[2], "2048")
         << "Multi-row SQLite batches must keep every relation and its source order";
     const auto large_detail = projection_store.event_history_detail(
         large_event->event_id.value(), large_event->global_sequence);
@@ -318,6 +268,101 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
     EXPECT_EQ((*large_detail)->payload, large_event->payload);
     EXPECT_EQ((*large_detail)->details_availability, "available");
     EXPECT_LT((*large_detail)->fields.size(), 64U);
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies contiguous reference-set parts reduce as one bounded SQLite row stream before manifest activation.
+TEST(RuntimeInfrastructureTest, AnalyzerReferencePartBatchesSpanEventBoundaries) {
+    const auto directory = temporary_event_history_path("reference-part-batch");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"reference-part-batch-project"};
+    const core::CorrelationId correlation{"reference-part-batch-correlation"};
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    storage::SqliteProjectionStore projection_store{database_path, {}, {}, *opened_log};
+    ASSERT_TRUE(projection_store.open(project));
+
+    constexpr std::string_view scope{"reference-batch-resource"};
+    constexpr std::string_view producer{"legacy.reference-part-batch-test"};
+    constexpr std::string_view producer_version{"reference-part-batch-test.v1"};
+    constexpr std::string_view read_set{"reference-part-batch-read-set"};
+    constexpr std::size_t part_rows{1024U};
+    std::vector<core::Reference> references;
+    references.reserve(2049U);
+    for (std::uint64_t index{}; index < 2049U; ++index) {
+        core::Reference reference;
+        reference.source = core::Address{core::AddressSpaceId{"ram"}, 0x100000U + index};
+        reference.target = core::Address{core::AddressSpaceId{"ram"}, 0x200000U + index};
+        reference.kind = core::ReferenceKind::data;
+        reference.origin = core::ReferenceOrigin::imported;
+        reference.provenance = core::events::analyzer_reference_provenance(scope, producer);
+        reference.id = core::events::analyzer_reference_row_id(scope, producer, reference);
+        references.push_back(std::move(reference));
+    }
+
+    const auto part_count = references.size() / part_rows +
+                            (references.size() % part_rows == 0U ? 0U : 1U);
+    const auto set_id = core::events::analyzer_reference_set_publication_id(
+        scope, producer, producer_version, read_set, correlation);
+    std::vector<core::events::EventDraft> part_drafts;
+    std::vector<std::string> part_digests;
+    part_drafts.reserve(part_count);
+    part_digests.reserve(part_count);
+    for (std::size_t part_index{}; part_index < part_count; ++part_index) {
+        const auto first = part_index * part_rows;
+        const auto count = std::min(part_rows, references.size() - first);
+        const auto part = core::events::analyzer_reference_set_part(
+            project, set_id, part_index, part_count, std::string{scope}, std::string{producer},
+            std::string{producer_version}, std::string{read_set},
+            std::span<const core::Reference>{references}.subspan(first, count), correlation);
+        ASSERT_TRUE(part) << (part ? "" : part.error().message);
+        part_digests.push_back(core::sha256_digest_hex(part->payload));
+        part_drafts.push_back(*part);
+    }
+    const auto first_part_batch = (*opened_log)->append(project, std::span{part_drafts}.first(1U));
+    ASSERT_TRUE(first_part_batch) << (first_part_batch ? "" : first_part_batch.error().message);
+    ASSERT_TRUE(projection_store.persist_batch(first_part_batch->batch.events));
+    const auto remaining_part_batch = (*opened_log)->append(project, std::span{part_drafts}.subspan(1U));
+    ASSERT_TRUE(remaining_part_batch) << (remaining_part_batch ? "" : remaining_part_batch.error().message);
+    ASSERT_EQ(remaining_part_batch->batch.events.size(), part_count - 1U);
+    ASSERT_TRUE(projection_store.persist_batch(remaining_part_batch->batch.events));
+
+    const auto manifest = core::events::analyzer_reference_set_manifest(
+        project, set_id, std::string{scope}, std::string{producer}, std::string{producer_version},
+        std::string{read_set}, references.size(), part_digests, correlation);
+    ASSERT_TRUE(manifest) << (manifest ? "" : manifest.error().message);
+    const auto appended_manifest = (*opened_log)->append(project, std::span{&*manifest, 1U});
+    ASSERT_TRUE(appended_manifest) << (appended_manifest ? "" : appended_manifest.error().message);
+    ASSERT_TRUE(projection_store.persist(appended_manifest->batch.events.front()));
+
+    const auto connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+    const auto materialized = (*connection)->query_text_rows(
+        "SELECT COUNT(*),COUNT(DISTINCT order_sequence),MIN(order_index),MAX(order_index) "
+        "FROM references_projection WHERE resource_scope=?;",
+        std::vector<std::string>{std::string{scope}});
+    ASSERT_TRUE(materialized) << (materialized ? "" : materialized.error().message);
+    ASSERT_EQ(materialized->size(), 1U);
+    ASSERT_EQ(materialized->front().size(), 4U);
+    EXPECT_EQ(materialized->front()[0], "2049");
+    EXPECT_EQ(materialized->front()[1], "3");
+    EXPECT_EQ(materialized->front()[2], "0");
+    EXPECT_EQ(materialized->front()[3], "1023");
+    const auto parts = (*connection)->query_text_rows(
+        "SELECT COUNT(*),SUM(row_count) FROM reference_set_parts WHERE set_id=?;",
+        std::vector<std::string>{set_id});
+    ASSERT_TRUE(parts) << (parts ? "" : parts.error().message);
+    ASSERT_EQ(parts->size(), 1U);
+    EXPECT_EQ(parts->front()[0], "3");
+    EXPECT_EQ(parts->front()[1], "2049");
+    const auto active = (*connection)->query_text_rows(
+        "SELECT active_set_id FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?;",
+        std::vector<std::string>{std::string{producer}, std::string{scope}});
+    ASSERT_TRUE(active) << (active ? "" : active.error().message);
+    ASSERT_EQ(active->size(), 1U);
+    EXPECT_EQ(active->front().front(), set_id);
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);

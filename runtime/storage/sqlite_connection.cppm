@@ -459,17 +459,27 @@ struct SqliteTextView final {
 };
 
 /// Represents one parameter whose SQLite storage class must remain explicit at bind time.
-using SqliteParameter = std::variant<std::string, SqliteTextView, std::int64_t, std::vector<std::byte>>;
+using SqliteParameter =
+    std::variant<std::string, SqliteTextView, std::int64_t, std::vector<std::byte>, std::array<std::byte, 8U>>;
 
 /// Uses SQLite's integer storage class when a decimal value fits exactly without signed-range narrowing.
 /// @param value Decimal integer text whose existing affinity behavior must remain exact.
 /// @return Signed integer parameter for representable values, otherwise the original text parameter.
-[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::string value) {
+[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::string_view value) {
     std::int64_t integer{};
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), integer);
     if (error == std::errc{} && end == value.data() + value.size())
         return integer;
-    return value;
+    return std::string{value};
+}
+
+/// Uses SQLite's integer storage class for a representable unsigned value without first allocating decimal text.
+/// @param value Unsigned value supplied by a migration or projection reducer.
+/// @return Signed SQLite integer when representable, otherwise exact decimal text.
+[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::uint64_t value) {
+    if (value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return static_cast<std::int64_t>(value);
+    return std::to_string(value);
 }
 
 /// Owns one SQLite connection, its bounded cached-write statements, and the synchronization boundary for SQL access.
@@ -690,7 +700,8 @@ public:
         return {};
     }
 
-    /// Runs SQLite's bounded-message integrity scan before a project enables durable queue recovery or mutation writes.
+    /// Runs SQLite's full-page integrity scan for explicit maintenance diagnostics.
+    /// This operation is proportional to database size and must not run on the project-open request path.
     /// @return Success for a single `ok` result, or a recovery diagnostic that preserves the sidecar file.
     [[nodiscard]] core::Result<void> verify_integrity() const {
         const auto result = query_text_rows("PRAGMA integrity_check(1);");
@@ -1249,6 +1260,8 @@ private:
                     return statement.bind_text(index, typed_value.value);
                 else if constexpr (std::is_same_v<Value, std::int64_t>)
                     return statement.bind_int64(index, typed_value);
+                else if constexpr (std::is_same_v<Value, std::array<std::byte, 8U>>)
+                    return statement.bind_blob(index, std::span<const std::byte>{typed_value});
                 else
                     return statement.bind_blob(index, typed_value);
             },
@@ -1275,6 +1288,8 @@ private:
                     return static_cast<std::uint64_t>(typed_value.size());
                 else if constexpr (std::is_same_v<Value, SqliteTextView>)
                     return static_cast<std::uint64_t>(typed_value.value.size());
+                else if constexpr (std::is_same_v<Value, std::array<std::byte, 8U>>)
+                    return static_cast<std::uint64_t>(typed_value.size());
                 else
                     return sizeof(typed_value);
             },

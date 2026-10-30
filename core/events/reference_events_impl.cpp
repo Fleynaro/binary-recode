@@ -278,19 +278,16 @@ namespace recode::core::events {
     return "reference-set.v1:" + core::sha256_digest_hex(material);
 }
 
-/// Encodes a complete producer-owned reference snapshot as one atomic durable event draft.
-/// @param project Project whose projection receives this producer output.
+/// Builds canonical fields for a reference-set payload.
 /// @param scope Stable resource identity whose output set is being replaced.
 /// @param producer_id Stable producer namespace used for scoped replacement and idempotency.
 /// @param producer_version Semantic version of the reference-producing behavior and effective profile.
 /// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
-/// @param references Complete current references; an empty span deliberately withdraws all prior rows in scope.
-/// @param correlation Request identity shared by this output and the enclosing analysis operation.
-/// @return A bounded event draft or a diagnostic for invalid identities, rows, or payload size.
-[[nodiscard]] core::Result<EventDraft> analyzer_reference_set_state_changed(
-    const ProjectId& project, std::string scope, std::string producer_id, std::string producer_version,
-    std::string read_set_fingerprint, std::span<const core::Reference> references,
-    const CorrelationId& correlation) {
+/// @param references Reference rows to encode; fields are ordered by stable row identity.
+/// @return Canonical payload fields or a diagnostic for invalid identities or rows.
+[[nodiscard]] static core::Result<std::map<std::string, std::string>> analyzer_reference_set_fields(
+    std::string_view scope, std::string_view producer_id, std::string_view producer_version,
+    std::string_view read_set_fingerprint, std::span<const core::Reference> references) {
     using namespace analyzer_reference_event_detail;
     if (scope.empty() || producer_id.empty() || producer_version.empty() || read_set_fingerprint.empty() ||
         references.size() > maximum_analyzer_reference_set_rows)
@@ -318,10 +315,10 @@ namespace recode::core::events {
 
     std::map<std::string, std::string> fields{
         {"payload_schema", "analyzer-reference-set.v2"},
-        {"scope", scope},
-        {"producer_id", producer_id},
-        {"producer_version", producer_version},
-        {"read_set_fingerprint", read_set_fingerprint},
+        {"scope", std::string{scope}},
+        {"producer_id", std::string{producer_id}},
+        {"producer_version", std::string{producer_version}},
+        {"read_set_fingerprint", std::string{read_set_fingerprint}},
         {"reference_count", std::to_string(ordered.size())},
     };
     for (std::size_t index = 0; index < ordered.size(); ++index) {
@@ -371,7 +368,27 @@ namespace recode::core::events {
         put("access", std::string{access_name(reference.access)});
         put("provenance", reference.provenance);
     }
-    auto payload = encode_fields(fields);
+    return fields;
+}
+
+/// Encodes a complete producer-owned reference snapshot as one atomic durable event draft.
+/// @param project Project whose projection receives this producer output.
+/// @param scope Stable resource identity whose output set is being replaced.
+/// @param producer_id Stable producer namespace used for scoped replacement and idempotency.
+/// @param producer_version Semantic version of the reference-producing behavior and effective profile.
+/// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
+/// @param references Complete current references; an empty span deliberately withdraws all prior rows in scope.
+/// @param correlation Request identity shared by this output and the enclosing analysis operation.
+/// @return A bounded event draft or a diagnostic for invalid identities, rows, or payload size.
+[[nodiscard]] core::Result<EventDraft> analyzer_reference_set_state_changed(
+    const ProjectId& project, std::string scope, std::string producer_id, std::string producer_version,
+    std::string read_set_fingerprint, std::span<const core::Reference> references,
+    const CorrelationId& correlation) {
+    using namespace analyzer_reference_event_detail;
+    auto fields = analyzer_reference_set_fields(scope, producer_id, producer_version, read_set_fingerprint, references);
+    if (!fields)
+        return std::unexpected(fields.error());
+    auto payload = encode_fields(*fields);
     if (payload.size() > maximum_analyzer_reference_set_payload_bytes)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::invalid_argument,
@@ -392,24 +409,12 @@ namespace recode::core::events {
                       std::move(payload)};
 }
 
-/// Decodes and validates one complete analyzer reference set, including exact row identities and collection bounds.
-/// @param event_type Event spelling selected by the durable envelope.
-/// @param schema_version Event schema version selected by the durable envelope.
-/// @param payload Canonical escaped-field bytes retained in the event log.
-/// @return Validated producer replacement or an event-corruption/unsupported-schema diagnostic.
-[[nodiscard]] core::Result<AnalyzerReferenceSet>
-decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_version,
-                              std::string_view payload) {
+/// Validates and decodes canonical fields for a complete analyzer reference set.
+/// @param fields Already-decoded canonical event fields.
+/// @return Validated producer replacement or an event-corruption diagnostic.
+[[nodiscard]] static core::Result<AnalyzerReferenceSet> decode_analyzer_reference_set_fields(
+    const std::map<std::string, std::string>& fields) {
     using namespace analyzer_reference_event_detail;
-    if (event_type != analyzer_reference_set_state_changed_event_type ||
-        schema_version != analyzer_reference_event_schema_version)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "Analyzer reference-set event schema is not supported",
-                                                 "Recreate the project from its primary inputs with the current runtime."));
-    if (payload.size() > maximum_analyzer_reference_set_payload_bytes)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Analyzer reference-set payload exceeds its durable byte budget"));
-    const auto fields = decode_fields(payload);
     auto schema = required_text(fields, "payload_schema");
     auto scope = required_text(fields, "scope");
     auto producer = required_text(fields, "producer_id");
@@ -600,6 +605,26 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
     return result;
 }
 
+/// Decodes one complete analyzer reference snapshot from its bounded canonical event payload.
+/// @param event_type Event spelling selected by the durable envelope.
+/// @param schema_version Event schema version selected by the durable envelope.
+/// @param payload Canonical escaped-field bytes retained in the event log.
+/// @return Validated producer replacement or an event-corruption/unsupported-schema diagnostic.
+[[nodiscard]] core::Result<AnalyzerReferenceSet>
+decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_version,
+                              std::string_view payload) {
+    if (event_type != analyzer_reference_set_state_changed_event_type ||
+        schema_version != analyzer_reference_event_schema_version)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                 "Analyzer reference-set event schema is not supported",
+                                                 "Recreate the project from its primary inputs with the current runtime."));
+    if (payload.size() > maximum_analyzer_reference_set_payload_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Analyzer reference-set payload exceeds its durable byte budget"));
+    const auto fields = decode_fields(payload);
+    return decode_analyzer_reference_set_fields(fields);
+}
+
 /// Encodes one bounded reference slice for hidden staging under a complete producer scope replacement.
 /// @param project Project whose projection receives this producer output.
 /// @param set_id Unique publication identity shared with the final manifest.
@@ -624,27 +649,34 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
             core::DiagnosticCode::invalid_argument,
             "An analyzer reference part requires a nonempty bounded row slice and valid publication coordinates"));
 
-    auto base = analyzer_reference_set_state_changed(project, scope, producer_id, producer_version,
-                                                     read_set_fingerprint, references, correlation);
-    if (!base)
-        return std::unexpected(base.error());
-    auto fields = decode_fields(base->payload);
-    fields["payload_schema"] = "analyzer-reference-set-part.v1";
-    fields["publication_id"] = set_id;
-    fields["part_index"] = std::to_string(part_index);
-    fields["part_count"] = std::to_string(part_count);
-    auto payload = encode_fields(fields);
+    auto fields = analyzer_reference_set_fields(scope, producer_id, producer_version, read_set_fingerprint,
+                                                references);
+    if (!fields)
+        return std::unexpected(fields.error());
+    (*fields)["payload_schema"] = "analyzer-reference-set-part.v1";
+    (*fields)["publication_id"] = set_id;
+    (*fields)["part_index"] = std::to_string(part_index);
+    (*fields)["part_count"] = std::to_string(part_count);
+    auto payload = encode_fields(*fields);
     if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::invalid_argument,
             "One analyzer reference-set part exceeds the 4 MiB durable event budget",
             "Retry with a smaller part row bound before publishing the complete scope."));
 
-    base->event_type = std::string{analyzer_reference_set_part_event_type};
-    base->schema_version = analyzer_reference_part_event_schema_version;
-    base->idempotency_key = "analyzer-reference-set-part-sha256-v1:" + core::sha256_digest_hex(payload);
-    base->payload = std::move(payload);
-    return std::move(*base);
+    std::string aggregate_material{"analyzer-reference-set-aggregate.v1"};
+    append_component(aggregate_material, scope);
+    append_component(aggregate_material, producer_id);
+    return EventDraft{project,
+                      "analyzer_reference_set",
+                      "analyzer-reference-set.v1:" + core::sha256_digest_hex(aggregate_material),
+                      std::string{analyzer_reference_set_part_event_type},
+                      analyzer_reference_part_event_schema_version,
+                      correlation,
+                      std::nullopt,
+                      "legacy_analysis",
+                      "analyzer-reference-set-part-sha256-v1:" + core::sha256_digest_hex(payload),
+                      std::move(payload)};
 }
 
 /// Decodes one staged part and validates its row identities and publication coordinates.
@@ -681,9 +713,7 @@ decode_analyzer_reference_set_part(std::string_view event_type, std::uint32_t sc
     fields.erase("part_index");
     fields.erase("part_count");
     fields["payload_schema"] = "analyzer-reference-set.v2";
-    const auto base_payload = encode_fields(fields);
-    auto rows = decode_analyzer_reference_set(analyzer_reference_set_state_changed_event_type,
-                                              analyzer_reference_event_schema_version, base_payload);
+    auto rows = decode_analyzer_reference_set_fields(fields);
     if (!rows)
         return std::unexpected(rows.error());
     if (rows->references.empty() || rows->references.size() > maximum_analyzer_reference_set_part_rows ||

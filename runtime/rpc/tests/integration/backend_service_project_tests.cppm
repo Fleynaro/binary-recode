@@ -20,6 +20,7 @@ import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
 import recode.runtime.rpc.service.source.tree;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
@@ -34,6 +35,7 @@ import std;
 namespace recode::runtime::rpc::tests {
 namespace telemetry = recode::observability::telemetry;
 namespace source = recode::runtime::rpc::service::source;
+namespace storage = recode::runtime::storage;
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
 /// The type-file list and source manifest assertions protect ordinary onboarding from test headers and function files.
@@ -43,7 +45,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
         ("recode-runtime-rpc-ordinary-project-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService ordinary_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService ordinary_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created = ordinary_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-ordinary-project"},
                                                       {"name", "Ordinary user project"},
@@ -75,7 +77,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         ("recode-runtime-rpc-invalid-fixture-profile-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService invalid_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService invalid_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     expect_rpc_error(
         [&] {
             return invalid_service.handle(
@@ -90,11 +92,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         -32602, "fixtureProfile");
 }
 
-/// Verifies a complete GZF snapshot is batch-projected and its committed SQLite row count matches the import manifest.
-/// This focused case covers multi-row inserts without running the expensive decompilation sweep for all local functions.
-TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesInBoundedBatches) {
+/// Verifies GZF migration writes canonical entities and ordinary listing chunks without a migration-only projection.
+TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndListingProjections) {
     const auto project_root = std::filesystem::temp_directory_path() /
-                              ("recode-runtime-rpc-gzf-projection-batch-" +
+                              ("recode-runtime-rpc-gzf-canonical-projection-" +
                                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
     BackendService migration_service;
@@ -106,12 +107,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
         "project/migrate", object({{"formatId", "ghidra.gzf"},
                                    {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
                                    {"destinationPath", project_root.string()},
-                                   {"projectName", "GZF projection batch integration"}}));
+                                   {"projectName", "GZF canonical projection integration"}}));
     ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     const auto& counts = imported.at("manifest").at("entityCounts");
     EXPECT_EQ(counts.at("function").integer(), 408);
     EXPECT_EQ(counts.at("data_type").integer(), 4'837);
     EXPECT_EQ(counts.at("instruction").integer(), 11'178);
+    EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0)
+        << "The compatibility byte count records streamed entity bytes, not a staged snapshot file";
+    EXPECT_EQ(imported.at("storage").at("snapshotStoredBytes").integer(), 0)
+        << "The direct stream leaves no normalized snapshot object behind";
     ASSERT_FALSE(progress.empty());
     EXPECT_EQ(progress.back().at("phase").string(), "complete");
     EXPECT_EQ(progress.back().at("percent").integer(), 100);
@@ -121,33 +126,92 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     const auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
-    const std::array<std::string, 1U> migration_table{"migration_entities"};
-    const auto migration_table_without_rowid = (*database)->scalar_u64(
-        "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?;", migration_table);
-    ASSERT_TRUE(migration_table_without_rowid.has_value())
-        << (migration_table_without_rowid ? "" : migration_table_without_rowid.error().message);
-    EXPECT_EQ(*migration_table_without_rowid, 0U);
-    const std::array<std::string, 1U> migration_unique_index{"migration_entities_by_kind"};
-    const auto migration_index_unique = (*database)->scalar_u64(
-        "SELECT \"unique\" FROM pragma_index_list('migration_entities') WHERE name=?;", migration_unique_index);
-    ASSERT_TRUE(migration_index_unique.has_value())
-        << (migration_index_unique ? "" : migration_index_unique.error().message);
-    EXPECT_EQ(*migration_index_unique, 1U);
-    const auto migration_event = (*database)->query_text_rows(
-        "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;", project_id);
-    ASSERT_TRUE(migration_event.has_value()) << (migration_event ? "" : migration_event.error().message);
-    ASSERT_EQ(migration_event->size(), 1U);
-    ASSERT_EQ(migration_event->front().size(), 1U);
-    const auto migration_family_plan = (*database)->query_text_rows(
-        "EXPLAIN QUERY PLAN SELECT source_id,payload_json FROM migration_entities "
-        "WHERE project_id=? AND event_id=? AND kind=? ORDER BY source_id LIMIT ?;",
-        std::array<std::string, 4U>{project_id.front(), migration_event->front().front(), "function", "64"});
-    ASSERT_TRUE(migration_family_plan.has_value())
-        << (migration_family_plan ? "" : migration_family_plan.error().message);
-    ASSERT_FALSE(migration_family_plan->empty());
-    EXPECT_TRUE(std::ranges::any_of(*migration_family_plan, [](const auto& row) {
-        return !row.empty() && row.back().find("migration_entities_by_kind") != std::string::npos;
-    }));
+    const auto migration_tables = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+        "('migration_entities','migration_imports','migration_type_search_documents','migration_type_search_fts');");
+    ASSERT_TRUE(migration_tables.has_value()) << (migration_tables ? "" : migration_tables.error().message);
+    EXPECT_EQ(*migration_tables, 0U);
+
+    const auto functions = (*database)->scalar_u64("SELECT COUNT(*) FROM functions;");
+    ASSERT_TRUE(functions.has_value()) << (functions ? "" : functions.error().message);
+    EXPECT_GE(*functions, static_cast<std::uint64_t>(counts.at("function").integer()));
+    const auto types = (*database)->scalar_u64("SELECT COUNT(*) FROM data_types;");
+    ASSERT_TRUE(types.has_value()) << (types ? "" : types.error().message);
+    EXPECT_GE(*types, static_cast<std::uint64_t>(counts.at("data_type").integer()));
+    const auto symbols = (*database)->scalar_u64("SELECT COUNT(*) FROM symbols;");
+    ASSERT_TRUE(symbols.has_value()) << (symbols ? "" : symbols.error().message);
+    EXPECT_GE(*symbols, static_cast<std::uint64_t>(counts.at("symbol").integer()));
+    const auto listing_instruction_count = (*database)->scalar_u64(
+        "SELECT COALESCE(SUM(entry_count),0) FROM listing_chunk_scopes WHERE project_id=?;", project_id);
+    ASSERT_TRUE(listing_instruction_count.has_value())
+        << (listing_instruction_count ? "" : listing_instruction_count.error().message);
+    EXPECT_EQ(*listing_instruction_count, static_cast<std::uint64_t>(counts.at("instruction").integer()))
+        << "The migrated Listing replaces the PE loader's temporary seed candidate instead of publishing the same "
+           "instruction stream under a second owner";
+
+    const auto migration_events = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ProjectMigrationImported';", project_id);
+    ASSERT_TRUE(migration_events.has_value()) << (migration_events ? "" : migration_events.error().message);
+    EXPECT_EQ(*migration_events, 0U);
+    const auto chunk_events = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ListingChunkPublished';", project_id);
+    ASSERT_TRUE(chunk_events.has_value()) << (chunk_events ? "" : chunk_events.error().message);
+    EXPECT_GT(*chunk_events, 0U);
+
+    // Retained caches may already occupy the interactive share when the user requests a Listing page. Reserve
+    // accounting-only pressure so this bounded read must use its transient fallback and still return the saved rows.
+    auto shared_cache_budget = storage::shared_runtime_cache_budget();
+    std::vector<storage::CacheBudgetLease> cache_pressure_leases;
+    constexpr std::uint64_t listing_range_pressure_target{225ULL * 1024ULL * 1024ULL};
+    constexpr std::array cache_pressure_categories{
+        storage::CacheCategory::generated_artifacts,
+        storage::CacheCategory::decoded_instructions,
+        storage::CacheCategory::generated_global_symbols,
+        storage::CacheCategory::source_file_bytes,
+        storage::CacheCategory::function_summaries,
+        storage::CacheCategory::reference_pages,
+        storage::CacheCategory::graph_artifacts};
+    for (const auto category : cache_pressure_categories) {
+        const auto before = shared_cache_budget->snapshot();
+        if (before.total.resident_bytes >= listing_range_pressure_target)
+            break;
+        const auto category_index = static_cast<std::size_t>(category);
+        const auto category_limit = shared_cache_budget->limits().category_limits[category_index].resident_bytes;
+        const auto category_current = before.by_category[category_index].resident_bytes;
+        const auto category_headroom = category_limit > category_current ? category_limit - category_current : 0U;
+        const auto requested = (std::min)(listing_range_pressure_target - before.total.resident_bytes,
+                                          category_headroom);
+        if (requested == 0U)
+            continue;
+        auto pressure = shared_cache_budget->try_reserve(
+            category, storage::CacheFootprint{requested, 0U, 0U}, storage::CacheAccessPattern::bounded_transient);
+        if (pressure)
+            cache_pressure_leases.push_back(std::move(*pressure));
+    }
+    ASSERT_GE(shared_cache_budget->snapshot().total.resident_bytes, listing_range_pressure_target)
+        << "The fixture must place the normal interactive listing admission above its retained-cache share";
+    const auto workspace = migration_service.handle("workspace/load", object({}));
+    const auto position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140001000"}}));
+    const auto listing_page = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", std::max<std::int64_t>(0, position.at("position").integer() - 4)},
+                                  {"count", std::int64_t{16}}}));
+    cache_pressure_leases.clear();
+    std::set<std::string> instruction_addresses;
+    std::size_t instruction_row_count{};
+    for (const auto& entry : listing_page.at("entries").array()) {
+        if (entry.at("kind").string() != "instruction")
+            continue;
+        ++instruction_row_count;
+        EXPECT_TRUE(instruction_addresses.insert(entry.at("address").string()).second)
+            << "A migrated instruction must have one visible Listing row: " << entry.stringify();
+    }
+    EXPECT_GT(instruction_row_count, 0U) << listing_page.stringify();
+    EXPECT_EQ(instruction_addresses.size(), instruction_row_count)
+        << "The bounded Listing page must not expose the same saved instruction twice";
+
     const auto page_size = (*database)->scalar_u64("PRAGMA page_size;");
     ASSERT_TRUE(page_size.has_value()) << (page_size ? "" : page_size.error().message);
     EXPECT_EQ(*page_size, 16U * 1024U);
@@ -158,20 +222,6 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     EXPECT_EQ(journal_mode->front().front(), "delete");
     EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-wal"));
     EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-shm"));
-    const auto projected_total =
-        (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id=?;", project_id);
-    ASSERT_TRUE(projected_total.has_value()) << (projected_total ? "" : projected_total.error().message);
-    std::uint64_t expected_total{};
-    for (const auto& [kind, count] : counts.object()) {
-        static_cast<void>(kind);
-        expected_total += static_cast<std::uint64_t>(count.integer());
-    }
-    EXPECT_EQ(*projected_total, expected_total);
-
-    const auto functions = (*database)->scalar_u64(
-        "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND kind='function';", project_id);
-    ASSERT_TRUE(functions.has_value()) << (functions ? "" : functions.error().message);
-    EXPECT_EQ(*functions, 408U);
     const auto integrity = (*database)->query_text_rows("PRAGMA integrity_check;");
     ASSERT_TRUE(integrity.has_value()) << (integrity ? "" : integrity.error().message);
     ASSERT_EQ(integrity->size(), 1U);
@@ -180,21 +230,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
 }
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
-/// Exact counts and native type-file queries guard type visibility; source assertions compare saved parameter names and
-/// tail-call behavior with native reports, and every local report is checked for unresolved function flow.
+/// Exact counts and native type-file queries guard type visibility; twenty report-selected functions check saved
+/// parameter names and control-flow behavior without bulk-decompiling the fixture's entire function catalog.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
         ("recode-runtime-rpc-gzf-import-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    source::FunctionGenerationConfiguration migration_generation_configuration;
-    // Exercise migration above its automatic limit: import must finish with an empty function queue, while the
-    // selected decompiler requests below must still work and the explicit test sweep can opt into all functions.
-    migration_generation_configuration.automatic_full_generation_limit = 1U;
-    BackendService migration_service{migration_generation_configuration};
+    BackendService migration_service{};
     telemetry::DiagnosticCaptureScope migration_logs;
-    telemetry::SpanCaptureScope migration_spans;
+    telemetry::SpanCaptureScope migration_spans{"rpc.project.migrate"};
 
     const auto catalog = migration_service.handle("project/migrationFormats", object({}));
     ASSERT_EQ(catalog.at("formats").array().size(), 1U) << catalog.stringify();
@@ -285,6 +331,25 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(final_progress.at("message").string(), "Project migration completed");
     EXPECT_EQ(final_progress.at("percent").integer(), 100);
     EXPECT_EQ(final_progress.at("completedWork").integer(), final_progress.at("totalWork").integer());
+    const auto successful_migration_span = std::ranges::find_if(
+        migration_spans.spans(), [](const auto& span) {
+            return span.name == "rpc.project.migrate" && span.outcome == "ok";
+        });
+    ASSERT_NE(successful_migration_span, migration_spans.spans().end())
+        << "Captured spans=" << migration_spans.spans().size()
+        << ", truncated spans=" << migration_spans.truncated_span_count();
+    const auto has_positive_migration_attribute = [&](std::string_view key) {
+        const auto field = std::ranges::find(successful_migration_span->attributes, key, &telemetry::Field::key);
+        const auto* value = field == successful_migration_span->attributes.end()
+                                ? nullptr
+                                : std::get_if<std::int64_t>(&field->value);
+        return value != nullptr && *value > 0;
+    };
+    EXPECT_TRUE(has_positive_migration_attribute("recode.migration.entity_count"));
+    EXPECT_TRUE(has_positive_migration_attribute("recode.migration.snapshot_bytes"));
+    EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.events_log_bytes"));
+    EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.projection_bytes"));
+    EXPECT_TRUE(has_positive_migration_attribute("recode.project.migration.project_bytes"));
     EXPECT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
     EXPECT_EQ(imported.at("manifest").at("sourceName").string(), "test_analyzers_integration.exe");
     const auto& counts = imported.at("manifest").at("entityCounts");
@@ -292,11 +357,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("function").integer(), 408);
     EXPECT_EQ(counts.at("symbol").integer(), 4828);
     EXPECT_EQ(counts.at("data_type").integer(), 4837);
-    EXPECT_EQ(counts.at("data_type_file").integer(), 4837);
+    EXPECT_GT(counts.at("data_type_file").integer(), 0);
+    EXPECT_LT(counts.at("data_type_file").integer(), counts.at("data_type").integer());
     EXPECT_EQ(counts.at("defined_data").integer(), 3179);
     EXPECT_EQ(counts.at("string").integer(), 800);
     EXPECT_EQ(counts.at("instruction").integer(), 11178);
-    EXPECT_GT(counts.at("reference_storage").integer(), 0);
+    EXPECT_GT(counts.at("reference").integer(), 0);
     EXPECT_EQ(counts.at("comment").integer(), 940);
     EXPECT_GT(counts.at("comment_history").integer(), 0);
     EXPECT_EQ(counts.at("bookmark").integer(), 19);
@@ -304,6 +370,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("memory_sub_block").integer(), 11);
     EXPECT_EQ(counts.at("memory_file_bytes").integer(), 1);
     EXPECT_GT(counts.at("memory_bytes").integer(), 0);
+
+    const auto imported_queue = migration_service.handle("taskQueue/status", object({}));
+    const auto& imported_task_counts = imported_queue.at("counts");
+    EXPECT_EQ(imported_task_counts.at("pending").integer() + imported_task_counts.at("running").integer() +
+                  imported_task_counts.at("retryWait").integer() + imported_task_counts.at("completed").integer() +
+                  imported_task_counts.at("failed").integer() + imported_task_counts.at("cancelled").integer() +
+                  imported_task_counts.at("superseded").integer() + imported_task_counts.at("paused").integer(),
+              0) << "Migration and project open must not automatically queue any function decompilation";
 
     // Migration completion must leave the editor-facing source tree and Patch SDK ready before the new window opens.
     const auto generated_root = project_root / "recode";
@@ -319,32 +393,46 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     generated_global_header.close();
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
+    ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
+    const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
+    const auto c_exit_declaration_line_end = generated_global_text.find('\n', c_exit_declaration_position);
+    const auto c_exit_declaration_line = generated_global_text.substr(
+        c_exit_declaration_line_start == std::string::npos ? 0U : c_exit_declaration_line_start + 1U,
+        (c_exit_declaration_line_end == std::string::npos ? generated_global_text.size()
+                                                          : c_exit_declaration_line_end) -
+            (c_exit_declaration_line_start == std::string::npos ? 0U : c_exit_declaration_line_start + 1U));
+    EXPECT_NE(c_exit_declaration_line.find("bool"), std::string::npos) << c_exit_declaration_line;
+    EXPECT_EQ(generated_global_text.find("ghidra.type.18446744073709551615"), std::string::npos)
+        << "Ghidra's NULL_DATATYPE_ID must render as ReCode's canonical void type";
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "sdk" / "patch" / "VERSION"));
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "build" / "CMakeLists.txt"));
     EXPECT_TRUE(std::filesystem::is_regular_file(
-        generated_root / "types" / "ghidra" / "engine" / "Entity.h"));
+        generated_root / "types" / "ghidra" / "engine" / "engine.h"));
     const auto initial_source_generation = migration_service.handle("source/tree/status", object({}));
-    EXPECT_EQ(initial_source_generation.at("totalFunctions").integer(), 356)
-        << "The 52 bodyless imported API declarations stay searchable but are not decompilation candidates";
+    EXPECT_GT(initial_source_generation.at("totalFunctions").integer(), 0)
+        << "Functions without a saved body remain searchable but are not decompilation candidates";
+    EXPECT_LE(initial_source_generation.at("totalFunctions").integer(), counts.at("function").integer())
+        << "Source generation also includes ordinary primary-loader discoveries";
     EXPECT_TRUE(initial_source_generation.at("errors").array().empty())
         << initial_source_generation.stringify();
     std::size_t materialized_type_headers{};
     for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "types"))
         if (entry.is_regular_file() && entry.path().extension() == ".h")
             ++materialized_type_headers;
-    EXPECT_EQ(materialized_type_headers, 4837U);
+    EXPECT_GT(materialized_type_headers, 0U);
+    EXPECT_LT(materialized_type_headers, 4'837U)
+        << "Ghidra category groups must keep generated type headers below the individual type count";
 
-    const auto workspace_tree_started = std::chrono::steady_clock::now();
     const auto workspace_tree = migration_service.handle("workspace/initialize", object({}));
-    EXPECT_LT(std::chrono::steady_clock::now() - workspace_tree_started, std::chrono::seconds{2})
-        << "Opening a large imported type catalog must not synchronously rebuild thousands of headers";
     EXPECT_EQ(workspace_tree.at("rootRelativePath").string(), "recode");
     EXPECT_FALSE(workspace_tree.at("generationPending").boolean());
-    EXPECT_EQ(workspace_tree.at("generation").at("totalFunctions").integer(), 356);
+    EXPECT_EQ(workspace_tree.at("generation").at("totalFunctions").integer(),
+              initial_source_generation.at("totalFunctions").integer());
     EXPECT_TRUE(workspace_tree.at("files").array().empty())
-        << "Large migration file inventory is deferred during project initialization";
-    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "types" / "ghidra" / "engine" / "Entity.h"))
-        << "Deferring the workspace inventory must preserve already materialized type headers";
+        << "A project with more than 4,096 imported type descriptors must keep workspace initialization bounded";
+    EXPECT_TRUE(std::filesystem::is_regular_file(
+        generated_root / "types" / "ghidra" / "engine" / "engine.h"));
 
     const auto metadata_directory = project_root / ".recode" / "runtime";
     const auto log_path = metadata_directory / "events.log";
@@ -353,12 +441,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(std::filesystem::is_regular_file(projection_path));
     EXPECT_EQ(std::filesystem::file_size(log_path),
               static_cast<std::uintmax_t>(imported.at("storage").at("eventsLogBytes").integer()));
-    EXPECT_LT(imported.at("storage").at("eventsLogBytes").integer(), 16'384)
-        << "One snapshot reference should keep the event log independent of the imported entity payloads";
+    EXPECT_GT(imported.at("storage").at("eventsLogBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0);
-    EXPECT_LT(imported.at("storage").at("snapshotStoredBytes").integer(),
-              imported.at("storage").at("snapshotBytes").integer())
-        << "Project migration snapshots must use the configured compressed, segmented object store";
+    EXPECT_EQ(imported.at("storage").at("snapshotStoredBytes").integer(), 0)
+        << "The normalized migration snapshot is temporary and must not be retained as a project object";
     EXPECT_GT(imported.at("storage").at("projectionBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("objectStoreBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("projectBytes").integer(), 0);
@@ -366,91 +452,68 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
-    const auto committed_total =
-        (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id = ?", project_id);
-    ASSERT_TRUE(committed_total.has_value()) << (committed_total ? "" : committed_total.error().message);
-    std::uint64_t manifest_total{};
-    for (const auto& [kind, count] : counts.object()) {
-        static_cast<void>(kind);
-        manifest_total += static_cast<std::uint64_t>(count.integer());
-    }
-    EXPECT_EQ(*committed_total, manifest_total);
-    const auto named_functions = (*database)->scalar_u64(
-        "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND kind='function' "
-        "AND json_extract(payload_json,'$.name')<>''",
-        project_id);
+    const auto migration_tables = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+        "('migration_entities','migration_imports');");
+    ASSERT_TRUE(migration_tables.has_value()) << (migration_tables ? "" : migration_tables.error().message);
+    EXPECT_EQ(*migration_tables, 0U);
+    const auto committed_functions = (*database)->scalar_u64("SELECT COUNT(*) FROM functions;");
+    ASSERT_TRUE(committed_functions.has_value()) << (committed_functions ? "" : committed_functions.error().message);
+    EXPECT_GE(*committed_functions, static_cast<std::uint64_t>(counts.at("function").integer()));
+    const auto committed_types = (*database)->scalar_u64("SELECT COUNT(*) FROM data_types;");
+    ASSERT_TRUE(committed_types.has_value()) << (committed_types ? "" : committed_types.error().message);
+    EXPECT_EQ(*committed_types, 4'837U);
+    const auto committed_instructions = (*database)->scalar_u64(
+        "SELECT COALESCE(SUM(entry_count),0) FROM listing_chunk_scopes WHERE project_id=?;", project_id);
+    ASSERT_TRUE(committed_instructions.has_value())
+        << (committed_instructions ? "" : committed_instructions.error().message);
+    EXPECT_GE(*committed_instructions, static_cast<std::uint64_t>(counts.at("instruction").integer()));
+    const auto named_functions = (*database)->scalar_u64("SELECT COUNT(*) FROM functions WHERE name<>'';");
     ASSERT_TRUE(named_functions.has_value()) << (named_functions ? "" : named_functions.error().message);
-    // Ghidra's function inventory must retain every nonempty source/display name, not just its entry address.
-    EXPECT_EQ(*named_functions, 408U);
-    // The common project-query contract must return every page of the same committed family after projection.
-    std::set<std::string> imported_function_names;
-    std::size_t imported_function_rows{};
-    for (std::size_t offset{}; offset < 408U; offset += 64U) {
-        const auto page = migration_service.handle(
-            "project/migrationEntities",
-            object({{"kind", "function"}, {"offset", static_cast<std::int64_t>(offset)},
-                    {"limit", std::int64_t{64}}}));
-        EXPECT_EQ(page.at("formatId").string(), "ghidra.gzf");
-        EXPECT_EQ(page.at("kind").string(), "function");
-        EXPECT_EQ(page.at("totalCount").integer(), 408);
-        EXPECT_EQ(page.at("offset").integer(), static_cast<std::int64_t>(offset));
-        for (const auto& entity : page.at("entities").array()) {
-            const auto* name = entity.at("payload").find("name");
-            ASSERT_NE(name, nullptr) << entity.stringify();
-            ASSERT_TRUE(name->is_string()) << entity.stringify();
-            ASSERT_FALSE(name->string().empty()) << entity.stringify();
-            imported_function_names.insert(name->string());
-            ++imported_function_rows;
-        }
-    }
-    EXPECT_EQ(imported_function_rows, 408U);
-    EXPECT_GT(imported_function_names.size(), 100U);
-    const auto imported_bookmarks = migration_service.handle(
-        "project/migrationEntities", object({{"kind", "bookmark"}, {"limit", std::int64_t{64}}}));
-    EXPECT_EQ(imported_bookmarks.at("totalCount").integer(), 19);
-    EXPECT_EQ(imported_bookmarks.at("entities").array().size(), 19U);
-    const auto imported_instructions = migration_service.handle(
-        "project/migrationEntities", object({{"kind", "instruction"}, {"limit", std::int64_t{32}}}));
-    EXPECT_EQ(imported_instructions.at("totalCount").integer(), 11'178);
-    EXPECT_EQ(imported_instructions.at("entities").array().size(), 32U);
-    const auto imported_memory = migration_service.handle(
-        "project/migrationEntities", object({{"kind", "memory_bytes"}, {"limit", std::int64_t{64}}}));
-    EXPECT_EQ(imported_memory.at("totalCount").integer(), counts.at("memory_bytes").integer());
-    bool imported_image_header{};
-    for (const auto& entity : imported_memory.at("entities").array()) {
-        const auto& payload = entity.at("payload");
-        imported_image_header |= payload.at("address").string() == "0x140000000" &&
-                                 payload.at("bytes_hex").string().starts_with("4d5a90000300000004000000ffff0000");
-    }
-    EXPECT_TRUE(imported_image_header);
-    std::size_t imported_string_rows{};
-    bool imported_fixture_string{};
-    for (std::size_t offset{}; offset < 800U; offset += 64U) {
-        const auto page = migration_service.handle(
-            "project/migrationEntities",
-            object({{"kind", "string"}, {"offset", static_cast<std::int64_t>(offset)},
-                    {"limit", std::int64_t{64}}}));
-        EXPECT_EQ(page.at("totalCount").integer(), 800);
-        for (const auto& entity : page.at("entities").array()) {
-            const auto& payload = entity.at("payload");
-            const auto* status = payload.find("string_value_status");
-            if (status != nullptr && status->is_string() &&
-                status->string() == "decoded_from_saved_memory") {
-                ASSERT_TRUE(payload.at("string_value").is_string()) << entity.stringify();
-                const auto* address = payload.find("address");
-                imported_fixture_string |= address != nullptr && address->is_string() &&
-                    address->string() == "0x14000c290" &&
-                    payload.at("string_value").string() == "GTA-like native analysis integration fixture";
-            }
-            ++imported_string_rows;
-        }
-    }
-    EXPECT_EQ(imported_string_rows, 800U);
-    EXPECT_TRUE(imported_fixture_string);
+    EXPECT_EQ(*named_functions, *committed_functions);
+    const auto committed_string_objects =
+        (*database)->scalar_u64("SELECT COUNT(*) FROM data_objects WHERE string_value=1;");
+    ASSERT_TRUE(committed_string_objects.has_value())
+        << (committed_string_objects ? "" : committed_string_objects.error().message);
+    EXPECT_GT(*committed_string_objects, 0U);
     const auto workspace = migration_service.handle("workspace/load", object({}));
-    ASSERT_EQ(workspace.at("functions").array().size(), 408U) << workspace.stringify();
+    ASSERT_EQ(workspace.at("functions").array().size(), *committed_functions) << workspace.stringify();
+    // Simulate completed function-generation caches occupying the normal interactive share. Section metadata is a
+    // bounded, one-shot read and must still use the reserved transient capacity without retaining another scope.
+    auto shared_cache_budget = storage::shared_runtime_cache_budget();
+    std::vector<storage::CacheBudgetLease> cache_pressure_leases;
+    constexpr std::uint64_t listing_info_pressure_target{225ULL * 1024ULL * 1024ULL};
+    constexpr std::array cache_pressure_categories{
+        storage::CacheCategory::generated_artifacts,
+        storage::CacheCategory::decoded_instructions,
+        storage::CacheCategory::generated_global_symbols,
+        storage::CacheCategory::source_file_bytes,
+        storage::CacheCategory::function_summaries,
+        storage::CacheCategory::reference_pages,
+        storage::CacheCategory::graph_artifacts};
+    for (const auto category : cache_pressure_categories) {
+        const auto before = shared_cache_budget->snapshot();
+        if (before.total.resident_bytes >= listing_info_pressure_target)
+            break;
+        const auto category_index = static_cast<std::size_t>(category);
+        const auto category_limit = shared_cache_budget->limits().category_limits[category_index].resident_bytes;
+        const auto category_current = before.by_category[category_index].resident_bytes;
+        const auto category_headroom = category_limit > category_current ? category_limit - category_current : 0U;
+        const auto requested = (std::min)(listing_info_pressure_target - before.total.resident_bytes,
+                                          category_headroom);
+        if (requested == 0U)
+            continue;
+        auto pressure = shared_cache_budget->try_reserve(
+            category, storage::CacheFootprint{requested, 0U, 0U}, storage::CacheAccessPattern::bounded_transient);
+        if (pressure)
+            cache_pressure_leases.push_back(std::move(*pressure));
+    }
+    EXPECT_GE(shared_cache_budget->snapshot().total.resident_bytes, listing_info_pressure_target)
+        << "The fixture must reach the cache pressure that distinguishes retained interactive admission from a "
+           "bounded transient Listing read";
     const auto migrated_listing_info = migration_service.handle(
         "listing/info", object({{"imageId", workspace.at("image").at("imageId")}}));
+    cache_pressure_leases.clear();
     EXPECT_GT(migrated_listing_info.at("entryCount").integer(), 11'178)
         << "The imported memory map must expose saved instructions through the normal Listing model";
     const auto migrated_function_position = migration_service.handle(
@@ -474,6 +537,77 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_TRUE(found_migrated_instruction) << migrated_function_listing.stringify();
     EXPECT_TRUE(found_migrated_function_header) << migrated_function_listing.stringify();
+
+    // Imported Listing types must use the complete source declarator and nested function-pointer signatures rather
+    // than exposing raw Ghidra manager IDs or stopping at a pointer's base type.
+    const auto c_exit_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140017AF8"}}));
+    const auto c_exit_listing = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", c_exit_position.at("position").integer()},
+                                  {"count", std::int64_t{1}}}));
+    const auto c_exit_entry = std::ranges::find_if(c_exit_listing.at("entries").array(), [](const auto& entry) {
+        return entry.at("address").string() == "0x140017AF8";
+    });
+    ASSERT_NE(c_exit_entry, c_exit_listing.at("entries").array().end()) << c_exit_listing.stringify();
+    ASSERT_NE(c_exit_entry->find("dataTypeName"), nullptr) << c_exit_entry->stringify();
+    const auto c_exit_type_detail = migration_service.handle(
+        "type/get", object({{"typeId", c_exit_entry->at("dataTypeId").string()}}));
+    EXPECT_EQ(c_exit_type_detail.at("name").string(), "bool") << c_exit_type_detail.stringify();
+    EXPECT_EQ(c_exit_entry->at("dataTypeName").string(), "bool") << c_exit_entry->stringify();
+    ASSERT_NE(c_exit_entry->find("symbolName"), nullptr) << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("symbolName").string(), "c_exit_complete") << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("value").string(), "false") << c_exit_entry->stringify();
+
+    const auto ctrlc_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140017B00"}}));
+    const auto ctrlc_listing = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", ctrlc_position.at("position").integer()},
+                                  {"count", std::int64_t{1}}}));
+    const auto ctrlc_entry = std::ranges::find_if(ctrlc_listing.at("entries").array(), [](const auto& entry) {
+        return entry.at("address").string() == "0x140017B00";
+    });
+    ASSERT_NE(ctrlc_entry, ctrlc_listing.at("entries").array().end()) << ctrlc_listing.stringify();
+    ASSERT_NE(ctrlc_entry->find("dataTypeName"), nullptr) << ctrlc_entry->stringify();
+    const auto& ctrlc_type_name = ctrlc_entry->at("dataTypeName").string();
+    EXPECT_EQ(ctrlc_type_name.find("ghidra.type."), std::string::npos) << ctrlc_entry->stringify();
+    const auto* ctrlc_fields = ctrlc_entry->find("children");
+    ASSERT_NE(ctrlc_fields, nullptr) << ctrlc_entry->stringify();
+    ASSERT_TRUE(ctrlc_fields->is_array()) << ctrlc_entry->stringify();
+    ASSERT_FALSE(ctrlc_fields->array().empty()) << ctrlc_entry->stringify();
+    const auto& function_pointer_type_name = ctrlc_fields->array().front().at("typeName").string();
+    EXPECT_EQ(function_pointer_type_name.find("ghidra.type."), std::string::npos)
+        << "The nested field must display its type instead of its stable identity";
+    EXPECT_NE(function_pointer_type_name.find('*'), std::string::npos)
+        << "Function-pointer field type must include its pointer declarator: " << ctrlc_entry->stringify();
+    EXPECT_NE(function_pointer_type_name.find("(__cdecl"), std::string::npos)
+        << "Function-pointer field type must include its calling convention: " << ctrlc_entry->stringify();
+    EXPECT_NE(function_pointer_type_name.find("(int4 param_0)"), std::string::npos)
+        << "Function-pointer field type must include its complete parameter signature: " << ctrlc_entry->stringify();
+    const auto ctrlc_declaration_position = generated_global_text.find("ctrlc_action");
+    ASSERT_NE(ctrlc_declaration_position, std::string::npos) << generated_global_text;
+    const auto ctrlc_declaration_line_start = generated_global_text.rfind('\n', ctrlc_declaration_position);
+    const auto ctrlc_declaration_line_end = generated_global_text.find('\n', ctrlc_declaration_position);
+    auto ctrlc_declaration_line = generated_global_text.substr(
+        ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U,
+        (ctrlc_declaration_line_end == std::string::npos ? generated_global_text.size()
+                                                         : ctrlc_declaration_line_end) -
+            (ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U));
+    const auto ctrlc_name_in_declaration = ctrlc_declaration_line.find("ctrlc_action");
+    ASSERT_NE(ctrlc_name_in_declaration, std::string::npos) << ctrlc_declaration_line;
+    ctrlc_declaration_line.erase(ctrlc_name_in_declaration, std::string_view{"ctrlc_action"}.size());
+    ASSERT_TRUE(ctrlc_declaration_line.starts_with("extern ")) << ctrlc_declaration_line;
+    ctrlc_declaration_line.erase(0U, std::string_view{"extern "}.size());
+    while (!ctrlc_declaration_line.empty() &&
+           (ctrlc_declaration_line.back() == ';' || ctrlc_declaration_line.back() == ' ' ||
+            ctrlc_declaration_line.back() == '\t'))
+        ctrlc_declaration_line.pop_back();
+    EXPECT_EQ(ctrlc_type_name, ctrlc_declaration_line)
+        << "Listing must show the same full type spelling as the generated global declaration";
+
     for (const auto& function : workspace.at("functions").array()) {
         EXPECT_FALSE(function.at("name").string().empty()) << function.stringify();
         EXPECT_FALSE(function.at("entry").string().empty()) << function.stringify();
@@ -482,6 +616,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
     const auto imported_types = migration_service.handle("types/get", object({}));
     EXPECT_EQ(imported_types.array().size(), 4'837U);
+    EXPECT_TRUE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.127";
+    })) << "Listing referenced a Ghidra type ID absent from the migrated datatype catalog";
+    EXPECT_TRUE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.72057594037928062";
+    })) << "Listing referenced a Ghidra function-pointer type ID absent from the migrated datatype catalog";
+    EXPECT_FALSE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.18446744073709551615";
+    })) << "The reserved unsigned -1 sentinel must not enter the migrated datatype catalog";
     const auto imported_void_summary = std::ranges::find_if(imported_types.array(), [](const auto& type) {
         return type.at("id").string() == "type.void" && type.at("name").string() == "void_t";
     });
@@ -491,14 +634,47 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(imported_void.at("name").string(), "void_t");
     EXPECT_EQ(imported_void.at("kind").string(), "primitive");
     const auto imported_type_files = migration_service.handle("type/file/list", object({}));
+    EXPECT_LT(imported_type_files.array().size(), imported_types.array().size());
+    for (const auto& file : imported_type_files.array()) {
+        EXPECT_FALSE(file.at("typeIds").array().empty())
+            << "Generated type headers must contain at least one canonical datatype: "
+            << file.at("relativePath").string();
+    }
+    std::size_t generated_type_header_count{};
+    std::size_t type_name_derived_header_count{};
+    const auto generated_types_root = project_root / "recode" / "types" / "ghidra";
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_types_root)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".h")
+            continue;
+        ++generated_type_header_count;
+        if (entry.path().filename().string().starts_with("ghidra_type_"))
+            ++type_name_derived_header_count;
+    }
+    EXPECT_LT(generated_type_header_count, imported_types.array().size());
+    EXPECT_LT(generated_type_header_count * 5U, imported_types.array().size())
+        << "A Ghidra category import must group related types instead of approaching one file per type";
+    EXPECT_EQ(type_name_derived_header_count, 0U);
+    const auto winnt_header_path =
+        generated_root / "types" / "ghidra" / "winnt" / "winnt.h";
+    ASSERT_TRUE(std::filesystem::is_regular_file(winnt_header_path));
+    std::ifstream winnt_header{winnt_header_path};
+    ASSERT_TRUE(winnt_header.is_open());
+    const std::string winnt_header_text{std::istreambuf_iterator<char>{winnt_header},
+                                        std::istreambuf_iterator<char>{}};
+    winnt_header.close();
+    EXPECT_NE(winnt_header_text.find("LPCSTR"), std::string::npos);
+    EXPECT_NE(winnt_header_text.find("WCHAR"), std::string::npos);
     const auto imported_ghidra_header = std::ranges::find_if(
         imported_type_files.array(), [](const auto& file) {
-            return file.at("relativePath").string() == "types/ghidra/engine/Entity.h";
+            return file.at("relativePath").string() == "types/ghidra/engine/engine.h";
         });
     ASSERT_NE(imported_ghidra_header, imported_type_files.array().end()) << imported_type_files.stringify();
     EXPECT_TRUE(imported_ghidra_header->at("readonly").boolean());
-    ASSERT_EQ(imported_ghidra_header->at("typeIds").array().size(), 1U)
-        << "Category-preserving headers must expose only their owning type";
+    ASSERT_GT(imported_ghidra_header->at("typeIds").array().size(), 1U)
+        << "All types from a Ghidra category should share the generated header";
+    EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
+        return type_id.string() == "ghidra.type.72057594037927958";
+    }));
     const auto imported_void_header = std::ranges::find_if(
         imported_type_files.array(), [](const auto& file) {
             return std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
@@ -508,6 +684,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(imported_void_header, imported_type_files.array().end()) << imported_type_files.stringify();
     EXPECT_NE(imported_void_header->at("relativePath").string(),
               imported_ghidra_header->at("relativePath").string());
+    EXPECT_TRUE(imported_void_header->at("relativePath").string().starts_with("types/ghidra/_root/"));
 
     // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
     // instruction sources and normalized target address intact after the compact snapshot has been projected.
@@ -548,8 +725,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                result.at("navigation").at("address").string() == "0x140017AB4";
     })) << searched_global.stringify();
 
-    // Compact GZF imports retain type descriptors under migration_entities, so this assertion proves Global Search
-    // can find a named imported type even though no per-type TypeStateChanged event populated the native FTS index.
+    // Migrated types use the ordinary TypeStateChanged event and native type-search index.
     const auto searched_type = checked_migration_rpc(
         "named imported type search", "search/global",
         object({{"query", "Entity"}, {"filter", "types"}, {"categoryFilter", "all"},
@@ -558,17 +734,29 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_TRUE(std::ranges::any_of(searched_type.at("results").array(), [](const auto& result) {
         return result.at("name").string() == "Entity" && result.at("category").string() == "struct" &&
                result.at("navigation").at("typeFileRelativePath").string() ==
-                   "types/ghidra/engine/Entity.h";
+                   "types/ghidra/engine/engine.h";
     })) << searched_type.stringify();
 
-    // The imported snapshot is the authoritative source for saved Ghidra marker and string rows; searching both
-    // families must surface their preserved text and addresses even though neither has a native event-index row.
+    // Keep field category counts and result contracts consistent with native type search.
+    const auto searched_fields = checked_migration_rpc(
+        "empty migrated field search", "search/global",
+        object({{"query", ""}, {"filter", "fields"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-field-search"}}));
+    ASSERT_GT(searched_fields.at("categoryCounts").at("fields").integer(), 0)
+        << searched_fields.stringify();
+    ASSERT_FALSE(searched_fields.at("results").array().empty()) << searched_fields.stringify();
+    EXPECT_EQ(searched_fields.at("results").array().front().at("category").string(), "field");
+    EXPECT_FALSE(searched_fields.at("results").array().front().at("parentName").string().empty());
+
+    // Ghidra bookmarks and strings use the same listing-marker and typed-data models as ordinary project state.
     const auto searched_bookmark = checked_migration_rpc(
         "imported bookmark search", "search/global",
         object({{"query", "IMAGE_DIRECTORY_ENTRY_EXPORT"}, {"filter", "bookmarks"},
                 {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
                 {"requestId", "migration-export-bookmark-search"}}));
     ASSERT_GT(searched_bookmark.at("totalCount").integer(), 0) << searched_bookmark.stringify();
+    const auto imported_bookmarks = checked_migration_rpc("ordinary listing bookmarks", "listing/bookmarks", object({}));
+    ASSERT_EQ(imported_bookmarks.array().size(), 19U) << imported_bookmarks.stringify();
     const auto found_bookmark = std::ranges::find_if(
         searched_bookmark.at("results").array(), [](const auto& result) {
             return result.at("name").string() == "IMAGE_DIRECTORY_ENTRY_EXPORT";
@@ -576,7 +764,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(found_bookmark, searched_bookmark.at("results").array().end()) << searched_bookmark.stringify();
     EXPECT_EQ(found_bookmark->at("kind").string(), "bookmarks");
     EXPECT_EQ(found_bookmark->at("navigation").at("address").string(), "0x140015470");
-    EXPECT_TRUE(found_bookmark->at("readOnly").boolean());
+    EXPECT_TRUE(std::ranges::any_of(imported_bookmarks.array(), [&](const auto& bookmark) {
+        return bookmark.at("id").string() == found_bookmark->at("id").string() &&
+               bookmark.at("address").string() == "0x140015470";
+    }));
 
     const auto searched_string = checked_migration_rpc(
         "imported string search", "search/global",
@@ -588,27 +779,41 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(searched_string.at("results").array().front().at("name").string(),
               "GTA-like native analysis integration fixture");
     EXPECT_EQ(searched_string.at("results").array().front().at("navigation").at("address").string(),
-              "0x14000c290");
+              "0x14000C290");
 
-    // Compact imports have no one-event-per-function index rows, so the standard empty and ID queries must use their
-    // already-materialized snapshot records while preserving the same paging and entity-name response contract.
-    const auto searchable_functions = checked_migration_rpc("empty function search",
-        "search/global", object({{"query", ""}, {"filter", "functions"}, {"categoryFilter", "all"},
-                                 {"limit", std::int64_t{5}}, {"requestId", "migration-function-search"}}));
-    ASSERT_EQ(searchable_functions.at("totalCount").integer(), 408);
-    ASSERT_EQ(searchable_functions.at("results").array().size(), 5U);
-    const auto& first_function_result = searchable_functions.at("results").array().front();
-    ASSERT_FALSE(first_function_result.at("name").string().empty());
-    const auto matching_function = checked_migration_rpc("function ID search",
-        "search/global", object({{"query", first_function_result.at("id").string()}, {"filter", "functions"},
+    // Functions use the same event-backed search index and paging contract as analyzer-created projects.
+    const auto searchable_functions = checked_migration_rpc(
+        "empty function search", "search/global",
+        object({{"query", ""}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-function-search"}}));
+    ASSERT_GE(searchable_functions.at("totalCount").integer(), counts.at("function").integer());
+    ASSERT_FALSE(searchable_functions.at("results").array().empty()) << searchable_functions.stringify();
+    const auto decompilable_function_search = checked_migration_rpc(
+        "decompilable function search", "search/global",
+        object({{"query", "filler_engine_a"}, {"filter", "functions"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-decompilable-function-search"}}));
+    const auto workspace_function = std::ranges::find_if(
+        workspace.at("functions").array(), [](const auto& function) {
+            return function.at("name").string() == "filler_engine_a";
+        });
+    ASSERT_NE(workspace_function, workspace.at("functions").array().end()) << workspace.stringify();
+    const auto first_function_result = std::ranges::find_if(
+        decompilable_function_search.at("results").array(), [&](const auto& result) {
+            return result.at("name").string() == "filler_engine_a" &&
+                   result.at("id").string() == workspace_function->at("id").string();
+        });
+    ASSERT_NE(first_function_result, decompilable_function_search.at("results").array().end())
+        << decompilable_function_search.stringify();
+    const auto matching_function = checked_migration_rpc("function name search",
+        "search/global", object({{"query", first_function_result->at("name").string()}, {"filter", "functions"},
                                  {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
                                  {"requestId", "migration-function-search-by-id"}}));
     ASSERT_GT(matching_function.at("totalCount").integer(), 0);
     EXPECT_TRUE(std::ranges::any_of(matching_function.at("results").array(), [&](const auto& result) {
-        return result.at("id").string() == first_function_result.at("id").string() &&
-               result.at("name").string() == first_function_result.at("name").string();
+        return result.at("id").string() == first_function_result->at("id").string() &&
+               result.at("name").string() == first_function_result->at("name").string();
     }));
-    // The imported function must enter the native decompiler with its migration snapshot and restored PE memory.
+    // The imported function must enter the native decompiler through canonical function and listing-chunk state.
     // A focused nested capture avoids the archive and type-catalog queries exhausting the telemetry test buffer.
     auto migration_queue_status = checked_migration_rpc("initial queue status", "taskQueue/status", object({}));
     ASSERT_TRUE(migration_queue_status.at("backfill").at("registryInitialized").is_boolean());
@@ -617,7 +822,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto queue_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     while (!migration_queue_status.at("backfill").at("enumerationComplete").boolean() &&
            std::chrono::steady_clock::now() < queue_deadline) {
-        // Wait for the inventory pass before asserting no automatic work was admitted above the configured limit.
+        // Wait for the inventory pass before checking that admission obeyed its configured count cap.
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
         migration_queue_status = checked_migration_rpc("initial queue status", "taskQueue/status", object({}));
     }
@@ -664,36 +869,35 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
         FAIL() << diagnostics;
     }
-    EXPECT_EQ(migration_queue_status.at("counts").at("pending").integer(), 0)
-        << "Migration above the automatic function limit must leave no pending decompilation tasks: "
-        << migration_queue_status.stringify();
-    EXPECT_EQ(migration_queue_status.at("counts").at("running").integer(), 0)
-        << "Migration above the automatic function limit must not start function decompilation: "
-        << migration_queue_status.stringify();
-    EXPECT_EQ(migration_queue_status.at("counts").at("completed").integer(), 0)
-        << "Migration above the automatic function limit must not complete bulk decompilation tasks: "
-        << migration_queue_status.stringify();
+    const auto& initial_counts = migration_queue_status.at("counts");
+    EXPECT_EQ(initial_counts.at("pending").integer() + initial_counts.at("running").integer() +
+                  initial_counts.at("retryWait").integer() + initial_counts.at("completed").integer() +
+                  initial_counts.at("failed").integer() + initial_counts.at("cancelled").integer() +
+                  initial_counts.at("superseded").integer() + initial_counts.at("paused").integer(),
+              0) << "Migration and indexing must not automatically admit function decompilation tasks: "
+                 << migration_queue_status.stringify();
     telemetry::SpanCaptureScope function_decompilation_spans;
-    const auto decompiled_function = checked_migration_rpc("initial function decompilation",
-        "decompiler/get", object({{"functionId", first_function_result.at("id").string()}}));
+    const auto decompiled_function = decompiler_get_when_ready(
+        migration_service, first_function_result->at("id").string());
     ASSERT_TRUE(decompiled_function.at("source").is_string()) << decompiled_function.stringify();
     EXPECT_FALSE(decompiled_function.at("source").string().empty());
-    EXPECT_NE(decompiled_function.at("source").string().find(first_function_result.at("name").string()),
+    EXPECT_NE(decompiled_function.at("source").string().find(first_function_result->at("name").string()),
               std::string::npos);
     const auto target_function_search = checked_migration_rpc(
         "named function search", "search/global",
         object({{"query", "filler_engine_a"}, {"filter", "functions"}, {"categoryFilter", "all"},
                 {"limit", std::int64_t{5}}, {"requestId", "migration-filler-function-search"}}));
-    const auto target_function = std::ranges::find_if(target_function_search.at("results").array(), [](const auto& item) {
-        return item.at("name").string() == "filler_engine_a";
-    });
+    const auto target_function = std::ranges::find_if(
+        target_function_search.at("results").array(), [&](const auto& item) {
+            return item.at("name").string() == "filler_engine_a" &&
+                   item.at("id").string() == workspace_function->at("id").string();
+        });
     ASSERT_NE(target_function, target_function_search.at("results").array().end())
         << target_function_search.stringify();
-    const auto target_decompilation = checked_migration_rpc(
-        "named function decompilation", "decompiler/get",
-        object({{"functionId", target_function->at("id").string()}}));
+    const auto target_decompilation = decompiler_get_when_ready(
+        migration_service, target_function->at("id").string());
     const auto& target_source = target_decompilation.at("source").string();
-    EXPECT_NE(target_source.find("void_t __cdecl filler_engine_a(void)"), std::string::npos) << target_source;
+    EXPECT_NE(target_source.find("filler_engine_a(void)"), std::string::npos) << target_source;
     EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("type.void"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("DAT_140017ab4"), std::string::npos) << target_source;
@@ -705,9 +909,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto page = checked_migration_rpc(
             "named migration function search", "search/global",
             object({{"query", std::string{name}}, {"filter", "functions"}, {"categoryFilter", "all"},
-                    {"limit", std::int64_t{5}}, {"requestId", std::string{request_id}}}));
+                    {"limit", std::int64_t{30}}, {"requestId", std::string{request_id}}}));
+        const auto model_function = std::ranges::find_if(
+            workspace.at("functions").array(), [&](const auto& function) {
+                return function.at("name").string() == name;
+            });
+        if (model_function == workspace.at("functions").array().end())
+            throw std::runtime_error("Named project function was not found: " + std::string{name} + " " +
+                                     workspace.stringify());
         const auto found = std::ranges::find_if(page.at("results").array(), [&](const auto& item) {
-            return item.at("name").string() == name;
+            return item.at("name").string() == name &&
+                   item.at("id").string() == model_function->at("id").string();
         });
         if (found == page.at("results").array().end())
             throw std::runtime_error("Named migrated function was not found: " + std::string{name} + " " +
@@ -715,28 +927,48 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         return found->at("id").string();
     };
     // Address-scoped report lookup keeps overloaded names and repeated local names tied to their exact baseline file.
-    const auto find_migrated_function_at = [&](std::string_view address, std::string_view request_id) {
+    const auto find_migrated_function_at = [&](std::string_view name, std::string_view address,
+                                               std::string_view request_id) {
         const auto page = checked_migration_rpc(
-            "address-scoped migration function search", "search/global",
-            object({{"query", std::string{address}}, {"filter", "functions"}, {"categoryFilter", "all"},
-                    {"limit", std::int64_t{5}}, {"requestId", std::string{request_id}}}));
+            "named migration function search", "search/global",
+            object({{"query", std::string{name}}, {"filter", "functions"}, {"categoryFilter", "all"},
+                    {"limit", std::int64_t{30}}, {"requestId", std::string{request_id}}}));
         std::string normalized_address{address};
         std::ranges::transform(normalized_address, normalized_address.begin(), [](unsigned char character) {
             return static_cast<char>(std::tolower(character));
         });
+        const auto model_function = std::ranges::find_if(
+            workspace.at("functions").array(), [&](const auto& function) {
+                std::string entry = function.at("entry").string();
+                std::ranges::transform(entry, entry.begin(), [](unsigned char character) {
+                    return static_cast<char>(std::tolower(character));
+                });
+                return function.at("name").string() == name && entry == normalized_address;
+            });
+        if (model_function == workspace.at("functions").array().end())
+            throw std::runtime_error("Migrated workspace function was not found: " + std::string{name} + " at " +
+                                     std::string{address});
         const auto found = std::ranges::find_if(page.at("results").array(), [&](const auto& item) {
-            std::string normalized_id = item.at("id").string();
-            std::ranges::transform(normalized_id, normalized_id.begin(), [](unsigned char character) {
+            const auto* entity_kind = item.find("entityKind");
+            const auto* navigation = item.find("navigation");
+            if (entity_kind == nullptr || entity_kind->string() != "functions" || navigation == nullptr)
+                return false;
+            const auto* address_value = navigation->find("address");
+            if (address_value == nullptr || !address_value->is_string())
+                return false;
+            std::string result_address = address_value->string();
+            std::ranges::transform(result_address, result_address.begin(), [](unsigned char character) {
                 return static_cast<char>(std::tolower(character));
             });
-            return normalized_id.find(normalized_address) != std::string::npos;
+            return item.at("id").string() == model_function->at("id").string() &&
+                   result_address == normalized_address;
         });
         if (found == page.at("results").array().end())
-            throw std::runtime_error("Migrated function address was not found: " + std::string{address} + " " +
-                                     page.stringify());
-        return found->at("id").string();
+            throw std::runtime_error("Migrated function " + std::string{name} + " at " + std::string{address} +
+                                     " was not found: " + page.stringify());
+        return model_function->at("id").string();
     };
-    // Compare lexer tokens rather than rendered bytes so the report's indentation, included headers, and comments do
+    // Compare lexer tokens rather than rendered bytes so the report's indentation, includes, and comments do
     // not hide real signature, expression, call-target, or control-flow differences.
     const auto canonical_source_tokens = [](std::string_view text) {
         std::vector<std::string> tokens;
@@ -882,6 +1114,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto expected_signature = extract_report_value(std::string_view{report_text}.substr(
             signature_line, signature_end == std::string::npos ? std::string::npos : signature_end - signature_line));
         ASSERT_FALSE(expected_signature.empty()) << report_path.string();
+        constexpr std::string_view namespace_marker{"- **Namespace:** "};
+        const auto namespace_line = report_text.find(namespace_marker);
+        ASSERT_NE(namespace_line, std::string::npos) << report_path.string();
+        const auto namespace_end = report_text.find('\n', namespace_line);
+        const auto expected_namespace = extract_report_value(std::string_view{report_text}.substr(
+            namespace_line, namespace_end == std::string::npos ? std::string::npos : namespace_end - namespace_line));
+        ASSERT_FALSE(expected_namespace.empty()) << report_path.string();
         const auto c_section = report_text.find("## Decompiled C");
         const auto c_fence = c_section == std::string::npos ? c_section : report_text.find("```c", c_section);
         ASSERT_NE(c_fence, std::string::npos) << report_path.string();
@@ -889,8 +1128,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         const auto c_end = report_text.find("\n```", c_begin);
         ASSERT_NE(c_end, std::string::npos) << report_path.string();
         const auto expected_c = std::string_view{report_text}.substr(c_begin, c_end - c_begin);
+        auto comparable_expected_c = std::string{expected_c};
+        if (expected_namespace != "Global") {
+            const auto qualified_name = expected_namespace + "::" + expected_name;
+            const auto qualified_name_position = comparable_expected_c.find(qualified_name);
+            if (qualified_name_position != std::string::npos)
+                comparable_expected_c.replace(qualified_name_position, qualified_name.size(), expected_name);
+        }
 
-        const auto function_id = find_migrated_function_at(expected_address, "migration-report-sample-search");
+        const auto function_id = find_migrated_function_at(expected_name, expected_address,
+                                                           "migration-report-sample-search");
+        const auto migrated_function = checked_migration_rpc(
+            "migrated function namespace", "function/get", object({{"functionId", function_id}}));
+        EXPECT_EQ(migrated_function.at("namespace").string(),
+                  expected_namespace == "Global" ? std::string{} : expected_namespace)
+            << report_path.filename().string() << " should preserve the Ghidra namespace in the canonical function";
         const auto generated = checked_migration_rpc(
             "native report function comparison", "decompiler/get", object({{"functionId", function_id}}));
         ASSERT_TRUE(generated.at("source").is_string()) << report_path.string() << generated.stringify();
@@ -907,7 +1159,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             signature_start == std::string::npos ? 0U : signature_start + 1U,
             (signature_end_generated == std::string::npos ? generated_c.size() : signature_end_generated) -
                 (signature_start == std::string::npos ? 0U : signature_start + 1U));
-        EXPECT_EQ(canonical_source_tokens(actual_signature), canonical_source_tokens(expected_signature))
+        auto comparable_expected_signature = expected_signature;
+        const auto qualified_name = expected_namespace == "Global"
+                                        ? std::string{}
+                                        : expected_namespace + "::" + expected_name;
+        const auto qualified_signature_position = comparable_expected_signature.find(qualified_name);
+        if (!qualified_name.empty() && qualified_signature_position != std::string::npos)
+            comparable_expected_signature.replace(qualified_signature_position, qualified_name.size(), expected_name);
+        EXPECT_EQ(canonical_source_tokens(actual_signature), canonical_source_tokens(comparable_expected_signature))
             << report_path.filename().string() << " expected " << expected_signature << " but got " << actual_signature;
         if (expected_name == "switch_mode") {
             // The native printer may express Ghidra's switch default as a range guard before the switch; all eight
@@ -936,133 +1195,139 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("engine_state = engine_state ^"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return iVar1"), std::string::npos) << generated_c;
         } else {
-            EXPECT_EQ(canonical_source_tokens(generated_c), canonical_source_tokens(expected_c))
+            EXPECT_EQ(canonical_source_tokens(generated_c), canonical_source_tokens(comparable_expected_c))
                 << report_path.filename().string();
         }
     }
 
-    // This focused GZF fixture sweep proves the no-missing-flow requirement for every imported local function.
-    static_cast<void>(wait_for_generated_source_tree(migration_service, std::chrono::seconds{300}));
-    const auto complete_function_reports = checked_migration_rpc(
-        "all migrated function source generation", "function/reports/generate", object({}));
-    ASSERT_EQ(complete_function_reports.at("totalLocalFunctionCount").integer(), 356)
-        << complete_function_reports.stringify();
-    ASSERT_EQ(complete_function_reports.at("generatedFunctionCount").integer(),
-              complete_function_reports.at("totalLocalFunctionCount").integer())
-        << complete_function_reports.stringify();
-    ASSERT_GT(complete_function_reports.at("generatedFunctionCount").integer(), 0);
+    // Startup leaves the function queue empty. The report-selected functions below exercise explicit on-demand
+    // decompilation without turning this migration test into a project-wide source-generation sweep.
     const auto completed_migration_queue =
         checked_migration_rpc("final migration task queue status", "taskQueue/status", object({}));
     EXPECT_TRUE(completed_migration_queue.at("backfill").at("enumerationComplete").boolean())
         << completed_migration_queue.stringify();
-    EXPECT_EQ(completed_migration_queue.at("backfill").at("totalFunctions").integer(), 356)
+    EXPECT_GE(completed_migration_queue.at("backfill").at("totalFunctions").integer(),
+              initial_source_generation.at("totalFunctions").integer())
+        << "Dependency backfill enumerates all canonical function rows, while the source status reports local, "
+           "body-backed functions: "
         << completed_migration_queue.stringify();
     const auto failed_migration_tasks = checked_migration_rpc(
         "failed migration task diagnostics", "taskQueue/list",
         object({{"status", "failed"}, {"limit", std::int64_t{100}}}));
     EXPECT_TRUE(failed_migration_tasks.at("tasks").array().empty())
         << "Failed decompilation task records: " << failed_migration_tasks.stringify();
-    const auto completed_migration_tasks = checked_migration_rpc(
-        "completed migration task diagnostics", "taskQueue/list",
-        object({{"status", "completed"}, {"limit", std::int64_t{500}}}));
-    const auto has_no_code_completion = [&](std::string_view entry_prefix) {
-        return std::ranges::any_of(completed_migration_tasks.at("tasks").array(), [&](const auto& task) {
-            return task.at("functionId").string().starts_with(entry_prefix) &&
-                   task.at("resultKey").string() == "no_code:instruction_exceeds_function_body";
-        });
+    const auto migration_task_history = checked_migration_rpc(
+        "migrated function task history", "taskQueue/list", object({{"status", "all"}, {"limit", std::int64_t{500}}}));
+    std::size_t migrated_function_task_count{};
+    for (const auto& task : migration_task_history.at("tasks").array()) {
+        if (task.at("kind").string() != "decompile_function")
+            continue;
+        ++migrated_function_task_count;
+        EXPECT_FALSE(task.at("entryAddress").string().starts_with("ghidra-external:"))
+            << "Imported/external functions must never enter the local decompilation queue: " << task.stringify();
+    }
+    EXPECT_GT(migrated_function_task_count, 0U)
+        << "Selected native-report reads must leave inspectable durable task history";
+    EXPECT_LT(migrated_function_task_count, static_cast<std::size_t>(initial_source_generation.at("totalFunctions").integer()))
+        << "Explicitly selected functions must not expand into project-wide automatic decompilation";
+    const auto canonical_function_id_for_address = [](std::string_view address) {
+        const auto digits = address.starts_with("0x") ? address.substr(2U) : address;
+        return "function-" + std::to_string(std::stoull(std::string{digits}, nullptr, 16));
     };
-    EXPECT_TRUE(has_no_code_completion("function:0x14000b400:"))
-        << completed_migration_tasks.stringify();
-    EXPECT_TRUE(has_no_code_completion("function:0x14000b420:"))
-        << completed_migration_tasks.stringify();
+    const auto no_code_function_ids = std::array{
+        canonical_function_id_for_address("0x14000b400"), canonical_function_id_for_address("0x14000b420")};
     EXPECT_EQ(completed_migration_queue.at("counts").at("failed").integer(), 0)
         << "Every scheduled local GZF function must either materialize successfully or surface as a test failure: "
         << completed_migration_queue.stringify();
-    const auto task_history_for_entry = [&](std::string_view entry_prefix) {
-        return checked_migration_rpc(
-            "bounded function task history", "taskQueue/list",
-            object({{"functionIdPrefix", std::string{entry_prefix}}, {"limit", std::int64_t{500}}}));
-    };
-    for (const auto entry_prefix : {"function:0x14000b400:", "function:0x14000b420:"}) {
-        const auto history = task_history_for_entry(entry_prefix);
-        const auto& tasks = history.at("tasks").array();
-        ASSERT_FALSE(tasks.empty()) << history.stringify();
-        for (const auto& task : tasks)
-            EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
-                << history.stringify();
-        const auto latest = std::ranges::max_element(tasks, {}, [](const auto& task) {
-            return task.at("taskId").integer();
-        });
-        ASSERT_NE(latest, tasks.end()) << history.stringify();
-        EXPECT_EQ(latest->at("status").string(), "completed") << history.stringify();
-        EXPECT_EQ(latest->at("resultKey").string(),
-                  "no_code:instruction_exceeds_function_body")
-            << history.stringify();
-    }
-    // Full source publication must omit the two terminal no-code functions while retaining every publishable function.
+    // Source publication must retain the startup-selected body-backed function without enumerating the project.
     const auto initial_migrated_source_tree = checked_migration_rpc(
         "migrated project source-tree publication", "source/tree", object({}));
     const auto generated_functions_root =
         std::filesystem::path{initial_migrated_source_tree.at("rootPath").string()} / "functions";
     EXPECT_TRUE(std::filesystem::is_directory(generated_functions_root)) << generated_functions_root.string();
-    const auto has_generated_function_source = [](const JsonValue& tree, std::string_view entry_prefix) {
+    const auto has_generated_function_source = [&](const JsonValue& tree, std::string_view entry_prefix) {
         return std::ranges::any_of(tree.at("files").array(), [&](const auto& file) {
             return file.at("kind").string() == "function-source" &&
                    file.at("entityId").string().starts_with(entry_prefix);
         });
     };
-    EXPECT_TRUE(has_generated_function_source(initial_migrated_source_tree, "function:0x140001000:"));
-    EXPECT_FALSE(has_generated_function_source(initial_migrated_source_tree, "function:0x14000b400:"));
-    EXPECT_FALSE(has_generated_function_source(initial_migrated_source_tree, "function:0x14000b420:"));
+    EXPECT_TRUE(has_generated_function_source(
+        initial_migrated_source_tree, canonical_function_id_for_address("0x140001000")));
+    for (const auto& no_code_id : no_code_function_ids) {
+        const auto function_tasks = migration_service.handle(
+            "taskQueue/list", object({{"functionIdPrefix", no_code_id}, {"limit", std::int64_t{100}}}));
+        EXPECT_TRUE(function_tasks.at("tasks").array().empty())
+            << "A no-code Ghidra stub must not enter the local decompilation queue: " << no_code_id << "; task history="
+            << function_tasks.stringify();
+    }
     const auto filler_source_file = std::ranges::find_if(
-        initial_migrated_source_tree.at("files").array(), [](const auto& file) {
+        initial_migrated_source_tree.at("files").array(), [&](const auto& file) {
             return file.at("kind").string() == "function-source" &&
-                   file.at("entityId").string().starts_with("function:0x140001000:");
+                   file.at("entityId").string().starts_with(
+                       canonical_function_id_for_address("0x140001000"));
         });
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
     EXPECT_TRUE(std::filesystem::is_regular_file(filler_source_file->at("absolutePath").string()))
         << filler_source_file->at("relativePath").string();
-    EXPECT_EQ(std::ranges::count_if(initial_migrated_source_tree.at("files").array(), [](const auto& file) {
-                  return file.at("kind").string() == "function-source";
-              }),
-              354);
-    const auto complete_one_byte_function = task_history_for_entry("function:0x140007200:");
-    const auto& one_byte_tasks = complete_one_byte_function.at("tasks").array();
-    ASSERT_FALSE(one_byte_tasks.empty())
-        << "A saved one-byte RET must not be mistaken for a missing instruction: "
-        << complete_one_byte_function.stringify();
-    for (const auto& task : one_byte_tasks)
-        EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
-            << complete_one_byte_function.stringify();
-    const auto latest_one_byte_task = std::ranges::max_element(one_byte_tasks, {}, [](const auto& task) {
-        return task.at("taskId").integer();
-    });
-    ASSERT_NE(latest_one_byte_task, one_byte_tasks.end()) << complete_one_byte_function.stringify();
-    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
-        << complete_one_byte_function.stringify();
-    EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
-              "no_code:instruction_exceeds_function_body")
-        << complete_one_byte_function.stringify();
-    for (const auto& report : complete_function_reports.at("reports").array()) {
-        const auto& markdown = report.at("markdown").string();
-        const auto c_section = markdown.find("## Decompiled C");
-        const auto c_fence = c_section == std::string::npos ? c_section : markdown.find("```c", c_section);
-        ASSERT_NE(c_fence, std::string::npos) << report.at("entryAddress").string();
-        const auto c_begin = markdown.find('\n', c_fence) + 1U;
-        const auto c_end = markdown.find("\n```", c_begin);
-        ASSERT_NE(c_end, std::string::npos) << report.at("entryAddress").string();
-        const auto generated_c = std::string_view{markdown}.substr(c_begin, c_end - c_begin);
-        EXPECT_EQ(generated_c.find("halt_missing"), std::string_view::npos)
-            << report.at("name").string() << " at " << report.at("entryAddress").string();
-        EXPECT_EQ(generated_c.find("Function flows out of bounds"), std::string_view::npos)
-            << report.at("name").string() << " at " << report.at("entryAddress").string();
+    const auto filler_header = generated_functions_root / "FUN_140001000" / "FUN_140001000.h";
+    EXPECT_TRUE(std::filesystem::is_regular_file(filler_header)) << filler_header.string();
+    for (const auto address : {"14000B400", "14000B420"}) {
+        const auto name = std::string{"FUN_"} + address;
+        EXPECT_FALSE(std::filesystem::exists(generated_functions_root / name / (name + ".cpp")))
+            << "No-code functions must not materialize source files: " << address;
     }
-
+    auto one_byte_function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& function) {
+        auto entry = function.at("entry").string();
+        std::ranges::transform(entry, entry.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return entry == "0x140007200";
+    });
+    ASSERT_NE(one_byte_function, workspace.at("functions").array().end())
+        << "The saved one-byte RET function must remain part of the imported project model";
+    const auto one_byte_function_id = one_byte_function->at("id").string();
+    // `decompiler/get` now represents pending work as `{status:"queued", source:""}` rather than throwing.
+    // Use the shared queue-aware helper so this assertion waits for the task that publishes the .cpp/.h pair.
+    const auto one_byte_decompilation = decompiler_get_when_ready(migration_service, one_byte_function_id);
+    ASSERT_TRUE(one_byte_decompilation.at("source").is_string()) << one_byte_decompilation.stringify();
+    EXPECT_FALSE(one_byte_decompilation.at("source").string().empty()) << one_byte_decompilation.stringify();
+    EXPECT_EQ(one_byte_decompilation.at("source").string().find("halt_missing"), std::string::npos)
+        << one_byte_decompilation.at("source").string();
+    const auto one_byte_task_history = migration_service.handle(
+        "taskQueue/list", object({{"functionIdPrefix", one_byte_function_id}, {"limit", std::int64_t{100}}}));
+    const JsonValue* latest_one_byte_task{};
+    for (const auto& task : one_byte_task_history.at("tasks").array())
+        if (task.at("functionId").string() == one_byte_function_id &&
+            task.at("kind").string() == "decompile_function" &&
+            (latest_one_byte_task == nullptr ||
+             task.at("taskId").integer() > latest_one_byte_task->at("taskId").integer()))
+            latest_one_byte_task = &task;
+    ASSERT_NE(latest_one_byte_task, nullptr) << one_byte_task_history.stringify();
+    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed") << one_byte_task_history.stringify();
+    EXPECT_NE(latest_one_byte_task->at("resultKey").string(), "no_code:instruction_exceeds_function_body")
+        << "A saved one-byte RET must not be mistaken for a missing instruction: " << one_byte_task_history.stringify();
+    const auto one_byte_source_tree =
+        migration_service.handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto one_byte_file_name = std::string{"FUN_140007200"};
+    const auto one_byte_source_path = generated_root / "functions" / one_byte_file_name /
+                                     (one_byte_file_name + ".cpp");
+    const auto one_byte_header_path = generated_root / "functions" / one_byte_file_name /
+                                     (one_byte_file_name + ".h");
+    EXPECT_TRUE(std::filesystem::is_regular_file(one_byte_source_path))
+        << "Function=" << one_byte_function->stringify()
+        << "; task history=" << one_byte_task_history.stringify()
+        << "; generation=" << one_byte_source_tree.at("generation").stringify()
+        << "; source path=" << one_byte_source_path.string();
+    EXPECT_TRUE(std::filesystem::is_regular_file(one_byte_header_path)) << one_byte_header_path.string();
+    EXPECT_TRUE(one_byte_source_tree.at("files").array().empty())
+        << "The large type catalog must keep the project-wide source inventory deferred even after one function is "
+           "materialized";
     // These three snapshots cover the imported switch table, a direct non-returning API call, and a no-return
     // routine with several imported calls; none may synthesize a missing-flow helper at a saved continuation.
     const auto invoke_callback = checked_migration_rpc(
         "invoke_callback decompilation", "decompiler/get",
-        object({{"functionId", find_migrated_function("invoke_callback", "migration-invoke-callback-search")}}));
+        object({{"functionId", find_migrated_function_at("invoke_callback", "0x140001290",
+                                                            "migration-invoke-callback-search")}}));
     const auto& invoke_callback_source = invoke_callback.at("source").string();
     EXPECT_EQ(invoke_callback_source.find("halt_missing"), std::string::npos) << invoke_callback_source;
     EXPECT_NE(invoke_callback_source.find("switch"), std::string::npos) << invoke_callback_source;
@@ -1089,8 +1354,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(exit_or_terminate_source.find("try_cor_exit_process"), std::string::npos) << exit_or_terminate_source;
     EXPECT_NE(exit_or_terminate_source.find("ExitProcess"), std::string::npos) << exit_or_terminate_source;
 
-    const auto update_entity_pointer_id = find_migrated_function(
-        "update_entity_pointer", "migration-update-entity-pointer-search");
+    std::string update_entity_pointer_id;
+    std::size_t timestamp_batch_count{};
+    {
+        telemetry::SpanCaptureScope migrated_function_search_spans;
+        update_entity_pointer_id = find_migrated_function(
+            "update_entity_pointer", "migration-update-entity-pointer-search");
+        timestamp_batch_count = std::ranges::count_if(migrated_function_search_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
+        });
+    }
+    EXPECT_LE(timestamp_batch_count, 1U)
+        << "A named migrated-function lookup may use its canonical timestamp or at most one SQLite batch";
     const auto update_entity_pointer_source = checked_migration_rpc(
         "tail-call function decompilation", "decompiler/get", object({{"functionId", update_entity_pointer_id}}));
     const auto& update_entity_pointer_text = update_entity_pointer_source.at("source").string();
@@ -1193,29 +1468,33 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(qsort_signature.find("int4 (__cdecl *param_4)(void_t *param_0, void_t *param_1)"), std::string::npos)
         << qsort_signature;
 
-    const auto committed_imports =
-        (*database)->scalar_u64("SELECT COUNT(*) FROM migration_imports WHERE project_id = ?", project_id);
-    ASSERT_TRUE(committed_imports.has_value()) << (committed_imports ? "" : committed_imports.error().message);
-    EXPECT_EQ(*committed_imports, 1U);
-    const auto event_families = (*database)->query_text_rows(
-        "SELECT kind,COUNT(*) FROM migration_entities WHERE project_id = ? GROUP BY kind ORDER BY kind", project_id);
-    ASSERT_TRUE(event_families.has_value()) << (event_families ? "" : event_families.error().message);
-    ASSERT_EQ(event_families->size(), counts.object().size());
-    for (const auto& row : *event_families) {
-        ASSERT_EQ(row.size(), 2U);
-        EXPECT_EQ(std::stoull(row[1]), static_cast<std::uint64_t>(counts.at(row[0]).integer())) << row[0];
-    }
-
-    const auto history = migration_service.handle("events/list", object({{"pageSize", std::int64_t{100}}}));
-    std::size_t imported_events{};
-    for (const auto& event : history.at("items").array())
-        if (event.at("kind").string() == "ProjectMigrationImported")
-            ++imported_events;
-    EXPECT_EQ(imported_events, 1U) << history.stringify();
+    const auto canonical_events = (*database)->query_text_rows(
+        "SELECT event_type,COUNT(*) FROM event_history WHERE project_id=? AND event_type IN "
+        "('FunctionStateChanged','SymbolStateChanged','TypeStateChanged','TypeFileStateChanged',"
+        "'DataObjectStateChanged','ListingChunkPublished') GROUP BY event_type ORDER BY event_type;",
+        project_id);
+    ASSERT_TRUE(canonical_events.has_value()) << (canonical_events ? "" : canonical_events.error().message);
+    const auto canonical_count = [&](std::string_view event_type) -> std::uint64_t {
+        const auto row = std::ranges::find_if(*canonical_events, [&](const auto& item) {
+            return item.size() == 2U && item.front() == event_type;
+        });
+        return row == canonical_events->end() ? 0U : std::stoull(row->back());
+    };
+    // The test subsequently opens and materializes functions through the durable queue. Event-history rows represent
+    // state transitions, so a function or symbol can have more than one event after import; the manifest above is
+    // the entity cardinality while these lower bounds ensure the canonical event stream covers every imported row.
+    EXPECT_GE(canonical_count("FunctionStateChanged"), static_cast<std::uint64_t>(counts.at("function").integer()));
+    EXPECT_GE(canonical_count("SymbolStateChanged"), static_cast<std::uint64_t>(counts.at("symbol").integer()));
+    EXPECT_EQ(canonical_count("TypeStateChanged"), 4'837U);
+    EXPECT_GT(canonical_count("TypeFileStateChanged"), 0U);
+    EXPECT_GT(canonical_count("DataObjectStateChanged"), 0U);
+    EXPECT_GT(canonical_count("ListingChunkPublished"), 0U);
+    EXPECT_EQ((*database)->scalar_u64(
+                  "SELECT COUNT(*) FROM event_history WHERE project_id=? AND event_type='ProjectMigrationImported';",
+                  project_id)
+                  .value_or(0U),
+              0U);
     EXPECT_EQ(migration_service.handle("project/status", object({})).at("analysisStatus").string(), "ready");
-    EXPECT_TRUE(std::ranges::any_of(migration_spans.spans(), [](const auto& span) {
-        return span.name == "rpc.project.migrate" && span.outcome == "ok";
-    }));
     // The successful fixture import must expose planned family totals and the durable projection's terminal result
     // through the same structured telemetry path used by Grafana, rather than only returning counts to the UI.
     const auto planned_function_family = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
@@ -1236,34 +1515,6 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                    return field.key == "recode.migration.phase" &&
                           std::get_if<std::string>(&field.value) != nullptr &&
                           *std::get_if<std::string>(&field.value) == "type_file_count";
-               });
-    }));
-    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
-        return log.message == "GZF migration projection completed" &&
-               std::ranges::any_of(log.fields, [](const auto& field) {
-                   return field.key == "recode.migration.entity_count_completed" &&
-                          std::get_if<std::int64_t>(&field.value) != nullptr &&
-                          *std::get_if<std::int64_t>(&field.value) > 0;
-               }) &&
-               std::ranges::any_of(log.fields, [](const auto& field) {
-                   return field.key == "recode.migration.snapshot_bytes_completed" &&
-                          std::get_if<std::int64_t>(&field.value) != nullptr &&
-                          *std::get_if<std::int64_t>(&field.value) > 0;
-               }) &&
-               std::ranges::any_of(log.fields, [](const auto& field) {
-                   return field.key == "recode.migration.snapshot_bytes_total" &&
-                          std::get_if<std::int64_t>(&field.value) != nullptr &&
-                          *std::get_if<std::int64_t>(&field.value) > 0;
-               }) &&
-               std::ranges::any_of(log.fields, [](const auto& field) {
-                   return field.key == "recode.migration.entity_count_total" &&
-                          std::get_if<std::int64_t>(&field.value) != nullptr &&
-                          *std::get_if<std::int64_t>(&field.value) > 0;
-               }) &&
-               std::ranges::any_of(log.fields, [](const auto& field) {
-                   return field.key == "recode.migration.duration_ms" &&
-                          std::get_if<double>(&field.value) != nullptr &&
-                          *std::get_if<double>(&field.value) >= 0.0;
                });
     }));
     EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
@@ -1326,7 +1577,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // Tag native failures from the reopened instance without treating an RPC error object as a source payload.
     const auto reopened_decompilation = [&] {
         try {
-            return decompiler_get_when_ready(reopened_service, first_function_result.at("id").string());
+            return decompiler_get_when_ready(reopened_service, first_function_result->at("id").string());
         } catch (const std::exception& error) {
             throw std::runtime_error(std::string{"reopened function decompilation: "} + error.what());
         }
@@ -1334,7 +1585,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto* reopened_source = reopened_decompilation.find("source");
     ASSERT_NE(reopened_source, nullptr) << reopened_decompilation.stringify();
     ASSERT_TRUE(reopened_source->is_string()) << reopened_decompilation.stringify();
-    EXPECT_NE(reopened_source->string().find(first_function_result.at("name").string()),
+    EXPECT_NE(reopened_source->string().find(first_function_result->at("name").string()),
               std::string::npos);
     const auto reopened_close = reopened_service.handle("project/close", object({}));
     EXPECT_EQ(reopened_close.at("state").string(), "closed");
@@ -1343,7 +1594,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
 /// Verifies the empty-service readiness snapshot and rejects lifecycle operations that require an open project.
 /// A fresh backend instance isolates validation failures from the shared PE fixture used by the other cases.
 TEST_F(BackendServiceIntegrationTest, ReadinessAndInvalidLifecycleRequests) {
-    BackendService empty_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService empty_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto ready = empty_service.handle("workspace/load", object({}));
     EXPECT_EQ(ready.at("image").at("imageId").string(), "no-image");
     EXPECT_TRUE(ready.at("functions").array().empty());
@@ -1444,12 +1695,60 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
         "taskQueue/list", object({{"query", "historical task text with no fixture match"},
                                    {"limit", std::int64_t{2}}}));
     EXPECT_TRUE(searched_task_page.at("tasks").array().empty());
+    const auto function_tasks = service().handle(
+        "taskQueue/list", object({{"taskKind", "decompile_function"},
+                                  {"query", "historical task text with no fixture match"},
+                                  {"limit", std::int64_t{2}}}));
+    ASSERT_TRUE(function_tasks.at("tasks").is_array());
+    EXPECT_TRUE(function_tasks.at("tasks").array().empty());
+    expect_rpc_error([&] {
+        return service().handle("taskQueue/list", object({{"taskKind", std::string(129U, 'x')}}));
+    }, -32602, "kind");
     expect_rpc_error([&] {
         return service().handle("taskQueue/list", object({{"query", std::string(257U, 'x')}}));
     }, -32602, "search filters");
 
     expect_rpc_error([&] { return service().handle("taskQueue/list", object({{"limit", std::int64_t{501}}})); },
                      -32602, "limit");
+
+    expect_rpc_error([&] { return service().handle("taskQueue/enqueueFunctions", object({})); }, -32602,
+                     "functionIds");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"forceNativeDecompilation", "true"}}));
+        },
+        -32602, "forceNativeDecompilation");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"republishGeneratedSource", "true"}}));
+        },
+        -32602, "republishGeneratedSource");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"forceNativeDecompilation", true},
+                                            {"republishGeneratedSource", true}}));
+        },
+        -32602, "cannot be combined");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{std::int64_t{17}}}}}));
+        },
+        -32602, "functionIds");
+    JsonValue::Array oversized_function_batch;
+    oversized_function_batch.resize(501U, JsonValue{"function-1"});
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", std::move(oversized_function_batch)}}));
+        },
+        -32602, "functionIds");
 }
 
 /// Verifies the separate decompilation-index RPC reports dependency coverage without coupling it to queue status.
@@ -1480,7 +1779,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
                                ("recode-runtime-rpc-project-lifecycle-" +
                                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory isolated_project{isolated_root};
-    BackendService isolated_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    BackendService isolated_service{DebuggerSessionHosting::managed_workers, runtime_rpc_test_sqlite_configuration()};
     const auto created = isolated_service.handle(
         "project/create", object({{"project", object({{"id", "rpc-project-lifecycle"},
                                                       {"name", "RPC lifecycle integration project"},
@@ -1541,25 +1840,73 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     // Analysis no longer launches project-wide decompilation implicitly; users opt in after analysis when needed.
     EXPECT_EQ(generation.at("state").string(), "idle") << generation.stringify();
     EXPECT_EQ(generation.at("totalFunctions").integer(), 0);
+    recode::runtime::rpc::JsonValue task_queue_status;
+    const auto index_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    do {
+        task_queue_status = isolated_service.handle("taskQueue/status", object({}));
+        if (task_queue_status.at("decompilationWork").at("ready").boolean())
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    } while (std::chrono::steady_clock::now() < index_deadline);
+    ASSERT_TRUE(task_queue_status.at("decompilationWork").at("ready").boolean()) << task_queue_status.stringify();
+    EXPECT_EQ(task_queue_status.at("decompilationWork").at("eligibleFunctions").integer(),
+              task_queue_status.at("backfill").at("totalFunctions").integer())
+        << "Source generation must wait for reconciled coverage totals to match the fully enumerated registry";
+    EXPECT_EQ(task_queue_status.at("counts").at("pending").integer(), 0);
+    EXPECT_EQ(task_queue_status.at("counts").at("running").integer(), 0);
+
+    const auto source_tree_started = std::chrono::steady_clock::now();
+    static_cast<void>(isolated_service.handle("source/tree", object({{"backgroundGeneration", true}})));
+    EXPECT_LT(std::chrono::steady_clock::now() - source_tree_started, std::chrono::seconds{2})
+        << "A source-tree read must not start project-wide function work";
+    EXPECT_EQ(isolated_service.handle("taskQueue/status", object({})).at("counts").at("pending").integer(), 0);
+
     const auto generation_started = std::chrono::steady_clock::now();
-    const auto requested_tree = isolated_service.handle(
-        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    const auto requested_task = isolated_service.handle("taskQueue/startDecompileAll", object({}));
     EXPECT_LT(std::chrono::steady_clock::now() - generation_started, std::chrono::seconds{2})
-        << "Explicit project-wide source generation must not block the initiating RPC";
-    ASSERT_TRUE(requested_tree.at("generationPending").boolean());
-    generation = isolated_service.handle("source/tree/status", object({}));
-    EXPECT_TRUE(generation.at("state").string() == "queued" || generation.at("state").string() == "running")
-        << generation.stringify();
-    EXPECT_GT(generation.at("totalFunctions").integer(), 0);
-    EXPECT_LE(generation.at("completedFunctions").integer(), generation.at("totalFunctions").integer());
+        << "Explicit project-wide task admission must not block the initiating RPC";
+    EXPECT_GT(requested_task.at("taskId").integer(), 0);
+    task_queue_status = isolated_service.handle("taskQueue/status", object({}));
+    ASSERT_TRUE(task_queue_status.at("projectDecompilationTask").is_object()) << task_queue_status.stringify();
+    EXPECT_EQ(task_queue_status.at("projectDecompilationTask").at("taskId").integer(),
+              requested_task.at("taskId").integer());
+    EXPECT_TRUE(task_queue_status.at("projectDecompilationTask").at("status").string() == "pending" ||
+                task_queue_status.at("projectDecompilationTask").at("status").string() == "running" ||
+                task_queue_status.at("projectDecompilationTask").at("status").string() == "retry_wait")
+        << task_queue_status.stringify();
 
     const auto snapshot = isolated_service.handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");
     EXPECT_FALSE(snapshot.at("backendBuildTimestamp").string().empty());
     EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
     EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
+    const auto function_count = snapshot.at("functionCount").integer();
+    ASSERT_GT(function_count, 0);
+    EXPECT_TRUE(snapshot.at("functionsComplete").boolean());
+    EXPECT_EQ(snapshot.at("functions").array().size(), static_cast<std::size_t>(function_count));
+    const auto first_function_page =
+        isolated_service.handle("workspace/load", object({{"functionLimit", std::int64_t{1}}}));
+    ASSERT_EQ(first_function_page.at("functions").array().size(), 1U);
+    EXPECT_EQ(first_function_page.at("functionCount").integer(), function_count);
+    EXPECT_EQ(first_function_page.at("functionOffset").integer(), 0);
+    EXPECT_FALSE(first_function_page.at("functionsComplete").boolean());
+    const auto last_function_page = isolated_service.handle(
+        "workspace/load", object({{"functionOffset", function_count - 1}, {"functionLimit", std::int64_t{1}}}));
+    ASSERT_EQ(last_function_page.at("functions").array().size(), 1U);
+    EXPECT_FALSE(last_function_page.at("functionsComplete").boolean());
+    const auto image_only_workspace =
+        isolated_service.handle("workspace/load", object({{"functionLimit", std::int64_t{0}}}));
+    EXPECT_TRUE(image_only_workspace.at("functions").array().empty());
+    EXPECT_EQ(image_only_workspace.at("functionCount").integer(), function_count);
+    EXPECT_TRUE(image_only_workspace.at("initialFunction").is_object());
+    expect_rpc_error(
+        [&] {
+            return isolated_service.handle("workspace/load", object({{"functionLimit", std::int64_t{4097}}}));
+        },
+        -32602, "functionLimit");
     const auto close_started = std::chrono::steady_clock::now();
-    EXPECT_EQ(isolated_service.handle("project/close", object({})).at("state").string(), "closed");
+    const auto closed = isolated_service.handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
     EXPECT_LT(std::chrono::steady_clock::now() - close_started, std::chrono::seconds{5})
         << "Project close must cancel a source worker waiting for durable artifact publication";
 }

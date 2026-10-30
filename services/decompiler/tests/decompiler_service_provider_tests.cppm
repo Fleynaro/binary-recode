@@ -12,12 +12,19 @@ import recode.core;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
 import recode.observability.telemetry;
+import recode.runtime.event_store.log;
+import recode.runtime.event_bus;
+import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.projection;
 import recode.service.decompiler;
 
 namespace recode::services::decompiler::tests {
 
 namespace telemetry = recode::observability::telemetry;
+namespace event_store = recode::runtime::event_store;
+namespace storage = recode::runtime::storage;
 
 /// Supplies unused provider contracts so service setup can reach a deliberately invalid architecture snapshot.
 class SetupFailurePcodeDecoder final : public core::contracts::IPCodeDecoder {
@@ -68,11 +75,122 @@ public:
     }
 };
 
+/// Supplies test code bytes while recording decoder requests that cross the gap between owned body ranges.
+class DisjointBodyMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    /// Returns bytes only for the two one-byte body ranges used by the regression fixture.
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        if (address.space.name() != "ram" || size == 0U || address.offset < 0x1000U || address.offset > 0x1002U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Disjoint-body fixture read escaped its bounded image"));
+        std::vector<std::uint8_t> bytes(size, 0xC3U);
+        return core::Bytes{std::move(bytes)};
+    }
+
+    /// The tiny fixture has no section metadata beyond direct bounded reads.
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        static_cast<void>(address);
+        return std::nullopt;
+    }
+
+    /// Returns no mapped ranges; the test exercises provider decoding rather than PE section discovery.
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override { return {}; }
+};
+
+/// Decodes RET only at the two declared body starts and records every queried code address.
+class DisjointBodyPcodeDecoder final : public core::contracts::IPCodeDecoder {
+public:
+    /// Returns a stable fixture identity for request-cache construction.
+    [[nodiscard]] core::Result<std::string> configuration_fingerprint() const override {
+        return std::string{"disjoint-body-decoder-v1"};
+    }
+
+    /// Supplies one RET instruction at each declared body range and rejects the intervening gap.
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode(const core::contracts::DecodeRequest& request) const override {
+        requested_addresses.push_back(request.address.offset);
+        if (request.address.space.name() != "ram" ||
+            (request.address.offset != 0x1000U && request.address.offset != 0x1002U))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Decoder was asked to cross a disjoint body gap"));
+        core::DecodedInstruction decoded;
+        decoded.address = request.address.offset;
+        decoded.length = 1U;
+        decoded.bytes = {0xC3U};
+        decoded.mnemonic = "RET";
+        decoded.assembly = "RET";
+        decoded.is_x86 = true;
+        decoded.pcode.push_back(core::PcodeOp{
+            core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+        return decoded;
+    }
+
+    /// The fixture uses only synchronous single-instruction requests.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
+    decode_batch(const core::contracts::DecodeBatchRequest& request,
+                 core::contracts::OperationContext context) const override {
+        static_cast<void>(request);
+        static_cast<void>(context);
+        return core::contracts::DecodeBatchResult{};
+    }
+
+    /// Decoder entry points are synchronous in this test, so no additional locking is required.
+    mutable std::vector<std::uint64_t> requested_addresses;
+};
+
+/// Verifies the service passes discontiguous ownership ranges to the native root before sequential decode begins.
+TEST(DecompilerServiceProvider, RootDecodeSkipsLargeGapsBetweenBodyRanges) {
+    auto memory = std::make_shared<DisjointBodyMemoryProvider>();
+    auto decoder = std::make_shared<DisjointBodyPcodeDecoder>();
+    core::contracts::DecompileRequest request;
+    request.function.key.entity = core::EntityId{"disjoint-body-root"};
+    request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
+    request.function.name = "disjoint_body_root";
+    request.function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+                                                 core::Address{core::AddressSpaceId{"ram"}, 0x1000U}});
+    request.function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x1002U},
+                                                 core::Address{core::AddressSpaceId{"ram"}, 0x1002U}});
+    request.providers.memory = memory;
+    request.providers.pcode = decoder;
+
+    DecompilerService service({}, nullptr, memory);
+    const auto result = service.decompile_now(request);
+
+    ASSERT_TRUE(result.has_value())
+        << (result.has_value() || result.error().message.empty() ? "decompilation failed" : result.error().message);
+    EXPECT_FALSE(decoder->requested_addresses.empty());
+    EXPECT_EQ(std::ranges::find(decoder->requested_addresses, 0x1001U), decoder->requested_addresses.end());
+    EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1000U), decoder->requested_addresses.end());
+    EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1002U), decoder->requested_addresses.end());
+}
+
 /// Verifies one decompiler operation reuses its pinned project revision and separates provider setup from architecture selection.
 TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     telemetry::SpanCaptureScope spans;
-    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
-        core::ProjectId{"decompiler-pinned-query"});
+    struct TemporaryDirectory final {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() /
+        ("recode-decompiler-provider-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(temporary_directory.path);
+    const core::ProjectId project_id{"decompiler-pinned-query"};
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    storage::SqliteConnectionOptions connection_options;
+    connection_options.memory_database = true;
+    auto reference_store = std::make_shared<storage::SqliteProjectionStore>(
+        "decompiler-provider-test", connection_options, nullptr, *event_log);
+    ASSERT_TRUE(reference_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(project_id, reference_store);
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto coordinator = recode::runtime::projections::ProjectionCoordinator{
+        *event_log, query, reference_store, bus};
     core::contracts::DecompileRequest request;
     request.function.key.entity = core::EntityId{"decompiler-pinned-function"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
@@ -85,12 +203,33 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     // Empty body exits after the symbol and type providers run, avoiding unrelated native decode setup.
     const auto result = service.decompile_now(request);
 
-    ASSERT_FALSE(result.has_value());
+    ASSERT_FALSE(result.has_value())
+        << (result.has_value() && !result->diagnostics.empty() ? result->diagnostics.front().message
+                                                                : result.has_value() ? "fallback without diagnostic"
+                                                                                     : result.error().message);
     EXPECT_EQ(result.error().code, core::DiagnosticCode::invalid_argument);
+
+    // A function publication advances the global projection revision but leaves the type-family watermark intact.
+    // The shared type cache should survive it, while the pinned SQLite reader from the first request is released.
+    core::FunctionSnapshot unrelated_function;
+    unrelated_function.key = core::FunctionKey{core::EntityId{"unrelated-function"},
+                                                core::Address{core::AddressSpaceId{"ram"}, 0x2000U}};
+    unrelated_function.name = "unrelated_function";
+    unrelated_function.source = "test";
+    unrelated_function.analysis_status = "ready";
+    const std::array unrelated_event{core::events::function_state_changed(
+        project_id, unrelated_function, core::CorrelationId{"unrelated-function-publication"})};
+    const auto committed = coordinator.commit(project_id, unrelated_event);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+    const auto repeated_result = service.decompile_now(request);
+    ASSERT_FALSE(repeated_result.has_value());
+    EXPECT_EQ(repeated_result.error().code, core::DiagnosticCode::invalid_argument);
+
     const auto projection_snapshot_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
         return span.name == "projection.query_snapshot";
     });
-    EXPECT_EQ(projection_snapshot_count, 1U);
+    EXPECT_EQ(projection_snapshot_count, 2U);
     const auto architecture_span =
         std::ranges::find(spans.spans(), "decompiler.architecture.prepare", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(architecture_span, spans.spans().end());
@@ -107,6 +246,34 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     ASSERT_NE(project_context_result, project_context_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&project_context_result->value), nullptr);
     EXPECT_EQ(*std::get_if<std::string>(&project_context_result->value), "providers_ready");
+    const auto type_page_scan_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        if (span.name != "storage.sqlite_entity_query.page")
+            return false;
+        const auto enumeration = std::ranges::find(span.attributes, "recode.project.model_enumeration.kind",
+                                                   &telemetry::Field::key);
+        const auto* kind = enumeration == span.attributes.end() ? nullptr
+                                                                 : std::get_if<std::int64_t>(&enumeration->value);
+        return kind != nullptr && *kind ==
+                                     static_cast<std::int64_t>(
+                                         core::contracts::ProjectModelEnumerationKind::data_types);
+    });
+    EXPECT_EQ(type_page_scan_count, 0U);
+    const auto maximum_type_size_count = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.maximum_data_type_size";
+    });
+    EXPECT_EQ(maximum_type_size_count, 1U);
+    std::vector<std::string> type_snapshot_results;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "decompiler.provider.types.snapshot")
+            continue;
+        const auto result_field = std::ranges::find(span.attributes, "recode.result", &telemetry::Field::key);
+        if (result_field != span.attributes.end())
+            if (const auto* value = std::get_if<std::string>(&result_field->value))
+                type_snapshot_results.push_back(*value);
+    }
+    ASSERT_EQ(type_snapshot_results.size(), 2U);
+    EXPECT_EQ(type_snapshot_results[0], "resolver_ready");
+    EXPECT_EQ(type_snapshot_results[1], "cache_hit");
     EXPECT_EQ(spans.truncated_span_count(), 0U);
 }
 
@@ -114,12 +281,57 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
 TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutcomeAndError) {
     telemetry::DiagnosticCaptureScope diagnostics;
     telemetry::SpanCaptureScope spans;
+    struct TemporaryDirectory final {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() /
+        ("recode-decompiler-listing-fallback-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(temporary_directory.path);
+    const core::ProjectId project_id{"decompiler-listing-fallback"};
+    const core::CorrelationId correlation{"decompiler-listing-fallback-correlation"};
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        temporary_directory.path / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *event_log);
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(project_id, projection_store);
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto coordinator = recode::runtime::projections::ProjectionCoordinator{
+        *event_log, query, projection_store, bus};
+    std::vector<core::events::EventDraft> drafts;
+    for (const auto& [offset, assembly] :
+         std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{0x2000U, "in_body_a"},
+                                                                    {0x2002U, "in_body_b"},
+                                                                    {0x3000U, "outside_body"}}}) {
+        core::Instruction instruction;
+        instruction.key = core::InstructionKey{
+            core::EntityId{"fallback-instruction-" + std::to_string(offset)},
+            core::Address{core::AddressSpaceId{"ram"}, offset}};
+        instruction.length = 1U;
+        instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.mnemonic = "NOP";
+        instruction.assembly = std::string{assembly};
+        instruction.provenance = "fallback-test";
+        drafts.push_back(core::events::listing_state_changed(project_id, instruction, correlation));
+    }
+    const auto committed = coordinator.commit(project_id, drafts);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
     core::contracts::DecompileRequest request;
     request.function.key.entity = core::EntityId{"invalid-provider-architecture"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x2000U};
     request.function.name = "invalid_provider_architecture";
+    request.function.body.add(core::AddressRange{request.function.key.entry,
+                                                   core::Address{core::AddressSpaceId{"ram"}, 0x2002U}});
     request.providers.pcode = std::make_shared<SetupFailurePcodeDecoder>();
     request.providers.memory = std::make_shared<SetupFailureMemoryProvider>();
+    request.providers.project = query;
     auto architecture = std::make_shared<core::ArchitectureDescription>();
     architecture->pointer_size = 0;
     architecture->registers.push_back(
@@ -132,6 +344,14 @@ TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutc
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->status, core::DecompilationStatus::failed);
     EXPECT_FALSE(result->c_source.empty());
+    ASSERT_EQ(result->raw_instructions.size(), 2U);
+    EXPECT_NE(result->c_source.find("in_body_a"), std::string::npos);
+    EXPECT_NE(result->c_source.find("in_body_b"), std::string::npos);
+    EXPECT_EQ(result->c_source.find("outside_body"), std::string::npos);
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.compatibility_materialize";
+              }),
+              0U);
     const auto error_count = std::ranges::count_if(diagnostics.logs(), [](const auto& log) {
         return log.component == "decompiler" && log.severity == telemetry::Severity::error &&
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {
@@ -262,7 +482,7 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     const std::array data_objects{data_object, secondary_data_object};
     const ProjectTypeSnapshot data_types{};
 
-    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, data_objects, ram);
+    const auto descriptions = project_data_symbol_descriptions(symbols, data_types, nullptr, data_objects, ram);
 
     ASSERT_EQ(descriptions.size(), 3U);
     EXPECT_EQ(descriptions.front().address, global_address.offset);
@@ -397,6 +617,32 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[0].prototype->parameters[0].storage_pieces, signature.parameters[0].storage);
     EXPECT_FALSE((*captured)[1].prototype);
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
+}
+
+/// Reconstructs the GZF receiver when a namespaced `__thiscall` signature has no ordinary saved parameters.
+TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointerBeforeExplicitParameters) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"missing-this-prototype"}, core::Address{code_space, 0x1000U}};
+    root.name = "Object";
+    root.namespace_name = "engine::Object";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "value", .type = core::DataTypeId{"int32"}, .ordinal = 0U});
+    root.signature = signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this");
+    EXPECT_EQ(projected->parameters[0].type_name, "engine::Object *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "value");
+    EXPECT_FALSE(projected->parameters[1].this_pointer);
 }
 
 /// Associates the Ghidra Windows CFG fixup only with the exact named dispatcher function in an enabled request.
@@ -557,13 +803,36 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     float_type.size = 4U;
     types->by_id.emplace(float_type.id, float_type);
 
-    QueryTypeProvider provider{types};
+    QueryTypeProvider provider{types, {}};
     const auto projected = provider.type_named(float_type.id);
 
     ASSERT_TRUE(projected);
     EXPECT_EQ(projected->name, "float4");
     EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::floating_point);
     EXPECT_EQ(projected->size, 4U);
+}
+
+/// Resolves a synthesized qualified receiver pointer through the shared type snapshot without a stored pointer row.
+TEST(DecompilerServiceTypeProvider, ResolvesSyntheticQualifiedReceiverPointer) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor object_type;
+    object_type.id = "type.test.engine_object";
+    object_type.name = "Object";
+    object_type.namespace_name = "engine";
+    object_type.kind = core::DataTypeKind::structure;
+    object_type.size = 16U;
+    object_type.alignment = 8U;
+    types->by_id.emplace(object_type.id, object_type);
+    types->id_by_name.emplace("engine::Object", object_type.id);
+
+    QueryTypeProvider provider{types, {}, 8U};
+    const auto projected = provider.type_named("engine::Object *");
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "engine::Object *");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::pointer);
+    EXPECT_EQ(projected->size, 8U);
+    EXPECT_EQ(projected->element_type, "engine::Object");
 }
 
 /// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.
@@ -581,7 +850,7 @@ TEST(DecompilerServiceTypeProvider, KeepsOverlappingPdbAggregateOpaqueForNativeL
                            {"context.tail", "Tail", "type.uint8", 16U, 8U}};
     types->by_id.emplace(context_type.id, context_type);
 
-    QueryTypeProvider provider{types};
+    QueryTypeProvider provider{types, {}};
     const auto projected = provider.type_named(context_type.id);
 
     ASSERT_TRUE(projected);
@@ -607,7 +876,7 @@ TEST(DecompilerServiceTypeProvider, PreservesPdbStructureOffsetsAndDeclaredSize)
                      {"type.test.pdb_tail_record.field.tail", "tail_value", "type.int4", 8U, 4U}};
     types->by_id.emplace(record.id, record);
 
-    QueryTypeProvider provider{types};
+    QueryTypeProvider provider{types, {}};
     const auto projected = provider.type_named(record.id);
 
     ASSERT_TRUE(projected);
@@ -872,13 +1141,48 @@ TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesWithoutAcceptingIndirect
         [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
         [](core::Address) -> std::optional<recode::decompiler::SymbolDescription> { return std::nullopt; });
 
-    EXPECT_EQ(lookup_count, 3U);
+    // The same callee can be reached by several instructions; query its indexed function row once.
+    EXPECT_EQ(lookup_count, 2U);
     ASSERT_EQ(symbols.size(), 1U);
     EXPECT_EQ(symbols.front().address, named_target);
     EXPECT_EQ(symbols.front().name, "invoke_callback");
     EXPECT_EQ(symbols.front().namespace_name, "engine");
     EXPECT_EQ(symbols.front().space, "ram");
     EXPECT_EQ(symbols.front().kind, recode::decompiler::SymbolKind::function);
+}
+
+/// Loads target bodies only for control-flow edges; direct-call ABI data comes from symbol/prototype providers.
+TEST(DecompilerServiceFunctionProvider, DiscoversControlFlowBodiesWithoutLoadingDirectCalleeBodies) {
+    core::Instruction instruction;
+    instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140001290U};
+
+    instruction.flow.kind = core::FlowKind::call;
+    instruction.mnemonic = "CALL";
+    EXPECT_FALSE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::conditional_call;
+    instruction.mnemonic = "CALLCC";
+    EXPECT_FALSE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::none;
+    instruction.mnemonic = "CALL qword ptr [rax]";
+    EXPECT_FALSE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::branch;
+    instruction.mnemonic = "JMP";
+    EXPECT_TRUE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::conditional_branch;
+    instruction.mnemonic = "JZ";
+    EXPECT_TRUE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::indirect_branch;
+    instruction.mnemonic = "JMP qword ptr [rax]";
+    EXPECT_TRUE(is_function_body_transfer_candidate(instruction));
+
+    instruction.flow.kind = core::FlowKind::indirect_call;
+    instruction.mnemonic = "CALL qword ptr [rax]";
+    EXPECT_FALSE(is_function_body_transfer_candidate(instruction));
 }
 
 /// Recovers a direct call symbol from Sleigh P-code when the persisted listing flow omitted its target.

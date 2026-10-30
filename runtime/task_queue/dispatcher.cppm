@@ -18,6 +18,8 @@ struct TaskHandlerResult final {
     std::string result_key;
     /// True when a handler committed task status in the same transaction as its result artifact.
     bool queue_state_recorded{};
+    /// True when a persistent handler durably yielded its current bounded step without ending the task run.
+    bool yielded{};
 };
 
 /// Runs one durable queue lane with configured handler slots, round-robin claims, and a process-local lease owner.
@@ -148,6 +150,7 @@ private:
         telemetry::Span span{"task_queue.heartbeat", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.task_queue.name", queue_name_);
+        auto next_abandoned_lease_recovery = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         while (!stop.stop_requested()) {
             bool dispatch_enabled{};
             {
@@ -160,6 +163,24 @@ private:
                 const auto released = queue_->release_recovered_batches(session_id_);
                 if (!released)
                     record_dispatch_error(released.error(), "recover_abandoned_batches");
+
+                // Startup recovery may see a just-closed process whose heartbeat is still fresh. Recheck
+                // periodically so its running tasks are not stranded until their much longer task lease expires.
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= next_abandoned_lease_recovery) {
+                    next_abandoned_lease_recovery = now + std::chrono::seconds{10};
+                    const auto recovered = queue_->recover_abandoned_leases(session_id_);
+                    if (!recovered) {
+                        record_dispatch_error(recovered.error(), "recover_abandoned_task_leases");
+                    } else if (*recovered != 0U) {
+                        telemetry::Span recovery_span{"task_queue.recover_abandoned_leases",
+                                                      telemetry::current_operation_id(),
+                                                      telemetry::SpanKind::internal, "task_queue"};
+                        recovery_span.attribute("recode.task_queue.recovered_count",
+                                                static_cast<std::int64_t>(*recovered));
+                        recovery_span.result("recovered");
+                    }
+                }
             }
             wait_for_wake(stop, std::chrono::seconds{1});
         }
@@ -229,11 +250,15 @@ private:
             }
             if (result) {
                 if (result->queue_state_recorded) {
-                    ++completed_count;
-                    task_span.result(result->result_key == "superseded" ? "superseded" : "completed_atomically");
+                    if (!result->yielded)
+                        ++completed_count;
+                    task_span.result(result->yielded ? "yielded"
+                                                     : result->result_key == "superseded" ? "superseded"
+                                                                                          : "completed_atomically");
                     continue;
                 }
-                const auto completed = queue_->complete(record.task_id, lease_owner_, result->result_key);
+                const auto completed = queue_->complete(record.task_id, record.active_run_id, lease_owner_,
+                                                        result->result_key);
                 if (completed) {
                     ++completed_count;
                     task_span.result("completed");
@@ -252,8 +277,8 @@ private:
                 // retryable while that migration advances instead of terminally dropping a user mutation after five
                 // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
                 const auto maximum_attempts = record.task_kind == "dependency_fanout" ? 1000U : 5U;
-                const auto failed = queue_->fail(record.task_id, lease_owner_, result.error().message, retryable,
-                                                  maximum_attempts, retry_delay);
+                const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_,
+                                                 result.error().message, retryable, maximum_attempts, retry_delay);
                 ++failed_count;
                 if (!failed)
                     task_span.fail(failed.error(), "record_failure");

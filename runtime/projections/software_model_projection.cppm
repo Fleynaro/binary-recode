@@ -1,10 +1,6 @@
 // Module purpose: This module projects committed project events into queryable instruction, function, typed-data,
 // memory, symbol, and data-type state. Reference facts live only in the shared SQLite materialized view, while
 // immutable snapshots pin a read transaction to the same revision as the in-memory entities.
-module;
-
-#include <nlohmann/json.hpp>
-
 export module recode.runtime.projections.software_model;
 
 import std;
@@ -18,6 +14,7 @@ import recode.core.events.function;
 import recode.core.events.symbol;
 import recode.core.events.type;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.storage.sqlite_listing_query;
 import recode.runtime.storage.sqlite_entity_query;
@@ -58,8 +55,110 @@ namespace core = recode::core;
 namespace model_query = recode::runtime::projections::software_model::query;
 namespace model_fingerprint = recode::runtime::projections::software_model;
 namespace listing = recode::runtime::storage::listing;
+namespace storage_cache = recode::runtime::storage;
 namespace storage_objects = recode::runtime::storage::objects;
 namespace storage_listing = recode::runtime::storage;
+
+/// Shares a bounded set of fully materialized immutable Listing scopes across revision-pinned query snapshots.
+/// The selected 16 KiB address scope is the largest unit this cache retains; pages outside the LRU remain transient.
+class ListingViewRowsCache final {
+public:
+    using Rows = std::vector<core::contracts::ListingViewRow>;
+
+    struct Key final {
+        std::uint64_t revision{};
+        std::string address_space;
+        std::uint64_t scope_start{};
+        friend auto operator<=>(const Key&, const Key&) = default;
+    };
+
+    struct Value final {
+        Rows rows;
+        storage::CacheBudgetLease lease;
+        std::uint64_t charged_bytes{};
+
+        Value(Rows value, storage::CacheBudgetLease budget, std::uint64_t bytes)
+            : rows(std::move(value)), lease(std::move(budget)), charged_bytes(bytes) {}
+    };
+
+    explicit ListingViewRowsCache(std::shared_ptr<storage_cache::CacheBudgetManager> budget =
+                                      storage_cache::shared_runtime_cache_budget())
+        : budget_(budget ? std::move(budget) : storage_cache::shared_runtime_cache_budget()) {}
+
+    /// Finds a revision-exact scope and updates its LRU age only for an interactive hit.
+    [[nodiscard]] std::shared_ptr<const Value> find(const Key& key, bool interactive) const {
+        std::scoped_lock lock(mutex_);
+        const auto found = rows_.find(key);
+        if (found == rows_.end())
+            return {};
+        if (interactive)
+            found->second.last_use = ++use_clock_;
+        return found->second.value;
+    }
+
+    /// Admits a completed scope if its conservative estimate fits the shared 16 MiB interactive cache category.
+    [[nodiscard]] std::pair<std::shared_ptr<const Value>, bool> insert(Key key, Rows rows) {
+        constexpr std::uint64_t maximum_estimated_entry_bytes{16ULL * 1024ULL * 1024ULL};
+        constexpr std::uint64_t maximum_cache_bytes{16ULL * 1024ULL * 1024ULL};
+        constexpr std::uint64_t conservative_per_row_bytes{4096U};
+        constexpr std::size_t maximum_entries{8U};
+        if (rows.size() > maximum_estimated_entry_bytes / conservative_per_row_bytes)
+            return {std::make_shared<const Value>(std::move(rows), storage_cache::CacheBudgetLease{}, 0U), false};
+        const auto vector_bytes = static_cast<std::uint64_t>(rows.capacity()) * sizeof(Rows::value_type);
+        const auto row_bytes = static_cast<std::uint64_t>(rows.size()) * conservative_per_row_bytes;
+        if (row_bytes > maximum_estimated_entry_bytes || vector_bytes > maximum_estimated_entry_bytes - row_bytes)
+            return {std::make_shared<const Value>(std::move(rows), storage_cache::CacheBudgetLease{}, 0U), false};
+        const auto charge = vector_bytes + row_bytes;
+        if (charge > maximum_estimated_entry_bytes || charge > maximum_cache_bytes)
+            return {std::make_shared<const Value>(std::move(rows), storage_cache::CacheBudgetLease{}, 0U), false};
+
+        std::scoped_lock lock(mutex_);
+        if (const auto existing = rows_.find(key); existing != rows_.end()) {
+            existing->second.last_use = ++use_clock_;
+            return {existing->second.value, true};
+        }
+        auto reservation = budget_->try_reserve(storage_cache::CacheCategory::listing_view_rows,
+                                                storage_cache::CacheFootprint{charge, 0U, 0U},
+                                                storage_cache::CacheAccessPattern::interactive);
+        while (!reservation && !rows_.empty()) {
+            evict_oldest_locked();
+            reservation = budget_->try_reserve(storage_cache::CacheCategory::listing_view_rows,
+                                               storage_cache::CacheFootprint{charge, 0U, 0U},
+                                               storage_cache::CacheAccessPattern::interactive);
+        }
+        if (!reservation)
+            return {std::make_shared<const Value>(std::move(rows), storage_cache::CacheBudgetLease{}, 0U), false};
+
+        auto value = std::make_shared<const Value>(std::move(rows), std::move(*reservation), charge);
+        while (rows_.size() >= maximum_entries || retained_bytes_ > maximum_cache_bytes - charge)
+            evict_oldest_locked();
+        rows_.emplace(std::move(key), Entry{value, charge, ++use_clock_});
+        retained_bytes_ += charge;
+        return {std::move(value), true};
+    }
+
+private:
+    struct Entry final {
+        std::shared_ptr<const Value> value;
+        std::uint64_t bytes{};
+        std::uint64_t last_use{};
+    };
+
+    /// Removes the least-recently-used map ownership; active pages keep the shared lease alive until they finish.
+    void evict_oldest_locked() {
+        if (rows_.empty())
+            return;
+        const auto oldest = std::ranges::min_element(rows_, {}, [](const auto& entry) { return entry.second.last_use; });
+        retained_bytes_ = oldest->second.bytes > retained_bytes_ ? 0U : retained_bytes_ - oldest->second.bytes;
+        rows_.erase(oldest);
+    }
+
+    std::shared_ptr<storage_cache::CacheBudgetManager> budget_;
+    mutable std::mutex mutex_;
+    mutable std::map<Key, Entry> rows_;
+    mutable std::uint64_t use_clock_{};
+    std::uint64_t retained_bytes_{};
+};
 
 /// Materializes non-reference software-model values as immutable copies and delegates all reference reads to SQLite.
 /// The reducer owns event order and rollback; the SQLite store owns the only persistent reference representation.
@@ -183,6 +282,46 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
+    /// Adopts a verified SQLite checkpoint as the live read head without rebuilding duplicate project-wide RAM maps.
+    /// @param checkpoint Exact durable checkpoint already validated against the authoritative log and object manifest.
+    /// @return True when this SQLite-backed projection can serve reads directly from the durable entity tables.
+    [[nodiscard]] core::Result<bool>
+    restore_verified_checkpoint(const core::contracts::ProjectionCheckpoint& checkpoint) override {
+        telemetry::Span span{"projection.restore_verified_checkpoint", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projections"};
+        if (checkpoint.project != project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "A durable projection checkpoint belongs to another project");
+            span.fail(error, "validate_project_identity");
+            return std::unexpected(error);
+        }
+        // Detached test models have no durable entity reader and must retain their event-replay behavior.
+        if (!reference_store_) {
+            span.result("durable_reader_unavailable");
+            return false;
+        }
+        std::unique_lock lock{mutex_};
+        if (revision_ == checkpoint.revision && last_event_id_ == checkpoint.last_event_id) {
+            span.attribute("recode.projection.restore.reused_current_memory_head", true);
+            span.result("already_current");
+            return true;
+        }
+        const bool has_materialized_rows =
+            !instructions_.empty() || !instruction_sequences_.empty() || !instruction_override_addresses_.empty() ||
+            !listing_chunk_scopes_.empty() || !functions_.empty() || !data_objects_.empty() || !regions_.empty() ||
+            !symbols_.empty() || !types_.empty() || !type_files_.empty() || !last_modified_at_.empty();
+        if (revision_.value != 0U || last_event_id_ || has_materialized_rows) {
+            span.result("in_memory_state_requires_replay");
+            return false;
+        }
+        revision_ = checkpoint.revision;
+        last_event_id_ = checkpoint.last_event_id;
+        span.attribute("recode.projection.restore.revision", static_cast<std::int64_t>(checkpoint.revision.value));
+        span.attribute("recode.projection.restore.project_wide_rows_loaded", false);
+        span.result("restored_from_sqlite_checkpoint");
+        return true;
+    }
+
     /// Clears all current rows and applies history in sequence order.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> rebuild(std::span<const core::events::EventEnvelope> events) override {
@@ -280,6 +419,19 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
+    /// Returns a durable family's change watermark, falling back to the full revision for detached test models.
+    /// @param family Direct family whose cache invalidation token is requested.
+    /// @return Symbol/type event watermark from the same SQLite snapshot, or the detached model revision.
+    [[nodiscard]] core::Result<std::uint64_t>
+    project_model_family_revision(core::contracts::ProjectModelFamily family) const override {
+        if (!reference_store_ && !pinned_entity_query_)
+            return current_revision().value;
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->family_revision(family);
+    }
+
     /// Pins one query-visible revision; nested pins share the existing SQLite readers without adding another operation
     /// span.
     /// @return Immutable project-query snapshot containing the captured revision.
@@ -302,6 +454,7 @@ public:
             snapshot->pinned_reference_query_ = pinned_reference_query_;
             snapshot->pinned_listing_query_ = pinned_listing_query_;
             snapshot->pinned_entity_query_ = pinned_entity_query_;
+            snapshot->listing_view_rows_cache_ = listing_view_rows_cache_;
             snapshot->reference_query_error_ = reference_query_error_;
             snapshot->listing_query_error_ = listing_query_error_;
             return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
@@ -325,6 +478,7 @@ public:
                     snapshot->pinned_reference_query_ = std::move(read_snapshot->references);
                     snapshot->pinned_listing_query_ = std::move(read_snapshot->listing);
                     snapshot->pinned_entity_query_ = std::move(read_snapshot->entities);
+                    snapshot->listing_view_rows_cache_ = listing_view_rows_cache_;
                     snapshot->listing_query_error_ = std::move(read_snapshot->listing_error);
                     if (!snapshot->pinned_entity_query_) {
                         // Detached tests and projects without an event reader still get one coherent in-memory copy.
@@ -508,7 +662,7 @@ public:
     /// Copies one bounded, stable-identity page from this exact project query revision.
     /// @param enumeration Collection family being read by the analyzer.
     /// @param offset Zero-based position in the stable collection order.
-    /// @param limit Maximum row copies requested by the caller; the core contract caps this at 64.
+    /// @param limit Maximum row copies requested by the caller; the core contract caps this at 512.
     /// @return Exact page and stable total, or a validation diagnostic for an invalid range.
     [[nodiscard]] core::Result<core::contracts::ProjectModelEnumerationPage>
     project_model_enumeration_page(const core::contracts::ProjectModelEnumeration& enumeration, std::size_t offset,
@@ -518,87 +672,11 @@ public:
         using core::contracts::maximum_project_model_enumeration_page_size;
         if (limit == 0U || limit > maximum_project_model_enumeration_page_size)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A project-model enumeration page limit must be from 1 through 64"));
+                                                     "A project-model enumeration page limit must be from 1 through 512"));
         if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project-model enumeration page offset exceeds its supported iterator range"));
         if (auto entity_query = entity_query_handle(); entity_query) {
-            if (enumeration.kind == Kind::functions || enumeration.kind == Kind::symbols ||
-                enumeration.kind == Kind::data_types || enumeration.kind == Kind::data_type_files) {
-                // Migration-owned families can span many pages while the ordinary event index stays empty. Probe
-                // their total from offset zero first: asking the event index for a later offset would reject that
-                // offset before the migration fallback could serve it.
-                const auto migration_kind = enumeration.kind == Kind::functions ? "function" :
-                                            enumeration.kind == Kind::symbols ? "symbol" :
-                                            enumeration.kind == Kind::data_types ? "data_type" : "data_type_file";
-                auto imported = (*entity_query)->migration_entity_page(
-                    migration_kind, 0U, offset == 0U ? limit : 1U);
-                if (!imported)
-                    return std::unexpected(imported.error());
-                if (imported->total_count != 0U) {
-                    if (offset != 0U) {
-                        imported = (*entity_query)->migration_entity_page(migration_kind, offset, limit);
-                        if (!imported)
-                            return std::unexpected(imported.error());
-                    }
-                    const auto import_format = imported->format_id;
-                    Page migration_page{enumeration.kind, offset, imported->total_count,
-                                        enumeration.kind == Kind::functions
-                                            ? decltype(Page::rows){std::vector<core::FunctionSnapshot>{}}
-                                        : enumeration.kind == Kind::symbols
-                                            ? decltype(Page::rows){std::vector<core::Symbol>{}}
-                                        : enumeration.kind == Kind::data_types
-                                            ? decltype(Page::rows){std::vector<core::DataTypeDescriptor>{}}
-                                            : decltype(Page::rows){std::vector<core::DataTypeFileBinding>{}}};
-                    for (const auto& entity : imported->entities) {
-                        if (enumeration.kind == Kind::functions) {
-                            auto function = decode_migration_function(entity, import_format);
-                            if (!function)
-                                return std::unexpected(function.error());
-                            std::get<std::vector<core::FunctionSnapshot>>(migration_page.rows)
-                                .push_back(std::move(*function));
-                            continue;
-                        }
-                        nlohmann::json payload;
-                        try {
-                            payload = nlohmann::json::parse(entity.payload_json);
-                        } catch (const nlohmann::json::exception&) {
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "A migrated model record contains malformed JSON"));
-                        }
-                        if (enumeration.kind == Kind::symbols) {
-                            auto symbol = decode_migration_symbol(entity.source_id, payload);
-                            if (!symbol)
-                                return std::unexpected(symbol.error());
-                            std::get<std::vector<core::Symbol>>(migration_page.rows).push_back(std::move(*symbol));
-                        } else {
-                            const auto model = payload.find("model");
-                            if (model == payload.end())
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::event_corrupt, "A migrated model record has no normalized model"));
-                            if (enumeration.kind == Kind::data_types) {
-                                auto type = decode_migration_data_type(*model);
-                                if (!type)
-                                    return std::unexpected(type.error());
-                                std::get<std::vector<core::DataTypeDescriptor>>(migration_page.rows).push_back(
-                                    std::move(*type));
-                            } else {
-                                auto file = decode_migration_data_type_file(entity);
-                                if (!file)
-                                    return std::unexpected(file.error());
-                                std::get<std::vector<core::DataTypeFileBinding>>(migration_page.rows).push_back(
-                                    std::move(*file));
-                            }
-                        }
-                    }
-                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                            migration_page, enumeration.kind, offset, limit);
-                        !valid)
-                        return std::unexpected(valid.error());
-                    return migration_page;
-                }
-            }
             auto selected = (*entity_query)->page(enumeration.kind, offset, limit);
             if (!selected)
                 return std::unexpected(selected.error());
@@ -714,6 +792,484 @@ public:
         }
     }
 
+    /// Pages only one indexed symbol classification; it does not enumerate unrelated symbols.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelEnumerationPage>
+    project_symbol_classification_page(core::SymbolKind kind, core::SymbolSource source, std::size_t offset,
+                                       std::size_t limit) const override {
+        using Page = core::contracts::ProjectModelEnumerationPage;
+        using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
+        if (limit == 0U || limit > core::contracts::maximum_project_model_symbol_classification_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project symbol classification page is outside its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->symbol_classification_page(kind, source, offset, limit);
+            if (!selected) {
+                log_entity_query_failure("project_symbol_classification_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            std::vector<core::Symbol> rows;
+            rows.reserve(selected->events.size());
+            for (const auto& event : selected->events) {
+                auto decoded = decode_entity_row<core::Symbol>(
+                    event, [](const auto& model) { return model.symbols(); });
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                rows.push_back(std::move(*decoded));
+            }
+            Page page{EnumerationKind::symbols, offset, selected->total_count, std::move(rows)};
+            if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                    page, EnumerationKind::symbols, offset, limit, std::nullopt,
+                    core::contracts::maximum_project_model_symbol_classification_page_size);
+                !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        auto rows = model_query::SoftwareModelQuery::symbols(query_context());
+        std::erase_if(rows, [&](const core::Symbol& symbol) { return symbol.kind != kind || symbol.source != source; });
+        std::ranges::sort(rows, {}, [](const core::Symbol& symbol) { return symbol.id.value(); });
+        const auto total = rows.size();
+        if (offset > total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project symbol classification offset is out of range"));
+        const auto end = std::min(total, offset + limit);
+        std::vector<core::Symbol> page_rows;
+        page_rows.reserve(end - offset);
+        std::move(rows.begin() + static_cast<std::ptrdiff_t>(offset),
+                  rows.begin() + static_cast<std::ptrdiff_t>(end), std::back_inserter(page_rows));
+        return Page{EnumerationKind::symbols, offset, total, std::move(page_rows)};
+    }
+
+    /// Resolves a set of data-symbol ranges with bounded indexed SQLite batches and current-event hydration.
+    [[nodiscard]] core::Result<std::vector<core::Symbol>>
+    symbols_of_kind_in_address_ranges(core::SymbolKind kind,
+                                     std::span<const core::AddressRange> ranges) const override {
+        constexpr std::size_t maximum_results{16'384U};
+        std::vector<core::Symbol> result;
+        if (ranges.empty())
+            return result;
+        if (std::ranges::any_of(ranges, [](const core::AddressRange& range) {
+                return range.start.space.empty() || range.start.space != range.end.space ||
+                       range.start.offset > range.end.offset;
+            }))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project symbol range has an invalid address space or bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            std::unordered_set<std::string> seen;
+            for (std::size_t offset{}; offset < ranges.size();
+                 offset += core::contracts::maximum_project_model_symbol_address_ranges) {
+                const auto count = std::min(core::contracts::maximum_project_model_symbol_address_ranges,
+                                            ranges.size() - offset);
+                auto selected = (*entity_query)->symbols_of_kind_in_address_ranges(kind, ranges.subspan(offset, count));
+                if (!selected) {
+                    log_entity_query_failure("symbols_of_kind_in_address_ranges", selected.error());
+                    return std::unexpected(selected.error());
+                }
+                for (const auto& event : *selected) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    if (!seen.insert(decoded->id.value()).second)
+                        continue;
+                    if (result.size() == maximum_results)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Project symbol range query exceeds the 16,384-symbol per-request limit"));
+                    result.push_back(std::move(*decoded));
+                }
+            }
+            return result;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        for (const auto& symbol : model_query::SoftwareModelQuery::symbols(query_context())) {
+            if (symbol.kind != kind || !symbol.address ||
+                std::ranges::none_of(ranges, [&](const core::AddressRange& range) {
+                    return range.contains(*symbol.address);
+                }))
+                continue;
+            if (result.size() == maximum_results)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Project symbol range query exceeds the 16,384-symbol per-request limit"));
+            result.push_back(symbol);
+        }
+        return result;
+    }
+
+    /// Returns one address-ordered page of direct instruction events, function entries, or symbols.
+    /// @param request Exact row family, inclusive address range, offset, and maximum page size.
+    /// @return Exact matching total and typed rows, or a validation, SQLite, or event diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelAddressPage>
+    project_model_address_page(const core::contracts::ProjectModelAddressPageRequest& request) const override {
+        using Kind = core::contracts::ProjectModelAddressPageKind;
+        using Page = core::contracts::ProjectModelAddressPage;
+        if (request.range.start.space != request.range.end.space ||
+            request.range.start.offset > request.range.end.offset || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            request.offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model address page request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->address_page(request);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page{request.kind, request.range, request.offset, selected->total_count,
+                      std::vector<core::Instruction>{}};
+            if (request.kind == Kind::instruction_events) {
+                std::vector<core::Instruction> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Instruction>(
+                        event, [](const auto& model) { return model.instructions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::function_entries) {
+                std::vector<core::FunctionSnapshot> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                        event, [](const auto& model) { return model.functions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::symbols) {
+                std::vector<core::Symbol> rows;
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                }
+                page.rows = std::move(rows);
+            } else {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model address page row family is invalid"));
+            }
+            if (const auto valid = core::contracts::validate_project_model_address_page(page, request); !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        Page page{request.kind, request.range, request.offset, 0U, std::vector<core::Instruction>{}};
+        if (request.kind == Kind::instruction_events) {
+            std::vector<core::Instruction> rows;
+            std::size_t matching_count{};
+            auto current = instructions_.lower_bound(request.range.start);
+            for (; current != instructions_.end() && current->first.space == request.range.start.space &&
+                   current->first.offset <= request.range.end.offset; ++current, ++matching_count) {
+                if (matching_count >= request.offset && rows.size() < request.limit)
+                    rows.push_back(current->second);
+            }
+            page.total_count = matching_count;
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model instruction address offset is out of range"));
+            page.rows = std::move(rows);
+        } else if (request.kind == Kind::function_entries) {
+            std::vector<core::FunctionSnapshot> matches;
+            for (const auto& [identity, function] : functions_) {
+                static_cast<void>(identity);
+                if (request.range.contains(function.key.entry))
+                    matches.push_back(function);
+            }
+            std::ranges::sort(matches, [](const auto& left, const auto& right) {
+                return left.key.entry != right.key.entry ? left.key.entry < right.key.entry
+                                                         : left.key.entity.value() < right.key.entity.value();
+            });
+            page.total_count = matches.size();
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model function address offset is out of range"));
+            const auto count = std::min(request.limit, page.total_count - request.offset);
+            std::vector<core::FunctionSnapshot> rows;
+            rows.reserve(count);
+            for (std::size_t index = 0U; index < count; ++index)
+                rows.push_back(std::move(matches[request.offset + index]));
+            page.rows = std::move(rows);
+        } else if (request.kind == Kind::symbols) {
+            std::vector<core::Symbol> matches;
+            for (const auto& [identity, symbol] : symbols_) {
+                static_cast<void>(identity);
+                if (symbol.address && request.range.contains(*symbol.address))
+                    matches.push_back(symbol);
+            }
+            std::ranges::sort(matches, [](const auto& left, const auto& right) {
+                if (left.address != right.address)
+                    return left.address < right.address;
+                return left.id.value() < right.id.value();
+            });
+            page.total_count = matches.size();
+            if (request.offset > page.total_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model symbol address offset is out of range"));
+            const auto count = std::min(request.limit, page.total_count - request.offset);
+            std::vector<core::Symbol> rows;
+            rows.reserve(count);
+            for (std::size_t index = 0U; index < count; ++index)
+                rows.push_back(std::move(matches[request.offset + index]));
+            page.rows = std::move(rows);
+        } else {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model address page row family is invalid"));
+        }
+        if (const auto valid = core::contracts::validate_project_model_address_page(page, request); !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
+    /// Returns a bounded keyset page from a current address index without counting or offsetting through the tail.
+    /// @param request Row family and one inclusive address anchor or exclusive identity cursor.
+    /// @return Typed rows, a stable continuation cursor, and a has-more bit from the pinned revision.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelAddressCursorPage>
+    project_model_address_cursor_page(
+        const core::contracts::ProjectModelAddressCursorPageRequest& request) const override {
+        using Kind = core::contracts::ProjectModelAddressPageKind;
+        using Page = core::contracts::ProjectModelAddressCursorPage;
+        if ((request.start_address.has_value() == request.cursor.has_value()) || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.start_address && request.start_address->space.empty()) ||
+            (request.cursor && (request.cursor->address.space.empty() || request.cursor->entity_id.empty() ||
+                                request.cursor->entity_id.size() > 4096U)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model address cursor request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->address_cursor_page(request);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page{request.kind, std::vector<core::Instruction>{}, {}, std::move(selected->next_cursor),
+                      selected->has_more};
+            if (request.kind == Kind::instruction_events) {
+                std::vector<core::Instruction> rows;
+                page.row_sequences.reserve(selected->events.size());
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Instruction>(
+                        event, [](const auto& model) { return model.instructions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                    page.row_sequences.push_back(event.global_sequence);
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::function_entries) {
+                std::vector<core::FunctionSnapshot> rows;
+                page.row_sequences.reserve(selected->events.size());
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                        event, [](const auto& model) { return model.functions(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                    page.row_sequences.push_back(event.global_sequence);
+                }
+                page.rows = std::move(rows);
+            } else if (request.kind == Kind::symbols) {
+                std::vector<core::Symbol> rows;
+                page.row_sequences.reserve(selected->events.size());
+                rows.reserve(selected->events.size());
+                for (const auto& event : selected->events) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    rows.push_back(std::move(*decoded));
+                    page.row_sequences.push_back(event.global_sequence);
+                }
+                page.rows = std::move(rows);
+            } else {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Project-model address cursor row family is invalid"));
+            }
+            if (const auto valid = core::contracts::validate_project_model_address_cursor_page(page, request); !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite entity query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        const auto after = [&](const core::Address& address, std::string_view entity_id) {
+            if (request.start_address)
+                return address.space == request.start_address->space &&
+                       address.offset >= request.start_address->offset;
+            return address.space == request.cursor->address.space &&
+                   (request.cursor->address < address ||
+                    (request.cursor->address == address && request.cursor->entity_id < entity_id));
+        };
+        Page page{request.kind, std::vector<core::Instruction>{}, {}, std::nullopt, false};
+        const auto finish = [&](auto rows) -> core::Result<Page> {
+            std::ranges::sort(rows, [](const auto& left, const auto& right) {
+                const auto left_address = [&]() -> const core::Address& {
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(left)>, core::Instruction>)
+                        return left.key.address;
+                    else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(left)>, core::FunctionSnapshot>)
+                        return left.key.entry;
+                    else
+                        return *left.address;
+                }();
+                const auto right_address = [&]() -> const core::Address& {
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(right)>, core::Instruction>)
+                        return right.key.address;
+                    else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(right)>, core::FunctionSnapshot>)
+                        return right.key.entry;
+                    else
+                        return *right.address;
+                }();
+                const auto& left_id = [&]() -> const std::string& {
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(left)>, core::Instruction>)
+                        return left.key.entity.value();
+                    else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(left)>, core::FunctionSnapshot>)
+                        return left.key.entity.value();
+                    else
+                        return left.id.value();
+                }();
+                const auto& right_id = [&]() -> const std::string& {
+                    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(right)>, core::Instruction>)
+                        return right.key.entity.value();
+                    else if constexpr (std::is_same_v<std::remove_cvref_t<decltype(right)>, core::FunctionSnapshot>)
+                        return right.key.entity.value();
+                    else
+                        return right.id.value();
+                }();
+                return left_address != right_address ? left_address < right_address : left_id < right_id;
+            });
+            page.has_more = rows.size() > request.limit;
+            if (page.has_more)
+                rows.resize(request.limit);
+            if (!rows.empty()) {
+                const auto& last = rows.back();
+                if constexpr (std::is_same_v<typename decltype(rows)::value_type, core::Instruction>)
+                    page.next_cursor = core::contracts::ProjectModelAddressCursor{last.key.address,
+                                                                                  last.key.entity.value()};
+                else if constexpr (std::is_same_v<typename decltype(rows)::value_type, core::FunctionSnapshot>)
+                    page.next_cursor = core::contracts::ProjectModelAddressCursor{last.key.entry,
+                                                                                  last.key.entity.value()};
+                else
+                    page.next_cursor = core::contracts::ProjectModelAddressCursor{*last.address, last.id.value()};
+            }
+            page.rows = std::move(rows);
+            if (const auto valid = core::contracts::validate_project_model_address_cursor_page(page, request); !valid)
+                return std::unexpected(valid.error());
+            return page;
+        };
+        if (request.kind == Kind::instruction_events) {
+            std::vector<core::Instruction> rows;
+            for (const auto& [address, instruction] : instructions_)
+                if (after(address, instruction.key.entity.value()))
+                    rows.push_back(instruction);
+            return finish(std::move(rows));
+        }
+        if (request.kind == Kind::function_entries) {
+            std::vector<core::FunctionSnapshot> rows;
+            for (const auto& [identity, function] : functions_) {
+                static_cast<void>(identity);
+                if (after(function.key.entry, function.key.entity.value()))
+                    rows.push_back(function);
+            }
+            return finish(std::move(rows));
+        }
+        if (request.kind == Kind::symbols) {
+            std::vector<core::Symbol> rows;
+            for (const auto& [identity, symbol] : symbols_) {
+                static_cast<void>(identity);
+                if (symbol.address && after(*symbol.address, symbol.id.value()))
+                    rows.push_back(symbol);
+            }
+            return finish(std::move(rows));
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Project-model address cursor row family is invalid"));
+    }
+
+    /// Returns a bounded globally address-ordered page of direct instruction events without offset paging.
+    /// @param request Exclusive global address cursor and maximum row count.
+    /// @return Typed instruction snapshots, durable sequences, and a continuation cursor.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelInstructionCursorPage>
+    project_model_instruction_cursor_page(
+        const core::contracts::ProjectModelInstructionCursorPageRequest& request) const override {
+        using Page = core::contracts::ProjectModelInstructionCursorPage;
+        if (request.limit == 0U || request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor && (request.cursor->address.space.empty() || request.cursor->entity_id.empty() ||
+                                request.cursor->entity_id.size() > 4096U)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model global instruction cursor request is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->instruction_cursor_page(request);
+            if (!selected)
+                return std::unexpected(selected.error());
+            Page page;
+            page.next_cursor = std::move(selected->next_cursor);
+            page.has_more = selected->has_more;
+            page.instructions.reserve(selected->events.size());
+            page.row_sequences.reserve(selected->events.size());
+            for (const auto& event : selected->events) {
+                auto decoded = decode_entity_row<core::Instruction>(
+                    event, [](const auto& model) { return model.instructions(); });
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                page.instructions.push_back(std::move(*decoded));
+                page.row_sequences.push_back(event.global_sequence);
+            }
+            if (const auto valid = core::contracts::validate_project_model_instruction_cursor_page(page, request);
+                !valid)
+                return std::unexpected(valid.error());
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite instruction cursor query is unavailable"));
+
+        std::shared_lock lock(mutex_);
+        auto current = request.cursor ? instructions_.upper_bound(request.cursor->address) : instructions_.begin();
+        Page page;
+        page.instructions.reserve(request.limit);
+        page.row_sequences.reserve(request.limit);
+        for (; current != instructions_.end() && page.instructions.size() <= request.limit; ++current) {
+            const auto sequence = instruction_sequences_.find(current->first);
+            page.instructions.push_back(current->second);
+            page.row_sequences.push_back(sequence == instruction_sequences_.end() ? 0U : sequence->second);
+        }
+        page.has_more = page.instructions.size() > request.limit;
+        if (page.has_more) {
+            page.instructions.pop_back();
+            page.row_sequences.pop_back();
+        }
+        if (!page.instructions.empty()) {
+            const auto& last = page.instructions.back();
+            page.next_cursor = core::contracts::ProjectModelAddressCursor{last.key.address, last.key.entity.value()};
+        }
+        if (const auto valid = core::contracts::validate_project_model_instruction_cursor_page(page, request); !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
     /// Reads one exact function or symbol name-and-namespace page through the indexed project query provider.
     /// @param search Exact case-sensitive name and namespace selection.
     /// @param offset Zero-based page position in stable entity-ID order.
@@ -822,152 +1378,6 @@ public:
         return page;
     }
 
-    /// Reads one bounded page from the latest migration snapshot using the provider-neutral entity envelope.
-    /// @param kind Stable normalized entity family recorded by the migration provider.
-    /// @param offset Zero-based source-identity position requested from the pinned project revision.
-    /// @param limit Maximum records requested, bounded by the migration-record page size.
-    /// @return Import identity and normalized entities, or a query, bounds, or projection-integrity error.
-    [[nodiscard]] core::Result<core::contracts::MigrationEntityPage>
-    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const override {
-        const auto query = entity_query_handle();
-        if (!query)
-            return std::unexpected(query.error());
-        return (*query)->migration_entity_page(kind, offset, limit);
-    }
-
-    /// Reads a bounded migration family page after its stable source identity.
-    /// @param kind Normalized source family retained in the immutable migration snapshot.
-    /// @param after_source_id Exclusive cursor from the last returned entity, or empty for the first page.
-    /// @param limit Maximum owned entities requested, capped by the shared migration page limit.
-    /// @return Import metadata and the next identity-ordered page, or a storage/projection diagnostic.
-    [[nodiscard]] core::Result<core::contracts::MigrationEntityKeysetPage>
-    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
-                                          std::size_t limit) const override {
-        const auto query = entity_query_handle();
-        if (!query)
-            return std::unexpected(query.error());
-        return (*query)->migration_entity_page_after_source_id(kind, after_source_id, limit);
-    }
-
-    /// Reads imported source metadata as typed rows through the migration table's indexed keyset cursor.
-    /// @param enumeration Typed collection family requested by the source metadata builder.
-    /// @param after_source_id Exclusive source identity from the previous page.
-    /// @param offset Number of rows already consumed, used to validate exact family coverage.
-    /// @param limit Maximum rows to decode into one bounded working page.
-    /// @return Typed page and next source cursor, or unsupported when no matching migration family exists.
-    [[nodiscard]] core::Result<core::contracts::ProjectModelMigrationEnumerationPage>
-    project_model_migration_enumeration_page_after_source_id(
-        const core::contracts::ProjectModelEnumeration& enumeration, std::string_view after_source_id,
-        std::size_t offset, std::size_t limit) const override {
-        using Kind = core::contracts::ProjectModelEnumerationKind;
-        using Page = core::contracts::ProjectModelMigrationEnumerationPage;
-        using Rows = core::contracts::ProjectModelEnumerationPage::Rows;
-        if (limit == 0U || limit > core::contracts::maximum_migration_entity_page_size ||
-            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
-            after_source_id.size() > 4096U)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "Project-model migration enumeration page is outside its supported bounds"));
-
-        std::string migration_kind;
-        Rows rows;
-        switch (enumeration.kind) {
-            case Kind::functions:
-                migration_kind = "function";
-                rows = std::vector<core::FunctionSnapshot>{};
-                break;
-            case Kind::symbols:
-                migration_kind = "symbol";
-                rows = std::vector<core::Symbol>{};
-                break;
-            case Kind::data_types:
-                migration_kind = "data_type";
-                rows = std::vector<core::DataTypeDescriptor>{};
-                break;
-            case Kind::data_type_files:
-                migration_kind = "data_type_file";
-                rows = std::vector<core::DataTypeFileBinding>{};
-                break;
-            default:
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::unsupported,
-                    "This migration-backed query does not expose the requested typed collection family"));
-        }
-
-        const auto query = entity_query_handle();
-        if (!query)
-            return std::unexpected(query.error());
-        auto imported = (*query)->migration_entity_page_after_source_id(migration_kind, after_source_id, limit);
-        if (!imported)
-            return std::unexpected(imported.error());
-        if (imported->import_id.empty())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported,
-                "This project query has no normalized migration import for the requested collection"));
-        if (imported->kind != migration_kind || imported->after_source_id != after_source_id ||
-            imported->format_id.empty() || imported->entities.size() > limit || offset > imported->total_count)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "A typed migration model page disagrees with its import identity or source cursor"));
-
-        std::string next_source_id{after_source_id};
-        for (const auto& entity : imported->entities) {
-            if (entity.kind != migration_kind || entity.source_id.empty() ||
-                (!next_source_id.empty() && entity.source_id <= next_source_id))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "A typed migration model page contains a non-advancing source identity"));
-            next_source_id = entity.source_id;
-            if (enumeration.kind == Kind::functions) {
-                auto decoded = decode_migration_function(entity, imported->format_id);
-                if (!decoded)
-                    return std::unexpected(decoded.error());
-                std::get<std::vector<core::FunctionSnapshot>>(rows).push_back(std::move(*decoded));
-                continue;
-            }
-            if (enumeration.kind == Kind::data_type_files) {
-                auto decoded = decode_migration_data_type_file(entity);
-                if (!decoded)
-                    return std::unexpected(decoded.error());
-                std::get<std::vector<core::DataTypeFileBinding>>(rows).push_back(std::move(*decoded));
-                continue;
-            }
-
-            nlohmann::json payload;
-            try {
-                payload = nlohmann::json::parse(entity.payload_json);
-            } catch (const nlohmann::json::exception&) {
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "A typed migration model record contains malformed JSON"));
-            }
-            if (enumeration.kind == Kind::symbols) {
-                auto decoded = decode_migration_symbol(entity.source_id, payload);
-                if (!decoded)
-                    return std::unexpected(decoded.error());
-                std::get<std::vector<core::Symbol>>(rows).push_back(std::move(*decoded));
-                continue;
-            }
-            const auto model = payload.find("model");
-            if (model == payload.end())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "A typed migration data type record has no normalized model"));
-            auto decoded = decode_migration_data_type(*model);
-            if (!decoded)
-                return std::unexpected(decoded.error());
-            std::get<std::vector<core::DataTypeDescriptor>>(rows).push_back(std::move(*decoded));
-        }
-
-        Page page{imported->import_id, imported->format_id, enumeration.kind, offset, imported->total_count,
-                  std::string{after_source_id}, std::move(next_source_id), std::move(rows)};
-        if (const auto valid = core::contracts::validate_project_model_migration_enumeration_page(
-                page, enumeration.kind, offset, after_source_id, limit);
-            !valid)
-            return std::unexpected(valid.error());
-        return page;
-    }
-
     /// Reads a bounded substring-search page from the pinned SQLite function-name projection.
     /// @param request Literal name query, optional last-modified/entity cursor, and result limit.
     /// @return Stable total match count and newest-first decoded snapshots, or an index/storage diagnostic.
@@ -998,33 +1408,6 @@ public:
                     return std::unexpected(decoded.error());
                 }
                 page.rows.push_back({std::move(*decoded), event.created_at});
-            }
-            if (page.total_count == 0U && request.query.empty()) {
-                // Compact migrations have no per-function events, so the durable queue scans their normalized
-                // function rows through the same stable-ID cursor instead of treating the project as empty.
-                const auto after_source_id = request.cursor_last_modified_at &&
-                                                     *request.cursor_last_modified_at != 0U
-                                                 ? std::string_view{}
-                                                 : std::string_view{request.cursor_entity_id};
-                auto imported = (*entity_query)->migration_entity_page_after_source_id(
-                    "function", after_source_id, request.limit);
-                if (!imported)
-                    return std::unexpected(imported.error());
-                if (imported->total_count != 0U) {
-                    Page migrated_page{imported->total_count, {}};
-                    migrated_page.rows.reserve(imported->entities.size());
-                    for (const auto& entity : imported->entities) {
-                        auto function = decode_migration_function(entity, imported->format_id);
-                        if (!function)
-                            return std::unexpected(function.error());
-                        // Migration snapshots are immutable; zero is the shared ordering stamp and source ID is keyset.
-                        migrated_page.rows.push_back({std::move(*function), 0U});
-                    }
-                    if (const auto valid = validate_project_model_function_text_search_page(request, migrated_page);
-                        !valid)
-                        return std::unexpected(valid.error());
-                    return migrated_page;
-                }
             }
             if (const auto valid = validate_project_model_function_text_search_page(request, page); !valid) {
                 log_entity_query_failure("function_text_search_page_validate", valid.error());
@@ -1061,15 +1444,6 @@ public:
                 return std::unexpected(selected.error());
             }
             Page page{std::move(selected->category_counts), std::move(selected->rows)};
-            // A compact migration owns one history event rather than SymbolStateChanged rows, so the ordinary symbol
-            // index is empty even though the snapshot has complete saved symbol records.
-            if (page.category_counts.empty() && (request.filter == "all" || request.filter == "globals")) {
-                auto migrated = migration_symbol_text_search_page(**entity_query, request);
-                if (!migrated)
-                    return std::unexpected(migrated.error());
-                if (!migrated->category_counts.empty())
-                    page = std::move(*migrated);
-            }
             if (const auto valid = validate_project_model_symbol_text_search_page(request, page); !valid) {
                 log_entity_query_failure("symbol_text_search_page_validate", valid.error());
                 return std::unexpected(valid.error());
@@ -1124,21 +1498,6 @@ public:
             if (const auto valid = validate_project_model_type_text_search_page(request, page); !valid) {
                 log_entity_query_failure("type_text_search_page_validate", valid.error());
                 return std::unexpected(valid.error());
-            }
-            // Compact imports keep type graphs in migration_entities instead of creating one native type event per
-            // descriptor, so the ordinary SQLite search index can be empty while the project still owns many types.
-            if (page.category_counts.empty() &&
-                (request.filter == "all" || request.filter == "types" || request.filter == "fields")) {
-                auto migrated = migration_type_text_search_page(**entity_query, request);
-                if (!migrated)
-                    return std::unexpected(migrated.error());
-                if (!migrated->category_counts.empty()) {
-                    if (const auto valid = validate_project_model_type_text_search_page(request, *migrated); !valid) {
-                        log_entity_query_failure("migration_type_text_search_page_validate", valid.error());
-                        return std::unexpected(valid.error());
-                    }
-                    page = std::move(*migrated);
-                }
             }
             return page;
         }
@@ -1332,6 +1691,20 @@ public:
         return !*chunk_sequence || legacy_sequence >= **chunk_sequence ? legacy : std::nullopt;
     }
 
+    /// Finds persisted p-code candidates with one indexed body-range query before provider callbacks request them.
+    /// @param body Normalized function-body ranges to inspect.
+    /// @return Candidate event addresses, or an unsupported/storage diagnostic so callers can retain point lookups.
+    [[nodiscard]] core::Result<std::vector<core::Address>>
+    instruction_pcode_candidates_in(const core::AddressRangeSet& body) const override {
+        auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto candidates = (*entity_query)->instruction_pcode_candidates_in(body);
+        if (!candidates)
+            log_entity_query_failure("instruction_pcode_candidates_in", candidates.error());
+        return candidates;
+    }
+
     /// Returns one bounded page from the active chunk candidate stream in stable address order.
     /// @param offset Zero-based candidate position, counted from the selected traversal end.
     /// @param limit Maximum candidate count; the provider rejects values above 512.
@@ -1349,6 +1722,26 @@ public:
         return (*query)->page(offset, limit, direction, cancellation, access);
     }
 
+    /// Returns one bounded keyset page without calculating a project-wide candidate total.
+    /// @param start_address Optional inclusive address anchor for a new traversal.
+    /// @param cursor Optional exclusive keyset continuation from the previous page.
+    /// @param limit Maximum candidate count accepted by the listing query contract.
+    /// @param direction Ascending or descending candidate traversal.
+    /// @param cancellation Cooperative stop request checked by SQLite and object reads.
+    /// @param access Cache priority forwarded to the bounded listing reader.
+    /// @return Bounded candidate page and a cursor for the next request, or a storage/validation diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ListingQueryCursorPage>
+    listing_cursor_page(std::optional<core::Address> start_address,
+                        std::optional<core::contracts::ListingQueryCursor> cursor, std::size_t limit,
+                        core::contracts::ListingQueryDirection direction, std::stop_token cancellation = {},
+                        core::contracts::QueryAccessPattern access = core::contracts::QueryAccessPattern::interactive) const override {
+        auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->cursor_page(std::move(start_address), std::move(cursor), limit, direction, cancellation,
+                                     access);
+    }
+
     /// Returns one bounded page for an exact address-space range, preserving all alternatives and overlaps.
     /// @param range Inclusive address and page selection contract.
     /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
@@ -1362,6 +1755,422 @@ public:
         if (!query)
             return std::unexpected(query.error());
         return (*query)->range_page(range, cancellation, access);
+    }
+
+    /// Returns the exact mixed Listing length from compact SQLite per-scope counters.
+    [[nodiscard]] core::Result<std::size_t> listing_view_count(bool expand_unknown_bytes) const override {
+        if (!pinned_listing_query_ && reference_store_) {
+            const auto snapshot = pinned_snapshot();
+            if (snapshot && snapshot.get() != this)
+                return snapshot->listing_view_count(expand_unknown_bytes);
+        }
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->view_count(expand_unknown_bytes);
+    }
+
+    /// Returns a position-addressed mixed Listing page by materializing semantic facts only for the selected 16 KiB
+    /// scope(s). Expanded unknown bytes remain compressed as gaps until the requested page is emitted.
+    [[nodiscard]] core::Result<core::contracts::ListingViewPage>
+    listing_view_page(std::size_t offset, std::size_t limit, bool expand_unknown_bytes,
+                      std::stop_token cancellation = {}) const override {
+        using Page = core::contracts::ListingViewPage;
+        if (limit == 0U || limit > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Mixed Listing page limit must be from 1 through 512"));
+        if (!pinned_listing_query_ && reference_store_) {
+            const auto snapshot = pinned_snapshot();
+            if (snapshot && snapshot.get() != this)
+                return snapshot->listing_view_page(offset, limit, expand_unknown_bytes, cancellation);
+        }
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        const auto total = (*query)->view_count(expand_unknown_bytes);
+        if (!total)
+            return std::unexpected(total.error());
+        Page page{offset, *total, {}};
+        if (offset > *total || offset == *total)
+            return page;
+        page.rows.reserve(std::min(limit, *total - offset));
+        auto selected_scope = (*query)->view_scope_at_position(offset, expand_unknown_bytes);
+        if (!selected_scope)
+            return std::unexpected(selected_scope.error());
+        if (!*selected_scope)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite mixed Listing ranks do not contain the requested absolute position"));
+        auto scope = std::move(**selected_scope);
+        auto local_prefix = static_cast<std::uint64_t>(offset) - scope.prefix_rows;
+        while (page.rows.size() < limit) {
+            if (cancellation.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Mixed Listing page was cancelled between address scopes"));
+            // Always retain one descriptor per unknown-byte gap. Expanding a whole 16 KiB scope into up to 16,384
+            // temporary rows for a 64-row viewport made every scroll position rebuild and sort hundreds of times
+            // more rows than the client requested.
+            auto rows = listing_view_scope_rows(scope.address_space, scope.scope_start, cancellation);
+            if (!rows)
+                return std::unexpected(rows.error());
+            const auto& scope_rows = **rows;
+            const auto compact_count = static_cast<std::size_t>(scope.compact_rows);
+            if (scope_rows.size() != compact_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Mixed Listing scope rows disagree with the persisted exact count index"));
+            std::vector<std::size_t> expanded_prefix;
+            std::size_t expanded_count{};
+            if (expand_unknown_bytes) {
+                expanded_prefix.resize(scope_rows.size() + 1U);
+                for (std::size_t index{}; index < scope_rows.size(); ++index) {
+                    const auto& row = scope_rows[index];
+                    const auto weight = row.kind == core::contracts::ListingViewRowKind::unknown_bytes
+                                            ? row.byte_length
+                                            : std::uint64_t{1};
+                    if (weight > std::numeric_limits<std::size_t>::max() - expanded_count)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Expanded Listing scope row count exceeds the addressable page range"));
+                    expanded_count += static_cast<std::size_t>(weight);
+                    expanded_prefix[index + 1U] = expanded_count;
+                }
+                if (expanded_count != scope.expanded_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Compressed Listing scope gaps disagree with the persisted expanded row count"));
+            } else {
+                expanded_count = compact_count;
+            }
+            if (local_prefix > expanded_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Listing scope prefix exceeds its persisted row count"));
+
+            std::size_t row_index{};
+            std::size_t offset_in_row{};
+            if (expand_unknown_bytes && local_prefix < expanded_count) {
+                const auto selected = std::upper_bound(expanded_prefix.begin(), expanded_prefix.end(),
+                                                       static_cast<std::size_t>(local_prefix));
+                row_index = static_cast<std::size_t>(selected - expanded_prefix.begin() - 1);
+                offset_in_row = static_cast<std::size_t>(local_prefix) - expanded_prefix[row_index];
+            } else {
+                row_index = static_cast<std::size_t>(local_prefix);
+            }
+            while (row_index < scope_rows.size() && page.rows.size() < limit) {
+                const auto& row = scope_rows[row_index];
+                if (expand_unknown_bytes && row.kind == core::contracts::ListingViewRowKind::unknown_bytes) {
+                    const auto gap_length = static_cast<std::size_t>(row.byte_length);
+                    for (auto byte_offset = offset_in_row;
+                         byte_offset < gap_length && page.rows.size() < limit; ++byte_offset) {
+                        auto expanded_row = row;
+                        expanded_row.address.offset += byte_offset;
+                        expanded_row.byte_length = 1U;
+                        page.rows.push_back(std::move(expanded_row));
+                    }
+                } else {
+                    page.rows.push_back(row);
+                }
+                offset_in_row = 0U;
+                ++row_index;
+            }
+            if (page.rows.size() == limit)
+                break;
+            const auto scope_count = expand_unknown_bytes ? scope.expanded_rows : scope.compact_rows;
+            if (scope_count > std::numeric_limits<std::uint64_t>::max() - scope.prefix_rows)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Mixed Listing scope position overflowed uint64"));
+            scope.prefix_rows += scope_count;
+            const auto next = (*query)->next_view_scope(scope.address_space, scope.scope_start);
+            if (!next)
+                return std::unexpected(next.error());
+            if (!*next)
+                break;
+            scope = std::move(**next);
+            local_prefix = 0U;
+        }
+        if (const auto valid = core::contracts::validate_listing_view_page(page, offset, limit); !valid)
+            return std::unexpected(valid.error());
+        return page;
+    }
+
+    /// Resolves a bounded address batch against one pinned rank snapshot without one SQLite query per address.
+    [[nodiscard]] core::Result<std::vector<std::optional<std::size_t>>>
+    listing_view_positions(std::span<const core::Address> addresses, bool expand_unknown_bytes) const override {
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Listing address batch exceeds 512 addresses"));
+        if (!pinned_listing_query_ && reference_store_) {
+            const auto snapshot = pinned_snapshot();
+            if (snapshot && snapshot.get() != this)
+                return snapshot->listing_view_positions(addresses, expand_unknown_bytes);
+        }
+        std::vector<std::optional<std::size_t>> positions(addresses.size());
+        if (addresses.empty())
+            return positions;
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        using ScopeKey = std::pair<std::string, std::uint64_t>;
+        std::map<ScopeKey, std::vector<std::pair<std::size_t, core::Address>>> requests_by_scope;
+        for (std::size_t index{}; index < addresses.size(); ++index) {
+            const auto& address = addresses[index];
+            const auto scope_start = address.offset - (address.offset % listing::instruction_chunk_scope_size);
+            requests_by_scope[{std::string{address.space.name()}, scope_start}].emplace_back(index, address);
+        }
+        std::vector<storage_listing::ListingScopeAddress> scope_addresses;
+        scope_addresses.reserve(requests_by_scope.size());
+        for (const auto& [key, _] : requests_by_scope)
+            scope_addresses.push_back(storage_listing::ListingScopeAddress{key.first, key.second});
+        const auto ranks = (*query)->view_scope_prefixes(scope_addresses, expand_unknown_bytes);
+        if (!ranks)
+            return std::unexpected(ranks.error());
+        std::size_t scope_index{};
+        for (const auto& [key, requested_addresses] : requests_by_scope) {
+            if (!(*ranks)[scope_index]) {
+                ++scope_index;
+                continue;
+            }
+            const auto& rank = *(*ranks)[scope_index++];
+            auto rows = listing_view_scope_rows(key.first, key.second, {},
+                                                core::contracts::QueryAccessPattern::bounded_transient);
+            if (!rows)
+                return std::unexpected(rows.error());
+            const auto& scope_rows = **rows;
+            if (scope_rows.size() != rank.compact_rows)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Mixed Listing scope rows disagree with the persisted exact count index"));
+            std::vector<std::size_t> expanded_prefix;
+            if (expand_unknown_bytes) {
+                expanded_prefix.resize(scope_rows.size() + 1U);
+                std::size_t expanded_count{};
+                for (std::size_t row_index{}; row_index < scope_rows.size(); ++row_index) {
+                    const auto& row = scope_rows[row_index];
+                    const auto weight = row.kind == core::contracts::ListingViewRowKind::unknown_bytes
+                                            ? row.byte_length
+                                            : std::uint64_t{1};
+                    if (weight > std::numeric_limits<std::size_t>::max() - expanded_count)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Expanded Listing scope row count exceeds the addressable position range"));
+                    expanded_count += static_cast<std::size_t>(weight);
+                    expanded_prefix[row_index + 1U] = expanded_count;
+                }
+                if (expanded_count != rank.expanded_rows)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Compressed Listing scope gaps disagree with the persisted expanded row count"));
+            }
+            for (const auto& [input_index, address] : requested_addresses) {
+                const auto local = listing_view_local_position(scope_rows, address);
+                if (local) {
+                    auto local_position = *local;
+                    if (expand_unknown_bytes) {
+                        local_position = expanded_prefix[*local];
+                        const auto& row = scope_rows[*local];
+                        if (row.kind == core::contracts::ListingViewRowKind::unknown_bytes &&
+                            row.address.space == address.space && address.offset >= row.address.offset &&
+                            address.offset - row.address.offset < row.byte_length)
+                            local_position += static_cast<std::size_t>(address.offset - row.address.offset);
+                    }
+                    const auto absolute = rank.prefix_rows + local_position;
+                    if (absolute > std::numeric_limits<std::size_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Listing absolute position exceeds the addressable page range"));
+                    positions[input_index] = static_cast<std::size_t>(absolute);
+                }
+            }
+        }
+        return positions;
+    }
+
+    /// Resolves section headers and inclusive end positions using the same exact mixed-row rank layout.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ListingViewSegment>>
+    listing_view_segments(bool expand_unknown_bytes) const override {
+        if (!pinned_listing_query_ && reference_store_) {
+            const auto snapshot = pinned_snapshot();
+            if (snapshot && snapshot.get() != this)
+                return snapshot->listing_view_segments(expand_unknown_bytes);
+        }
+        auto regions = memory_regions();
+        std::erase_if(regions, [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        std::ranges::sort(regions, {}, [](const core::MemoryRegion& region) { return region.range.start; });
+        if (regions.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing section metadata exceeds 512 PE regions"));
+        std::vector<core::contracts::ListingViewSegment> segments;
+        segments.reserve(regions.size());
+        if (regions.empty())
+            return segments;
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        using ScopeKey = std::pair<std::string, std::uint64_t>;
+        std::map<ScopeKey, std::size_t> scope_index_by_key;
+        std::vector<storage_listing::ListingScopeAddress> scope_addresses;
+        const auto append_scope = [&](const core::Address& address) {
+            const auto scope_start = address.offset - (address.offset % listing::instruction_chunk_scope_size);
+            const ScopeKey key{std::string{address.space.name()}, scope_start};
+            if (scope_index_by_key.contains(key))
+                return;
+            scope_index_by_key.emplace(key, scope_addresses.size());
+            scope_addresses.push_back(storage_listing::ListingScopeAddress{key.first, key.second});
+        };
+        for (const auto& region : regions) {
+            append_scope(region.range.start);
+            append_scope(region.range.end);
+        }
+        const auto ranks = (*query)->view_scope_prefixes(scope_addresses, expand_unknown_bytes);
+        if (!ranks)
+            return std::unexpected(ranks.error());
+        using ScopeRows = std::vector<core::contracts::ListingViewRow>;
+        std::map<ScopeKey, ScopeRows> cached_scope_rows;
+        const auto rows_for_scope = [&](const ScopeKey& key) -> core::Result<const ScopeRows*> {
+            if (const auto found = cached_scope_rows.find(key); found != cached_scope_rows.end())
+                return std::addressof(found->second);
+            const auto publication = (*query)->scope_has_publications(key.first, key.second);
+            if (!publication)
+                return std::unexpected(publication.error());
+            // Read chunk candidates from their authoritative immutable objects and function/symbol positions from
+            // SQLite address indexes. Neither branch hydrates event payloads for this bounded boundary scope.
+            auto rows = listing_view_scope_position_rows(key.first, key.second, regions, *publication);
+            if (!rows)
+                return std::unexpected(rows.error());
+            return std::addressof(cached_scope_rows.emplace(key, std::move(*rows)).first->second);
+        };
+        for (const auto& region : regions) {
+            const auto start_scope = region.range.start.offset -
+                                     (region.range.start.offset % listing::instruction_chunk_scope_size);
+            const ScopeKey start_key{std::string{region.range.start.space.name()}, start_scope};
+            const auto start_index = scope_index_by_key.at(start_key);
+            if (!(*ranks)[start_index])
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "PE section header has no row in the mixed Listing rank index"));
+            const auto& start_rank = *(*ranks)[start_index];
+            auto start_rows = rows_for_scope(start_key);
+            if (!start_rows)
+                return std::unexpected(start_rows.error());
+            const auto start_expected = static_cast<std::size_t>(start_rank.compact_rows);
+            if ((*start_rows)->size() != start_expected)
+            {
+                const auto instructions = std::ranges::count_if(**start_rows, [](const auto& row) {
+                    return row.kind == core::contracts::ListingViewRowKind::instruction;
+                });
+                const auto functions = std::ranges::count_if(**start_rows, [](const auto& row) {
+                    return row.kind == core::contracts::ListingViewRowKind::function_header;
+                });
+                const auto symbols = std::ranges::count_if(**start_rows, [](const auto& row) {
+                    return row.kind == core::contracts::ListingViewRowKind::data_symbol;
+                });
+                const auto unknown = std::ranges::count_if(**start_rows, [](const auto& row) {
+                    return row.kind == core::contracts::ListingViewRowKind::unknown_bytes;
+                });
+                const auto headers = std::ranges::count_if(**start_rows, [](const auto& row) {
+                    return row.kind == core::contracts::ListingViewRowKind::segment_header;
+                });
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "PE section header scope disagrees with its persisted Listing rank (space=" + start_key.first +
+                        ", start=" + std::to_string(start_key.second) + ", expected=" +
+                        std::to_string(start_expected) + ", actual=" + std::to_string((*start_rows)->size()) +
+                        ", expanded=" + std::to_string(expand_unknown_bytes) + ", instruction_rows=" +
+                        std::to_string(instructions) + ", function_rows=" + std::to_string(functions) +
+                        ", symbol_rows=" + std::to_string(symbols) + ", unknown_rows=" + std::to_string(unknown) +
+                        ", segment_rows=" + std::to_string(headers) + ")"));
+            }
+            const auto header = std::ranges::find_if(**start_rows, [&](const auto& row) {
+                if (row.kind != core::contracts::ListingViewRowKind::segment_header)
+                    return false;
+                const auto* selected = std::get_if<core::MemoryRegion>(&row.payload);
+                return selected != nullptr && selected->id == region.id;
+            });
+            if (header == (*start_rows)->end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "PE section has no canonical mixed Listing header"));
+            const auto header_offset = static_cast<std::size_t>(header - (*start_rows)->begin());
+            const auto header_local = listing_view_expanded_prefix(**start_rows, header_offset, expand_unknown_bytes);
+            const auto header_position = start_rank.prefix_rows + header_local;
+            if (header_position > std::numeric_limits<std::size_t>::max())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable, "PE section header position overflows size_t"));
+
+            const auto end_scope = region.range.end.offset -
+                                   (region.range.end.offset % listing::instruction_chunk_scope_size);
+            const ScopeKey end_key{std::string{region.range.end.space.name()}, end_scope};
+            const auto end_index = scope_index_by_key.at(end_key);
+            std::size_t end_position = static_cast<std::size_t>(header_position);
+            core::Address end_row_address = region.range.start;
+            if ((*ranks)[end_index]) {
+                const auto& end_rank = *(*ranks)[end_index];
+                auto end_rows = start_scope == end_scope ? start_rows : rows_for_scope(end_key);
+                if (!end_rows)
+                    return std::unexpected(end_rows.error());
+                const auto end_expected = static_cast<std::size_t>(end_rank.compact_rows);
+                if ((*end_rows)->size() != end_expected) {
+                    const auto instructions = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::instruction;
+                    });
+                    const auto functions = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::function_header;
+                    });
+                    const auto symbols = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::data_symbol;
+                    });
+                    const auto unknown = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::unknown_bytes;
+                    });
+                    const auto headers = std::ranges::count_if(**end_rows, [](const auto& row) {
+                        return row.kind == core::contracts::ListingViewRowKind::segment_header;
+                    });
+                    std::string stored_counts;
+                    if (const auto counts = (*query)->view_scope_row_counts(end_key.first, end_key.second);
+                        counts && *counts) {
+                        const auto& values = **counts;
+                        stored_counts = ", stored=[expanded:" + std::to_string(values[0U]) + ",compact:" +
+                                        std::to_string(values[1U]) + ",instructions:" +
+                                        std::to_string(values[2U]) + ",functions:" + std::to_string(values[3U]) +
+                                        ",symbols:" + std::to_string(values[4U]) + ",unknown_bytes:" +
+                                        std::to_string(values[5U]) + ",unknown_runs:" +
+                                        std::to_string(values[6U]) + ",segments:" +
+                                        std::to_string(values[7U]) + "]";
+                    }
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "PE section end scope disagrees with its persisted Listing rank (space=" + end_key.first +
+                            ", start=" + std::to_string(end_key.second) + ", expected=" +
+                            std::to_string(end_expected) + ", actual=" + std::to_string((*end_rows)->size()) +
+                            ", expanded=" + std::to_string(expand_unknown_bytes) + ", instruction_rows=" +
+                            std::to_string(instructions) + ", function_rows=" + std::to_string(functions) +
+                            ", symbol_rows=" + std::to_string(symbols) + ", unknown_rows=" + std::to_string(unknown) +
+                            ", segment_rows=" + std::to_string(headers) + ", section_end=" +
+                            std::to_string(region.range.end.offset) + stored_counts + ")"));
+                }
+                const auto compact_local = listing_view_local_position(**end_rows, region.range.end);
+                const auto local = compact_local
+                                       ? std::optional<std::size_t>{listing_view_expanded_position(
+                                             **end_rows, *compact_local, region.range.end, expand_unknown_bytes)}
+                                       : std::nullopt;
+                if (!local)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "PE section end has no exact or containing mixed Listing row"));
+                const auto absolute = end_rank.prefix_rows + *local;
+                if (absolute > std::numeric_limits<std::size_t>::max())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "PE section end row position overflows size_t"));
+                end_position = static_cast<std::size_t>(absolute);
+                end_row_address = listing_view_expanded_row_address(
+                    **end_rows, *compact_local, region.range.end, expand_unknown_bytes);
+            }
+            segments.push_back(core::contracts::ListingViewSegment{
+                region.id, region.range.start, region.range.end, region.name,
+                static_cast<std::size_t>(header_position), end_position, std::move(end_row_address)});
+        }
+        return segments;
     }
 
     /// Finds every chunk candidate covering an address and reports a known local undecoded gap.
@@ -1399,16 +2208,6 @@ public:
                 if (pinned_entity_query_)
                     return std::nullopt;
             } else if (!*selected) {
-                // Compact migration imports intentionally avoid one event per function, so the event index cannot
-                // resolve a direct tail-call target until this query consults the bounded imported function family.
-                if (pinned_entity_query_) {
-                    auto migrated = migration_function_at(**query, address);
-                    if (!migrated) {
-                        log_entity_query_failure("function_at_migration", migrated.error());
-                        return std::nullopt;
-                    }
-                    return std::move(*migrated);
-                }
                 return std::nullopt;
             } else {
                 auto decoded = decode_entity_row<core::FunctionSnapshot>(
@@ -1435,19 +2234,6 @@ public:
                 if (pinned_entity_query_)
                     return std::unexpected(event.error());
             } else if (!*event) {
-                if (pinned_entity_query_) {
-                    const auto imported = (*query)->migration_entity_by_source_id("function", entity_id);
-                    if (!imported)
-                        return std::unexpected(imported.error());
-                    if (imported->has_value()) {
-                        const auto& [format_id, entity] = imported->value();
-                        auto decoded = decode_migration_function(entity, format_id);
-                        if (!decoded)
-                            return std::unexpected(decoded.error());
-                        return std::optional<core::FunctionSnapshot>{std::move(*decoded)};
-                    }
-                    return std::optional<core::FunctionSnapshot>{};
-                }
                 return std::optional<core::FunctionSnapshot>{};
             } else {
                 auto decoded = decode_function_entity_row(**event);
@@ -1461,7 +2247,7 @@ public:
         return model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
     }
 
-    /// Resolves one bounded set of function navigation metadata from batched current and migration indices.
+    /// Resolves one bounded set of function navigation metadata from the current entity index.
     /// @param entity_ids Stable function identities selected by the caller's bounded page.
     /// @return Existing functions ordered by identity, or a storage/event integrity diagnostic.
     [[nodiscard]] core::Result<std::vector<core::contracts::FunctionIdentityMetadata>>
@@ -1514,8 +2300,6 @@ public:
             return result;
         }
 
-        std::unordered_set<std::string> resolved;
-        resolved.reserve(identities.size());
         constexpr auto batch_size = core::contracts::function_identity_metadata_read_batch_size;
         for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
             const auto count = std::min(batch_size, identities.size() - offset);
@@ -1533,31 +2317,7 @@ public:
                     span.fail(function.error(), "decode_function_batch");
                     return std::unexpected(function.error());
                 }
-                resolved.insert(event.aggregate_id);
-                result.push_back({function->key.entity, function->name, function->key.entry});
-            }
-
-            std::vector<std::string> missing;
-            missing.reserve(count);
-            for (const auto& entity_id : batch)
-                if (!resolved.contains(entity_id))
-                    missing.push_back(entity_id);
-            if (missing.empty())
-                continue;
-            const auto migration = (*query)->migration_entities_by_source_ids("function", missing);
-            if (!migration) {
-                log_entity_query_failure("function_metadata_migration_fallback", migration.error());
-                span.fail(migration.error(), "select_migration_batch");
-                return std::unexpected(migration.error());
-            }
-            for (const auto& entity : migration->entities) {
-                auto function = decode_migration_function(entity, migration->format_id);
-                if (!function) {
-                    span.fail(function.error(), "decode_migration_function");
-                    return std::unexpected(function.error());
-                }
-                resolved.insert(entity.source_id);
-                result.push_back({function->key.entity, function->name, function->key.entry});
+                result.push_back({function->key.entity, function->name, function->key.entry, function->external});
             }
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
@@ -1645,6 +2405,110 @@ public:
         return result;
     }
 
+    /// Resolves one stable function owner for each address in a bounded page using one set-oriented SQLite query.
+    /// @param addresses Listing addresses whose exact body-range owners are requested.
+    /// @return At most one earliest-entry function per input address, retaining the original input index.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelFunctionContainmentMatch>>
+    function_candidates_containing_batch(std::span<const core::Address> addresses) const override {
+        using Match = core::contracts::ProjectModelFunctionContainmentMatch;
+        telemetry::Span span{"projection.function_candidates_containing_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function-owner lookup exceeds the 512-address page limit");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return std::vector<Match>{};
+        }
+
+        std::vector<Match> result;
+        result.reserve(addresses.size());
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_candidates_containing_batch", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            // The fallback shares one function walk across the requested page. Repeating the original single-address
+            // scan here would turn a 512-row Listing page into 512 complete function walks.
+            std::vector<std::size_t> address_order(addresses.size());
+            std::iota(address_order.begin(), address_order.end(), std::size_t{});
+            std::ranges::sort(address_order, [&](std::size_t left, std::size_t right) {
+                if (addresses[left] != addresses[right])
+                    return addresses[left] < addresses[right];
+                return left < right;
+            });
+            std::vector<const core::FunctionSnapshot*> selected(addresses.size());
+            const auto context = query_context();
+            {
+                const std::shared_lock lock(context.mutex);
+                for (const auto& [unused, function] : context.functions) {
+                    static_cast<void>(unused);
+                    for (const auto& body_range : function.body.ranges()) {
+                        auto address = std::lower_bound(
+                            address_order.begin(), address_order.end(), body_range.start,
+                            [&](std::size_t index, const core::Address& value) { return addresses[index] < value; });
+                        for (; address != address_order.end() && !(body_range.end < addresses[*address]); ++address) {
+                            const auto index = *address;
+                            const auto* previous = selected[index];
+                            if (previous == nullptr || function.key.entry < previous->key.entry ||
+                                (function.key.entry == previous->key.entry &&
+                                 function.key.entity.value() < previous->key.entity.value()))
+                                selected[index] = &function;
+                        }
+                    }
+                }
+                for (std::size_t index{}; index < selected.size(); ++index)
+                    if (selected[index] != nullptr)
+                        result.push_back({index, *selected[index]});
+            }
+            span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+            span.result("owners_loaded_in_memory");
+            return result;
+        }
+
+        const auto events = (*query)->functions_containing_batch(addresses);
+        if (!events) {
+            log_entity_query_failure("function_candidates_containing_batch", events.error());
+            span.fail(events.error(), "select_owner_batch");
+            return std::unexpected(events.error());
+        }
+        result.reserve(events->size());
+        for (const auto& [index, event] : *events) {
+            if (index >= addresses.size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function-owner batch returned an invalid input ordinal");
+                span.fail(error, "validate_owner_ordinal");
+                return std::unexpected(error);
+            }
+            auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [](const auto& model) {
+                return model.functions();
+            });
+            if (!decoded) {
+                log_entity_query_failure("function_candidates_containing_batch_decode", decoded.error());
+                span.fail(decoded.error(), "decode_owner_batch");
+                return std::unexpected(decoded.error());
+            }
+            if (!decoded->body.contains(addresses[index])) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Function range index returned a snapshot whose body does not contain the requested address");
+                log_entity_query_failure("function_candidates_containing_batch_identity", error);
+                span.fail(error, "validate_owner_body");
+                return std::unexpected(error);
+            }
+            result.push_back({index, std::move(*decoded)});
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result(result.empty() ? "no_owners" : "owners_loaded_in_batch");
+        return result;
+    }
+
     /// Returns a copy of the function whose body contains an address.
     /// @param address Address to locate inside a function body.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
@@ -1674,99 +2538,12 @@ public:
         return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
-    /// Returns all function snapshots in stable entry order, using large keyset pages for compact imports.
-    /// @return Every current function in deterministic order; query failures are logged and yield an empty result.
+    /// Returns all current function snapshots in stable entry order.
+    /// @return Every canonical function; query failures are logged and yield an empty result.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
-        if (auto entity_query = entity_query_handle(); entity_query) {
-            std::vector<core::FunctionSnapshot> imported_functions;
-            std::string after_source_id;
-            std::optional<std::size_t> expected_total;
-            std::optional<std::string> expected_import_id;
-            std::optional<std::string> expected_format_id;
-            std::size_t consumed{};
-
-            while (!expected_total || consumed < *expected_total) {
-                auto page = (*entity_query)->migration_entity_page_after_source_id(
-                    "function", after_source_id, core::contracts::maximum_migration_entity_page_size);
-                if (!page) {
-                    log_entity_query_failure("functions_migration_keyset", page.error());
-                    return {};
-                }
-                if (page->format_id.empty()) {
-                    if (page->total_count != 0U || !page->entities.empty() || consumed != 0U) {
-                        log_entity_query_failure(
-                            "functions_migration_keyset", core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "The imported function keyset lost its migration identity"));
-                        return {};
-                    }
-                    return read_all_enumeration_rows<core::FunctionSnapshot>(
-                        core::contracts::ProjectModelEnumerationKind::functions, "functions");
-                }
-                if (page->kind != "function" || page->import_id.empty() ||
-                    page->after_source_id != after_source_id ||
-                    (expected_total && page->total_count != *expected_total) ||
-                    (expected_import_id && page->import_id != *expected_import_id) ||
-                    (expected_format_id && page->format_id != *expected_format_id)) {
-                    log_entity_query_failure(
-                        "functions_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported function keyset changed its family, cursor, or snapshot metadata"));
-                    return {};
-                }
-                expected_total = page->total_count;
-                expected_import_id = page->import_id;
-                expected_format_id = page->format_id;
-                imported_functions.reserve(*expected_total);
-                if (page->entities.empty()) {
-                    if (consumed == *expected_total)
-                        break;
-                    log_entity_query_failure(
-                        "functions_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported function keyset ended before its declared family total"));
-                    return {};
-                }
-                if (page->entities.size() > *expected_total - consumed) {
-                    log_entity_query_failure(
-                        "functions_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported function keyset exceeded its declared family total"));
-                    return {};
-                }
-                for (const auto& entity : page->entities) {
-                    if (entity.kind != "function" || entity.source_id.empty() || entity.source_id <= after_source_id) {
-                        log_entity_query_failure(
-                            "functions_migration_keyset", core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "The imported function keyset contains a duplicate or unordered identity"));
-                        return {};
-                    }
-                    auto function = decode_migration_function(entity, page->format_id);
-                    if (!function) {
-                        log_entity_query_failure("functions_migration_keyset_decode", function.error());
-                        return {};
-                    }
-                    after_source_id = entity.source_id;
-                    imported_functions.push_back(std::move(*function));
-                }
-                consumed += page->entities.size();
-            }
-            if (expected_format_id) {
-                if (imported_functions.size() != *expected_total) {
-                    log_entity_query_failure(
-                        "functions_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported function keyset did not return its declared family total"));
-                    return {};
-                }
-                return imported_functions;
-            }
-        }
         return read_all_enumeration_rows<core::FunctionSnapshot>(
             core::contracts::ProjectModelEnumerationKind::functions, "functions");
     }
-
     /// Returns all instruction snapshots in address order.
     [[nodiscard]] std::vector<core::Instruction> instructions() const override {
         telemetry::Span span{"projection.listing.compatibility_materialize", telemetry::current_operation_id(),
@@ -1779,75 +2556,131 @@ public:
             span.result("legacy_materialized");
             return result;
         }
-        std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
         bool query_succeeded = true;
-        if (auto entity_query = entity_query_handle(); entity_query) {
-            std::size_t offset{};
-            while (true) {
-                auto page = (*entity_query)->page(core::contracts::ProjectModelEnumerationKind::instructions, offset,
-                                                  core::contracts::maximum_project_model_enumeration_page_size);
-                if (!page) {
-                    log_entity_query_failure("instructions", page.error());
-                    query_succeeded = false;
-                    break;
-                }
-                for (const auto& event : page->events) {
-                    auto decoded = decode_entity_row<core::Instruction>(
-                        event, [](const auto& model) { return model.instructions(); });
-                    if (!decoded) {
-                        log_entity_query_failure("instructions_decode", decoded.error());
-                        query_succeeded = false;
-                        break;
-                    }
-                    selected[decoded->key.address] = {event.global_sequence, std::move(*decoded)};
-                }
-                if (!query_succeeded || page->events.empty() ||
-                    offset + page->events.size() >= page->total_count)
-                    break;
-                offset += page->events.size();
-            }
-        } else if (pinned_entity_query_) {
-            log_entity_query_failure(
-                "instructions", core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                    "Pinned SQLite entity query is unavailable"));
-            query_succeeded = false;
-        } else {
-            std::shared_lock lock(mutex_);
-            for (const auto& [address, instruction] : instructions_) {
-                const auto sequence = instruction_sequences_.find(address);
-                selected.emplace(address, std::pair{sequence == instruction_sequences_.end() ? 0U : sequence->second,
-                                                    instruction});
-            }
-        }
+        std::vector<core::Instruction> result;
         auto query = listing_query_handle();
         if (!query) {
             log_listing_query_failure("instructions", query.error());
             query_succeeded = false;
-        } else {
-            // A one-pass storage scan loads each dense scope once while this canonical compatibility vector is built.
+        }
+
+        using DirectPage = core::contracts::ProjectModelInstructionCursorPage;
+        std::optional<DirectPage> direct_page;
+        std::size_t direct_index{};
+        bool direct_finished{};
+        std::optional<core::contracts::ProjectModelAddressCursor> direct_cursor;
+        std::size_t direct_instruction_count{};
+        const auto ensure_direct_page = [&]() {
+            while (!direct_finished && (!direct_page || direct_index >= direct_page->instructions.size())) {
+                if (direct_page) {
+                    if (!direct_page->has_more) {
+                        direct_finished = true;
+                        return false;
+                    }
+                    direct_cursor = direct_page->next_cursor;
+                }
+                auto selected = project_model_instruction_cursor_page(core::contracts::
+                    ProjectModelInstructionCursorPageRequest{direct_cursor,
+                                                             core::contracts::maximum_project_model_enumeration_page_size});
+                if (!selected) {
+                    log_entity_query_failure("instruction_cursor_page", selected.error());
+                    query_succeeded = false;
+                    direct_finished = true;
+                    return false;
+                }
+                direct_page = std::move(*selected);
+                direct_index = 0U;
+                if (direct_page->instructions.empty()) {
+                    direct_finished = true;
+                    return false;
+                }
+            }
+            return !direct_finished;
+        };
+        const auto direct_instruction = [&]() -> const core::Instruction* {
+            return ensure_direct_page() ? &direct_page->instructions[direct_index] : nullptr;
+        };
+        const auto advance_direct = [&] {
+            ++direct_index;
+            ++direct_instruction_count;
+        };
+
+        const auto candidate_count = query ? (*query)->candidate_count() : core::Result<std::size_t>{std::size_t{0U}};
+        if (query && !candidate_count)
+            span.attribute("recode.projection.listing.count_prefetch_failed", true);
+        const auto candidate_total = candidate_count.value_or(0U);
+        span.attribute("recode.projection.listing.candidate_count",
+                       static_cast<std::int64_t>(std::min<std::size_t>(
+                           candidate_total, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+
+        bool has_pending_candidate{};
+        core::Address pending_address{};
+        std::uint64_t pending_sequence{};
+        std::optional<core::Instruction> pending_instruction;
+        const auto flush_candidate = [&] {
+            if (!has_pending_candidate || !pending_instruction)
+                return;
+            const auto* direct = direct_instruction();
+            while (direct != nullptr && direct->key.address < pending_address) {
+                result.push_back(std::move(direct_page->instructions[direct_index]));
+                advance_direct();
+                direct = direct_instruction();
+            }
+            if (direct != nullptr && direct->key.address == pending_address) {
+                const auto direct_sequence = direct_page->row_sequences[direct_index];
+                if (pending_sequence >= direct_sequence)
+                    result.push_back(std::move(*pending_instruction));
+                else
+                    result.push_back(std::move(direct_page->instructions[direct_index]));
+                advance_direct();
+            } else {
+                result.push_back(std::move(*pending_instruction));
+            }
+            pending_instruction.reset();
+            has_pending_candidate = false;
+        };
+
+        if (query) {
+            // Pull direct SQL rows and object-backed listing candidates in address order. Only one 512-row SQL page,
+            // one pending candidate, and the final compatibility vector are retained; no address-keyed tree is built.
             const auto scanned = (*query)->for_each_candidate(
-                [&selected](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
-                    auto& current = selected[record.instruction.key.address];
-                    // The chunk publication sequence decides whether a candidate supersedes a legacy row or an older
-                    // alternative at the same address.
-                    if (record.publication_sequence >= current.first)
-                        current = {record.publication_sequence, std::move(record.instruction)};
+                [&](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
+                    const auto& address = record.instruction.key.address;
+                    if (has_pending_candidate && address < pending_address)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "SQLite listing candidate scan violated its ordered-address contract"));
+                    if (has_pending_candidate && address != pending_address)
+                        flush_candidate();
+                    if (!has_pending_candidate) {
+                        pending_address = address;
+                        pending_sequence = record.publication_sequence;
+                        pending_instruction.emplace(std::move(record.instruction));
+                        has_pending_candidate = true;
+                    } else if (record.publication_sequence >= pending_sequence) {
+                        // Match the former address map's last-writer selection for equal or newer publications.
+                        pending_sequence = record.publication_sequence;
+                        pending_instruction.emplace(std::move(record.instruction));
+                    }
                     return {};
                 });
+            flush_candidate();
             if (!scanned) {
                 log_listing_query_failure("instructions", scanned.error());
                 query_succeeded = false;
             }
         }
-        std::vector<core::Instruction> result;
-        result.reserve(selected.size());
-        for (auto& [address, value] : selected) {
-            static_cast<void>(address);
-            result.push_back(std::move(value.second));
+        for (const auto* direct = direct_instruction(); direct != nullptr; direct = direct_instruction()) {
+            result.push_back(std::move(direct_page->instructions[direct_index]));
+            advance_direct();
         }
+        span.attribute("recode.projection.listing.event_instruction_count",
+                       static_cast<std::int64_t>(std::min<std::size_t>(
+                           direct_instruction_count, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.projection.listing.materialization_mode", "bounded_cursor_stream_merge");
         span.attribute("recode.projection.listing.materialized_instruction_count",
                        static_cast<std::int64_t>(result.size()));
-        span.result(query_succeeded ? "chunk_candidates_materialized" : "materialized_with_query_failure");
+        span.result(query_succeeded ? "cursor_stream_merged" : "materialized_with_query_failure");
         return result;
     }
 
@@ -2138,6 +2971,34 @@ public:
         return (*query)->pages_from(addresses, offset, limit);
     }
 
+    /// Reads incoming call/jump edges without scanning data references in the selected address buckets.
+    /// @param addresses Target addresses whose control-flow references are requested in input order.
+    /// @param offset Zero-based page offset shared by each target.
+    /// @param limit Maximum references copied per target, capped at 64.
+    /// @return Aligned flow-reference pages, or the storage or argument error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    control_flow_references_to_pages(std::span<const core::Address> addresses, std::size_t offset,
+                                     std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->flow_pages_to(addresses, offset, limit);
+    }
+
+    /// Reads outgoing call/jump edges without scanning data references in the selected address buckets.
+    /// @param addresses Source addresses whose control-flow references are requested in input order.
+    /// @param offset Zero-based page offset shared by each source.
+    /// @param limit Maximum references copied per source, capped at 64.
+    /// @return Aligned flow-reference pages, or the storage or argument error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    control_flow_references_from_pages(std::span<const core::Address> addresses, std::size_t offset,
+                                       std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->flow_pages_from(addresses, offset, limit);
+    }
+
     /// Copies every outgoing reference in bounded SQL pages for consumers that need a complete source set.
     /// @param address Exact source address whose complete reference set is requested.
     /// @return All rows in deterministic event order, or the first SQLite or row-decoding error.
@@ -2165,109 +3026,12 @@ public:
         return (*query)->count_to(address);
     }
 
-    /// Returns all symbols in stable entity order, using indexed keyset pages for compact imports.
-    /// @return Every current symbol; a query or decode failure is logged and yields an empty result.
+    /// Returns all current symbols in stable entity order.
+    /// @return Every canonical symbol; query failures are logged and yield an empty result.
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
-        if (auto entity_query = entity_query_handle(); entity_query) {
-            std::vector<core::Symbol> imported_symbols;
-            std::string after_source_id;
-            std::optional<std::size_t> expected_total;
-            std::optional<std::string> expected_import_id;
-            std::optional<std::string> expected_format_id;
-            std::size_t consumed{};
-
-            while (!expected_total || consumed < *expected_total) {
-                auto page = (*entity_query)->migration_entity_page_after_source_id(
-                    "symbol", after_source_id, core::contracts::maximum_migration_entity_page_size);
-                if (!page) {
-                    log_entity_query_failure("symbols_migration_keyset", page.error());
-                    return {};
-                }
-                if (page->format_id.empty()) {
-                    if (page->total_count != 0U || !page->entities.empty() || consumed != 0U) {
-                        log_entity_query_failure(
-                            "symbols_migration_keyset", core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "The imported symbol keyset lost its migration identity"));
-                        return {};
-                    }
-                    return read_all_enumeration_rows<core::Symbol>(
-                        core::contracts::ProjectModelEnumerationKind::symbols, "symbols");
-                }
-                if (page->kind != "symbol" || page->import_id.empty() ||
-                    page->after_source_id != after_source_id ||
-                    (expected_total && page->total_count != *expected_total) ||
-                    (expected_import_id && page->import_id != *expected_import_id) ||
-                    (expected_format_id && page->format_id != *expected_format_id)) {
-                    log_entity_query_failure(
-                        "symbols_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported symbol keyset changed its family, cursor, or snapshot metadata"));
-                    return {};
-                }
-                expected_total = page->total_count;
-                expected_import_id = page->import_id;
-                expected_format_id = page->format_id;
-                imported_symbols.reserve(*expected_total);
-                if (page->entities.empty()) {
-                    if (consumed == *expected_total)
-                        break;
-                    log_entity_query_failure(
-                        "symbols_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported symbol keyset ended before its declared family total"));
-                    return {};
-                }
-                if (page->entities.size() > *expected_total - consumed) {
-                    log_entity_query_failure(
-                        "symbols_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported symbol keyset exceeded its declared family total"));
-                    return {};
-                }
-                for (const auto& entity : page->entities) {
-                    if (entity.kind != "symbol" || entity.source_id.empty() || entity.source_id <= after_source_id) {
-                        log_entity_query_failure(
-                            "symbols_migration_keyset", core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "The imported symbol keyset contains a duplicate or unordered identity"));
-                        return {};
-                    }
-                    nlohmann::json payload;
-                    try {
-                        payload = nlohmann::json::parse(entity.payload_json);
-                    } catch (const nlohmann::json::exception&) {
-                        log_entity_query_failure(
-                            "symbols_migration_keyset_decode", core::Error::make(
-                                core::DiagnosticCode::event_corrupt,
-                                "An imported symbol keyset record contains malformed JSON"));
-                        return {};
-                    }
-                    auto symbol = decode_migration_symbol(entity.source_id, payload);
-                    if (!symbol) {
-                        log_entity_query_failure("symbols_migration_keyset_decode", symbol.error());
-                        return {};
-                    }
-                    after_source_id = entity.source_id;
-                    imported_symbols.push_back(std::move(*symbol));
-                }
-                consumed += page->entities.size();
-            }
-            if (expected_format_id) {
-                if (imported_symbols.size() != *expected_total) {
-                    log_entity_query_failure(
-                        "symbols_migration_keyset", core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "The imported symbol keyset did not return its declared family total"));
-                    return {};
-                }
-                return imported_symbols;
-            }
-        }
-        return read_all_enumeration_rows<core::Symbol>(core::contracts::ProjectModelEnumerationKind::symbols,
-                                                       "symbols");
+        return read_all_enumeration_rows<core::Symbol>(
+            core::contracts::ProjectModelEnumerationKind::symbols, "symbols");
     }
-
     /// Resolves one stable symbol row through the current entity-event index when the pinned query supports it.
     /// @param id Stable symbol entity identity from a data reference or dependency root.
     /// @return Matching row, no value when absent, or the projection fallback when the indexed reader is unavailable.
@@ -2324,42 +3088,130 @@ public:
                 log_entity_query_failure("data_type_decode", decoded.error());
                 if (pinned_entity_query_)
                     return std::nullopt;
-            } else {
-                // Field and signature rendering resolves many IDs while listing a type catalog. An indexed lookup
-                // prevents each resolution from re-decoding all imported descriptors and turning that listing quadratic.
-                auto imported = (*entity_query)->migration_entity_by_model_id("data_type", id);
-                if (!imported) {
-                    log_entity_query_failure("data_type_migration_lookup", imported.error());
-                    if (pinned_entity_query_)
-                        return std::nullopt;
-                } else if (*imported) {
-                    nlohmann::json payload;
-                    try {
-                        payload = nlohmann::json::parse((**imported).payload_json);
-                    } catch (const nlohmann::json::exception&) {
-                        log_entity_query_failure(
-                            "data_type_migration_json",
-                            core::Error::make(core::DiagnosticCode::event_corrupt,
-                                              "A migrated datatype payload contains malformed JSON"));
-                        return std::nullopt;
-                    }
-                    const auto model = payload.find("model");
-                    if (model == payload.end()) {
-                        log_entity_query_failure(
-                            "data_type_migration_model",
-                            core::Error::make(core::DiagnosticCode::event_corrupt,
-                                              "A migrated datatype payload has no normalized descriptor"));
-                        return std::nullopt;
-                    }
-                    auto decoded = decode_migration_data_type(*model);
-                    if (decoded)
-                        return std::move(*decoded);
-                    log_entity_query_failure("data_type_migration_decode", decoded.error());
-                    return std::nullopt;
-                }
             }
         }
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
+    }
+
+    /// Decodes only a bounded set of selected type events through the pinned SQLite identity index.
+    /// @param type_ids Stable identities required by a caller-side type dependency traversal.
+    /// @return Existing canonical descriptors in request order, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::DataTypeDescriptor>>
+    data_types_by_identity_checked(std::span<const std::string> type_ids) const override {
+        if (type_ids.size() > core::contracts::maximum_project_model_type_descriptor_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type descriptor lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto events = (*entity_query)->data_types_by_identity(type_ids);
+            if (!events) {
+                log_entity_query_failure("data_types_by_identity", events.error());
+                if (pinned_entity_query_)
+                    return std::unexpected(events.error());
+            } else {
+                std::vector<core::DataTypeDescriptor> descriptors;
+                descriptors.reserve(events->size());
+                for (const auto& event : *events) {
+                    auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                        event, [](const auto& model) { return model.data_types(); });
+                    if (!decoded) {
+                        log_entity_query_failure("data_types_by_identity_decode", decoded.error());
+                        return std::unexpected(decoded.error());
+                    }
+                    descriptors.push_back(std::move(*decoded));
+                }
+                return descriptors;
+            }
+        } else if (pinned_entity_query_) {
+            return std::unexpected(entity_query.error());
+        }
+
+        std::vector<core::DataTypeDescriptor> descriptors;
+        descriptors.reserve(type_ids.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || !seen.emplace(type_id).second)
+                continue;
+            if (auto descriptor = model_query::SoftwareModelQuery::data_type(query_context(), type_id))
+                descriptors.push_back(std::move(*descriptor));
+        }
+        return descriptors;
+    }
+
+    /// Reads compact sizes for a bounded type-ID batch from SQLite instead of hydrating full type events per symbol.
+    /// @param type_ids Canonical type IDs whose declared byte sizes are needed by the caller.
+    /// @return Current IDs and sizes, or an argument, storage, or unsupported diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelDataTypeSize>>
+    data_type_sizes_checked(std::span<const std::string> type_ids) const override {
+        if (type_ids.size() > core::contracts::maximum_project_model_type_size_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type size lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto sizes = (*entity_query)->data_type_sizes(type_ids);
+            if (sizes)
+                return std::move(*sizes);
+            log_entity_query_failure("data_type_sizes", sizes.error());
+            if (pinned_entity_query_)
+                return std::unexpected(sizes.error());
+        } else if (pinned_entity_query_) {
+            return std::unexpected(entity_query.error());
+        }
+        std::vector<core::contracts::ProjectModelDataTypeSize> result;
+        result.reserve(type_ids.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || !seen.emplace(type_id).second)
+                continue;
+            if (const auto type = model_query::SoftwareModelQuery::data_type(query_context(), type_id))
+                result.push_back({type_id, type->size});
+        }
+        return result;
+    }
+
+    /// Resolves one exact canonical type name from the indexed SQLite type-name projection.
+    /// @param name_space Exact namespace, empty for project-global types.
+    /// @param name Exact unqualified type name.
+    /// @return The current descriptor, no value when absent, or a storage/decode diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::DataTypeDescriptor>>
+    data_type_by_name(std::string_view name_space, std::string_view name) const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto event = (*entity_query)->data_type_by_name(name_space, name);
+            if (!event) {
+                log_entity_query_failure("data_type_by_name", event.error());
+                return std::unexpected(event.error());
+            }
+            if (!*event)
+                return std::optional<core::DataTypeDescriptor>{};
+            auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                **event, [](const auto& model) { return model.data_types(); });
+            if (!decoded) {
+                log_entity_query_failure("data_type_by_name_decode", decoded.error());
+                return std::unexpected(decoded.error());
+            }
+            return std::optional<core::DataTypeDescriptor>{std::move(*decoded)};
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite type-name query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Exact type-name lookup requires the indexed SQLite entity query"));
+    }
+
+    /// Returns the largest current type size from SQLite without decoding any type events.
+    /// @return Maximum declared type size or one for an empty catalog.
+    [[nodiscard]] core::Result<std::uint64_t> maximum_data_type_size_checked() const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto maximum = (*entity_query)->maximum_data_type_size();
+            if (!maximum)
+                log_entity_query_failure("maximum_data_type_size", maximum.error());
+            return maximum;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite type-size query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Maximum type-size lookup requires the indexed SQLite entity query"));
     }
 
     /// Returns all generated type-file bindings in deterministic path order.
@@ -2384,27 +3236,8 @@ public:
             log_entity_query_failure("data_type_file", event.error());
             return std::unexpected(event.error());
         }
-        if (!*event) {
-            // Migration headers are immutable snapshot models rather than TypeFileStateChanged events, so consult the
-            // provider-neutral family only after the native identity index confirms no edited file exists.
-            auto imported = (*entity_query)->migration_entity_by_model_id("data_type_file", id);
-            if (!imported) {
-                log_entity_query_failure("data_type_file_migration_lookup", imported.error());
-                return std::unexpected(imported.error());
-            }
-            if (!*imported)
-                return std::optional<core::DataTypeFileBinding>{};
-            auto decoded = decode_migration_data_type_file(**imported);
-            if (!decoded) {
-                log_entity_query_failure("data_type_file_migration_decode", decoded.error());
-                return std::unexpected(decoded.error());
-            }
-            if (decoded->id != id)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Migration type-file identity lookup returned a binding outside the requested identity"));
-            return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
-        }
+        if (!*event)
+            return std::optional<core::DataTypeFileBinding>{};
         auto decoded = decode_entity_row<core::DataTypeFileBinding>(
             **event, [](const auto& model) { return model.data_type_files(); });
         if (!decoded) {
@@ -2434,32 +3267,8 @@ public:
             log_entity_query_failure("data_type_file_by_path", event.error());
             return std::unexpected(event.error());
         }
-        if (!*event) {
-            // The SQLite path index covers native type-file events; immutable migration headers are resolved from
-            // their compact family page, which is small compared with the imported descriptor collection.
-            std::optional<core::DataTypeFileBinding> match;
-            const auto scanned = for_each_migration_data_type_file(
-                **entity_query, [&](const auto& entity) -> core::Result<void> {
-                    auto decoded = decode_migration_data_type_file(entity);
-                    if (!decoded)
-                        return std::unexpected(decoded.error());
-                    if (decoded->relative_path != relative_path)
-                        return {};
-                    if (match)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Migration type-file path is bound to more than one model"));
-                    match = std::move(*decoded);
-                    return {};
-                });
-            if (!scanned) {
-                log_entity_query_failure("data_type_file_path_migration_lookup", scanned.error());
-                return std::unexpected(scanned.error());
-            }
-            if (match)
-                return match;
+        if (!*event)
             return std::optional<core::DataTypeFileBinding>{};
-        }
         auto decoded = decode_entity_row<core::DataTypeFileBinding>(
             **event, [](const auto& model) { return model.data_type_files(); });
         if (!decoded) {
@@ -2490,30 +3299,6 @@ public:
             log_entity_query_failure("data_type_file_paths_for_types", paths.error());
             return std::unexpected(paths.error());
         }
-        std::set<std::pair<std::string, std::string>> present;
-        for (const auto& path : *paths)
-            present.emplace(path.type_id, path.relative_path);
-        const auto scanned = for_each_migration_data_type_file(
-            **entity_query, [&](const auto& entity) -> core::Result<void> {
-                auto binding = decode_migration_data_type_file(entity);
-                if (!binding)
-                    return std::unexpected(binding.error());
-                for (const auto& type_id : binding->type_ids) {
-                    if (std::ranges::find(type_ids, type_id) == type_ids.end() ||
-                        !present.emplace(type_id, binding->relative_path).second)
-                        continue;
-                    if (paths->size() >= core::contracts::maximum_project_model_type_file_path_lookup_count)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "Migration type-file memberships exceed the bounded lookup result size"));
-                    paths->push_back(core::contracts::ProjectModelTypeFilePath{type_id, binding->relative_path});
-                }
-                return {};
-            });
-        if (!scanned) {
-            log_entity_query_failure("data_type_file_membership_migration_lookup", scanned.error());
-            return std::unexpected(scanned.error());
-        }
         std::ranges::sort(*paths, [](const auto& left, const auto& right) {
             return std::tie(left.type_id, left.relative_path) < std::tie(right.type_id, right.relative_path);
         });
@@ -2529,802 +3314,6 @@ public:
         if (found == listing_chunk_scopes_.end())
             return {};
         return {found->second.begin(), found->second.end()};
-    }
-
-private:
-    /// Searches compactly stored migrated global symbols while retaining only one bounded result page.
-    /// @param entity_query Pinned SQLite reader that owns the durable migration snapshot rows.
-    /// @param request Literal query, global/all filter, continuation cursor, and per-group page limit.
-    /// @return Exact global match count and bounded stable rows, or a snapshot/query integrity diagnostic.
-    [[nodiscard]] static core::Result<core::contracts::ProjectModelSymbolTextSearchPage>
-    migration_symbol_text_search_page(
-        recode::runtime::storage::SqliteEntityQuery& entity_query,
-        const core::contracts::ProjectModelSymbolTextSearchRequest& request) {
-        using Page = core::contracts::ProjectModelSymbolTextSearchPage;
-        using Match = core::contracts::ProjectModelSymbolTextSearchMatch;
-        Page page;
-        const auto first = entity_query.migration_entity_page_after_source_id(
-            "symbol", {}, core::contracts::maximum_migration_entity_page_size);
-        if (!first)
-            return std::unexpected(first.error());
-        if (first->total_count == 0U || first->format_id.empty())
-            return page;
-
-        const auto lower = [](std::string value) {
-            for (auto& character : value)
-                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-            return value;
-        };
-        const auto query = lower(request.query);
-        std::map<std::pair<std::string, std::uint64_t>, Match> locations;
-        std::string after_source_id;
-        std::size_t consumed{};
-        while (consumed < first->total_count) {
-            auto selected = consumed == 0U ? core::Result<core::contracts::MigrationEntityKeysetPage>{*first}
-                                           : entity_query.migration_entity_page_after_source_id(
-                                                 "symbol", after_source_id,
-                                                 core::contracts::maximum_migration_entity_page_size);
-            if (!selected)
-                return std::unexpected(selected.error());
-            if (selected->kind != "symbol" || selected->import_id != first->import_id ||
-                selected->format_id != first->format_id || selected->total_count != first->total_count ||
-                selected->after_source_id != after_source_id || selected->entities.empty() ||
-                selected->entities.size() > first->total_count - consumed)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated symbol keyset disagrees with its manifest"));
-            for (const auto& entity : selected->entities) {
-                if (entity.kind != "symbol" || entity.source_id.empty() || entity.source_id <= after_source_id)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated symbol keyset has an invalid cursor order"));
-                after_source_id = entity.source_id;
-                nlohmann::json payload;
-                try {
-                    payload = nlohmann::json::parse(entity.payload_json);
-                } catch (const nlohmann::json::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated symbol record contains malformed JSON"));
-                }
-                if (!payload.is_object())
-                    continue;
-                const auto symbol_type = payload.value("symbol_type", std::string{});
-                if (symbol_type != "GLOBAL_VAR" && symbol_type != "LABEL")
-                    continue;
-                auto symbol = decode_migration_symbol(entity.source_id, payload);
-                if (!symbol)
-                    return std::unexpected(symbol.error());
-                if (!symbol->address)
-                    continue;
-                const auto address_text = payload.value("address", std::string{});
-                const auto searchable = lower(symbol->name + " " + symbol->namespace_name + " " +
-                                              entity.source_id + " " + address_text);
-                if (!query.empty() && searchable.find(query) == std::string::npos)
-                    continue;
-                Match match{entity.source_id, symbol->name, symbol->address, "global", "globals", 0U};
-                const auto key = std::pair{symbol->address->space.name(), symbol->address->offset};
-                const auto existing = locations.find(key);
-                if (existing == locations.end() || (!existing->second.entity_id.empty() && symbol->primary))
-                    locations.insert_or_assign(key, std::move(match));
-            }
-            consumed += selected->entities.size();
-        }
-
-        std::vector<Match> ordered;
-        ordered.reserve(locations.size());
-        for (auto& [address, match] : locations) {
-            static_cast<void>(address);
-            ordered.push_back(std::move(match));
-        }
-        std::ranges::sort(ordered, {}, &Match::entity_id);
-        page.category_counts.emplace("globals", ordered.size());
-        if (request.cursor_last_modified_at && *request.cursor_last_modified_at != 0U)
-            return page;
-        const auto visible_group_requested = request.page_category.empty() || request.page_category == "globals";
-        if (visible_group_requested) {
-            auto begin = ordered.begin();
-            if (request.cursor_last_modified_at)
-                begin = std::upper_bound(begin, ordered.end(), request.cursor_entity_id,
-                                         [](std::string_view id, const Match& match) {
-                                             return id < match.entity_id;
-                                         });
-            const auto remaining = static_cast<std::size_t>(ordered.end() - begin);
-            const auto end = begin + static_cast<std::ptrdiff_t>(std::min(request.limit, remaining));
-            page.rows.insert(page.rows.end(), std::make_move_iterator(begin), std::make_move_iterator(end));
-        }
-        return page;
-    }
-
-    /// Searches the normalized datatype family when compact migration imports have no native type-event index rows.
-    /// @param entity_query Revision-pinned SQLite reader that owns the imported type and generated-file records.
-    /// @param request Literal query, result grouping, cursor, category selection, and bounded per-group limit.
-    /// @return Exact category counts and bounded matching descriptors, or a snapshot-integrity diagnostic.
-    [[nodiscard]] static core::Result<core::contracts::ProjectModelTypeTextSearchPage>
-    migration_type_text_search_page(
-        recode::runtime::storage::SqliteEntityQuery& entity_query,
-        const core::contracts::ProjectModelTypeTextSearchRequest& request) {
-        using Page = core::contracts::ProjectModelTypeTextSearchPage;
-        using Match = core::contracts::ProjectModelTypeTextSearchMatch;
-        struct Candidate final {
-            /// Search identity and source path retained for one bounded result row.
-            Match match;
-            /// Shared parent descriptor retained only while one of its result rows remains on a result page.
-            std::shared_ptr<const core::DataTypeDescriptor> type;
-        };
-
-        Page page;
-        const auto first = entity_query.migration_entity_page("data_type", 0U, 64U);
-        if (!first)
-            return std::unexpected(first.error());
-        if (first->total_count == 0U)
-            return page;
-
-        // Case-fold search text once per comparison while converting through unsigned bytes so high-bit input is safe.
-        const auto lower = [](std::string_view value) {
-            std::string result{value};
-            for (auto& character : result)
-                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-            return result;
-        };
-        const auto query = lower(request.query);
-        // Map persisted type kinds to the category tokens consumed by the frontend's type filter.
-        const auto category_for_kind = [](core::DataTypeKind kind) -> std::string_view {
-            switch (kind) {
-                case core::DataTypeKind::pointer:
-                    return "pointer";
-                case core::DataTypeKind::array:
-                    return "array";
-                case core::DataTypeKind::structure:
-                    return "struct";
-                case core::DataTypeKind::union_type:
-                    return "union";
-                case core::DataTypeKind::enumeration:
-                    return "enum";
-                case core::DataTypeKind::typedef_type:
-                    return "typedef";
-                case core::DataTypeKind::function_definition:
-                    return "function-signature";
-                default:
-                    return "primitive";
-            }
-        };
-        // Field results share the types group unless the caller explicitly requests field-only search.
-        const auto type_category = [](std::string_view category) {
-            return category == "fields" ? std::string_view{"fields"} : std::string_view{"types"};
-        };
-
-        // Compact snapshots intentionally avoid synthesizing one event/index row for each imported type. Build only
-        // the small name lookup required to preserve field searches by referenced-type name; descriptors remain
-        // paged and only the requested result rows are retained below.
-        std::unordered_map<std::string, std::string> type_names;
-        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
-            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
-                                         : entity_query.migration_entity_page("data_type", offset, 64U);
-            if (!selected)
-                return std::unexpected(selected.error());
-            if (selected->kind != "data_type" || selected->offset != offset ||
-                selected->total_count != first->total_count)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated datatype name page disagrees with its manifest"));
-            for (const auto& entity : selected->entities) {
-                nlohmann::json payload;
-                try {
-                    payload = nlohmann::json::parse(entity.payload_json);
-                } catch (const nlohmann::json::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype payload contains malformed JSON"));
-                }
-                const auto model = payload.find("model");
-                if (!payload.is_object() || model == payload.end() || !model->is_object() ||
-                    !model->contains("id") || !model->at("id").is_string() ||
-                    !model->contains("name") || !model->at("name").is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype is missing its searchable identity"));
-                const auto [existing, inserted] = type_names.emplace(
-                    model->at("id").get<std::string>(), model->at("name").get<std::string>());
-                if (!inserted)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        existing->second == model->at("name").get<std::string>()
-                            ? "A migrated datatype identity is duplicated"
-                            : "A migrated datatype identity has conflicting names"));
-            }
-        }
-
-        std::unordered_map<std::string, std::string> file_paths;
-        if (const auto files_read = for_each_migration_data_type_file(
-                entity_query, [&](const auto& entity) -> core::Result<void> {
-                    auto binding = decode_migration_data_type_file(entity);
-                    if (!binding)
-                        return std::unexpected(binding.error());
-                    const auto [existing, inserted] = file_paths.emplace(binding->id, binding->relative_path);
-                    if (!inserted && existing->second != binding->relative_path)
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "A migrated datatype file identity has conflicting relative paths"));
-                    return {};
-                });
-            !files_read)
-            return std::unexpected(files_read.error());
-
-        std::map<std::string, std::vector<Candidate>> candidates_by_group;
-        // Keep page ordering deterministic and consistent with the native search index's recency/identity order.
-        const auto candidate_precedes = [](const Candidate& left, const Candidate& right) {
-            if (left.match.last_modified_at != right.match.last_modified_at)
-                return left.match.last_modified_at > right.match.last_modified_at;
-            return left.match.entity_id < right.match.entity_id;
-        };
-        // Count every category match, then retain only rows eligible for the requested page and cursor.
-        const auto record_match = [&](std::string category, std::string result_id,
-                                      const std::shared_ptr<const core::DataTypeDescriptor>& type,
-                                      const std::string& relative_path) {
-            const std::string group = request.filter == "types" ? category :
-                                                               std::string{type_category(category)};
-            ++page.category_counts[group];
-            // Category counts describe the whole search even when this page selects just one group.
-            if ((!request.page_category.empty() && request.page_category != group) ||
-                (request.filter == "types" && request.category_filter != "all" &&
-                 request.category_filter != category))
-                return;
-            // Apply the stable keyset cursor before considering rows for the bounded result page.
-            if (request.cursor_last_modified_at &&
-                (*request.cursor_last_modified_at > 0U ||
-                 (*request.cursor_last_modified_at == 0U && result_id <= request.cursor_entity_id)))
-                return;
-
-            Candidate candidate{Match{std::move(result_id), type->id, std::move(category), relative_path, 0U}, type};
-            auto& selected = candidates_by_group[group];
-            const auto position = std::ranges::lower_bound(selected, candidate, candidate_precedes);
-            // Keep at most the requested number of best matches per group so archive size cannot inflate results.
-            if (position == selected.end() && selected.size() >= request.limit)
-                return;
-            selected.insert(position, std::move(candidate));
-            if (selected.size() > request.limit)
-                selected.pop_back();
-        };
-        // An empty query deliberately means browse all imported types, matching the native type-search contract.
-        const auto matches_query = [&](std::string_view value) {
-            return query.empty() || lower(value).find(query) != std::string::npos;
-        };
-
-        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
-            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
-                                         : entity_query.migration_entity_page("data_type", offset, 64U);
-            if (!selected)
-                return std::unexpected(selected.error());
-            if (selected->kind != "data_type" || selected->offset != offset ||
-                selected->total_count != first->total_count)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated datatype page disagrees with its manifest"));
-            for (const auto& entity : selected->entities) {
-                nlohmann::json payload;
-                try {
-                    payload = nlohmann::json::parse(entity.payload_json);
-                } catch (const nlohmann::json::exception&) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype payload contains malformed JSON"));
-                }
-                const auto model = payload.find("model");
-                if (!payload.is_object() || model == payload.end())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype has no normalized model"));
-                auto decoded = decode_migration_data_type(*model);
-                if (!decoded)
-                    return std::unexpected(decoded.error());
-                auto type = std::make_shared<const core::DataTypeDescriptor>(std::move(*decoded));
-                const auto file = file_paths.find(type->file_id);
-                const auto relative_path = file != file_paths.end()
-                                               ? file->second
-                                               : !type->path.empty() ? type->path
-                                                                     : "types/" + type->name + ".h";
-                const auto kind = model->at("kind").get<std::string>();
-                std::string type_text = type->id + " " + type->name + " " + type->namespace_name + " " +
-                                        type->path + " " + type->comment + " " + kind + " " +
-                                        std::to_string(type->size) + " types/ " + type->name + ".h " +
-                                        relative_path + " " + std::to_string(type->fields.size());
-                if (request.filter != "fields" && matches_query(type_text))
-                    record_match(std::string{category_for_kind(type->kind)}, type->id, type, relative_path);
-
-                if (request.filter == "types")
-                    continue;
-                for (const auto& field : type->fields) {
-                    const auto referenced = type_names.find(field.type_id);
-                    const auto referenced_name = referenced == type_names.end() ? std::string_view{} :
-                                                                                  std::string_view{referenced->second};
-                    const auto field_text = field.id + " " + field.name + " " + field.type_id + " " + field.comment +
-                                            " " + type->id + " " + type->name + " " + type->namespace_name + " " +
-                                            type->path + " " + relative_path + " " + std::string{referenced_name};
-                    if (matches_query(field_text))
-                        record_match("field", field.id, type, relative_path);
-                }
-            }
-        }
-
-        std::unordered_map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> unique_types;
-        for (auto& [group, selected] : candidates_by_group) {
-            static_cast<void>(group);
-            for (auto& candidate : selected) {
-                if (unique_types.emplace(candidate.type->id, candidate.type).second)
-                    page.types.push_back(*candidate.type);
-                page.matches.push_back(std::move(candidate.match));
-            }
-        }
-        return page;
-    }
-
-    /// Decodes one lossless imported function record into the shared snapshot consumed by project queries.
-    /// @param entity Normalized migration row whose source ID remains the stable function identity.
-    /// @param format_id Provider format that owns the saved function and signature facts.
-    /// @return Function name, exact body ranges, ABI signature, and a stable external-space key when needed, or a
-    /// corrupt-record diagnostic.
-    [[nodiscard]] static core::Result<core::FunctionSnapshot> decode_migration_function(
-        const core::contracts::MigrationEntity& entity, std::string_view format_id) {
-        if (entity.kind != "function" || entity.source_id.empty() || format_id.empty())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated function row has no stable family identity"));
-        nlohmann::json payload;
-        try {
-            payload = nlohmann::json::parse(entity.payload_json);
-        } catch (const nlohmann::json::exception&) {
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated function payload contains malformed JSON"));
-        }
-        if (!payload.is_object() || !payload.contains("name") || !payload["name"].is_string() ||
-            payload["name"].get_ref<const std::string&>().empty() || !payload.contains("entry") ||
-            !payload["entry"].is_string() || !payload.contains("namespace") ||
-            !payload["namespace"].is_string() || !payload.contains("body_ranges") ||
-            !payload["body_ranges"].is_array())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated function is missing its name, entry, or body ranges"));
-        bool external_function{};
-        if (const auto external = payload.find("external"); external != payload.end()) {
-            if (!external->is_boolean())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function external flag is invalid"));
-            external_function = external->get<bool>();
-        }
-        const auto entry = parse_migration_function_entry_address(
-            payload["entry"].get_ref<const std::string&>(), external_function);
-        if (!entry)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "A migrated function entry is neither a mapped address nor a valid external Ghidra key"));
-
-        core::FunctionSnapshot function;
-        function.key = core::FunctionKey{core::EntityId{entity.source_id}, *entry};
-        function.name = payload["name"].get<std::string>();
-        function.namespace_name = payload["namespace"].get<std::string>();
-        function.source = std::string{format_id};
-        function.analysis_status = "migrated";
-        if (payload.contains("external")) {
-            function.external = external_function;
-            function.external_state = core::FactState::present;
-        }
-        const auto read_flag = [&](std::string_view key, bool& target) -> core::Result<void> {
-            const auto value = payload.find(std::string{key});
-            if (value == payload.end())
-                return {};
-            if (!value->is_boolean())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function ABI flag is invalid"));
-            target = value->get<bool>();
-            return {};
-        };
-        if (const auto read = read_flag("no_return", function.no_return); !read)
-            return std::unexpected(read.error());
-
-        // The normalized GZF body map stores inclusive endpoints, matching the core range contract exactly.
-        for (const auto& value : payload["body_ranges"]) {
-            if (!value.is_object() || !value.contains("start") || !value["start"].is_string() ||
-                !value.contains("end") || !value["end"].is_string())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function body range is malformed"));
-            const auto start = parse_migration_model_address(value["start"].get_ref<const std::string&>());
-            const auto end = parse_migration_model_address(value["end"].get_ref<const std::string&>());
-            if (!start || !end || start->space != end->space || start->offset > end->offset)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function body range has invalid endpoints"));
-            function.body.add(core::AddressRange{*start, *end});
-        }
-
-        const auto return_type = payload.find("return_type_id");
-        if (return_type != payload.end()) {
-            if (!return_type->is_string() || return_type->get_ref<const std::string&>().empty())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function return type identity is invalid"));
-            core::FunctionSignature signature;
-            signature.return_type = core::DataTypeId{return_type->get<std::string>()};
-            signature.source = std::string{format_id};
-            if (const auto convention = payload.find("calling_convention"); convention != payload.end()) {
-                if (!convention->is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated function calling convention is invalid"));
-                signature.calling_convention.name = convention->get<std::string>();
-            }
-            if (const auto read = read_flag("no_return", signature.no_return); !read)
-                return std::unexpected(read.error());
-            if (const auto read = read_flag("variadic", signature.variadic); !read)
-                return std::unexpected(read.error());
-            if (const auto read = read_flag("inline_hint", signature.inline_hint); !read)
-                return std::unexpected(read.error());
-            if (const auto read = read_flag("this_call", signature.this_call); !read)
-                return std::unexpected(read.error());
-            if (const auto parameters = payload.find("parameters"); parameters != payload.end()) {
-                if (!parameters->is_array())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated function parameter collection is invalid"));
-                for (const auto& value : *parameters) {
-                    if (!value.is_object() || !value.contains("name") || !value["name"].is_string() ||
-                        !value.contains("type_id") || !value["type_id"].is_string() ||
-                        value["type_id"].get_ref<const std::string&>().empty() || !value.contains("ordinal") ||
-                        !value["ordinal"].is_number_integer())
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt,
-                            "A migrated function parameter is missing its name, type, or ordinal"));
-                    const auto ordinal_value = value["ordinal"].get<std::int64_t>();
-                    if (ordinal_value < 0 || ordinal_value > std::numeric_limits<std::uint32_t>::max())
-                        return std::unexpected(core::Error::make(
-                            core::DiagnosticCode::event_corrupt, "A migrated function parameter ordinal is invalid"));
-                    core::FunctionParameter parameter;
-                    parameter.name = value["name"].get<std::string>();
-                    parameter.type = core::DataTypeId{value["type_id"].get<std::string>()};
-                    parameter.ordinal = static_cast<std::uint32_t>(ordinal_value);
-                    if (const auto id = value.find("id"); id != value.end()) {
-                        if (!id->is_string())
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::event_corrupt, "A migrated function parameter identity is invalid"));
-                        parameter.id = id->get<std::string>();
-                    }
-                    if (const auto comment = value.find("comment"); comment != value.end()) {
-                        if (!comment->is_string())
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::event_corrupt, "A migrated function parameter comment is invalid"));
-                        parameter.comment = comment->get<std::string>();
-                    }
-                    if (const auto indirect = value.find("indirect"); indirect != value.end()) {
-                        if (!indirect->is_boolean())
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::event_corrupt, "A migrated function parameter mode is invalid"));
-                        parameter.indirect = indirect->get<bool>();
-                    }
-                    signature.parameters.push_back(std::move(parameter));
-                }
-                std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
-            }
-            function.signature = std::move(signature);
-            function.signature_state = core::FactState::present;
-        }
-        return function;
-    }
-
-    /// Looks up one compactly imported function without expanding it into ordinary per-function events.
-    /// @param query Revision-pinned SQLite reader that owns the immutable migration snapshot.
-    /// @param address Function entry whose migrated identity is requested.
-    /// @return Matching snapshot, no value when the import has no such entry, or a page/record diagnostic.
-    [[nodiscard]] static core::Result<std::optional<core::FunctionSnapshot>> migration_function_at(
-        const storage::SqliteEntityQuery& query, const core::Address& address) {
-        std::size_t offset{};
-        std::optional<std::size_t> expected_total;
-        std::optional<std::string> expected_format;
-        while (!expected_total || offset < *expected_total) {
-            const auto page = query.migration_entity_page(
-                "function", offset, core::contracts::maximum_migration_entity_page_size);
-            if (!page)
-                return std::unexpected(page.error());
-            if (page->kind != "function" || page->offset != offset ||
-                (expected_total && page->total_count != *expected_total) ||
-                (expected_format && page->format_id != *expected_format))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "The migrated function page changed during entry lookup"));
-            expected_total = page->total_count;
-            expected_format = page->format_id;
-            for (const auto& entity : page->entities) {
-                auto function = decode_migration_function(entity, page->format_id);
-                if (!function)
-                    return std::unexpected(function.error());
-                if (function->key.entry == address)
-                    return std::optional<core::FunctionSnapshot>{std::move(*function)};
-            }
-            if (page->entities.empty()) {
-                if (offset == *expected_total)
-                    break;
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "The migrated function page ended before its declared total"));
-            }
-            if (page->entities.size() > *expected_total - offset)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "The migrated function page exceeds its declared total"));
-            offset += page->entities.size();
-        }
-        return std::optional<core::FunctionSnapshot>{};
-    }
-
-    /// Decodes one GZF symbol payload into the common symbol view used by decompilation and navigation.
-    /// @param source_id Stable migration identity retained from the source symbol table.
-    /// @param payload Normalized GZF symbol data, including the optional datatype relationship.
-    /// @return A typed symbol, or an integrity diagnostic when required fields are malformed.
-    [[nodiscard]] static core::Result<core::Symbol> decode_migration_symbol(
-        std::string_view source_id, const nlohmann::json& payload) {
-        if (source_id.empty() || !payload.is_object() || !payload.contains("name") || !payload["name"].is_string() ||
-            !payload.contains("namespace") || !payload["namespace"].is_string() ||
-            !payload.contains("symbol_type") || !payload["symbol_type"].is_string() ||
-            !payload.contains("source") || !payload["source"].is_string())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated symbol is missing its normalized identity fields"));
-        core::Symbol symbol;
-        symbol.id = core::EntityId{std::string{source_id}};
-        symbol.name = payload["name"].get<std::string>();
-        symbol.namespace_name = payload["namespace"].get<std::string>();
-        const auto& symbol_type = payload["symbol_type"].get_ref<const std::string&>();
-        const bool label_has_data_type = symbol_type == "LABEL" && payload.contains("data_type_id") &&
-                                         payload["data_type_id"].is_string() &&
-                                         !payload["data_type_id"].get_ref<const std::string&>().empty();
-        // Ghidra stores labels for named defined data in the same Symbols table; its Data row supplies the canonical
-        // type relationship that distinguishes a global variable from a code or navigation label.
-        symbol.kind = symbol_type == "FUNCTION" ? core::SymbolKind::function
-                      : symbol_type == "LABEL" ? (label_has_data_type ? core::SymbolKind::data : core::SymbolKind::label)
-                      : symbol_type == "NAMESPACE" || symbol_type == "CLASS" ? core::SymbolKind::namespace_scope
-                      : symbol_type == "GLOBAL_VAR" || symbol_type == "LOCAL_VAR" ? core::SymbolKind::data
-                                                                                   : core::SymbolKind::unknown;
-        if (payload.contains("external") && payload["external"].is_boolean() && payload["external"].get<bool>())
-            // External GZF functions keep a FUNCTION source type but must remain distinguishable from local bodies.
-            symbol.kind = core::SymbolKind::external;
-        const auto& source = payload["source"].get_ref<const std::string&>();
-        symbol.source = source == "USER_DEFINED" ? core::SymbolSource::user
-                        : source == "IMPORTED" ? core::SymbolSource::import
-                        : source == "DEFAULT" ? core::SymbolSource::default_name
-                                               : core::SymbolSource::analysis;
-        if (payload.contains("primary") && payload["primary"].is_boolean())
-            symbol.primary = payload["primary"].get<bool>();
-        if (payload.contains("address") && payload["address"].is_string()) {
-            const auto& encoded_address = payload["address"].get_ref<const std::string&>();
-            const auto parsed = parse_migration_model_address(encoded_address);
-            if (parsed)
-                symbol.address = *parsed;
-            else if (encoded_address.starts_with("ghidra-key:"))
-                // Opaque external program keys are not RAM addresses; retain them so imported IAT references can
-                // resolve the original external symbol name during decompilation.
-                symbol.external_identity = encoded_address;
-        }
-        if (payload.contains("data_type_id") && payload["data_type_id"].is_string())
-            symbol.data_type = core::DataTypeId{payload["data_type_id"].get<std::string>()};
-        return symbol;
-    }
-
-    /// Decodes one normalized descriptor graph into the core type model used by rendering and source lookup.
-    /// @param model GZF descriptor JSON nested in its lossless migration entity payload.
-    /// @return Typed descriptor, or an integrity diagnostic when nested fields do not match the common schema.
-    [[nodiscard]] static core::Result<core::DataTypeDescriptor> decode_migration_data_type(
-        const nlohmann::json& model) {
-        if (!model.is_object() || !model.contains("id") || !model["id"].is_string() ||
-            !model.contains("name") || !model["name"].is_string() || !model.contains("kind") ||
-            !model["kind"].is_string())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated datatype descriptor is missing its identity"));
-        static const std::map<std::string_view, core::DataTypeKind> kinds{
-            {"void", core::DataTypeKind::void_type}, {"boolean", core::DataTypeKind::boolean},
-            {"signed_integer", core::DataTypeKind::signed_integer},
-            {"unsigned_integer", core::DataTypeKind::unsigned_integer},
-            {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
-            {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
-            {"union", core::DataTypeKind::union_type}, {"typedef", core::DataTypeKind::typedef_type},
-            {"enumeration", core::DataTypeKind::enumeration},
-            {"function_definition", core::DataTypeKind::function_definition}, {"unknown", core::DataTypeKind::unknown}};
-        const auto kind = kinds.find(model["kind"].get_ref<const std::string&>());
-        if (kind == kinds.end())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated datatype descriptor has an unknown kind"));
-        core::DataTypeDescriptor type;
-        type.id = model["id"].get<std::string>();
-        type.name = model["name"].get<std::string>();
-        type.path = model.value("path", std::string{});
-        type.namespace_name = model.value("namespace_name", std::string{});
-        type.kind = kind->second;
-        type.size = model.value("size", 0U);
-        type.alignment = model.value("alignment", 0U);
-        type.signed_value = model.value("signed_value", false);
-        if (model.contains("source_archive") && model["source_archive"].is_string())
-            type.source_archive = model["source_archive"].get<std::string>();
-        type.element_type = model.value("element_type", std::string{});
-        type.element_count = model.value("element_count", 0U);
-        type.declaration = model.value("declaration", std::string{});
-        type.comment = model.value("comment", std::string{});
-        type.file_id = model.value("file_id", std::string{});
-        if (model.contains("fields") && model["fields"].is_array()) {
-            for (const auto& field : model["fields"]) {
-                if (!field.is_object() || !field.contains("id") || !field["id"].is_string() ||
-                    !field.contains("name") || !field["name"].is_string() ||
-                    !field.contains("type_id") || !field["type_id"].is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype field is malformed"));
-                type.fields.push_back(core::DataTypeField{
-                    field["id"].get<std::string>(), field["name"].get<std::string>(),
-                    field["type_id"].get<std::string>(), field.value("offset", 0U), field.value("length", 0U),
-                    field.value("bit_offset", 0U), field.value("bit_size", 0U), field.value("ordinal", 0U),
-                    field.value("comment", std::string{})});
-            }
-        }
-        if (model.contains("enum_values") && model["enum_values"].is_array()) {
-            for (const auto& value : model["enum_values"]) {
-                if (!value.is_object() || !value.contains("id") || !value["id"].is_string() ||
-                    !value.contains("name") || !value["name"].is_string() ||
-                    !value.contains("value") || !value["value"].is_number_integer())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated datatype enumeration value is malformed"));
-                type.enum_values.push_back(core::DataTypeEnumValue{
-                    value["id"].get<std::string>(), value["name"].get<std::string>(),
-                    value["value"].get<std::int64_t>(), value.value("ordinal", 0U),
-                    value.value("comment", std::string{})});
-            }
-        }
-        if (model.contains("function_signature") && model["function_signature"].is_object()) {
-            const auto& source_signature = model["function_signature"];
-            if (!source_signature.contains("return_type") || !source_signature["return_type"].is_string() ||
-                !source_signature.contains("parameters") || !source_signature["parameters"].is_array())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated function type signature is malformed"));
-            core::DataTypeFunctionSignature signature;
-            signature.return_type = source_signature["return_type"].get<std::string>();
-            signature.calling_convention = source_signature.value("calling_convention", std::string{});
-            signature.variadic = source_signature.value("variadic", false);
-            signature.no_return = source_signature.value("no_return", false);
-            signature.inline_hint = source_signature.value("inline_hint", false);
-            signature.this_call = source_signature.value("this_call", false);
-            signature.return_storage = source_signature.value("return_storage", std::string{});
-            for (const auto& parameter : source_signature["parameters"]) {
-                if (!parameter.is_object() || !parameter.contains("id") || !parameter["id"].is_string() ||
-                    !parameter.contains("name") || !parameter["name"].is_string() ||
-                    !parameter.contains("type_id") || !parameter["type_id"].is_string())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated function type parameter is malformed"));
-                signature.parameters.push_back(core::DataTypeParameter{
-                    parameter["id"].get<std::string>(), parameter["name"].get<std::string>(),
-                    parameter["type_id"].get<std::string>(), parameter.value("ordinal", 0U),
-                    parameter.value("storage", std::string{}), parameter.value("comment", std::string{})});
-            }
-            type.function_signature = std::move(signature);
-        }
-        return type;
-    }
-
-    /// Decodes one provider-neutral imported header binding without consulting the native type-file event reducer.
-    /// @param entity Lossless migration entity whose normalized model identifies the generated header and members.
-    /// @return Typed binding, or an integrity diagnostic when its payload is malformed or ambiguous.
-    [[nodiscard]] static core::Result<core::DataTypeFileBinding> decode_migration_data_type_file(
-        const core::contracts::MigrationEntity& entity) {
-        if (entity.kind != "data_type_file")
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migration type-file page contains a different entity family"));
-        nlohmann::json payload;
-        try {
-            payload = nlohmann::json::parse(entity.payload_json);
-        } catch (const nlohmann::json::exception&) {
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated type-file payload contains malformed JSON"));
-        }
-        const auto model = payload.find("model");
-        if (!payload.is_object() || model == payload.end() || !model->is_object() ||
-            !model->contains("id") || !model->at("id").is_string() || model->at("id").get<std::string>().empty() ||
-            !model->contains("relative_path") || !model->at("relative_path").is_string() ||
-            model->at("relative_path").get<std::string>().empty() || !model->contains("type_ids") ||
-            !model->at("type_ids").is_array())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated type-file binding is missing its identity or members"));
-
-        core::DataTypeFileBinding binding;
-        binding.id = model->at("id").get<std::string>();
-        binding.relative_path = model->at("relative_path").get<std::string>();
-        if (model->contains("readonly") && !model->at("readonly").is_boolean())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated type-file readonly flag is invalid"));
-        binding.readonly = model->value("readonly", true);
-        const auto revision = model->find("revision");
-        if (revision != model->end()) {
-            if (!revision->is_number_integer())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated type-file revision is invalid"));
-            if (revision->is_number_unsigned()) {
-                binding.revision = revision->get<std::uint64_t>();
-            } else {
-                const auto signed_revision = revision->get<std::int64_t>();
-                if (signed_revision < 0)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "A migrated type-file revision is invalid"));
-                binding.revision = static_cast<std::uint64_t>(signed_revision);
-            }
-        }
-        std::set<std::string> unique_type_ids;
-        for (const auto& type_id : model->at("type_ids")) {
-            if (!type_id.is_string() || type_id.get<std::string>().empty() ||
-                !unique_type_ids.emplace(type_id.get<std::string>()).second)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migrated type-file binding has an invalid or duplicate member"));
-            binding.type_ids.push_back(type_id.get<std::string>());
-        }
-        if (binding.type_ids.empty())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt, "A migrated type-file binding contains no datatype members"));
-        return binding;
-    }
-
-    /// Visits every bounded page of the latest imported generated-header family in stable source-ID order.
-    /// @param query Revision-pinned SQLite reader that owns the migration snapshot rows.
-    /// @param handler Callback for each type-file entity; returning an error stops the scan immediately.
-    /// @return Success after the complete family is visited, or a page, storage, or callback diagnostic.
-    template <typename Handler>
-    [[nodiscard]] static core::Result<void> for_each_migration_data_type_file(
-        const storage::SqliteEntityQuery& query, Handler&& handler) {
-        std::size_t offset{};
-        std::optional<std::size_t> total_count;
-        while (!total_count || offset < *total_count) {
-            auto page = query.migration_entity_page(
-                "data_type_file", offset, core::contracts::maximum_project_model_enumeration_page_size);
-            if (!page)
-                return std::unexpected(page.error());
-            if (page->kind != "data_type_file" || page->offset != offset ||
-                (total_count && page->total_count != *total_count))
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "A migration type-file page disagrees with its stable family manifest"));
-            total_count = page->total_count;
-            if (page->entities.empty()) {
-                if (offset == *total_count)
-                    break;
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migration type-file family ended before its declared total"));
-            }
-            if (page->entities.size() > *total_count - offset)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "A migration type-file page exceeds its declared family total"));
-            for (const auto& entity : page->entities) {
-                if (const auto visited = handler(entity); !visited)
-                    return std::unexpected(visited.error());
-            }
-            offset += page->entities.size();
-        }
-        return {};
-    }
-
-    /// Maps an external Ghidra program key to a stable, non-memory entry for the generic function snapshot model.
-    /// @param text Entry emitted by the migration address-map decoder.
-    /// @param external Whether the imported record explicitly identifies this function as external.
-    /// @return Mapped program address or an opaque-key address in `ghidra-external`, when the record is external.
-    [[nodiscard]] static std::optional<core::Address> parse_migration_function_entry_address(
-        std::string_view text, bool external) {
-        if (const auto mapped = parse_migration_model_address(text); mapped)
-            return mapped;
-        constexpr std::string_view external_key_prefix{"ghidra-key:0x"};
-        if (!external || !text.starts_with(external_key_prefix))
-            return std::nullopt;
-
-        // Ghidra external addresses are ProgramDB identities rather than byte locations; keeping their raw key in a
-        // dedicated space preserves search/function identity while making accidental memory-based decompilation fail.
-        const auto digits = text.substr(external_key_prefix.size());
-        std::uint64_t key{};
-        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), key, 16);
-        if (error != std::errc{} || end != digits.data() + digits.size())
-            return std::nullopt;
-        return core::Address{core::AddressSpaceId{"ghidra-external"}, key};
-    }
-
-    /// Parses a saved default-space or named-space address without treating opaque source keys as RAM addresses.
-    /// @param text Address emitted by the GZF address-map decoder.
-    /// @return Typed address for hexadecimal keys, or no value for opaque/unparseable addresses.
-    [[nodiscard]] static std::optional<core::Address> parse_migration_model_address(std::string_view text) {
-        if (text.starts_with("ghidra-key:"))
-            return std::nullopt;
-        const auto marker = text.rfind("0x");
-        if (marker == std::string_view::npos)
-            return std::nullopt;
-        const auto digits = text.substr(marker + 2U);
-        std::uint64_t offset{};
-        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
-        if (error != std::errc{} || end != digits.data() + digits.size())
-            return std::nullopt;
-        auto space = std::string{text.substr(0U, marker)};
-        if (space.ends_with(':'))
-            space.pop_back();
-        if (space.empty())
-            space = "ram";
-        return core::Address{core::AddressSpaceId{std::move(space)}, offset};
     }
 
     /// Owns one reversible associative-container change without cloning unrelated projection rows.
@@ -3488,6 +3477,24 @@ private:
             undo.activate();
     }
 
+    /// Erases one idempotent membership without copying its containing set, retaining the removed node for rollback.
+    /// @tparam Set Ordered identity set participating in one projection batch.
+    /// @param rows Set that owns the member.
+    /// @param key Stable member identity to remove.
+    /// @param journal Batch journal, or null during exclusive full-history rebuild.
+    template <typename Set>
+    static void erase_member(Set& rows, const typename Set::key_type& key, ChangeJournal* journal) {
+        const auto existing = rows.find(key);
+        if (existing == rows.end())
+            return;
+        if (!journal) {
+            rows.erase(existing);
+            return;
+        }
+        auto& undo = journal->record(rows, key);
+        undo.capture(rows.extract(existing));
+    }
+
     /// Reports failures from compatibility lookups that cannot return a `Result` under the legacy query contract.
     /// @param operation Stable lookup name used for bounded telemetry grouping.
     /// @param error Storage or decoding diagnostic returned by the checked query path.
@@ -3570,6 +3577,768 @@ private:
         return reference_store_->listing_snapshot(revision);
     }
 
+    /// Builds only row addresses for direct-entity scopes used to place section boundaries.
+    /// Direct instruction coordinates come from SQLite indexes; chunked instruction candidates come from the
+    /// authoritative listing objects without event hydration. Functions and symbols use SQLite indexes in both cases.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ListingViewRow>>
+    listing_view_scope_position_rows(std::string_view address_space, std::uint64_t scope_start,
+                                     const std::vector<core::MemoryRegion>& known_regions,
+                                     bool chunked_instructions = false) const {
+        using Kind = core::contracts::ListingViewRowKind;
+        using Row = core::contracts::ListingViewRow;
+        using AddressRow = storage_listing::ListingScopeAddressRow;
+        constexpr std::size_t maximum_scope_fact_count{65'536U};
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto scope_end = scope_start > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : scope_start + scope_size - 1U;
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        const auto facts = (*query)->view_scope_address_rows(address_space, scope_start, scope_end,
+                                                             !chunked_instructions);
+        if (!facts)
+            return std::unexpected(facts.error());
+        if (facts->size() > maximum_scope_fact_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One Listing scope contains more than 65,536 indexed address facts"));
+
+        std::vector<const core::MemoryRegion*> regions;
+        regions.reserve(known_regions.size());
+        for (const auto& region : known_regions)
+            if (region.provenance == "pe_loader" && region.range.start.space.name() == address_space &&
+                region.range.end.offset >= scope_start && region.range.start.offset <= scope_end)
+                regions.push_back(std::addressof(region));
+        const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
+            const auto found = std::ranges::find_if(regions, [&](const auto* region) {
+                return region->range.contains(address);
+            });
+            return found == regions.end() ? nullptr : *found;
+        };
+        const auto executable_address = [&](const core::Address& address) {
+            const auto* region = region_for_address(address);
+            return region != nullptr && region->permissions.executable;
+        };
+
+        std::vector<AddressRow> instructions;
+        std::vector<std::uint64_t> function_entries;
+        std::vector<AddressRow> symbols;
+        instructions.reserve(facts->size());
+        function_entries.reserve(facts->size());
+        symbols.reserve(facts->size());
+        if (chunked_instructions) {
+            const auto visited = (*query)->visit_scope_boundaries(
+                address_space, scope_start,
+                [&](std::uint64_t address, std::uint32_t byte_length) -> core::Result<void> {
+                    if (address < scope_start || address > scope_end)
+                        return {};
+                    if (instructions.size() >= maximum_scope_fact_count)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "One chunk-backed Listing scope contains more than 65,536 active candidates"));
+                    instructions.push_back(AddressRow{AddressRow::Kind::instruction, address,
+                                                      byte_length, false});
+                    return {};
+                }, {}, core::contracts::QueryAccessPattern::bounded_transient);
+            if (!visited)
+                return std::unexpected(visited.error());
+        }
+        for (const auto& fact : *facts) {
+            const core::Address address{core::AddressSpaceId{std::string{address_space}}, fact.address};
+            if (fact.kind == AddressRow::Kind::instruction) {
+                if (!chunked_instructions && executable_address(address))
+                    instructions.push_back(fact);
+            } else if (fact.kind == AddressRow::Kind::function_entry) {
+                if (executable_address(address))
+                    function_entries.push_back(fact.address);
+            } else {
+                symbols.push_back(fact);
+            }
+        }
+        if (instructions.size() + function_entries.size() + symbols.size() > maximum_scope_fact_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One Listing scope exceeds the bounded section-position working set"));
+        std::erase_if(instructions, [&](const AddressRow& instruction) {
+            return !executable_address(
+                core::Address{core::AddressSpaceId{std::string{address_space}}, instruction.address});
+        });
+        std::ranges::sort(function_entries);
+
+        struct AddressInterval final {
+            std::uint64_t start{};
+            std::uint64_t end{};
+        };
+        std::vector<AddressInterval> instruction_coverage;
+        instruction_coverage.reserve(instructions.size());
+        std::vector<Row> rows;
+        rows.reserve(instructions.size() + function_entries.size() + symbols.size() + regions.size() + 16U);
+        for (const auto& fact : instructions) {
+            const auto length = std::max<std::uint64_t>(fact.byte_length, 1U);
+            const auto last = fact.address > std::numeric_limits<std::uint64_t>::max() - (length - 1U)
+                                  ? std::numeric_limits<std::uint64_t>::max()
+                                  : fact.address + length - 1U;
+            instruction_coverage.push_back(AddressInterval{fact.address, last});
+            rows.push_back(Row{Kind::instruction,
+                               core::Address{core::AddressSpaceId{std::string{address_space}}, fact.address},
+                               fact.byte_length, std::monostate{}});
+        }
+        std::ranges::sort(instruction_coverage, [](const auto& left, const auto& right) {
+            return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+        });
+        std::vector<AddressInterval> merged_instruction_coverage;
+        merged_instruction_coverage.reserve(instruction_coverage.size());
+        for (const auto& interval : instruction_coverage) {
+            if (!merged_instruction_coverage.empty() &&
+                (interval.start <= merged_instruction_coverage.back().end ||
+                 (merged_instruction_coverage.back().end != std::numeric_limits<std::uint64_t>::max() &&
+                  interval.start == merged_instruction_coverage.back().end + 1U)))
+                merged_instruction_coverage.back().end = std::max(merged_instruction_coverage.back().end, interval.end);
+            else
+                merged_instruction_coverage.push_back(interval);
+        }
+        const auto instruction_covers = [&](std::uint64_t address) {
+            const auto found = std::upper_bound(
+                merged_instruction_coverage.begin(), merged_instruction_coverage.end(), address,
+                [](std::uint64_t selected, const AddressInterval& interval) { return selected < interval.start; });
+            return found != merged_instruction_coverage.begin() && std::prev(found)->start <= address &&
+                   address <= std::prev(found)->end;
+        };
+        for (const auto address : function_entries)
+            rows.push_back(Row{Kind::function_header,
+                               core::Address{core::AddressSpaceId{std::string{address_space}}, address},
+                               0U, std::monostate{}});
+        for (std::size_t index{}; index < symbols.size();) {
+            auto end = index + 1U;
+            while (end < symbols.size() && symbols[end].address == symbols[index].address)
+                ++end;
+            const auto address = symbols[index].address;
+            const bool has_imported_external = std::ranges::any_of(
+                std::span<const AddressRow>{symbols}.subspan(index, end - index),
+                [](const auto& symbol) { return symbol.imported_external; });
+            if (!instruction_covers(address) &&
+                (!std::ranges::binary_search(function_entries, address) || has_imported_external))
+                rows.push_back(Row{Kind::data_symbol,
+                                   core::Address{core::AddressSpaceId{std::string{address_space}}, address},
+                                   1U, std::monostate{}});
+            index = end;
+        }
+        for (const auto* region : regions)
+            if (region->range.start.offset >= scope_start && region->range.start.offset <= scope_end)
+                rows.push_back(Row{Kind::segment_header, region->range.start, 0U, *region});
+
+        for (const auto* region : regions) {
+            const auto region_start = std::max(region->range.start.offset, scope_start);
+            const auto region_end = std::min(region->range.end.offset, scope_end);
+            if (region_start > region_end)
+                continue;
+            std::vector<AddressInterval> coverage;
+            coverage.reserve(instruction_coverage.size() + symbols.size());
+            if (region->permissions.executable)
+                for (const auto& interval : merged_instruction_coverage)
+                    if (interval.end >= region_start && interval.start <= region_end)
+                        coverage.push_back(AddressInterval{std::max(interval.start, region_start),
+                                                           std::min(interval.end, region_end)});
+            for (const auto& symbol : symbols)
+                if (symbol.address >= region_start && symbol.address <= region_end)
+                    coverage.push_back(AddressInterval{symbol.address, symbol.address});
+            std::ranges::sort(coverage, [](const auto& left, const auto& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            auto cursor = region_start;
+            bool covered_to_end{};
+            for (const auto& interval : coverage) {
+                if (interval.end < cursor)
+                    continue;
+                if (interval.start > cursor)
+                    rows.push_back(Row{Kind::unknown_bytes,
+                                       core::Address{core::AddressSpaceId{std::string{address_space}}, cursor},
+                                       interval.start - cursor, std::monostate{}});
+                if (interval.end == std::numeric_limits<std::uint64_t>::max()) {
+                    covered_to_end = true;
+                    break;
+                }
+                cursor = std::max(cursor, interval.end + 1U);
+                if (cursor > region_end) {
+                    covered_to_end = true;
+                    break;
+                }
+            }
+            if (!covered_to_end && cursor <= region_end)
+                rows.push_back(Row{Kind::unknown_bytes,
+                                   core::Address{core::AddressSpaceId{std::string{address_space}}, cursor},
+                                   region_end - cursor + 1U, std::monostate{}});
+        }
+        const auto row_priority = [](Kind kind) {
+            switch (kind) {
+                case Kind::segment_header: return 0;
+                case Kind::function_header: return 1;
+                case Kind::instruction: return 2;
+                case Kind::data_symbol: return 3;
+                case Kind::unknown_bytes: return 4;
+            }
+            return 5;
+        };
+        std::ranges::stable_sort(rows, [&](const Row& left, const Row& right) {
+            if (left.address != right.address)
+                return left.address < right.address;
+            return row_priority(left.kind) < row_priority(right.kind);
+        });
+        for (auto first = rows.begin(); first != rows.end();) {
+            auto last = first + 1;
+            while (last != rows.end() && last->address == first->address)
+                ++last;
+            if (std::ranges::count_if(first, last, [](const Row& row) {
+                    return row.kind == Kind::instruction;
+                }) > 1U)
+                for (auto row = first; row != last; ++row)
+                    if (row->kind == Kind::instruction)
+                        row->identity_disambiguated = true;
+            first = last;
+        }
+        if (rows.size() > maximum_scope_fact_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One Listing scope exceeds the bounded section-position working set"));
+        return rows;
+    }
+
+    /// Loads and orders presentation rows for one bounded Listing scope.
+    /// Canonical functions, symbols, and direct instructions are selected through the existing SQLite address indexes;
+    /// chunk-backed instructions are visited from their immutable scope objects. The temporary working set is limited
+    /// to one 16 KiB scope and rejects pathological duplicate-candidate fan-out above the explicit row budget.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ListingViewRow>>
+    build_listing_view_scope_rows(std::string_view address_space, std::uint64_t scope_start,
+                                  std::stop_token cancellation,
+                                  core::contracts::QueryAccessPattern access =
+                                      core::contracts::QueryAccessPattern::interactive,
+                                  const std::vector<core::MemoryRegion>* known_regions = nullptr) const {
+        telemetry::Span span{"projection.listing.view_scope_rows", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projection"};
+        span.attribute("recode.listing.scope.address_space", std::string{address_space});
+        span.attribute("recode.listing.scope.start", static_cast<std::int64_t>(scope_start));
+        using Kind = core::contracts::ListingViewRowKind;
+        using Row = core::contracts::ListingViewRow;
+        using Record = core::contracts::ListingQueryRecord;
+        constexpr std::size_t maximum_scope_fact_count{65'536U};
+        constexpr std::size_t maximum_scope_semantic_rows{maximum_scope_fact_count * 2U + 512U};
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto scope_end = scope_start > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : scope_start + scope_size - 1U;
+        const auto start_address = core::Address{core::AddressSpaceId{std::string{address_space}}, scope_start};
+        const auto end_address = core::Address{core::AddressSpaceId{std::string{address_space}}, scope_end};
+        const auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        const auto chunked = (*query)->scope_has_publications(address_space, scope_start);
+        if (!chunked)
+            return std::unexpected(chunked.error());
+
+        std::vector<Record> instructions;
+        const auto append_instruction = [&](Record record) -> core::Result<void> {
+            if (record.instruction.key.address.space.name() != address_space ||
+                record.instruction.key.address.offset < scope_start ||
+                record.instruction.key.address.offset > scope_end)
+                return {};
+            if (instructions.size() >= maximum_scope_fact_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "One Listing scope contains more than 65,536 active instruction candidates"));
+            instructions.push_back(std::move(record));
+            return {};
+        };
+        if (*chunked) {
+            const auto visited = (*query)->visit_scope_records(
+                address_space, scope_start,
+                [&](const Record& record) { return append_instruction(record); }, cancellation,
+                access);
+            if (!visited)
+                return std::unexpected(visited.error());
+        } else {
+            std::optional<core::contracts::ProjectModelAddressCursor> cursor;
+            do {
+                if (cancellation.stop_requested())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Listing scope query was cancelled"));
+                const core::contracts::ProjectModelAddressCursorPageRequest request{
+                    core::contracts::ProjectModelAddressPageKind::instruction_events,
+                    cursor ? std::nullopt : std::optional{start_address}, cursor, 512U};
+                const auto page = project_model_address_cursor_page(request);
+                if (!page)
+                    return std::unexpected(page.error());
+                const auto& values = std::get<std::vector<core::Instruction>>(page->rows);
+                for (std::size_t index{}; index < values.size(); ++index) {
+                    const auto& instruction = values[index];
+                    if (instruction.key.address.space.name() != address_space ||
+                        instruction.key.address.offset > scope_end)
+                        break;
+                    Record record;
+                    record.instruction = instruction;
+                    record.module_id = instruction.provenance;
+                    record.producer_id = instruction.provenance;
+                    record.candidate_identity = instruction.key.entity.value();
+                    record.publication_sequence = index < page->row_sequences.size() ? page->row_sequences[index] : 0U;
+                    record.base_candidate_identity = record.candidate_identity;
+                    record.base_producer_identity = record.producer_id;
+                    if (const auto appended = append_instruction(std::move(record)); !appended)
+                        return std::unexpected(appended.error());
+                }
+                if (page->has_more && !page->next_cursor)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Direct Listing instruction page has no continuation cursor"));
+                cursor = page->next_cursor;
+                if (!page->has_more || values.empty() || values.back().key.address.offset > scope_end)
+                    break;
+            } while (cursor.has_value());
+        }
+
+        const auto load_address_family = [&](core::contracts::ProjectModelAddressPageKind family,
+                                             auto& destination) -> core::Result<void> {
+            std::size_t offset{};
+            std::size_t total_count{};
+            do {
+                if (cancellation.stop_requested())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                             "Listing scope entity query was cancelled"));
+                // A forward cursor can hydrate 512 rows past this scope just to discover the 16 KiB boundary.
+                // The range page keeps both SQLite selection and authoritative event hydration inside this scope.
+                const core::contracts::ProjectModelAddressPageRequest request{
+                    family, core::AddressRange{start_address, end_address}, offset, 512U};
+                const auto page = project_model_address_page(request);
+                if (!page)
+                    return std::unexpected(page.error());
+                if (page->rows.index() != (family == core::contracts::ProjectModelAddressPageKind::function_entries
+                                               ? 1U
+                                               : 2U))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Address-bounded Listing query returned an unexpected row family"));
+                if (offset == 0U)
+                    total_count = page->total_count;
+                else if (page->total_count != total_count)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Listing scope entity count changed inside a pinned SQLite snapshot"));
+                if (total_count == 0U)
+                    break;
+                if constexpr (std::same_as<std::remove_cvref_t<decltype(destination)>,
+                                           std::vector<core::FunctionSnapshot>>) {
+                    const auto& values = std::get<std::vector<core::FunctionSnapshot>>(page->rows);
+                    for (const auto& value : values) {
+                        if (destination.size() + instructions.size() >= maximum_scope_fact_count)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_unavailable,
+                                "One Listing scope exceeds the bounded function working set"));
+                        destination.push_back(value);
+                    }
+                } else {
+                    const auto& values = std::get<std::vector<core::Symbol>>(page->rows);
+                    for (const auto& value : values) {
+                        if (!value.address)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "Address-bounded Listing symbol has no address"));
+                        if (destination.size() + instructions.size() >= maximum_scope_fact_count)
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::resource_unavailable,
+                                "One Listing scope exceeds the bounded symbol working set"));
+                        destination.push_back(value);
+                    }
+                }
+                const auto returned = std::visit([](const auto& values) { return values.size(); }, page->rows);
+                if (returned == 0U || returned != std::min<std::size_t>(512U, total_count - offset))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Address-bounded Listing query returned incomplete scope coverage"));
+                offset += returned;
+                if (offset >= total_count)
+                    break;
+            } while (true);
+            return {};
+        };
+
+        std::vector<core::FunctionSnapshot> functions;
+        if (const auto loaded = load_address_family(core::contracts::ProjectModelAddressPageKind::function_entries,
+                                                    functions);
+            !loaded)
+            return std::unexpected(loaded.error());
+        std::vector<core::Symbol> symbols;
+        if (const auto loaded = load_address_family(core::contracts::ProjectModelAddressPageKind::symbols, symbols);
+            !loaded)
+            return std::unexpected(loaded.error());
+        if (functions.size() + symbols.size() + instructions.size() > maximum_scope_fact_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "One Listing scope exceeds the combined bounded entity working set"));
+
+        auto regions = known_regions == nullptr ? memory_regions() : *known_regions;
+        std::erase_if(regions, [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        std::erase_if(regions, [&](const core::MemoryRegion& region) {
+            return region.range.start.space.name() != address_space || region.range.end.offset < scope_start ||
+                   region.range.start.offset > scope_end;
+        });
+        const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
+            const auto region = std::ranges::find_if(regions, [&](const core::MemoryRegion& candidate) {
+                return candidate.range.contains(address);
+            });
+            return region == regions.end() ? nullptr : std::addressof(*region);
+        };
+        const auto executable_address = [&](const core::Address& address) {
+            const auto* region = region_for_address(address);
+            return region != nullptr && region->permissions.executable;
+        };
+        std::erase_if(instructions, [&](const Record& record) {
+            return !executable_address(record.instruction.key.address);
+        });
+        std::erase_if(functions, [&](const core::FunctionSnapshot& function) {
+            return !executable_address(function.key.entry);
+        });
+
+        std::vector<Row> rows;
+        rows.reserve(instructions.size() + functions.size() + symbols.size() + regions.size() + 16U);
+        for (auto& record : instructions)
+            rows.push_back(Row{Kind::instruction, record.instruction.key.address, record.instruction.length,
+                               std::move(record)});
+        std::vector<core::Address> function_entry_addresses;
+        function_entry_addresses.reserve(functions.size());
+        for (auto& function : functions) {
+            function_entry_addresses.push_back(function.key.entry);
+            rows.push_back(Row{Kind::function_header, function.key.entry, 0U, std::move(function)});
+        }
+        std::ranges::sort(function_entry_addresses);
+
+        const auto imported_external = [](const core::Symbol& symbol) {
+            return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
+        };
+        std::ranges::sort(symbols, [&](const core::Symbol& left, const core::Symbol& right) {
+            if (left.address != right.address)
+                return left.address < right.address;
+            if (imported_external(left) != imported_external(right))
+                return imported_external(left);
+            if (left.data_type.has_value() != right.data_type.has_value())
+                return left.data_type.has_value();
+            if ((left.kind == core::SymbolKind::data) != (right.kind == core::SymbolKind::data))
+                return left.kind == core::SymbolKind::data;
+            if (left.primary != right.primary)
+                return left.primary;
+            if (left.source_priority != right.source_priority)
+                return left.source_priority > right.source_priority;
+            return left.id.value() < right.id.value();
+        });
+        struct AddressInterval final {
+            std::uint64_t start{};
+            std::uint64_t end{};
+        };
+        std::vector<AddressInterval> instruction_coverage;
+        instruction_coverage.reserve(instructions.size());
+        for (const auto& record : instructions) {
+            const auto& instruction = record.instruction;
+            const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+            const auto last = instruction.key.address.offset >
+                                      std::numeric_limits<std::uint64_t>::max() - (length - 1U)
+                                  ? std::numeric_limits<std::uint64_t>::max()
+                                  : instruction.key.address.offset + length - 1U;
+            instruction_coverage.push_back(AddressInterval{instruction.key.address.offset, last});
+        }
+        std::ranges::sort(instruction_coverage, [](const auto& left, const auto& right) {
+            return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+        });
+        std::vector<AddressInterval> merged_instruction_coverage;
+        merged_instruction_coverage.reserve(instruction_coverage.size());
+        for (const auto& interval : instruction_coverage) {
+            if (!merged_instruction_coverage.empty() &&
+                (interval.start <= merged_instruction_coverage.back().end ||
+                 (merged_instruction_coverage.back().end != std::numeric_limits<std::uint64_t>::max() &&
+                  interval.start == merged_instruction_coverage.back().end + 1U)))
+                merged_instruction_coverage.back().end = std::max(merged_instruction_coverage.back().end, interval.end);
+            else
+                merged_instruction_coverage.push_back(interval);
+        }
+        const auto instruction_covers = [&](const core::Address& address) {
+            const auto found = std::upper_bound(
+                merged_instruction_coverage.begin(), merged_instruction_coverage.end(), address.offset,
+                [](std::uint64_t selected, const AddressInterval& interval) { return selected < interval.start; });
+            return found != merged_instruction_coverage.begin() &&
+                   std::prev(found)->start <= address.offset && address.offset <= std::prev(found)->end;
+        };
+        for (std::size_t index{}; index < symbols.size();) {
+            auto end = index + 1U;
+            while (end < symbols.size() && symbols[end].address == symbols[index].address)
+                ++end;
+            const auto& symbol = symbols[index];
+            if (symbol.address && !instruction_covers(*symbol.address)) {
+                const bool function_entry =
+                    std::ranges::binary_search(function_entry_addresses, *symbol.address);
+                const bool has_imported_external = std::ranges::any_of(
+                    symbols.begin() + static_cast<std::ptrdiff_t>(index),
+                    symbols.begin() + static_cast<std::ptrdiff_t>(end), imported_external);
+                if (!function_entry || has_imported_external)
+                    rows.push_back(Row{Kind::data_symbol, *symbol.address, 1U, symbol});
+            }
+            index = end;
+        }
+        for (const auto& region : regions)
+            if (region.range.start.offset >= scope_start && region.range.start.offset <= scope_end)
+                rows.push_back(Row{Kind::segment_header, region.range.start, 0U, region});
+
+        const auto append_unknown = [&](std::uint64_t start, std::uint64_t end) -> core::Result<void> {
+            if (start > end)
+                return {};
+            if (rows.size() >= maximum_scope_semantic_rows)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "One Listing scope exceeds the bounded semantic row working set"));
+            // Keep gaps as one interval regardless of UI mode. The exact expanded byte count remains in SQLite's
+            // rank table; listing_view_page emits only the requested subset of bytes from these intervals.
+            rows.push_back(Row{Kind::unknown_bytes,
+                               core::Address{core::AddressSpaceId{std::string{address_space}}, start},
+                               end - start + 1U, std::monostate{}});
+            return {};
+        };
+        for (const auto& region : regions) {
+            const auto region_start = std::max(region.range.start.offset, scope_start);
+            const auto region_end = std::min(region.range.end.offset, scope_end);
+            if (region_start > region_end)
+                continue;
+            std::vector<AddressInterval> coverage;
+            coverage.reserve(instructions.size() + symbols.size());
+            if (region.permissions.executable) {
+                for (const auto& interval : merged_instruction_coverage)
+                    if (interval.end >= region_start && interval.start <= region_end)
+                        coverage.push_back(AddressInterval{std::max(interval.start, region_start),
+                                                            std::min(interval.end, region_end)});
+            }
+            for (const auto& symbol : symbols)
+                if (symbol.address && symbol.address->offset >= region_start && symbol.address->offset <= region_end)
+                    coverage.push_back(AddressInterval{symbol.address->offset, symbol.address->offset});
+            std::ranges::sort(coverage, [](const auto& left, const auto& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            auto cursor = region_start;
+            bool covered_to_end{};
+            for (const auto& interval : coverage) {
+                if (interval.end < cursor)
+                    continue;
+                if (interval.start > cursor) {
+                    if (const auto added = append_unknown(cursor, interval.start - 1U); !added)
+                        return std::unexpected(added.error());
+                }
+                if (interval.end == std::numeric_limits<std::uint64_t>::max()) {
+                    covered_to_end = true;
+                    break;
+                }
+                cursor = std::max(cursor, interval.end + 1U);
+                if (cursor > region_end) {
+                    covered_to_end = true;
+                    break;
+                }
+            }
+            if (!covered_to_end && cursor <= region_end)
+                if (const auto added = append_unknown(cursor, region_end); !added)
+                    return std::unexpected(added.error());
+        }
+
+        const auto row_priority = [](Kind kind) {
+            switch (kind) {
+                case Kind::segment_header: return 0;
+                case Kind::function_header: return 1;
+                case Kind::instruction: return 2;
+                case Kind::data_symbol: return 3;
+                case Kind::unknown_bytes: return 4;
+            }
+            return 5;
+        };
+        std::ranges::stable_sort(rows, [&](const Row& left, const Row& right) {
+            if (left.address != right.address)
+                return left.address < right.address;
+            return row_priority(left.kind) < row_priority(right.kind);
+        });
+        for (auto first = rows.begin(); first != rows.end();) {
+            auto last = first + 1;
+            while (last != rows.end() && last->address == first->address)
+                ++last;
+            const auto candidate_count = std::ranges::count_if(first, last, [](const Row& row) {
+                return row.kind == Kind::instruction;
+            });
+            if (candidate_count > 1U)
+                for (auto row = first; row != last; ++row)
+                    if (row->kind == Kind::instruction)
+                        row->identity_disambiguated = true;
+            first = last;
+        }
+        std::uint64_t expanded_row_count{};
+        std::size_t unknown_run_count{};
+        for (const auto& row : rows) {
+            if (row.kind == Kind::unknown_bytes) {
+                ++unknown_run_count;
+                if (row.byte_length > std::numeric_limits<std::uint64_t>::max() - expanded_row_count)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Expanded Listing scope row count overflows uint64"));
+                expanded_row_count += row.byte_length;
+            } else {
+                ++expanded_row_count;
+            }
+        }
+        span.attribute("recode.listing.scope.semantic_row_count", static_cast<std::int64_t>(rows.size()));
+        span.attribute("recode.listing.scope.expanded_row_count", static_cast<std::int64_t>(expanded_row_count));
+        span.attribute("recode.listing.scope.unknown_run_count", static_cast<std::int64_t>(unknown_run_count));
+        span.result("compressed_unknown_byte_runs");
+        return rows;
+    }
+
+    /// Reuses a bounded immutable scope across RPC snapshots and charges its lifetime to the shared cache ledger.
+    [[nodiscard]] core::Result<std::shared_ptr<const std::vector<core::contracts::ListingViewRow>>>
+    listing_view_scope_rows(std::string_view address_space, std::uint64_t scope_start,
+                            std::stop_token cancellation,
+                            core::contracts::QueryAccessPattern access =
+                                core::contracts::QueryAccessPattern::interactive,
+                            const std::vector<core::MemoryRegion>* known_regions = nullptr) const {
+        using Row = core::contracts::ListingViewRow;
+        telemetry::Span span{"projection.listing.view_scope_cache", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projection"};
+        span.attribute("recode.listing.scope.address_space", std::string{address_space});
+        span.attribute("recode.listing.scope.start", static_cast<std::int64_t>(scope_start));
+        if (cancellation.stop_requested()) {
+            const auto error = core::Error::make(core::DiagnosticCode::cancelled,
+                                                 "Listing scope rows were cancelled before lookup");
+            span.fail(error, "cancelled");
+            return std::unexpected(error);
+        }
+
+        std::uint64_t snapshot_revision{};
+        {
+            std::shared_lock lock(mutex_);
+            snapshot_revision = revision_.value;
+        }
+        const bool cacheable = access == core::contracts::QueryAccessPattern::interactive && known_regions == nullptr;
+        const ListingViewRowsCache::Key key{snapshot_revision, std::string{address_space}, scope_start};
+        if (cacheable) {
+            if (const auto cached = listing_view_rows_cache_->find(key, true)) {
+                span.attribute("recode.listing.scope.cache_hit", true);
+                span.attribute("recode.listing.scope.semantic_row_count", static_cast<std::int64_t>(cached->rows.size()));
+                span.result("cached_scope_rows");
+                return std::shared_ptr<const std::vector<Row>>{cached, std::addressof(cached->rows)};
+            }
+        }
+        span.attribute("recode.listing.scope.cache_hit", false);
+        auto rows = build_listing_view_scope_rows(address_space, scope_start, cancellation, access, known_regions);
+        if (!rows) {
+            span.fail(rows.error(), "scope_materialization_failed");
+            return std::unexpected(rows.error());
+        }
+        span.attribute("recode.listing.scope.semantic_row_count", static_cast<std::int64_t>(rows->size()));
+        if (cacheable) {
+            auto [cached, admitted] = listing_view_rows_cache_->insert(key, std::move(*rows));
+            span.attribute("recode.listing.scope.cache_admitted", admitted);
+            span.attribute("recode.listing.scope.cache_estimated_bytes",
+                           static_cast<std::int64_t>(cached->charged_bytes));
+            span.result(admitted ? "scope_rows_cached" : "scope_rows_transient");
+            return std::shared_ptr<const std::vector<Row>>{cached, std::addressof(cached->rows)};
+        }
+        auto transient = std::make_shared<const std::vector<Row>>(std::move(*rows));
+        span.result("scope_rows_transient");
+        return transient;
+    }
+
+    /// Resolves the local position of an exact, containing, or compact unknown-byte row in one ordered scope.
+    [[nodiscard]] static std::optional<std::size_t> listing_view_local_position(
+        const std::vector<core::contracts::ListingViewRow>& rows, const core::Address& address) {
+        using Kind = core::contracts::ListingViewRowKind;
+        std::optional<std::size_t> standalone_position;
+        const auto first = std::ranges::lower_bound(rows, address, std::ranges::less{},
+                                                    [](const auto& row) { return row.address; });
+        for (auto row = first; row != rows.end() && row->address == address; ++row) {
+            const auto index = static_cast<std::size_t>(row - rows.begin());
+            if (row->kind == Kind::segment_header || row->kind == Kind::function_header) {
+                if (!standalone_position)
+                    standalone_position = index;
+            } else if (row->kind == Kind::instruction) {
+                const auto length = std::max<std::uint64_t>(row->byte_length, 1U);
+                if (address.offset >= row->address.offset && address.offset - row->address.offset < length)
+                    return index;
+            } else if (row->kind == Kind::data_symbol) {
+                return index;
+            } else if (row->kind == Kind::unknown_bytes && row->byte_length != 0U) {
+                if (address.offset >= row->address.offset &&
+                    address.offset - row->address.offset < row->byte_length)
+                    return index;
+            }
+        }
+        if (standalone_position)
+            return standalone_position;
+        const auto first_after = std::ranges::upper_bound(rows, address, std::ranges::less{},
+                                                          [](const auto& row) { return row.address; });
+        for (auto row = first_after; row != rows.begin();) {
+            --row;
+            if (row->kind == Kind::unknown_bytes && row->byte_length != 0U &&
+                row->address.space == address.space && address.offset >= row->address.offset &&
+                address.offset - row->address.offset < row->byte_length)
+                return static_cast<std::size_t>(row - rows.begin());
+            if (row->kind == Kind::instruction && row->address.space == address.space) {
+                const auto start = row->address.offset;
+                const auto length = std::max<std::uint64_t>(row->byte_length, 1U);
+                if (address.offset >= start && address.offset - start < length)
+                    return static_cast<std::size_t>(row - rows.begin());
+                // Instructions at the same address are adjacent; the first canonical candidate is the owner.
+                const auto previous = row;
+                while (row != rows.begin() && std::prev(row)->address == previous->address)
+                    --row;
+                if (row->address.space == address.space && row->address.offset < address.offset)
+                    break;
+            }
+            if (row == rows.begin())
+                break;
+        }
+        return std::nullopt;
+    }
+
+    /// Converts a compact local row prefix to expanded-byte mode without materializing every unknown byte.
+    [[nodiscard]] static std::size_t listing_view_expanded_prefix(
+        const std::vector<core::contracts::ListingViewRow>& compact_rows, std::size_t compact_prefix,
+        bool expand_unknown_bytes) {
+        if (!expand_unknown_bytes)
+            return compact_prefix;
+        auto expanded = compact_prefix;
+        for (std::size_t index{}; index < compact_prefix; ++index) {
+            const auto& row = compact_rows[index];
+            if (row.kind == core::contracts::ListingViewRowKind::unknown_bytes && row.byte_length > 1U)
+                expanded += static_cast<std::size_t>(row.byte_length - 1U);
+        }
+        return expanded;
+    }
+
+    /// Maps a selected compact row to the matching absolute local row in expanded-byte mode.
+    [[nodiscard]] static std::size_t listing_view_expanded_position(
+        const std::vector<core::contracts::ListingViewRow>& compact_rows, std::size_t compact_position,
+        const core::Address& address, bool expand_unknown_bytes) {
+        auto expanded = listing_view_expanded_prefix(compact_rows, compact_position, expand_unknown_bytes);
+        if (expand_unknown_bytes && compact_position < compact_rows.size()) {
+            const auto& row = compact_rows[compact_position];
+            if (row.kind == core::contracts::ListingViewRowKind::unknown_bytes && address.space == row.address.space &&
+                address.offset >= row.address.offset && address.offset - row.address.offset < row.byte_length)
+                expanded += static_cast<std::size_t>(address.offset - row.address.offset);
+        }
+        return expanded;
+    }
+
+    /// Returns the address of a compact row after accounting for byte expansion when the selected row is a gap.
+    [[nodiscard]] static core::Address listing_view_expanded_row_address(
+        const std::vector<core::contracts::ListingViewRow>& compact_rows, std::size_t compact_position,
+        const core::Address& address, bool expand_unknown_bytes) {
+        if (compact_position >= compact_rows.size())
+            return address;
+        const auto& row = compact_rows[compact_position];
+        if (expand_unknown_bytes && row.kind == core::contracts::ListingViewRowKind::unknown_bytes &&
+            address.space == row.address.space && address.offset >= row.address.offset &&
+            address.offset - row.address.offset < row.byte_length)
+            return address;
+        return row.address;
+    }
+
     /// Copies one complete address bucket through bounded pages so callers do not retain a project-wide index.
     /// @param address Exact source or target address whose rows are requested.
     /// @param source True to query the source index; false to query the target index.
@@ -3640,11 +4409,11 @@ private:
         return result;
     }
 
-    /// Materializes a legacy whole-collection result by consuming one stable provider page at a time.
-    /// @tparam Row Owned row family returned by the requested enumeration.
-    /// @param kind Collection identity exposed by the semantic project-query contract.
-    /// @param operation Stable operation name used if the copy-returning API cannot report a query failure.
-    /// @return Every row in provider order, or an empty vector after logging a page or integrity failure.
+    /// Materializes a project-model collection by consuming bounded canonical pages.
+    /// @tparam Row Owned row family returned by the enumeration.
+    /// @param kind Collection family exposed by the project-query contract.
+    /// @param operation Stable operation name used when logging a failed read.
+    /// @return Every row in provider order, or an empty vector after a page or integrity failure.
     template <typename Row>
     [[nodiscard]] std::vector<Row> read_all_enumeration_rows(core::contracts::ProjectModelEnumerationKind kind,
                                                              std::string_view operation) const {
@@ -3655,70 +4424,6 @@ private:
             return {};
         }
         std::vector<Row> result;
-        if (kind == core::contracts::ProjectModelEnumerationKind::symbols ||
-            kind == core::contracts::ProjectModelEnumerationKind::data_types ||
-            kind == core::contracts::ProjectModelEnumerationKind::data_type_files) {
-            constexpr std::size_t migration_page_size{512U};
-            std::string cursor;
-            std::string import_id;
-            std::string format_id;
-            std::optional<std::size_t> expected_total;
-            std::size_t offset{};
-            bool first_page = true;
-            bool migration_pages_available{};
-            while (first_page || (expected_total && offset < *expected_total)) {
-                auto page = snapshot->project_model_migration_enumeration_page_after_source_id(
-                    {kind}, cursor, offset, migration_page_size);
-                if (!page) {
-                    if (first_page && (page.error().code == core::DiagnosticCode::unsupported ||
-                                       page.error().code == core::DiagnosticCode::resource_unavailable))
-                        break;
-                    log_entity_query_failure(operation, page.error());
-                    return {};
-                }
-                first_page = false;
-                migration_pages_available = true;
-                if (!expected_total) {
-                    expected_total = page->total_count;
-                    import_id = page->import_id;
-                    format_id = page->format_id;
-                } else if (page->total_count != *expected_total || page->import_id != import_id ||
-                           page->format_id != format_id) {
-                    log_entity_query_failure(operation, core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "Typed migration enumeration changed its pinned import identity"));
-                    return {};
-                }
-                if (const auto valid = core::contracts::validate_project_model_migration_enumeration_page(
-                        *page, kind, offset, cursor, migration_page_size, expected_total);
-                    !valid) {
-                    log_entity_query_failure(operation, valid.error());
-                    return {};
-                }
-                auto* rows = std::get_if<std::vector<Row>>(&page->rows);
-                if (rows == nullptr) {
-                    log_entity_query_failure(operation, core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "Typed migration enumeration returned a different project-model row family"));
-                    return {};
-                }
-                if (rows->empty())
-                    break;
-                offset += rows->size();
-                cursor = std::move(page->next_source_id);
-                result.insert(result.end(), std::make_move_iterator(rows->begin()),
-                              std::make_move_iterator(rows->end()));
-            }
-            if (migration_pages_available) {
-                if (!expected_total || offset != *expected_total || result.size() != *expected_total) {
-                    log_entity_query_failure(operation, core::Error::make(
-                        core::DiagnosticCode::event_corrupt,
-                        "Typed migration enumeration did not cover its declared family total"));
-                    return {};
-                }
-                return result;
-            }
-        }
         std::size_t offset{};
         std::optional<std::size_t> expected_total;
         while (!expected_total || offset < *expected_total) {
@@ -3729,8 +4434,7 @@ private:
                 return {};
             }
             if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-                    *page, kind, offset, core::contracts::maximum_project_model_enumeration_page_size,
-                    expected_total);
+                    *page, kind, offset, core::contracts::maximum_project_model_enumeration_page_size, expected_total);
                 !valid) {
                 log_entity_query_failure(operation, valid.error());
                 return {};
@@ -3750,13 +4454,14 @@ private:
 
     /// Replays one authoritative full-state event through the canonical reducer and returns its single typed row.
     /// @tparam Row Typed project-model record reconstructed from the event.
-    /// @tparam Reader Selector that reads the matching detached projection collection.
+    /// @tparam Reader Legacy selector retained at call sites while consumers move to direct typed decoding.
     /// @param event Verified event selected by the revision-pinned SQLite index.
     /// @param reader Collection selector that preserves the software-model reducer's decoding rules.
     /// @return Exactly one decoded row, or the reducer/integrity error when the event is invalid.
     template <typename Row, typename Reader>
     [[nodiscard]] static core::Result<Row> decode_entity_row(const core::events::EventEnvelope& event,
                                                              Reader&& reader) {
+        static_cast<void>(reader);
         SoftwareModelProjection decoded{event.project};
         core::Result<void> applied;
         {
@@ -3779,7 +4484,28 @@ private:
         }
         if (!applied)
             return std::unexpected(applied.error());
-        auto rows = std::invoke(std::forward<Reader>(reader), decoded);
+        // A committed entity event contains one canonical row. Calling the public collection getters here would
+        // route through read_all_enumeration_rows(), pin a new projection snapshot, and emit one snapshot per row.
+        // Decode directly from the detached reducer state instead; this keeps bounded SQL pages from turning into
+        // thousands of nested snapshots while preserving the same reducer semantics.
+        const auto context = decoded.query_context();
+        std::vector<Row> rows;
+        if constexpr (std::same_as<Row, core::Instruction>)
+            rows = model_query::SoftwareModelQuery::instructions(context);
+        else if constexpr (std::same_as<Row, core::FunctionSnapshot>)
+            rows = model_query::SoftwareModelQuery::functions(context);
+        else if constexpr (std::same_as<Row, core::DataObject>)
+            rows = model_query::SoftwareModelQuery::data_objects(context);
+        else if constexpr (std::same_as<Row, core::Symbol>)
+            rows = model_query::SoftwareModelQuery::symbols(context);
+        else if constexpr (std::same_as<Row, core::MemoryRegion>)
+            rows = model_query::SoftwareModelQuery::memory_regions(context);
+        else if constexpr (std::same_as<Row, core::DataTypeDescriptor>)
+            rows = model_query::SoftwareModelQuery::data_types(context);
+        else if constexpr (std::same_as<Row, core::DataTypeFileBinding>)
+            rows = model_query::SoftwareModelQuery::data_type_files(context);
+        else
+            static_assert(!sizeof(Row), "Unsupported project-model entity row type");
         if (rows.size() != 1U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt,
@@ -3861,13 +4587,13 @@ private:
                     continue;
                 }
                 const auto owner = current->first;
-                auto scopes = current->second;
-                scopes.erase(metadata->scope_start);
-                ++current;
-                if (scopes.empty())
+                if (current->second.size() == 1U) {
+                    ++current;
                     erase_row(listing_chunk_scopes_, owner, journal);
-                else
-                    replace_row(listing_chunk_scopes_, owner, std::move(scopes), journal);
+                } else {
+                    erase_member(current->second, metadata->scope_start, journal);
+                    ++current;
+                }
             }
         };
 
@@ -3877,48 +4603,38 @@ private:
             return {};
         }
 
-        if (!object_store_)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable,
-                "Project replay cannot resolve an instruction chunk without its object store"));
-        auto chunk = listing::load_instruction_chunk(*object_store_, event);
-        if (!chunk)
-            return std::unexpected(chunk.error());
         std::vector<core::Instruction> instructions;
-        if (!reference_store_)
-            instructions.reserve(chunk->records().size());
-        for (const auto& record : chunk->records()) {
-            if (reference_store_) {
-                // Durable projects validate snapshot boundaries and flow fields in the SQLite event transaction.
-                // Keep replay lazy by checking only that the required compatibility extension exists here; decoding
-                // every extension into a temporary Instruction would expand the whole chunk just to discard it.
-                if (const auto payload = listing::listing_snapshot_payload(record); !payload)
-                    return std::unexpected(payload.error());
-                // Preserve the legacy map's last-writer rule without constructing a temporary Instruction value.
-                const core::Address address{address_space, record.address_offset};
-                erase_row(instructions_, address, journal);
-                erase_row(instruction_sequences_, address, journal);
-                continue;
-            }
-            auto payload = listing::listing_snapshot_payload(record);
-            if (!payload)
-                return std::unexpected(payload.error());
-            auto instruction = listing::decode_listing_snapshot(*payload, record.provenance);
-            if (!instruction)
-                return std::unexpected(instruction.error());
-            if (instruction->key.address.space.name() != metadata->owner.address_space ||
-                instruction->key.address.offset != record.address_offset || instruction->length != record.length)
+        if (!reference_store_) {
+            if (!object_store_)
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt,
-                    "Instruction chunk snapshot disagrees with its candidate boundary record"));
-            instructions.push_back(std::move(*instruction));
+                    core::DiagnosticCode::resource_unavailable,
+                    "Project replay cannot resolve an instruction chunk without its object store"));
+            auto chunk = listing::load_instruction_chunk(*object_store_, event);
+            if (!chunk)
+                return std::unexpected(chunk.error());
+            instructions.reserve(chunk->records().size());
+            for (const auto& record : chunk->records()) {
+                auto payload = listing::listing_snapshot_payload(record);
+                if (!payload)
+                    return std::unexpected(payload.error());
+                auto instruction = listing::decode_listing_snapshot(*payload, record.provenance);
+                if (!instruction)
+                    return std::unexpected(instruction.error());
+                if (instruction->key.address.space.name() != metadata->owner.address_space ||
+                    instruction->key.address.offset != record.address_offset || instruction->length != record.length)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Instruction chunk snapshot disagrees with its candidate boundary record"));
+                instructions.push_back(std::move(*instruction));
+            }
         }
         if (metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope) {
             erase_owned_rows();
             erase_scope_ownership();
         }
-        // Persistent projects resolve immutable chunks from SQLite and object storage, so retaining their decoded
-        // instructions here would turn one bounded publication page back into an unbounded project-wide map.
+        // SQLite has already loaded and validated this immutable chunk in the same durable event transaction.
+        // Persistent projects query it on demand, so repeating that full record walk here only duplicates the work;
+        // detached reducers still decode into their bounded local view below.
         if (!reference_store_) {
             // Detached reducers have no durable query provider and keep the local view needed by isolated callers.
             for (auto& instruction : instructions) {
@@ -3927,11 +4643,12 @@ private:
                 replace_row(instruction_sequences_, address, event.global_sequence, journal);
             }
         }
-        auto scopes = listing_chunk_scopes_.contains(metadata->owner)
-                          ? listing_chunk_scopes_.at(metadata->owner)
-                          : std::set<std::uint64_t>{};
-        scopes.insert(metadata->scope_start);
-        replace_row(listing_chunk_scopes_, metadata->owner, std::move(scopes), journal);
+        auto owner_scopes = listing_chunk_scopes_.find(metadata->owner);
+        if (owner_scopes == listing_chunk_scopes_.end()) {
+            replace_row(listing_chunk_scopes_, metadata->owner, std::set<std::uint64_t>{}, journal);
+            owner_scopes = listing_chunk_scopes_.find(metadata->owner);
+        }
+        insert_member(owner_scopes->second, metadata->scope_start, journal);
         return {};
     }
 
@@ -4799,6 +5516,8 @@ private:
     std::shared_ptr<storage::SqliteEntityQuery> pinned_entity_query_;
     /// Listing manifest and current-scope cache pinned to this snapshot's exact project revision.
     std::shared_ptr<storage_listing::SqliteListingQuery> pinned_listing_query_;
+    /// Shared, revision-keyed semantic Listing-row cache retained across independent RPC query snapshots.
+    std::shared_ptr<ListingViewRowsCache> listing_view_rows_cache_{std::make_shared<ListingViewRowsCache>()};
     /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.
     std::optional<core::Error> reference_query_error_;
     /// Snapshot creation failure retained so listing reads do not report mixed active publications.

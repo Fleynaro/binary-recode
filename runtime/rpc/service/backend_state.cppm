@@ -21,6 +21,21 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
+/// Finds the first stable function at an entry in the canonical entry-ordered function snapshot.
+/// @param functions Functions ordered by entry address and entity identity.
+/// @param entry Entry address to resolve.
+/// @return The first matching vector index, preserving the former map's duplicate-entry choice.
+[[nodiscard]] inline std::optional<std::size_t> find_function_index_by_entry(
+    const std::vector<core::FunctionSnapshot>& functions, const core::Address& entry) noexcept {
+    const auto found = std::lower_bound(functions.begin(), functions.end(), entry,
+                                        [](const core::FunctionSnapshot& function, const core::Address& address) {
+                                            return function.key.entry < address;
+                                        });
+    if (found == functions.end() || found->key.entry != entry)
+        return std::nullopt;
+    return static_cast<std::size_t>(found - functions.begin());
+}
+
 /// Marks serialized RPC waiters whose awaited decompiler worker may need the backend state lock to publish its result.
 /// The waiter's release/acquire counter lets a source publisher borrow immutable request state without waiting on a
 /// lock held by the RPC that cannot return until the worker completes.
@@ -90,6 +105,8 @@ private:
         std::shared_ptr<const core::contracts::IProjectQuery> project_query;
         /// Projected function records owned or indexed by this value.
         std::vector<core::FunctionSnapshot> functions;
+        /// Total function rows in SQLite; `functions` retains only a fixed-size front-page working set.
+        std::size_t project_function_count{};
         /// Decoded instructions that make up the represented function or range.
         std::vector<core::Instruction> instructions;
         /// Canonical symbol snapshots used by global lookup and address-backed Listing queries.
@@ -102,10 +119,6 @@ private:
         std::vector<ListingRow> listing_rows;
         /// Unknown mapped-byte runs kept as bounded descriptors instead of one resident row per byte.
         std::vector<recode::runtime::rpc::service::ListingUnknownSpan> listing_unknown_spans;
-        /// Instruction locations indexed for listing lookup.
-        std::vector<std::size_t> instruction_positions;
-        /// Map from function entry addresses to their positions in the function vector.
-        std::map<core::Address, std::size_t> function_index_by_entry;
         /// Mapping from function identities to their listing instruction positions.
         std::vector<std::vector<std::size_t>> function_instruction_indices;
         /// Identity of the binary image loaded into the project.
@@ -143,6 +156,62 @@ private:
         std::uint64_t service_timestamp{};
     };
 
+    /// Keeps a fixed recent window of generated-function IDs for bounded source-tree publication.
+    /// Large projects never retain one presentation marker per project function in RAM.
+    class MaterializedFunctionIds final {
+    public:
+        /// Maximum number of recent identities retained for generated function files.
+        static constexpr std::size_t maximum_size{512U};
+
+        /// Records a newly materialized function and evicts the oldest identity when the window is full.
+        /// @param identity Stable project function ID whose source pair was published.
+        void insert(std::string identity) {
+            std::scoped_lock lock{mutex_};
+            if (!identities_.insert(identity).second)
+                return;
+            order_.push_back(std::move(identity));
+            while (order_.size() > maximum_size) {
+                identities_.erase(order_.front());
+                order_.pop_front();
+            }
+        }
+
+        /// Checks whether a function source pair is known to be materialized in the current revision.
+        /// @param identity Stable project function ID.
+        /// @return True when the identity remains in the recent window.
+        [[nodiscard]] bool contains(std::string_view identity) const {
+            std::scoped_lock lock{mutex_};
+            return identities_.contains(std::string{identity});
+        }
+
+        /// Removes one identity and its order entry after its source becomes stale.
+        /// @param identity Stable project function ID.
+        void erase(std::string_view identity) {
+            std::scoped_lock lock{mutex_};
+            const std::string key{identity};
+            identities_.erase(key);
+            std::erase(order_, key);
+        }
+
+        /// Releases the bounded window when the project or source revision changes.
+        void clear() {
+            std::scoped_lock lock{mutex_};
+            identities_.clear();
+            order_.clear();
+        }
+
+        /// Returns a stable copy of at most 512 recent function IDs.
+        [[nodiscard]] std::vector<std::string> snapshot() const {
+            std::scoped_lock lock{mutex_};
+            return {order_.begin(), order_.end()};
+        }
+
+    private:
+        mutable std::mutex mutex_;
+        std::set<std::string> identities_;
+        std::deque<std::string> order_;
+    };
+
     /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
     struct BackendSourceState final {
         /// Holds one recovered ABI together with the source revision whose native output supplied it.
@@ -175,6 +244,8 @@ private:
         std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
         /// Native prototypes recovered for function metadata, keyed by stable function ID and source revision.
         std::map<std::string, CachedFunctionSignature> recovered_function_signatures;
+        /// Protects process-local name maps while parallel workers publish artifacts and RPCs edit symbol names.
+        mutable std::shared_mutex symbol_names_mutex;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.
@@ -204,7 +275,7 @@ private:
         /// Failures retained so callers can distinguish partial output from active generation.
         std::vector<source::SourceTreeGenerationError> generation_errors;
         /// Function source/header pairs already published in the current source revision.
-        std::set<std::string> materialized_function_ids;
+        MaterializedFunctionIds materialized_function_ids;
     };
 
  } // namespace recode::runtime::rpc::service

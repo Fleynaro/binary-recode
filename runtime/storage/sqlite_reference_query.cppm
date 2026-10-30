@@ -1,6 +1,7 @@
 // Module purpose: This module reads the unified SQLite reference projection in both address directions and in bounded
 // batches. It keeps reference payloads on disk between queries while giving Listing and analyzers typed, revision-aware
-// copies only for the rows they requested.
+// copies only for the rows they requested. Incoming Listing previews probe at most nine indexed rows per destination,
+// leaving exact high-fan-in counts to the on-demand XREF detail RPC.
 export module recode.runtime.storage.sqlite_reference_query;
 
 import std;
@@ -253,12 +254,29 @@ namespace telemetry = recode::observability::telemetry;
 /// Builds a source- or destination-address count statement while excluding inferred fallthrough rows.
 /// @param direction Indexed address column name selected by the typed query method.
 /// @return SQL that uses the corresponding composite address index.
+[[nodiscard]] std::string superseded_listing_flow_filter_sql() {
+    const auto kinds = control_flow_reference_kind_values_sql();
+    // A migrated analyzer may also publish the decoded machine-code branch/call. When the active Listing
+    // candidate has the same endpoints, its flow row is canonical for XREF presentation, even if the imported
+    // row classifies that route differently. Preserve user-created references and all non-flow analyzer rows.
+    return " AND NOT (r.producer_id<>'listing_flow_projection' AND r.origin<>'user_defined' AND r.kind IN (" + kinds +
+           ") AND EXISTS (SELECT 1 FROM references_projection AS listing_flow "
+           "INDEXED BY references_projection_source_flow_key WHERE "
+           "listing_flow.producer_id='listing_flow_projection' AND "
+           "listing_flow.source_space_id=r.source_space_id AND "
+           "listing_flow.source_address_key=r.source_address_key AND "
+           "listing_flow.target_space_id=r.target_space_id AND "
+           "listing_flow.target_address_key=r.target_address_key AND "
+           "listing_flow.target_address_key<>X'' AND listing_flow.kind IN (" + kinds + ")))";
+}
+
 [[nodiscard]] std::string count_sql(std::string_view direction) {
     return "SELECT COUNT(*) FROM references_projection AS r WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id "
            "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
            "h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
            "_space_id=? AND r." + std::string{direction} +
-           "_address_key=? AND (kind<>? OR origin='user_defined');";
+           "_address_key=? AND (kind<>? OR origin='user_defined')" +
+           (direction == "target" ? superseded_listing_flow_filter_sql() : std::string{}) + ";";
 }
 
 /// Builds one bounded, deterministically ordered page for a source or destination address.
@@ -272,7 +290,8 @@ namespace telemetry = recode::observability::telemetry;
            "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
            "_space_id=? AND r." + std::string{direction} +
            "_address_key=? AND (r.kind<>? OR r.origin='user_defined') "
-           "ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT ? OFFSET ?;";
+           + (direction == "target" ? superseded_listing_flow_filter_sql() : std::string{}) +
+           " ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT ? OFFSET ?;";
 }
 
 } // namespace recode::runtime::storage::reference_query_detail
@@ -334,15 +353,16 @@ public:
             [&](const SqliteReferenceQuery& reader) { return reader.page("target", target, offset, limit); });
     }
 
-    /// Reads one bounded page for each requested destination using one windowed SQLite query.
+    /// Reads one bounded page for each requested destination using one set-oriented SQLite query.
     /// @param targets Unique or repeated target addresses whose XREF pages are requested in input order.
     /// @param offset Zero-based page offset shared by all targets.
     /// @param limit Maximum number of rows per target, capped at 64 for bounded Listing responses.
-    /// @return Aligned pages and counts, or a validation, SQLite, or row-decoding error.
+    /// @return Aligned pages; the eight-row Listing preview reports a lower bound when a ninth row is found.
+    /// Otherwise page counts are exact, or the first validation, SQLite, or row-decoding error.
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages_to(std::span<const core::Address> targets, std::size_t offset, std::size_t limit) const {
         return with_reader(
-            [&](const SqliteReferenceQuery& reader) { return reader.pages("target", targets, offset, limit); });
+            [&](const SqliteReferenceQuery& reader) { return reader.pages("target", targets, offset, limit, false); });
     }
 
     /// Reads one bounded page for each requested source using one windowed SQLite query.
@@ -353,7 +373,33 @@ public:
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages_from(std::span<const core::Address> sources, std::size_t offset, std::size_t limit) const {
         return with_reader(
-            [&](const SqliteReferenceQuery& reader) { return reader.pages("source", sources, offset, limit); });
+            [&](const SqliteReferenceQuery& reader) { return reader.pages("source", sources, offset, limit, false); });
+    }
+
+    /// Reads bounded control-flow references for each target through the reverse SQLite index.
+    /// Unlike the general XREF preview, data references are excluded inside SQLite before window totals are computed.
+    /// @param targets Target addresses whose incoming call/jump references are requested.
+    /// @param offset Zero-based page offset shared by every target.
+    /// @param limit Maximum control-flow rows copied per target, capped at 64.
+    /// @return Aligned pages and exact control-flow totals, or the first validation, SQLite, or decoding error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    flow_pages_to(std::span<const core::Address> targets, std::size_t offset, std::size_t limit) const {
+        return with_reader([&](const SqliteReferenceQuery& reader) {
+            return reader.pages("target", targets, offset, limit, true);
+        });
+    }
+
+    /// Reads bounded control-flow references for each source through the forward SQLite index.
+    /// Data references are excluded inside SQLite before window totals are computed.
+    /// @param sources Source addresses whose outgoing call/jump references are requested.
+    /// @param offset Zero-based page offset shared by every source.
+    /// @param limit Maximum control-flow rows copied per source, capped at 64.
+    /// @return Aligned pages and exact control-flow totals, or the first validation, SQLite, or decoding error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    flow_pages_from(std::span<const core::Address> sources, std::size_t offset, std::size_t limit) const {
+        return with_reader([&](const SqliteReferenceQuery& reader) {
+            return reader.pages("source", sources, offset, limit, true);
+        });
     }
 
 private:
@@ -405,7 +451,7 @@ private:
         return result;
     }
 
-    /// Runs one windowed indexed batch in either source or target direction.
+    /// Runs one indexed batch in either source or target direction, with a bounded fast path for Listing previews.
     /// @param direction Either `source` or `target`, selected only by the typed public methods.
     /// @param addresses Addresses whose matching references are requested in input order.
     /// @param offset Zero-based page offset shared by every address.
@@ -413,7 +459,7 @@ private:
     /// @return Aligned bounded pages, or the validation, SQLite, or row-decoding error.
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages(std::string_view direction, std::span<const core::Address> addresses, std::size_t offset,
-          std::size_t limit) const {
+          std::size_t limit, bool control_flow_only) const {
         constexpr std::size_t maximum_batch_targets{1024U};
         constexpr std::size_t maximum_page_size{64U};
         if (addresses.size() > maximum_batch_targets || limit == 0U || limit > maximum_page_size ||
@@ -421,6 +467,11 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Reference batch requires 1 through 64 rows and no more than 1,024 addresses"));
+        // Listing requests eight incoming-reference previews at a time. Probe one additional indexed row to detect
+        // truncation, but leave exact counts to the XREF detail RPC: high-fan-in targets can have many thousands of
+        // active references, and counting all of them for every viewport page made ordinary scrolling expensive.
+        if (!control_flow_only && direction == "target" && offset == 0U && limit == 8U)
+            return target_preview_pages(addresses);
         std::vector<core::ReferencePage> pages;
         pages.reserve(addresses.size());
         for (std::size_t index = 0; index < addresses.size(); ++index)
@@ -431,32 +482,60 @@ private:
         std::string sql{"WITH requested(ordinal,space_id,address_key) AS (VALUES "};
         std::vector<SqliteParameter> values;
         values.reserve(addresses.size() * 2U + 3U);
+        // A body batch normally uses one address space for every instruction. Resolve that space once per distinct
+        // name rather than preparing the same address-space lookup for every source address in the batch.
+        std::map<std::string, std::int64_t, std::less<>> address_space_ids;
         for (std::size_t index = 0; index < addresses.size(); ++index) {
             if (index != 0U)
                 sql.push_back(',');
             sql += "(" + std::to_string(index) + ",?,?)";
-            const auto space_id = lookup_reference_address_space_id(*connection_, addresses[index].space.name());
-            if (!space_id)
-                return std::unexpected(space_id.error());
-            values.push_back(*space_id ? **space_id : std::int64_t{0});
+            const auto space_name = addresses[index].space.name();
+            auto space_id = address_space_ids.find(space_name);
+            if (space_id == address_space_ids.end()) {
+                const auto resolved = lookup_reference_address_space_id(*connection_, space_name);
+                if (!resolved)
+                    return std::unexpected(resolved.error());
+                const auto [inserted, unused] = address_space_ids.emplace(
+                    space_name, *resolved ? **resolved : std::int64_t{0});
+                static_cast<void>(unused);
+                space_id = inserted;
+            }
+            values.push_back(space_id->second);
             values.push_back(packed_reference_address_key(addresses[index].offset));
         }
         sql += "), ranked AS (SELECT requested.ordinal, COUNT(*) OVER (PARTITION BY requested.ordinal) AS total_count, ";
         sql += "ROW_NUMBER() OVER (PARTITION BY requested.ordinal ORDER BY r.order_sequence,r.order_index,r.entity_id) AS row_number, ";
         sql += reference_query_detail::reference_columns();
-        sql += " FROM references_projection AS r "
-               "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+        // Keep the bounded request set as the outer loop and force the composite address index for each lookup.
+        // Without this join order SQLite may scan the entire references_projection table, even though each requested
+        // address has an indexed source/target key. On GTA5 that planner choice made a 311-address batch take 8.5s;
+        // indexed probes for the same addresses took under 8ms.
+        sql += " FROM requested CROSS JOIN references_projection AS r INDEXED BY ";
+        if (control_flow_only)
+            sql += direction == "source" ? "references_projection_source_flow_key "
+                                          : "references_projection_target_flow_key ";
+        else
+            sql += direction == "source" ? "references_projection_source_key "
+                                          : "references_projection_target_key ";
+        sql += "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
                "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
-               "JOIN requested ON r.";
+               "WHERE r.";
         sql += direction;
         sql += "_space_id=requested.space_id AND r.";
         sql += direction;
-        sql += "_address_key=requested.address_key WHERE r.";
+        sql += "_address_key=requested.address_key AND r.";
         sql += direction;
         sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
                "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
-               "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')) "
-               "SELECT ordinal,total_count,";
+               "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')";
+        if (direction == "target" || control_flow_only)
+            sql += reference_query_detail::superseded_listing_flow_filter_sql();
+        if (control_flow_only) {
+            sql += " AND r.target_address_key<>X'' AND r.kind IN (";
+            sql += control_flow_reference_kind_values_sql();
+            sql.push_back(')');
+        }
+        sql += ") SELECT ordinal,total_count,";
         sql += reference_query_detail::reference_row_column_names();
         // query_text_rows binds every argument as TEXT, while a window expression has no column affinity. Convert
         // page boundaries explicitly so SQLite applies numeric ordering to row_number instead of storage-class order.
@@ -488,6 +567,122 @@ private:
             page.total_count = static_cast<std::size_t>(*total);
             page.references.push_back(std::move(*decoded));
         }
+        return pages;
+    }
+
+    /// Reads exact target counts with a grouped index lookup, then selects only the first eight typed rows per target.
+    /// @param targets Unique or repeated requested destination addresses in caller order.
+    /// @return Aligned exact-count pages, or the first SQLite/row-decoding error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    target_preview_pages(std::span<const core::Address> targets) const {
+        constexpr std::size_t maximum_batch_targets{1024U};
+        constexpr std::size_t maximum_union_pages{128U};
+        std::vector<core::ReferencePage> pages;
+        pages.reserve(targets.size());
+        for (std::size_t index{}; index < targets.size(); ++index)
+            pages.push_back(core::ReferencePage{0U, 0U, {}});
+        if (targets.empty())
+            return pages;
+        if (targets.size() > maximum_batch_targets)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Reference preview batch exceeds 1,024 targets"));
+        telemetry::Span preview_span{"storage.sqlite_reference_query.target_preview",
+                                     telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        preview_span.attribute("recode.storage.sqlite.reference_preview.target_count",
+                               static_cast<std::int64_t>(targets.size()));
+        preview_span.attribute("recode.storage.sqlite.reference_preview.visible_limit", std::int64_t{8});
+        preview_span.attribute("recode.storage.sqlite.reference_preview.truncation_probe_limit", std::int64_t{9});
+
+        std::map<std::string, std::int64_t, std::less<>> address_spaces;
+        std::vector<std::int64_t> space_ids;
+        std::vector<std::array<std::byte, 8U>> address_keys;
+        space_ids.reserve(targets.size());
+        address_keys.reserve(targets.size());
+        for (const auto& target : targets) {
+            auto found = address_spaces.find(target.space.name());
+            if (found == address_spaces.end()) {
+                const auto selected = lookup_reference_address_space_id(*connection_, target.space.name());
+                if (!selected)
+                    return std::unexpected(selected.error());
+                found = address_spaces.emplace(target.space.name(), *selected ? **selected : std::int64_t{0}).first;
+            }
+            space_ids.push_back(found->second);
+            address_keys.push_back(packed_reference_address_key(target.offset));
+        }
+
+        // SQLite caps compound SELECTs at 500 terms. Four bounded statements cover the largest 512-row Listing page
+        // while still avoiding one statement, connection operation, and sort per visible row. The ninth result is a
+        // truncation probe and is deliberately not decoded into the returned preview.
+        for (std::size_t batch_start{}; batch_start < targets.size(); batch_start += maximum_union_pages) {
+            const auto batch_end = std::min(targets.size(), batch_start + maximum_union_pages);
+            std::string sql{"WITH "};
+            std::vector<SqliteParameter> values;
+            values.reserve((batch_end - batch_start) * 3U);
+            for (std::size_t index = batch_start; index < batch_end; ++index) {
+                if (index != batch_start)
+                    sql.push_back(',');
+                sql += "page" + std::to_string(index - batch_start) + " AS (SELECT " + std::to_string(index) + ",";
+                sql += reference_query_detail::reference_columns();
+                sql += ",r.order_sequence AS preview_order_sequence,r.order_index AS preview_order_index,";
+                sql += "r.entity_id AS preview_entity_id";
+                sql += " FROM references_projection AS r "
+                       "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+                       "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+                       "WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id FROM reference_scope_heads AS h WHERE "
+                       "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND "
+                       "r.target_space_id=? AND r.target_address_key=? AND r.target_address_key<>X'' AND "
+                       "(r.kind<>? OR r.origin='user_defined')";
+                sql += reference_query_detail::superseded_listing_flow_filter_sql();
+                sql += " ";
+                sql +=
+                       "ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT 9)";
+                values.push_back(space_ids[index]);
+                values.push_back(address_keys[index]);
+                values.push_back(std::to_string(std::to_underlying(core::ReferenceKind::fallthrough)));
+            }
+            sql += " SELECT * FROM page0";
+            for (std::size_t index = batch_start + 1U; index < batch_end; ++index)
+                sql += " UNION ALL SELECT * FROM page" + std::to_string(index - batch_start);
+            sql += " ORDER BY 1,31,32,33;";
+            const auto rows = connection_->query_parameter_rows(sql, values);
+            if (!rows)
+                return std::unexpected(rows.error());
+            for (const auto& row : *rows) {
+                if (row.size() < 33U)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "SQLite target preview batch returned a malformed row"));
+                const auto ordinal = reference_query_detail::parse_unsigned(row[0U], "reference preview ordinal");
+                if (!ordinal || *ordinal < batch_start || *ordinal >= batch_end)
+                    return std::unexpected(ordinal ? core::Error::make(
+                                                        core::DiagnosticCode::event_corrupt,
+                                                        "SQLite target preview ordinal is outside its batch")
+                                                   : ordinal.error());
+                auto& page = pages[static_cast<std::size_t>(*ordinal)];
+                if (page.references.size() == 8U) {
+                    page.total_count = 8U;
+                    page.total_count_is_exact = false;
+                    continue;
+                }
+                auto decoded = reference_query_detail::decode_reference(row, 1U);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                page.references.push_back(std::move(*decoded));
+            }
+        }
+        std::size_t preview_rows{};
+        std::size_t truncated_target_count{};
+        for (auto& page : pages) {
+            preview_rows += page.references.size();
+            if (page.total_count_is_exact)
+                page.total_count = page.references.size();
+            else
+                ++truncated_target_count;
+        }
+        preview_span.attribute("recode.storage.sqlite.reference_preview.returned_rows",
+                               static_cast<std::int64_t>(preview_rows));
+        preview_span.attribute("recode.storage.sqlite.reference_preview.truncated_target_count",
+                               static_cast<std::int64_t>(truncated_target_count));
+        preview_span.result("bounded_preview_ready");
         return pages;
     }
 

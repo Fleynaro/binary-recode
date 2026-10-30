@@ -312,6 +312,8 @@ struct PrototypeParameterDescription {
     std::vector<Storage> storage_pieces;
     /// Marks storage as a pointer to the logical value, matching Ghidra's `ParameterPieces::indirectstorage`.
     bool indirect_storage{};
+    /// Marks this input as the implicit object receiver, even when the selected ABI model does not infer it.
+    bool this_pointer{};
 };
 
 /// Describes a function prototype independently of compiler-spec XML.

@@ -118,13 +118,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "parameter");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), first_parameter_id);
 
-    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                    .count();
+    const auto previous_source_run_id = latest_function_source_run_id(function_id);
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", first_parameter_id}, {"newName", "renamedObject"}}));
     EXPECT_EQ(renamed.at("entityId").string(), first_parameter_id);
-    static_cast<void>(wait_for_function_source_task_after(function_id, rename_requested_after_unix_ms));
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_source_run_id));
     std::ifstream generated_source_stream(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_source_stream);
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
@@ -872,6 +870,78 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     });
     ASSERT_NE(global, source_map.at("entries").array().end());
     const auto image = image_id();
+
+    // A selected global type should resolve through one editor line and its SQLite type-file membership.
+    const auto typed_global = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.player_kind"}, {"targetKind", "global"}}));
+    ASSERT_EQ(typed_global.at("entityId").string(), global_id);
+    const auto marker = "// <recode-global id=\"" + global_id + "\">";
+    std::optional<std::pair<std::int64_t, std::string>> selected_declaration;
+    {
+        std::ifstream global_header(global_file->at("absolutePath").string(), std::ios::binary);
+        ASSERT_TRUE(global_header);
+        std::int64_t line_number{};
+        std::string line;
+        while (std::getline(global_header, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line == marker) {
+                if (!std::getline(global_header, line))
+                    break;
+                ++line_number;
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                selected_declaration.emplace(line_number, line);
+                break;
+            }
+            ++line_number;
+        }
+    }
+    ASSERT_TRUE(selected_declaration);
+    JsonValue selected_global_map{nullptr};
+    {
+        telemetry::SpanCaptureScope captured_selected_map;
+        selected_global_map = service().handle(
+            "source/map",
+            object({{"documentPath", global_file->at("absolutePath")},
+                    {"globalId", global_id},
+                    {"globalLine", selected_declaration->first},
+                    {"globalDeclarationText", selected_declaration->second}}));
+        const auto selected_span = std::ranges::find(captured_selected_map.spans(), "rpc.source.map",
+                                                     &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(selected_span, captured_selected_map.spans().end());
+        const auto lookup = std::ranges::find_if(selected_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.rpc.source.map.global_declaration_lookup";
+        });
+        ASSERT_NE(lookup, selected_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::string>(lookup->value));
+        EXPECT_EQ(std::get<std::string>(lookup->value), "cursor_line_hint");
+    }
+    const auto selected_type = std::ranges::find_if(selected_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityId").string() == global_id && entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(selected_type, selected_global_map.at("entries").array().end());
+    EXPECT_EQ(selected_type->at("typeId").string(), "type.player_kind");
+    EXPECT_EQ(selected_type->at("definitionTypeId").string(), "type.player_kind");
+    ASSERT_TRUE(selected_type->find("definitionTypePath"));
+    EXPECT_EQ(selected_type->at("definitionTypePath").string(), "types/player.h");
+    const auto selected_type_range = selected_type->at("range");
+    const auto resolved_selected_type = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", global_file->at("absolutePath")},
+                {"line", selected_type_range.at("startLine").integer()},
+                {"character", selected_type_range.at("startCharacter")},
+                {"globalId", global_id},
+                {"globalDeclarationText", selected_declaration->second}}));
+    ASSERT_FALSE(resolved_selected_type.is_null());
+    EXPECT_EQ(resolved_selected_type.at("definitionTypeId").string(), "type.player_kind");
+    EXPECT_EQ(resolved_selected_type.at("definitionTypePath").string(), "types/player.h");
+    const auto restore_selected_global = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restore_selected_global.at("entityId").string(), global_id);
+
     const auto before = service().handle("listing/info", object({{"imageId", image}}));
     const auto changed = [&] {
         recode::observability::telemetry::SpanCaptureScope captured_assignment;
@@ -933,6 +1003,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     });
     ASSERT_NE(restored_global_type, restored_global_map.at("entries").array().end());
     EXPECT_EQ(restored_global_type->at("typeId").string(), "type.uint4");
+
 }
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
@@ -942,8 +1013,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     static_cast<void>(service().handle("source/tree", object({})));
     const std::array<std::string_view, 3> dependent_function_names{
         "filler_engine_a", "filler_engine_c", "filler_engine_d"};
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(decompiler_get_when_ready(service(), function_id_for_export(function_name)));
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", dependent_function_id}})));
+        const auto materialized_tree = wait_for_function_source_files(dependent_function_id);
+        const auto materialized_source = std::ranges::find_if(
+            materialized_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == dependent_function_id;
+            });
+        ASSERT_NE(materialized_source, materialized_tree.at("files").array().end());
+        ASSERT_TRUE(materialized_source->at("materialized").boolean()) << materialized_source->stringify();
+    }
     const auto function_id = function_id_for_export("filler_engine_a");
     const auto source_tree = service().handle("source/tree", object({}));
     const auto& files = source_tree.at("files").array();
@@ -1006,7 +1087,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
             has_function_use = true;
     }
     EXPECT_TRUE(has_global_declaration);
-    EXPECT_TRUE(has_function_use);
+    EXPECT_TRUE(has_function_use) << symbol_references.stringify();
     EXPECT_EQ(global_function_header_map_count, 0U)
         << "A global variable cannot appear in a function declaration header";
 
@@ -1126,9 +1207,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         << typed_global_contents;
     typed_global_header.close();
 
-    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                    .count();
+    std::vector<std::pair<std::string, std::int64_t>> previous_source_runs;
+    previous_source_runs.reserve(dependent_function_names.size());
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        previous_source_runs.emplace_back(dependent_function_id,
+                                          latest_function_source_run_id(dependent_function_id));
+    }
     const auto rename_started_at = std::chrono::steady_clock::now();
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
     const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
@@ -1147,9 +1232,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_NE(renamed_global_contents.find("lol"), std::string::npos) << renamed_global_contents;
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(wait_for_function_source_task_after(
-            function_id_for_export(function_name), rename_requested_after_unix_ms));
+    for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
+        static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
     const auto renamed_tree = service().handle("source/tree", object({}));
     for (const auto function_name : dependent_function_names) {
         const auto referenced_function = function_id_for_export(function_name);
@@ -1172,18 +1256,62 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 
     // This suite shares one analyzed project, so restore the deliberately edited symbol before later source tests run.
-    const auto restore_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                     std::chrono::system_clock::now().time_since_epoch())
-                                                     .count();
+    previous_source_runs.clear();
+    for (const auto function_name : dependent_function_names) {
+        const auto dependent_function_id = function_id_for_export(function_name);
+        previous_source_runs.emplace_back(dependent_function_id,
+                                          latest_function_source_run_id(dependent_function_id));
+    }
     const auto restored_name =
         service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
     EXPECT_EQ(restored_name.at("entityId").string(), global_id);
     const auto restored_type = service().handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
     EXPECT_EQ(restored_type.at("entityId").string(), global_id);
-    for (const auto function_name : dependent_function_names)
-        static_cast<void>(wait_for_function_source_task_after(
-            function_id_for_export(function_name), restore_requested_after_unix_ms));
+    for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
+        static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
+}
+
+/// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.
+TEST_F(BackendServiceIntegrationTest, FunctionReferencesUseIndexedOwnersInsteadOfWalkingAllFunctions) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, source_tree.at("files").array().end());
+
+    const auto workspace = service().handle("workspace/load", object({}));
+    const auto project_function_count = static_cast<std::size_t>(workspace.at("functionCount").integer());
+    JsonValue references{nullptr};
+    std::size_t inspected_function_count{};
+    std::size_t loaded_function_artifact_count{};
+    {
+        telemetry::SpanCaptureScope captured;
+        references = service().handle("symbol/references", object({{"symbolId", function_id}}));
+        const auto function_documents = std::ranges::find(
+            captured.spans(), "rpc.symbol.references.function_documents", &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(function_documents, captured.spans().end());
+        for (const auto& attribute : function_documents->attributes) {
+            if (attribute.key == "recode.rpc.symbol_references.function_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                inspected_function_count = static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+            if (attribute.key == "recode.rpc.symbol_references.function_artifact_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                loaded_function_artifact_count = static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+        }
+    }
+
+    EXPECT_LT(inspected_function_count, project_function_count)
+        << "A function reference query must inspect only the target and indexed caller functions";
+    EXPECT_LT(loaded_function_artifact_count, project_function_count)
+        << "A function reference query must not load every materialized function artifact";
+    EXPECT_TRUE(std::ranges::any_of(references.array(), [&](const auto& reference) {
+        return reference.at("documentPath").string() == function_header->at("absolutePath").string() &&
+               reference.at("isDeclaration").boolean();
+    })) << references.stringify();
 }
 
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.

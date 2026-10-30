@@ -32,7 +32,7 @@ struct SourceResolutionContext final {
     /// Callback that retrieves generated source and mappings for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that returns source mappings for a generated function.
-    std::function<JsonValue(std::string_view)> source_map;
+    std::function<JsonValue(const JsonValue&)> source_map;
     /// Callback that renders one selected type-file binding from its canonical descriptors.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, const core::DataTypeFileBinding&)>
         render_type_file;
@@ -132,11 +132,30 @@ public:
             throw RpcError{-32602, "Source line and character must be non-negative"};
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
+        std::string selected_global_id;
+        const auto* selected_global = params.find("globalId");
+        if (selected_global != nullptr) {
+            if (!selected_global->is_string() || selected_global->string().empty() ||
+                selected_global->string().size() > 512U)
+                throw RpcError{-32602, "globalId must be a nonempty stable global identity"};
+            selected_global_id = selected_global->string();
+        }
         bool known_document = false;
         if (GeneratedSourceRepository::is_global_header_path(normalized_path, context_.project_root)) {
             known_document = true;
-            // Reuse the editor source-map ranges so cursor resolution and F2/context selection stay aligned.
-            const auto mappings = context_.source_map(path);
+            // A nearby generated marker limits the map to one declaration instead of rebuilding every global range.
+            JsonValue::Object source_map_params{{"documentPath", path}};
+            if (!selected_global_id.empty()) {
+                source_map_params.emplace("globalId", selected_global_id);
+                source_map_params.emplace("globalLine", line);
+                if (const auto* declaration = params.find("globalDeclarationText"); declaration != nullptr) {
+                    if (!declaration->is_string() || declaration->string().size() > 16384U ||
+                        declaration->string().find_first_of("\r\n") != std::string::npos)
+                        throw RpcError{-32602, "globalDeclarationText must be one bounded source line"};
+                    source_map_params.emplace("globalDeclarationText", declaration->string());
+                }
+            }
+            const auto mappings = context_.source_map(JsonValue{std::move(source_map_params)});
             for (const auto& entry : mappings.at("entries").array()) {
                 const auto& range = entry.at("range");
                 const auto start_line = range.at("startLine").integer();
@@ -405,7 +424,7 @@ public:
                 !GeneratedSourceRepository::is_function_document_path(path, function, ".h"))
                 continue;
             known_document = true;
-            const auto mapped = context_.source_map(path);
+            const auto mapped = context_.source_map(object({{"documentPath", path}}));
             const JsonValue* best_entry = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
             std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();

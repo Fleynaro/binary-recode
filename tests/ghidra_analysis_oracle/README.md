@@ -144,6 +144,35 @@ coalescing. A matching semantic set does not imply raw callback or mutation
 order parity, and a zero oracle-error count only validates the final oracle
 state.
 
+## Compare GTA V generated source with the Ghidra reports
+
+[`data/compare_gta5_decompilation.py`](data/compare_gta5_decompilation.py)
+streams matching `FUN_<address>.md` and `recode/functions/FUN_<address>/` pairs.
+It normalizes sized type aliases, parameter and compiler-temporary names,
+stack-slot names, ABI qualifiers, comments, and preprocessor boilerplate, then
+reports a graded structural and control-flow/operator similarity score. It also
+reports a separate local-name identity score so hiding compiler-generated names
+does not conceal variable-renaming differences. It can write one JSONL result per
+report without retaining the project-wide source set in memory. Start with a
+single function to inspect a mismatch:
+
+```bat
+python tests\ghidra_analysis_oracle\data\compare_gta5_decompilation.py --reports-root tests\ghidra_analysis_oracle\data\report\gta5 --source-root C:\gta5-project\recode --address 0x140001938
+```
+
+Run the full score pass after GTA V source generation completes:
+
+```bat
+python tests\ghidra_analysis_oracle\data\compare_gta5_decompilation.py --reports-root tests\ghidra_analysis_oracle\data\report\gta5 --source-root C:\gta5-project\recode --output-jsonl C:\Temp\gta5-decompilation-ghidra-scores.jsonl
+```
+
+Low scores identify candidates for behavioral review; the score is not a proof
+of semantic equivalence. `--top` controls the number of lowest-scoring matches
+retained, and `--show-diff` limits the short diffs printed for that group.
+Project-wide scans print a bounded progress line to stderr every 2,500 reports;
+use `--progress-every 0` to disable it. The final summary includes elapsed time
+and scan throughput.
+
 ## Export from an already-open Ghidra MCP program
 
 Use this path when the executable is already open and analyzed in the Ghidra

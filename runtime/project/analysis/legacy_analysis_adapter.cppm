@@ -750,12 +750,28 @@ public:
                 span.fail(error, "listing_chunk_dependencies");
                 return std::unexpected(error);
             }
-            constexpr std::string_view listing_producer{"legacy-analyzer"};
-            constexpr std::string_view listing_candidate{"legacy-profile"};
+            constexpr std::string_view legacy_listing_producer{"legacy-analyzer"};
+            constexpr std::string_view legacy_listing_candidate{"legacy-profile"};
+            constexpr std::string_view sleigh_listing_producer{"sleigh"};
+            constexpr std::string_view primary_binary_candidate{"primary-binary"};
             const auto module_id = config.primary_artifact.id.value();
+            // The full compatibility profile reads the same pinned PE and compiled SLA as PrimaryBinaryLoader.
+            // Publish its completed decode into the existing canonical listing owner so identical instructions do
+            // not become a second visible candidate. A caller-selected partial profile remains isolated because it
+            // cannot replace a complete canonical scope safely.
+            const std::string_view listing_producer = complete_profile ? sleigh_listing_producer
+                                                                        : legacy_listing_producer;
+            const std::string_view listing_candidate = complete_profile ? primary_binary_candidate
+                                                                         : legacy_listing_candidate;
+            const listing::ListingChunkScopeOwner legacy_owner{"ram", module_id,
+                                                                std::string{legacy_listing_producer},
+                                                                std::string{legacy_listing_candidate}};
+            const auto previous_legacy_scopes = projection->listing_chunk_scopes(legacy_owner);
             const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{listing_producer},
                                                          std::string{listing_candidate}};
-            const auto previous_scopes = projection->listing_chunk_scopes(owner);
+            const auto replacement_semantics =
+                complete_profile ? core::events::ListingChunkReplacementSemantics::add_candidate
+                                  : core::events::ListingChunkReplacementSemantics::replace_producer_scope;
             std::set<std::uint64_t> published_scopes;
             std::vector<core::Instruction> scope_instructions;
             std::optional<std::uint64_t> active_scope;
@@ -774,7 +790,7 @@ public:
                     legacy_context.decoder_specification_fingerprint()};
                 auto event = listing::publish_instruction_chunk(
                     *object_store, config.id, header, scope_instructions,
-                    core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+                    replacement_semantics, correlation);
                 if (!event)
                     return std::unexpected(event.error());
                 // The event remains in the normal session commit batch; publishing the object first makes it safe to
@@ -806,12 +822,15 @@ public:
                 span.fail(flushed.error(), "publish_listing_chunks");
                 return std::unexpected(flushed.error());
             }
-            for (const auto old_scope : previous_scopes) {
-                if (published_scopes.contains(old_scope))
+            for (const auto old_scope : previous_legacy_scopes) {
+                // Full-profile output has moved to the canonical owner, so withdraw every prior compatibility
+                // candidate. Partial-profile output still owns legacy_owner and only withdraws scopes it omitted.
+                if (!complete_profile && published_scopes.contains(old_scope))
                     continue;
                 promoted_mutations.push_back(core::events::listing_chunk_unpublished(
                     config.id, "ram", module_id, old_scope,
-                    old_scope + listing::instruction_chunk_scope_size - 1U, listing_candidate, listing_producer,
+                    old_scope + listing::instruction_chunk_scope_size - 1U, legacy_listing_candidate,
+                    legacy_listing_producer,
                     expected_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
                 ++chunk_event_count;
             }

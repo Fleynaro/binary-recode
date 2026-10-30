@@ -7,15 +7,6 @@ import recode.core;
 
 export namespace recode::runtime::project {
 
-/// Carries one imported initialized-memory slice from a provider-neutral migration entity into native services.
-/// The address is a virtual `ram` address and the byte vector owns its immutable contents for the session lifetime.
-struct ProjectMemoryOverlaySegment final {
-    /// Preferred virtual address where the imported bytes begin; the `ram` space is required.
-    core::Address start;
-    /// Exact initialized bytes from the provider-neutral migration memory entity.
-    std::vector<core::Byte> bytes;
-};
-
 /// Stores project-open options and the primary input identity.
 struct ProjectConfig {
     /// Stable identity of the project represented by this value.
@@ -46,9 +37,6 @@ struct ProjectConfig {
     bool defer_task_dispatch_until_callbacks_registered{};
     /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
     bool publish_decompilation_source_files{};
-    /// Maximum project function count for automatic startup decompilation; zero disables whole-project queue admission.
-    /// The dependency registry still indexes every function and selected-function requests remain available.
-    std::size_t automatic_decompilation_function_limit{};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};
@@ -60,15 +48,6 @@ struct ProjectConfig {
                                                          : primary_artifact_content_location;
     }
 };
-
-/// Returns whether startup may admit the project-wide decompilation pass for the current function count.
-/// @param function_count Number of function identities in the initial project inventory.
-/// @param automatic_limit Configured maximum for automatic startup decompilation; zero disables bulk admission.
-/// @return True only when a nonzero configured limit covers the complete project inventory.
-[[nodiscard]] inline constexpr bool should_queue_initial_decompilation(std::size_t function_count,
-                                                                       std::size_t automatic_limit) noexcept {
-    return automatic_limit != 0U && function_count <= automatic_limit;
-}
 
 /// Identifies the project resource set captured by one load operation.
 struct ProjectResources {

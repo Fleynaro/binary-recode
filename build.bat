@@ -35,6 +35,7 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+set "PRESERVE_TESTS_ENABLED=0"
 rem Bare --parallel uses the native default; pass the requested level explicitly for bounded builds.
 set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
 if defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
@@ -92,6 +93,12 @@ if /I "%MODE%"=="patch" (
 if /I "%MODE%"=="rpc" (
     set "BUILD_TARGET=recode-backend recode-debugger-worker recode_runtime_rpc_tests"
     set "TEST_FILTER=^(recode_runtime_rpc_tests|recode_patch_sdk_tests|recode_patch_sdk_runtime_tests)$"
+    goto mode_selected
+)
+if /I "%MODE%"=="rpc_compile" (
+    set "BUILD_TARGET=recode_runtime_rpc"
+    set "PRESERVE_TESTS_ENABLED=1"
+    set "GTEST_FILTER_SUPPORTED=0"
     goto mode_selected
 )
 if /I "%MODE%"=="rpc_debugger" (
@@ -170,6 +177,11 @@ if /I "%MODE%"=="bsim" (
 if /I "%MODE%"=="trace_recorder" (
     set "BUILD_TARGET=ttd_recorder_tests"
     set "TEST_FILTER=^ttd_recorder_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="trace_analysis" (
+    set "BUILD_TARGET=recode_trace_analysis trace_analysis_tests"
+    set "TEST_FILTER=^trace_analysis_tests$"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_replay" (
@@ -388,6 +400,12 @@ if not "%~5"=="" call :parse_build_argument "%~5" "%~6"
 if not "%~6"=="" call :parse_build_argument "%~6" "%~7"
 
 :analyzer_cli_arguments_complete
+set "BUILD_TESTING_VALUE=%RUN_TESTS%"
+if "%PRESERVE_TESTS_ENABLED%"=="1" set "BUILD_TESTING_VALUE=1"
+if /I "%MODE%"=="rpc_compile" if "%RUN_TESTS%"=="1" (
+    echo ERROR: rpc_compile builds the production RPC library only; use rpc --test to build and run tests.
+    exit /b 2
+)
 if defined GTEST_FILTER_PARSE_ERROR (
     echo ERROR: %GTEST_FILTER_PARSE_ERROR%
     exit /b 2
@@ -475,6 +493,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"
     if /I "%MODE%"=="pcode_emulator" set "BUILD_TARGET=recode_pcode_emulator"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
+    if /I "%MODE%"=="trace_analysis" set "BUILD_TARGET=recode_trace_analysis"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"
     if /I "%MODE%"=="data_reference" set "BUILD_TARGET=analyzer_data_reference"
@@ -556,7 +575,7 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
         -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
         -DVCPKG_TARGET_TRIPLET=x64-windows ^
         -DCMAKE_BUILD_TYPE=%BUILD_CONFIG% ^
-        -DBUILD_TESTING=%RUN_TESTS% ^
+        -DBUILD_TESTING=%BUILD_TESTING_VALUE% ^
         -DRECODE_TEST_SNAPSHOT_MODE=%SNAPSHOT_MODE% ^
         -DRECODE_ENABLE_VTUNE_PROFILING=%PROFILE_CMAKE_OPTION% ^
         "-DRECODE_VTUNE_PROFILE_MODE=%MODE%" ^
@@ -805,6 +824,7 @@ echo Use --config=Release for maximum MSVC optimization, or --config=Debug for u
 echo Tests are disabled by default; add --test to run the selected registered tests.
 echo Markdown snapshots default to verify mode; use --snapshot-mode=rewrite with --test to update reviewed baselines.
 echo Use a module mode to build only that module.
+echo Use rpc_compile to build only the RPC library while keeping test targets configured for later focused checks.
 echo Use analyzer_cli --start followed by analyzer CLI arguments to build and launch the analyzer benchmark tool.
 echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.

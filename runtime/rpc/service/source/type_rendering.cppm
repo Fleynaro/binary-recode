@@ -13,6 +13,13 @@ namespace core = recode::core;
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    /// Recognizes Ghidra's reserved NULL_DATATYPE_ID after it leaked into an older persisted GZF reference.
+    /// @param id Canonical identity requested by a generated-source renderer.
+    /// @return True only for the unsigned spelling of Ghidra's signed -1 null datatype sentinel.
+    [[nodiscard]] static bool is_ghidra_null_type_identity(std::string_view id) noexcept {
+        return id == "ghidra.type.18446744073709551615";
+    }
+
     /// Returns the C++ name of a declaration with its namespace path attached.
     /// @param type Canonical type descriptor whose namespace and identifier form one source name.
     /// @return Namespace-qualified source name suitable for generated C++.
@@ -184,9 +191,25 @@ public:
     /// @return The base spelling and wrapper suffixes used by generated declarations.
     template <typename Resolver>
     [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver) {
+        std::map<std::string, std::string, std::less<>> resolved_spellings;
+        return source_spelling(id, resolver, resolved_spellings);
+    }
+
+    /// Resolves a type spelling while reusing wrapper results across a batch of related type identities.
+    /// @param id Stable type identity to resolve.
+    /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
+    /// @param resolved_spellings Batch-local memo, keyed by the canonical stable type identity.
+    /// @return The base spelling and wrapper suffixes used by generated declarations.
+    template <typename Resolver, typename SpellingCache>
+    [[nodiscard]] static std::string source_spelling(std::string_view id, const Resolver& resolver,
+                                                      SpellingCache& resolved_spellings) {
         std::set<std::string> active;
         const auto spelling = [&](const auto& self, std::string_view current_id) -> std::string {
+            if (const auto cached = resolved_spellings.find(current_id); cached != resolved_spellings.end())
+                return cached->second;
             const auto type = resolver(current_id);
+            if (!type && is_ghidra_null_type_identity(current_id))
+                return "void_t";
             if (!type)
                 return std::string{current_id};
             if (!active.insert(type->id).second)
@@ -194,7 +217,7 @@ public:
             std::string result;
             if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
                 *type->source_archive == "ghidra.gzf") {
-                const auto target = resolver(type->element_type);
+                auto target = resolver(type->element_type);
                 if (target && target->kind == core::DataTypeKind::function_definition &&
                     target->source_archive && *target->source_archive == "ghidra.gzf")
                     result = source_declaration(current_id, {}, resolver);
@@ -211,6 +234,7 @@ public:
             else
                 result = qualified_name(*type);
             active.erase(type->id);
+            resolved_spellings.try_emplace(type->id, result);
             return result;
         };
         return spelling(spelling, id);
@@ -228,6 +252,8 @@ public:
         const auto declare = [&](const auto& self, std::string_view current_id,
                                  std::string current_declarator) -> std::string {
             const auto type = resolver(current_id);
+            if (!type && is_ghidra_null_type_identity(current_id))
+                return "void_t " + current_declarator;
             if (!type)
                 return std::string{current_id} + " " + current_declarator;
             if (!active.insert(type->id).second)
@@ -305,6 +331,8 @@ public:
         const auto spelling = [&](const auto& self,
                                   std::string_view current_id) -> std::pair<std::string, core::DataTypeKind> {
             const auto type = resolver(current_id);
+            if (!type && is_ghidra_null_type_identity(current_id))
+                return {"void_t", core::DataTypeKind::void_type};
             if (!type)
                 return {std::string{current_id}, core::DataTypeKind::unknown};
             if (!active.insert(type->id).second)

@@ -37,16 +37,6 @@ public:
         return session_->load_primary_binary();
     }
 
-    /// Installs native decoder and decompiler services over an imported project image without emitting model events.
-    /// @param executable_path Project-local executable reconstructed from the common migration source-byte entity.
-    /// @param overlays Saved initialized memory slices that replace bytes from the original executable image.
-    /// @return Preferred image base for presentation, or the underlying PE, architecture, or Sleigh diagnostic.
-    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
-        const std::filesystem::path& executable_path,
-        std::vector<project::ProjectMemoryOverlaySegment> overlays = {}) {
-        return session_->initialize_migration_decompiler(executable_path, std::move(overlays));
-    }
-
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
@@ -77,6 +67,12 @@ public:
     /// Returns a current lifecycle snapshot.
     [[nodiscard]] project::ProjectState state() const {
         return session_->state();
+    }
+
+    /// Returns the primary artifact identity, including the SHA-256 completed during binary loading.
+    /// @return Immutable project-owned metadata valid while this facade remains open.
+    [[nodiscard]] const core::BinaryArtifact& primary_artifact() const noexcept {
+        return session_->primary_artifact();
     }
 
     /// Reads one bounded project event-history page using backend-validated filters and a pinned sequence view.
@@ -162,6 +158,34 @@ public:
         return session_->runtime_task_counts();
     }
 
+    /// Reads indexed function coverage totals used to offer manual project-wide decompilation.
+    [[nodiscard]] core::Result<decompilation_index::DecompilationWorkSummary>
+    runtime_decompilation_work_summary() const {
+        return session_->runtime_decompilation_work_summary();
+    }
+
+    /// Resolves the stable logical project-wide decompilation task, if it has been created.
+    [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_decompile_all_task() const {
+        return session_->runtime_decompile_all_task();
+    }
+
+    /// Starts or reuses the durable all-internal-functions task.
+    [[nodiscard]] core::Result<task_queue::EnqueueResult> start_decompile_all_functions() {
+        return session_->start_decompile_all_functions();
+    }
+
+    /// Applies pause/resume/stop/restart to one permanent task identity.
+    [[nodiscard]] core::Result<task_queue::TaskRecord>
+    control_runtime_task(std::int64_t task_id, task_queue::TaskControlAction action) {
+        return session_->control_runtime_task(task_id, action);
+    }
+
+    /// Reads recent runs for one stable task identity.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskRunRecord>>
+    runtime_task_runs(std::int64_t task_id, std::uint32_t limit = 20U) const {
+        return session_->runtime_task_runs(task_id, limit);
+    }
+
     /// Reads dependency-backfill state so background observers do not mistake admission gaps for a drained queue.
     /// @return Durable cursor and enumeration completion evidence, or a project storage diagnostic.
     [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
@@ -181,9 +205,11 @@ public:
         const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
         bool publish_generated_source, std::int32_t priority = 0,
-        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) const {
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {},
+        bool restart_existing_tasks = false) const {
         return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
-                                                  publish_generated_source, priority, on_functions_queued);
+                                                  publish_generated_source, priority, on_functions_queued,
+                                                  restart_existing_tasks);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
@@ -196,6 +222,7 @@ public:
     /// @param after_task_id Exclusive stable task cursor; zero starts at the oldest retained task.
     /// @param limit Maximum page size, bounded to 500 by the queue.
     /// @param status Optional exact task lifecycle state.
+    /// @param task_kind Optional exact handler kind.
     /// @param function_identity Optional literal function identity prefix.
     /// @param search_text Optional literal substring matched by the SQLite task-history index.
     /// @return Lifecycle metadata without task payload JSON, or a storage diagnostic.
@@ -203,8 +230,9 @@ public:
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,
-                      std::optional<std::string_view> search_text = std::nullopt) const {
-        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text);
+                      std::optional<std::string_view> search_text = std::nullopt,
+                      std::optional<std::string_view> task_kind = std::nullopt) const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text, task_kind);
     }
 
     /// Reads a revision-matching durable decompilation artifact for one function identity.
@@ -249,22 +277,26 @@ public:
         return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
-    /// Commits a normalized source snapshot through the project's immutable-object, event, and projection path.
-    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// Commits a bounded provider stream through the project's immutable-object, event, and projection path.
+    /// @param read_entity Pulls normalized provider-neutral entities until it returns an empty optional.
     /// @param format_id Stable source-format identity registered by a migration provider.
     /// @param source_name Display-safe source Program name.
     /// @param source_path Canonical source file or folder selected for migration.
     /// @param source_snapshot_id Provider identity or digest describing the exported source state.
-    /// @param entity_counts_json Compact JSON object with exact normalized entity family counts.
+    /// @param extraction_entities Exact normalized entity family totals from the provider's extraction plan.
     /// @param source_metadata_json Provider-neutral source metadata retained with the event.
     /// @return Durable revision and measured project storage totals, or a persistence diagnostic.
-    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
-        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
-        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
-        std::string source_metadata_json) {
-        return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
-                                                   std::move(source_path), std::move(source_snapshot_id),
-                                                   std::move(entity_counts_json), std::move(source_metadata_json));
+    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_stream(
+        const core::contracts::MigrationEntityReader& read_entity, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id,
+        std::string source_metadata_json,
+        const std::vector<core::contracts::MigrationEntityProgress>& extraction_entities,
+        const core::contracts::MigrationEntityProgressReader& extraction_progress,
+        const core::contracts::MigrationProgressHandler& report) {
+        return session_->import_migration_stream(read_entity, std::move(format_id), std::move(source_name),
+                                                 std::move(source_path), std::move(source_snapshot_id),
+                                                 std::move(source_metadata_json), extraction_entities,
+                                                 extraction_progress, report);
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.

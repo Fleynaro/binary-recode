@@ -440,6 +440,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     config.id = core::ProjectId{"end-to-end-project"};
     config.directory = test_directory();
     config.promote_legacy_analysis = true;
+    config.automatic_analysis_enabled = false;
     config.primary_artifact = core::BinaryArtifact{
         core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
     set_primary_test_artifact_identity(config);
@@ -452,6 +453,39 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
     EXPECT_GT(loaded->memory_regions, 0U);
     EXPECT_GT(loaded->decoded_instructions, 0U);
+    ASSERT_TRUE(loaded->entry_function);
+    const auto collect_listing_instructions = [&](const auto& query) -> core::Result<std::vector<core::Instruction>> {
+        std::vector<core::Instruction> instructions;
+        std::optional<core::contracts::ListingQueryCursor> cursor;
+        do {
+            auto page = query->listing_cursor_page(
+                std::nullopt, cursor, core::contracts::maximum_listing_query_page_size,
+                core::contracts::ListingQueryDirection::forward, {},
+                core::contracts::QueryAccessPattern::sequential_scan);
+            if (!page)
+                return std::unexpected(page.error());
+            instructions.reserve(instructions.size() + page->records.size());
+            for (const auto& record : page->records)
+                instructions.push_back(record.instruction);
+            if (!page->has_more)
+                break;
+            if (!page->next_cursor)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Listing cursor omitted its continuation while initial instructions were captured"));
+            cursor = page->next_cursor;
+        } while (true);
+        return instructions;
+    };
+    const auto initial_listing_instructions = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(initial_listing_instructions)
+        << (initial_listing_instructions ? "" : initial_listing_instructions.error().message);
+    ASSERT_FALSE(initial_listing_instructions->empty());
+    const auto initial_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(initial_entry_listing) << (initial_entry_listing ? "" : initial_entry_listing.error().message);
+    ASSERT_EQ(initial_entry_listing->candidates.size(), 1U)
+        << "PrimaryBinaryLoader should publish one canonical entry instruction before the full profile runs";
+    const auto initial_entry_instruction = initial_entry_listing->candidates.front().instruction;
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
 
@@ -460,12 +494,45 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto promoted_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(promoted_entry_listing) << (promoted_entry_listing ? "" : promoted_entry_listing.error().message);
+    ASSERT_EQ(promoted_entry_listing->candidates.size(), 1U)
+        << "The completed compatibility profile must update the canonical decode, not add a duplicate candidate";
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.key.address,
+              initial_entry_instruction.key.address);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.length, initial_entry_instruction.length);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.mnemonic, initial_entry_instruction.mnemonic);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.bytes.values(),
+              initial_entry_instruction.bytes.values());
+    const auto promoted_listing_instructions = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(promoted_listing_instructions)
+        << (promoted_listing_instructions ? "" : promoted_listing_instructions.error().message);
+    std::map<std::uint64_t, std::vector<const core::Instruction*>> promoted_by_address;
+    for (const auto& instruction : *promoted_listing_instructions)
+        promoted_by_address[instruction.key.address.offset].push_back(&instruction);
+    for (const auto& initial : *initial_listing_instructions) {
+        const auto at_address = promoted_by_address.find(initial.key.address.offset);
+        std::size_t identical_rows{};
+        if (at_address != promoted_by_address.end())
+            identical_rows = static_cast<std::size_t>(std::ranges::count_if(
+                at_address->second, [&](const auto* current) {
+                    return current->key.address.space == initial.key.address.space && current->length == initial.length &&
+                           current->mnemonic == initial.mnemonic && current->bytes == initial.bytes;
+                }));
+        EXPECT_EQ(identical_rows, 1U)
+            << "Initial loader instruction at " << core::format_address(initial.key.address)
+            << " must survive once after the complete profile";
+    }
     const auto first_functions = facade->query()->functions();
     ASSERT_FALSE(first_functions.empty());
     const auto repeated = facade->analyze();
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto repeated_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(repeated_entry_listing) << (repeated_entry_listing ? "" : repeated_entry_listing.error().message);
+    ASSERT_EQ(repeated_entry_listing->candidates.size(), 1U)
+        << "Repeated full profiles must keep reusing the canonical candidate owner";
     const auto analysis_end = facade->state().revision;
     const auto repeated_functions = facade->query()->functions();
     ASSERT_EQ(repeated_functions.size(), first_functions.size());
@@ -608,12 +675,12 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies a 16-worker shared pool caps decompilers at eight while reserving shared capacity and cache headroom.
-TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsWorkersForSharedCacheHeadroom) {
+/// Verifies a 16-worker pool allows fourteen decompilers while keeping capacity outside the background queue.
+TEST(ProjectRuntimeTest, DurableDecompilationQueueReservesSharedWorkersForProjectOperations) {
     ProjectConfig config;
     config.id = core::ProjectId{"durable-decompilation-interactive-reserve-project"};
     config.directory = std::filesystem::temp_directory_path() /
-                       ("recode-decompilation-eight-worker-" +
+                       ("recode-decompilation-fourteen-worker-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -628,7 +695,7 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsWorkersForSharedCacheHeadr
 
     const auto configuration = session->runtime_task_configuration();
     ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
-    EXPECT_EQ(configuration->concurrency_limit, 8U);
+    EXPECT_EQ(configuration->concurrency_limit, 14U);
 
     session->close();
     session.reset();
@@ -637,23 +704,16 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsWorkersForSharedCacheHeadr
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies automatic whole-project task admission is disabled above the configured count and at zero.
-TEST(ProjectRuntimeTest, InitialDecompilationAdmissionHonorsConfiguredFunctionLimit) {
-    EXPECT_FALSE(should_queue_initial_decompilation(501U, 500U));
-    EXPECT_TRUE(should_queue_initial_decompilation(500U, 500U));
-    EXPECT_FALSE(should_queue_initial_decompilation(1U, 0U));
-}
-
-/// Verifies a project above the automatic limit is fully indexed without queuing every function.
-TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionLimit) {
+/// Verifies project-open indexing does not admit decompilation work before explicit user action.
+TEST(ProjectRuntimeTest, BackfillIndexesFunctionsWithoutAutomaticDecompilationAdmission) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
     const auto specification =
         std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
     ProjectConfig config;
-    config.id = core::ProjectId{"deferred-decompilation-limit-project"};
+    config.id = core::ProjectId{"deferred-decompilation-no-auto-admission-project"};
     config.directory = std::filesystem::temp_directory_path() /
-                       ("recode-deferred-decompilation-limit-" +
+                       ("recode-deferred-decompilation-no-auto-admission-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     config.primary_artifact = core::BinaryArtifact{
         core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
@@ -662,7 +722,6 @@ TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionL
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
     config.publish_decompilation_source_files = true;
-    config.automatic_decompilation_function_limit = 1U;
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -681,7 +740,8 @@ TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionL
     ASSERT_GT(local_function_count, 1U);
 
     session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
-    session->set_generated_source_task_publisher([](const auto&, const auto&) { return core::Result<void>{}; });
+    session->set_generated_source_task_publisher(
+        [](const auto&, const auto&, const auto*) { return core::Result<void>{}; });
     const auto enabled = session->enable_decompilation_processing();
     ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
 
@@ -696,11 +756,15 @@ TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionL
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     EXPECT_TRUE(enumeration_complete) << "The dependency index scan must finish even when task admission is deferred";
+    const auto backfill_progress = session->runtime_dependency_backfill_progress();
+    ASSERT_TRUE(backfill_progress) << (backfill_progress ? "" : backfill_progress.error().message);
+    ASSERT_TRUE(backfill_progress->has_value());
+    EXPECT_EQ(backfill_progress->value().automatic_admission_count, 0U);
     const auto counts = session->runtime_task_counts();
     ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
     EXPECT_EQ(counts->pending + counts->running + counts->retry_wait + counts->completed + counts->failed +
-                  counts->cancelled + counts->superseded,
-              0U) << "A project over its configured automatic function limit must not receive bulk decompilation tasks";
+                  counts->cancelled + counts->superseded + counts->paused,
+              0U) << "Backfill must index function inputs without creating decompilation tasks";
 
     session->close();
     session.reset();
@@ -709,8 +773,8 @@ TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionL
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies the first durable backfill waits for composition and creates one generation per stable local function.
-TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActivation) {
+/// Verifies backfill waits for composition and explicit bulk work uses the persistent queue coordinator.
+TEST(ProjectRuntimeTest, DeferredBackfillRequiresExplicitBulkDecompilationStart) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
     const auto specification =
@@ -727,7 +791,6 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
     config.publish_decompilation_source_files = true;
-    config.automatic_decompilation_function_limit = (std::numeric_limits<std::size_t>::max)();
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -749,6 +812,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     std::atomic_bool project_headers_published{};
     std::atomic_bool function_published_before_headers{};
     std::atomic_bool function_published_before_initial_backfill{};
+    std::atomic_bool publisher_received_raw_decompilation{};
     std::atomic_uint32_t function_publication_count{};
     auto* const session_observer = session.get();
     session->set_generated_project_headers_publisher([&] {
@@ -756,19 +820,20 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
         project_headers_published.store(true, std::memory_order_release);
         return core::Result<void>{};
     });
-    session->set_generated_source_task_publisher([&](const auto&, const auto&) {
+    session->set_generated_source_task_publisher([&](const auto&, const auto&, const auto* decompilation) {
         if (!project_headers_published.load(std::memory_order_acquire))
             function_published_before_headers.store(true, std::memory_order_release);
+        if (decompilation != nullptr && !decompilation->raw_instructions.empty())
+            publisher_received_raw_decompilation.store(true, std::memory_order_release);
         const auto progress = session_observer->runtime_dependency_backfill_progress();
         if (!progress || !progress->has_value() || !progress->value().enumeration_complete)
             function_published_before_initial_backfill.store(true, std::memory_order_release);
         function_publication_count.fetch_add(1U, std::memory_order_release);
         return core::Result<void>{};
     });
-    // Queue state counts generations across every lifecycle state, matching the task history total shown in the UI.
     const auto task_total = [](const auto& counts) {
         return counts.pending + counts.running + counts.retry_wait + counts.completed + counts.failed +
-               counts.cancelled + counts.superseded;
+               counts.cancelled + counts.superseded + counts.paused;
     };
     const auto before_activation = session->runtime_task_counts();
     ASSERT_TRUE(before_activation) << (before_activation ? "" : before_activation.error().message);
@@ -778,17 +843,29 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     const auto enabled = session->enable_decompilation_processing();
     ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    std::uint64_t observed_task_total{};
-    while (std::chrono::steady_clock::now() < deadline) {
-        const auto counts = session->runtime_task_counts();
-        ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
-        observed_task_total = task_total(*counts);
-        if (observed_task_total >= local_function_count)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    bool enumeration_complete{};
+    while (!enumeration_complete && std::chrono::steady_clock::now() < deadline) {
+        const auto progress = session->runtime_dependency_backfill_progress();
+        ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+        enumeration_complete = progress->has_value() && progress->value().enumeration_complete;
+        if (!enumeration_complete)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
-    EXPECT_EQ(observed_task_total, local_function_count)
-        << "A stable initial scan should produce one durable decompilation generation per local function";
+    ASSERT_TRUE(enumeration_complete) << "Function indexing must finish before the bulk task can start";
+    const auto before_explicit_start = session->runtime_task_counts();
+    ASSERT_TRUE(before_explicit_start) << (before_explicit_start ? "" : before_explicit_start.error().message);
+    EXPECT_EQ(task_total(*before_explicit_start), 0U)
+        << "Project activation must not enqueue automatic function decompilation";
+
+    const auto started = session->start_decompile_all_functions();
+    ASSERT_TRUE(started) << (started ? "" : started.error().message);
+    EXPECT_TRUE(started->new_run);
+    const auto parent = session->runtime_decompile_all_task();
+    ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
+    ASSERT_TRUE(parent->has_value());
+    EXPECT_EQ(parent->value().task_id, started->task_id);
+    EXPECT_EQ(parent->value().task_kind, "decompile_all_functions");
+    EXPECT_TRUE(parent->value().persistent);
     EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
     EXPECT_FALSE(function_published_before_headers.load(std::memory_order_acquire));
     const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
@@ -797,6 +874,8 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     EXPECT_GT(function_publication_count.load(std::memory_order_acquire), 0U)
         << "The stable initial scan must eventually release a decompilation worker";
+    EXPECT_TRUE(publisher_received_raw_decompilation.load(std::memory_order_acquire))
+        << "New source publication must reuse the task's revision-pinned decoded instructions";
     EXPECT_FALSE(function_published_before_initial_backfill.load(std::memory_order_acquire));
 
     session->close();

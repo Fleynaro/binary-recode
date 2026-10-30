@@ -79,6 +79,27 @@ struct FunctionSnapshot {
     bool listing_state_stale{};
 };
 
+/// Finds the indexes of instructions owned by one function without building a project-wide reverse membership map.
+/// @param function Function body whose normalized ranges bound the lookup.
+/// @param instructions Address-ordered canonical instruction snapshots.
+/// @return Instruction indexes in ascending address order; cost is O(R log N + K), where R is the number of body
+/// ranges and K is the number of returned instructions.
+[[nodiscard]] inline std::vector<std::size_t>
+instruction_indices_in_function(const FunctionSnapshot& function, std::span<const Instruction> instructions) {
+    std::vector<std::size_t> indices;
+    for (const auto& range : function.body.ranges()) {
+        auto instruction = std::ranges::lower_bound(
+            instructions, range.start, std::ranges::less{},
+            [](const Instruction& value) -> const Address& { return value.key.address; });
+        while (instruction != instructions.end() && instruction->key.address.space == range.start.space &&
+               instruction->key.address.offset <= range.end.offset) {
+            indices.push_back(static_cast<std::size_t>(instruction - instructions.begin()));
+            ++instruction;
+        }
+    }
+    return indices;
+}
+
 namespace detail {
 
 /// Builds blocks after a caller has bounded the candidate instructions to one function.

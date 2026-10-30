@@ -24,7 +24,6 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         unit/runtime_patch_artifact_tests.cppm
         unit/runtime_patch_test_directory.cppm
         unit/scoped_rpc_project.cppm
-        unit/source_generation_policy_tests.cppm
         unit/trace_recording_tests.cppm
         unit/transport_server_tests.cppm
         unit/type_rendering_tests.cppm
