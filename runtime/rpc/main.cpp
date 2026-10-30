@@ -111,11 +111,20 @@ int main(int argc, char** argv) {
     });
     HttpServer http_server{server};
     int exit_code = 1;
+    std::string lifecycle_result = "startup_failed";
     try {
         http_server.start();
         exit_code = server.run();
+        lifecycle_result = "rpc_server_returned";
     } catch (const std::exception& error) {
         transport.log(error.what());
+        lifecycle_result = "exception";
+    }
+    {
+        telemetry::Span span{"backend.rpc_lifecycle.exit", telemetry::make_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.backend.exit_code", static_cast<std::int64_t>(exit_code));
+        span.result(lifecycle_result);
     }
     http_server.stop();
     service.shutdown_trace_recording();

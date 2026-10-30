@@ -1833,10 +1833,13 @@ public:
                 sql += '(' + std::to_string(index) + ",?)";
                 parameters.push_back(unique_type_ids[offset + index]);
             }
+            // Keep the bounded request IDs outermost. SQLite may reorder ordinary joins to scan every current type
+            // event before checking this small batch; CROSS JOIN preserves indexed point lookups for both tables.
             sql += ") SELECT requested.type_id,CAST(data_types.size AS TEXT) FROM requested "
-                   "JOIN data_types ON data_types.entity_id=requested.type_id "
-                   "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='type' "
-                   "AND current.entity_id=data_types.entity_id ORDER BY requested.ordinal;";
+                   "CROSS JOIN data_types CROSS JOIN current_entity_events current "
+                   "WHERE data_types.entity_id=requested.type_id AND current.project_id=? "
+                   "AND current.aggregate_kind='type' AND current.entity_id=data_types.entity_id "
+                   "ORDER BY requested.ordinal;";
             parameters.push_back(project_.value());
             const auto rows = connection_->query_text_rows_without_span(sql, parameters);
             ++query_count;
@@ -2059,8 +2062,8 @@ public:
             return std::vector<core::events::EventEnvelope>{};
         }
 
-        // Keep the bounded request values outermost so SQLite performs exact range-index seeks instead of scanning
-        // every current data object for each Listing address.
+        // Keep the bounded request values and range-indexed data objects outermost. CROSS JOIN also prevents SQLite
+        // from starting at current_entity_events, which otherwise scans every current data object per address.
         std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
         std::vector<std::string> parameters;
         parameters.reserve(addresses.size() * 2U + 3U);
@@ -2074,15 +2077,14 @@ public:
         sql += "), matches AS (SELECT requested.ordinal,current.event_id,d.entity_id,"
                "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY current.sequence_key DESC,d.entity_id) "
                "AS selected_row "
-               "FROM requested CROSS JOIN data_objects d "
-               "JOIN current_entity_events current ON current.project_id=? "
-               "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+               "FROM requested CROSS JOIN data_objects d CROSS JOIN current_entity_events current "
                "WHERE d.space=requested.space AND d.start_key=requested.start_key AND d.type_state=? "
-               "AND d.selection=?) "
+               "AND d.selection=? AND current.project_id=? AND current.aggregate_kind='data_object' "
+               "AND current.entity_id=d.entity_id) "
                "SELECT event_id,entity_id FROM matches WHERE selected_row=1 ORDER BY entity_id;";
-        parameters.push_back(project_.value());
         parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
         parameters.push_back(std::to_string(std::to_underlying(core::CandidateSelectionState::selected)));
+        parameters.push_back(project_.value());
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
         if (!rows) {
             span.fail(rows.error(), "select_root_rows");

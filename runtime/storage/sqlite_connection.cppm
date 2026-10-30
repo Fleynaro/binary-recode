@@ -700,7 +700,8 @@ public:
         return {};
     }
 
-    /// Runs SQLite's bounded-message integrity scan before a project enables durable queue recovery or mutation writes.
+    /// Runs SQLite's full-page integrity scan for explicit maintenance diagnostics.
+    /// This operation is proportional to database size and must not run on the project-open request path.
     /// @return Success for a single `ok` result, or a recovery diagnostic that preserves the sidecar file.
     [[nodiscard]] core::Result<void> verify_integrity() const {
         const auto result = query_text_rows("PRAGMA integrity_check(1);");

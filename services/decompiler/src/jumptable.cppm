@@ -2506,6 +2506,13 @@ void JumpTable::switchOver(const FlowInfo& flow) {
 
     block2addr.clear();
     block2addr.reserve(addresstable.size());
+    if (addresstable.empty()) {
+        // Partial analysis can intentionally retain an unreachable indirect branch with no recovered targets.
+        // Keep it as a terminal block; calling back() on the empty block2addr vector would otherwise crash.
+        defaultBlock = -1;
+        lastBlock = -1;
+        return;
+    }
     parent = indirect->getParent();
 
     for (int4 i = 0; i < addresstable.size(); ++i) {

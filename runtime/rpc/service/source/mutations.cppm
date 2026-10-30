@@ -44,6 +44,8 @@ struct SourceMutationContext final {
     std::map<std::string, std::string>& parameter_symbol_names;
     /// Stable symbol names assigned to function locals.
     std::map<std::string, std::string>& local_symbol_names;
+    /// Coordinates bounded name-map lookups and writes with concurrent source-artifact builders.
+    std::shared_mutex& symbol_names_mutex;
     /// User-selected source types indexed by stable symbol identity.
     std::map<std::string, std::string>& global_type_overrides;
     /// User-selected source types indexed by stable function-scoped local identity.
@@ -117,7 +119,12 @@ public:
             if (!context.facade || !context.facade->query()->data_type(target))
                 throw RpcError{-32602, "Unknown assigned data type: " + target};
             if (target_kind == "global") {
-                if (!context.global_symbol_names.contains(id))
+                bool known_global{};
+                {
+                    std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                    known_global = context.global_symbol_names.contains(id);
+                }
+                if (!known_global)
                     throw RpcError{-32602, "Unknown global variable: " + id};
                 const auto type = context.facade->query()->data_type(target);
                 if (!type || type->kind == core::DataTypeKind::void_type || type->kind == core::DataTypeKind::unknown ||
@@ -219,7 +226,12 @@ public:
                                      telemetry::SpanKind::internal, "source"};
                 span.attribute("recode.symbol.kind", std::string{"local"});
                 const auto separator = id.find(".local.");
-                if (separator == std::string::npos || !context.local_symbol_names.contains(id))
+                bool known_local{};
+                {
+                    std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                    known_local = context.local_symbol_names.contains(id);
+                }
+                if (separator == std::string::npos || !known_local)
                     throw RpcError{-32602, "Unknown generated local variable: " + id};
                 if (!owner_type_id.empty() && owner_type_id != id.substr(0, separator))
                     throw RpcError{-32602, "Local variable owner does not match its function scope: " + id};
@@ -286,7 +298,10 @@ public:
                                 throw std::invalid_argument("mapped local storage metadata is not representable");
                             core::VariableDescription binding;
                             binding.id = core::EntityId{id};
-                            binding.name = context.local_symbol_names.at(id);
+                            {
+                                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                                binding.name = context.local_symbol_names.at(id);
+                            }
                             binding.type = core::DataTypeId{target};
                             binding.storage.pieces.emplace_back(
                                 storage_value->at("space").string(), offset,
@@ -313,7 +328,10 @@ public:
                     throw RpcError{-32602,
                                    "The selected local variable has no mapped storage for native type recovery: " + id};
                 native_binding->id = core::EntityId{id};
-                native_binding->name = context.local_symbol_names.at(id);
+                {
+                    std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                    native_binding->name = context.local_symbol_names.at(id);
+                }
                 native_binding->type = core::DataTypeId{target};
                 // Mark recovered bindings as user overlays too, so the runtime provider does not mistake them for
                 // native facts and omit the selected type during the next decompilation pass.
@@ -632,26 +650,63 @@ public:
                     }
                 }
             }
-            if (const auto known = context.parameter_symbol_names.find(id);
-                known != context.parameter_symbol_names.end()) {
-                const auto separator = id.rfind(".parameter.");
-                const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
-                const auto duplicate = std::ranges::any_of(context.parameter_symbol_names, [&](const auto& candidate) {
-                    return candidate.first.starts_with(scope + ".parameter.") && candidate.first != id &&
-                           candidate.second == name;
-                });
-                if (duplicate)
-                    throw RpcError{-32602, "A parameter with that name already exists in the function"};
+            std::optional<std::string> known_parameter_name;
+            {
+                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                if (const auto known = context.parameter_symbol_names.find(id);
+                    known != context.parameter_symbol_names.end()) {
+                    const auto separator = id.rfind(".parameter.");
+                    const auto scope = separator == std::string::npos ? id : id.substr(0, separator);
+                    const auto prefix = scope + ".parameter.";
+                    auto candidate = context.parameter_symbol_names.lower_bound(prefix);
+                    for (; candidate != context.parameter_symbol_names.end() && candidate->first.starts_with(prefix);
+                         ++candidate) {
+                        if (candidate->first != id && candidate->second == name)
+                            throw RpcError{-32602, "A parameter with that name already exists in the function"};
+                    }
+                    known_parameter_name = known->second;
+                }
+            }
+            if (known_parameter_name) {
                 const auto owner_function_id = persist_parameter_name(context, id, name);
                 // The complete signature now carries the selected spelling, so a text-only rename overlay is stale.
                 context.variable_renames.erase(id);
-                context.parameter_symbol_names[id] = name;
+                {
+                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                    context.parameter_symbol_names.insert_or_assign(id, name);
+                }
                 found_symbol = true;
                 ++context.source_revision;
                 context.refresh_function_snapshot(owner_function_id);
                 context.invalidate_function_source_artifacts(owner_function_id);
             }
-            if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
+            bool known_local{};
+            {
+                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                if (context.local_symbol_names.contains(id)) {
+                    known_local = true;
+                    const auto separator = id.find(".local.");
+                    if (separator != std::string::npos) {
+                        const auto function_id = id.substr(0, separator);
+                        const auto local_prefix = function_id + ".local.";
+                        auto local = context.local_symbol_names.lower_bound(local_prefix);
+                        for (; local != context.local_symbol_names.end() && local->first.starts_with(local_prefix);
+                             ++local) {
+                            if (local->first != id && local->second == name)
+                                throw RpcError{-32602, "A variable with that name already exists in the function"};
+                        }
+                        const auto parameter_prefix = function_id + ".parameter.";
+                        auto parameter = context.parameter_symbol_names.lower_bound(parameter_prefix);
+                        for (; parameter != context.parameter_symbol_names.end() &&
+                               parameter->first.starts_with(parameter_prefix);
+                             ++parameter) {
+                            if (parameter->second == name)
+                                throw RpcError{-32602, "A variable with that name already exists in the function"};
+                        }
+                    }
+                }
+            }
+            if (known_local) {
                 telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "source"};
                 span.attribute("recode.symbol.kind", std::string{"local"});
@@ -659,17 +714,6 @@ public:
                 if (separator == std::string::npos)
                     throw RpcError{-32602, "Local variable symbol ID is malformed: " + id};
                 const auto function_id = id.substr(0, separator);
-                // C++ locals and parameters share one function namespace, so reject collisions before replacing text.
-                const auto duplicate = std::ranges::any_of(context.local_symbol_names, [&](const auto& candidate) {
-                    return candidate.first.starts_with(function_id + ".local.") && candidate.first != id &&
-                           candidate.second == name;
-                });
-                const auto duplicate_parameter = std::ranges::any_of(
-                    context.parameter_symbol_names, [&](const auto& candidate) {
-                        return candidate.first.starts_with(function_id + ".parameter.") && candidate.second == name;
-                    });
-                if (duplicate || duplicate_parameter)
-                    throw RpcError{-32602, "A variable with that name already exists in the function"};
                 const auto owner = std::ranges::find_if(context.functions, [&](const auto& function) {
                     return function.key.entity.value() == function_id;
                 });
@@ -706,7 +750,10 @@ public:
                 // The committed variable snapshot now carries this spelling and its stable identity.
                 persist_function_variable(context, *owner, std::move(committed_variable), "rename");
                 context.variable_renames.erase(id);
-                context.local_symbol_names[id] = name;
+                {
+                    std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                    context.local_symbol_names.insert_or_assign(id, name);
+                }
                 found_symbol = true;
                 ++context.source_revision;
                 context.refresh_function_snapshot(function_id);
@@ -715,18 +762,25 @@ public:
                 telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
             }
-            if (const auto known = context.global_symbol_names.find(id); known != context.global_symbol_names.end()) {
-                const auto duplicate = std::ranges::any_of(context.global_symbol_names, [&](const auto& candidate) {
-                    const auto current = context.global_renames.find(candidate.first);
-                    const auto& current_name =
-                        current == context.global_renames.end() ? candidate.second : current->second.second;
-                    return candidate.first != id && current_name == name;
-                });
-                if (duplicate)
-                    throw RpcError{-32602, "A global variable with that name already exists"};
+            std::optional<std::string> known_global_name;
+            {
+                std::shared_lock symbol_names_lock{context.symbol_names_mutex};
+                if (const auto known = context.global_symbol_names.find(id);
+                    known != context.global_symbol_names.end()) {
+                    for (const auto& candidate : context.global_symbol_names) {
+                        const auto current = context.global_renames.find(candidate.first);
+                        const auto& current_name =
+                            current == context.global_renames.end() ? candidate.second : current->second.second;
+                        if (candidate.first != id && current_name == name)
+                            throw RpcError{-32602, "A global variable with that name already exists"};
+                    }
+                    known_global_name = known->second;
+                }
+            }
+            if (known_global_name) {
                 const auto current = context.global_renames.find(id);
                 context.global_renames[id] = {
-                    current == context.global_renames.end() ? known->second : current->second.first, name};
+                    current == context.global_renames.end() ? *known_global_name : current->second.first, name};
                 found_symbol = true;
                 ++context.source_revision;
                 // Publish before fanout invalidates the cached artifact that may be the only source of this global's
@@ -794,7 +848,10 @@ public:
                             const auto owner_function_id = persist_parameter_name(context, id, name);
                             // Parameter spelling now lives in the committed signature rather than an overlay.
                             context.variable_renames.erase(id);
-                            context.parameter_symbol_names[id] = name;
+                            {
+                                std::unique_lock symbol_names_lock{context.symbol_names_mutex};
+                                context.parameter_symbol_names.insert_or_assign(id, name);
+                            }
                             found_symbol = true;
                             ++context.source_revision;
                             context.refresh_function_snapshot(owner_function_id);

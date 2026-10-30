@@ -107,6 +107,13 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
     artifact.run_id = static_cast<std::uint64_t>(claimed->value().active_run_id);
+    artifact.artifact_json = "{\"schemaVersion\":1,\"source\":\"" + std::string(24U * 1024U, 'A') +
+                             "\",\"rpcBuildInput\":{\"varnodes\":[]}}";
+    artifact.cfg_json = "{\"payload\":\"" + std::string(12U * 1024U, 'B') + "\"}";
+    artifact.dfg_json = "{\"payload\":\"" + std::string(8U * 1024U, 'C') + "\"}";
+    const auto expected_artifact_json = artifact.artifact_json;
+    const auto expected_cfg_json = artifact.cfg_json;
+    const auto expected_dfg_json = artifact.dfg_json;
     const auto publication = (*index)->publish_and_complete(std::move(artifact), std::move(dependencies),
                                                             claimed->value().lease_owner);
     ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
@@ -118,6 +125,20 @@ TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
     const auto stored = (*index)->get_artifact("function:consumer", "input:5");
     ASSERT_TRUE(stored) << (stored ? "" : stored.error().message);
     EXPECT_TRUE(stored->has_value());
+    EXPECT_EQ(stored->value().artifact_json, expected_artifact_json);
+    EXPECT_EQ(stored->value().cfg_json, expected_cfg_json);
+    EXPECT_EQ(stored->value().dfg_json, expected_dfg_json);
+    auto raw_sidecar = recode::runtime::storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(raw_sidecar) << (raw_sidecar ? "" : raw_sidecar.error().message);
+    const auto encoded_fields = (*raw_sidecar)->query_text_rows(
+        "SELECT substr(artifact_json,2,5),substr(cfg_json,2,5),substr(dfg_json,2,5) "
+        "FROM function_artifacts WHERE function_identity='function:consumer';");
+    ASSERT_TRUE(encoded_fields) << (encoded_fields ? "" : encoded_fields.error().message);
+    ASSERT_EQ(encoded_fields->size(), 1U);
+    ASSERT_EQ(encoded_fields->front().size(), 3U);
+    EXPECT_EQ(encoded_fields->front()[0], "RCDZ1");
+    EXPECT_EQ(encoded_fields->front()[1], "RCDZ1");
+    EXPECT_EQ(encoded_fields->front()[2], "RCDZ1");
     const std::string presentation_json = R"({"schemaVersion":1,"operations":[],"values":[]})";
     const auto cached_presentation =
         (*index)->cache_presentation_artifact("function:consumer", "input:5", presentation_json);
@@ -574,7 +595,7 @@ TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
     ASSERT_EQ(schema_version->front().size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "8");
+    EXPECT_EQ(schema_version->front().front(), "9");
 }
 
 /// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
@@ -599,10 +620,19 @@ TEST(RuntimeDependencyIndex, CachedGlobalDependencyMigrationResumesWithoutRequeu
         auto [artifact, dependencies] = make_nested_generation(100U + i, "field:inner.field2", functions[i].second, 5U);
         artifact.function_identity = functions[i].first;
         artifact.artifact_json = artifact_json;
+        artifact.global_dependency_inputs_json =
+            R"json([{"createIndex":10,"space":"ram","offset":"4660","name":"first"},{"createIndex":11,"space":"ram","offset":"4660","name":"first"}])json";
         dependencies.function_identity = functions[i].first;
         const auto published = (*index)->publish(std::move(artifact), std::move(dependencies));
         ASSERT_TRUE(published) << (published ? "" : published.error().message);
     }
+    auto legacy_artifact_connection =
+        recode::runtime::storage::SqliteConnection::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(legacy_artifact_connection)
+        << (legacy_artifact_connection ? "" : legacy_artifact_connection.error().message);
+    ASSERT_TRUE((*legacy_artifact_connection)->execute_cached(
+        "UPDATE function_artifacts SET global_dependency_inputs_json='' WHERE function_identity=?;",
+        std::array<std::string, 1>{"function:b"}));
     ASSERT_TRUE((*index)->advance_backfill("worker:migration", 200U, "function:b", true));
     const auto old_global = (*index)->query_dependents(
         {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);

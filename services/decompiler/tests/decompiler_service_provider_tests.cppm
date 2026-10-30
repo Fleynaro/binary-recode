@@ -75,6 +75,95 @@ public:
     }
 };
 
+/// Supplies test code bytes while recording decoder requests that cross the gap between owned body ranges.
+class DisjointBodyMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    /// Returns bytes only for the two one-byte body ranges used by the regression fixture.
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        if (address.space.name() != "ram" || size == 0U || address.offset < 0x1000U || address.offset > 0x1002U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Disjoint-body fixture read escaped its bounded image"));
+        std::vector<std::uint8_t> bytes(size, 0xC3U);
+        return core::Bytes{std::move(bytes)};
+    }
+
+    /// The tiny fixture has no section metadata beyond direct bounded reads.
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        static_cast<void>(address);
+        return std::nullopt;
+    }
+
+    /// Returns no mapped ranges; the test exercises provider decoding rather than PE section discovery.
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override { return {}; }
+};
+
+/// Decodes RET only at the two declared body starts and records every queried code address.
+class DisjointBodyPcodeDecoder final : public core::contracts::IPCodeDecoder {
+public:
+    /// Returns a stable fixture identity for request-cache construction.
+    [[nodiscard]] core::Result<std::string> configuration_fingerprint() const override {
+        return std::string{"disjoint-body-decoder-v1"};
+    }
+
+    /// Supplies one RET instruction at each declared body range and rejects the intervening gap.
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode(const core::contracts::DecodeRequest& request) const override {
+        requested_addresses.push_back(request.address.offset);
+        if (request.address.space.name() != "ram" ||
+            (request.address.offset != 0x1000U && request.address.offset != 0x1002U))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Decoder was asked to cross a disjoint body gap"));
+        core::DecodedInstruction decoded;
+        decoded.address = request.address.offset;
+        decoded.length = 1U;
+        decoded.bytes = {0xC3U};
+        decoded.mnemonic = "RET";
+        decoded.assembly = "RET";
+        decoded.is_x86 = true;
+        decoded.pcode.push_back(core::PcodeOp{
+            core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+        return decoded;
+    }
+
+    /// The fixture uses only synchronous single-instruction requests.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
+    decode_batch(const core::contracts::DecodeBatchRequest& request,
+                 core::contracts::OperationContext context) const override {
+        static_cast<void>(request);
+        static_cast<void>(context);
+        return core::contracts::DecodeBatchResult{};
+    }
+
+    /// Decoder entry points are synchronous in this test, so no additional locking is required.
+    mutable std::vector<std::uint64_t> requested_addresses;
+};
+
+/// Verifies the service passes discontiguous ownership ranges to the native root before sequential decode begins.
+TEST(DecompilerServiceProvider, RootDecodeSkipsLargeGapsBetweenBodyRanges) {
+    auto memory = std::make_shared<DisjointBodyMemoryProvider>();
+    auto decoder = std::make_shared<DisjointBodyPcodeDecoder>();
+    core::contracts::DecompileRequest request;
+    request.function.key.entity = core::EntityId{"disjoint-body-root"};
+    request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
+    request.function.name = "disjoint_body_root";
+    request.function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+                                                 core::Address{core::AddressSpaceId{"ram"}, 0x1000U}});
+    request.function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x1002U},
+                                                 core::Address{core::AddressSpaceId{"ram"}, 0x1002U}});
+    request.providers.memory = memory;
+    request.providers.pcode = decoder;
+
+    DecompilerService service({}, nullptr, memory);
+    const auto result = service.decompile_now(request);
+
+    ASSERT_TRUE(result.has_value())
+        << (result.has_value() || result.error().message.empty() ? "decompilation failed" : result.error().message);
+    EXPECT_FALSE(decoder->requested_addresses.empty());
+    EXPECT_EQ(std::ranges::find(decoder->requested_addresses, 0x1001U), decoder->requested_addresses.end());
+    EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1000U), decoder->requested_addresses.end());
+    EXPECT_NE(std::ranges::find(decoder->requested_addresses, 0x1002U), decoder->requested_addresses.end());
+}
+
 /// Verifies one decompiler operation reuses its pinned project revision and separates provider setup from architecture selection.
 TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     telemetry::SpanCaptureScope spans;
@@ -530,6 +619,32 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
 }
 
+/// Reconstructs the GZF receiver when a namespaced `__thiscall` signature has no ordinary saved parameters.
+TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointerBeforeExplicitParameters) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"missing-this-prototype"}, core::Address{code_space, 0x1000U}};
+    root.name = "Object";
+    root.namespace_name = "engine::Object";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "value", .type = core::DataTypeId{"int32"}, .ordinal = 0U});
+    root.signature = signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this");
+    EXPECT_EQ(projected->parameters[0].type_name, "engine::Object *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "value");
+    EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
 /// Associates the Ghidra Windows CFG fixup only with the exact named dispatcher function in an enabled request.
 TEST(DecompilerServicePrototypeProvider, AppliesGuardDispatchFixupToExactWindowsTarget) {
     const core::AddressSpaceId code_space{"ram"};
@@ -695,6 +810,29 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->name, "float4");
     EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::floating_point);
     EXPECT_EQ(projected->size, 4U);
+}
+
+/// Resolves a synthesized qualified receiver pointer through the shared type snapshot without a stored pointer row.
+TEST(DecompilerServiceTypeProvider, ResolvesSyntheticQualifiedReceiverPointer) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor object_type;
+    object_type.id = "type.test.engine_object";
+    object_type.name = "Object";
+    object_type.namespace_name = "engine";
+    object_type.kind = core::DataTypeKind::structure;
+    object_type.size = 16U;
+    object_type.alignment = 8U;
+    types->by_id.emplace(object_type.id, object_type);
+    types->id_by_name.emplace("engine::Object", object_type.id);
+
+    QueryTypeProvider provider{types, {}, 8U};
+    const auto projected = provider.type_named("engine::Object *");
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "engine::Object *");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::pointer);
+    EXPECT_EQ(projected->size, 8U);
+    EXPECT_EQ(projected->element_type, "engine::Object");
 }
 
 /// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.

@@ -974,6 +974,9 @@ struct DecompileAllFunctionsTask final {
     bool force_all{};
 };
 
+/// Bounds the number of identity/fingerprint pairs retained by the persistent all-functions coordinator.
+inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
+
 /// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
 /// @param options Handler behaviors selected by a typed project API call.
 /// @return Stable versioned JSON consumed by this project-session module after the task is claimed.
@@ -1028,7 +1031,7 @@ struct DecompileAllFunctionsTask final {
         !json.contains("cursor") || !json["cursor"].is_string() || !json.contains("pageStart") ||
         !json["pageStart"].is_string() || !json.contains("pageEnd") || !json["pageEnd"].is_string() ||
         !json.contains("pageFunctions") || !json["pageFunctions"].is_array() ||
-        json["pageFunctions"].size() > 500U || !json.contains("pageEnqueued") ||
+        json["pageFunctions"].size() > maximum_decompile_all_page_size || !json.contains("pageEnqueued") ||
         !json["pageEnqueued"].is_boolean() || !json.contains("forceAll") || !json["forceAll"].is_boolean())
         return std::nullopt;
     DecompileAllFunctionsTask task;
@@ -1531,22 +1534,24 @@ public:
                 sidecar_span.fail(identity.error(), "identity");
                 return fail_open("runtime_sidecar_identity", identity.error());
             }
-            if (const auto integrity = (*sidecar_probe)->verify_integrity(); !integrity) {
-                sidecar_span.fail(integrity.error(), "integrity");
-                return fail_open("runtime_sidecar_integrity", integrity.error());
-            }
+            // Runtime sidecars can contain millions of durable task/artifact rows. A full
+            // integrity_check scans every SQLite page and makes project open proportional
+            // to total sidecar size. Keep this preflight bounded to identity/schema checks;
+            // explicit maintenance diagnostics can still call verify_integrity().
+            sidecar_span.attribute("recode.runtime.sidecar.integrity_check", "deferred");
             sidecar_probe->reset();
         }
-        sidecar_span.result(sidecar_exists ? "verified" : "new_sidecar");
+        sidecar_span.result(sidecar_exists ? "identity_verified" : "new_sidecar");
         auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
-        // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. Reserve up to
-        // three shared workers for interactive project work, and cap decompilation at twelve workers to match the
-        // documented 16-logical-processor configuration while leaving shared capacity for interactive operations.
+        // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. On high-capacity
+        // hosts reserve one shared worker for project operations; on smaller pools keep the wider three-worker
+        // reserve. The 14-worker cap leaves additional capacity for interactive work on the 16-worker test profile.
         const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
-        constexpr std::size_t maximum_decompilation_workers{12U};
-        const auto reserved_project_workers = std::min<std::size_t>(3U, shared_worker_count - 1U);
+        constexpr std::size_t maximum_decompilation_workers{14U};
+        const auto desired_project_reserve = shared_worker_count >= 15U ? 1U : 3U;
+        const auto reserved_project_workers = std::min<std::size_t>(desired_project_reserve, shared_worker_count - 1U);
         const auto requested_decompilation_workers = shared_worker_count - reserved_project_workers;
         const auto decompilation_workers = std::max<std::size_t>(
             1U, std::min(requested_decompilation_workers, maximum_decompilation_workers));
@@ -1952,8 +1957,7 @@ public:
         const auto initial_payload = project_session_detail::serialize_decompile_all_task(initial);
         project_session_detail::DecompileAllFunctionsTask restart;
         restart.project_revision = query->current_revision().value;
-        restart.total_functions = summary->eligible_functions;
-        restart.force_all = true;
+        restart.total_functions = summary->pending_functions;
         const auto restart_payload = project_session_detail::serialize_decompile_all_task(restart);
         const auto existing = runtime_decompile_all_task();
         if (!existing)
@@ -3267,23 +3271,56 @@ private:
         }
     }
 
-    /// Reconciles indexed coverage only after every currently claimable decompilation task is terminal.
-    /// @return Success when coverage is current, or the underlying queue/index diagnostic.
-    [[nodiscard]] core::Result<void> reconcile_dependency_coverage_if_idle() {
-        if (!task_queue_ || !dependency_index_ || !projection_)
+    /// Reconciles coverage once the current revision's full function registry has been enumerated.
+    /// The O(function-count) aggregate runs on this background worker once per registry generation, not on RPCs.
+    /// @return Success when coverage is current or still waiting for a complete current-revision registry.
+    [[nodiscard]] core::Result<void> reconcile_dependency_coverage_if_indexed() {
+        if (!dependency_index_ || !projection_)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Dependency coverage providers are unavailable"));
-        const auto counts = task_queue_->counts("decompilation");
-        if (!counts)
-            return std::unexpected(counts.error());
-        if (counts->pending != 0U || counts->running != 0U || counts->retry_wait != 0U)
-            return {};
+        const auto progress = dependency_index_->backfill_progress();
+        if (!progress)
+            return std::unexpected(progress.error());
         const auto snapshot = projection_->pinned_snapshot();
         if (!snapshot)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "Cannot reconcile dependency coverage without a pinned project query"));
-        return dependency_index_->reconcile_coverage(snapshot->current_revision().value);
+        const auto revision = snapshot->current_revision().value;
+        if (!progress->has_value() || !progress->value().enumeration_complete ||
+            progress->value().project_revision != revision)
+            return {};
+        const auto current = dependency_index_->coverage();
+        if (current && current->indexed_revision == revision &&
+            current->total_functions == progress->value().total_functions)
+            return {};
+        telemetry::Span span{"runtime.dependency_backfill.coverage_reconcile", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "dependency_backfill"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(revision));
+        span.attribute("recode.backfill.total_functions",
+                       static_cast<std::int64_t>(progress->value().total_functions));
+        const auto reconciled = dependency_index_->reconcile_coverage(revision);
+        if (!reconciled) {
+            span.fail(reconciled.error(), "coverage_reconcile");
+            return std::unexpected(reconciled.error());
+        }
+        span.result("reconciled");
+        return {};
+    }
+
+    /// Reconciles coverage only after all currently claimable decompilation tasks are terminal.
+    /// @return Success when coverage is current or the queue still owns work.
+    [[nodiscard]] core::Result<void> reconcile_dependency_coverage_if_idle() {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Dependency task queue is unavailable"));
+        const auto counts = task_queue_->counts("decompilation");
+        if (!counts)
+            return std::unexpected(counts.error());
+        if (counts->pending != 0U || counts->running != 0U || counts->retry_wait != 0U)
+            return {};
+        return reconcile_dependency_coverage_if_indexed();
     }
 
     /// Runs a restart-safe, keyset-paged dependency scan and schedules every page before persisting its cursor.
@@ -3362,7 +3399,7 @@ private:
                 }
                 owns_lease = *claimed;
                 if (!owns_lease) {
-                    const auto reconciled = reconcile_dependency_coverage_if_idle();
+                    const auto reconciled = reconcile_dependency_coverage_if_indexed();
                     if (!reconciled)
                         report_error("idle_coverage_reconcile", reconciled.error());
                     static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
@@ -3397,7 +3434,7 @@ private:
                     if (progress->value().project_revision != revision)
                         continue;
                     if (progress->value().enumeration_complete) {
-                        const auto reconciled = reconcile_dependency_coverage_if_idle();
+                        const auto reconciled = reconcile_dependency_coverage_if_indexed();
                         if (!reconciled)
                             report_error("coverage_reconcile", reconciled.error());
                         static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
@@ -3496,7 +3533,7 @@ private:
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.task.id", task.task_id);
         span.attribute("recode.task.run_id", task.active_run_id);
-        constexpr std::uint32_t page_limit{250U};
+        constexpr auto page_limit = project_session_detail::maximum_decompile_all_page_size;
         const auto parsed = project_session_detail::parse_decompile_all_task(task.payload_json);
         if (task.task_kind != "decompile_all_functions" || task.function_identity.size() != 0U || !task.persistent ||
             !parsed)
@@ -3520,7 +3557,8 @@ private:
         const auto work = dependency_index_->decompilation_work_summary();
         if (!work)
             return std::unexpected(work.error());
-        if (work->indexed_revision != query->current_revision().value)
+        if (work->indexed_revision != query->current_revision().value ||
+            work->eligible_functions != backfill->value().total_functions)
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
 
         const auto current_revision = query->current_revision().value;
@@ -3542,9 +3580,20 @@ private:
             if (!page)
                 return std::unexpected(page.error());
             if (page->functions.empty()) {
-                state.completed_functions = state.total_functions;
+                state.completed_functions = state.total_functions -
+                                            std::min(state.total_functions, work->pending_functions);
                 span.attribute("recode.task_queue.completed_functions", static_cast<std::int64_t>(state.completed_functions));
                 span.attribute("recode.task_queue.total_functions", static_cast<std::int64_t>(state.total_functions));
+                span.attribute("recode.task_queue.remaining_functions",
+                               static_cast<std::int64_t>(work->pending_functions));
+                if (work->pending_functions != 0U) {
+                    span.result("scan_complete_with_incomplete_functions");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Project-wide scan finished with " + std::to_string(work->pending_functions) +
+                            " functions still missing current generated source; inspect their function task history and "
+                            "restart to retry only incomplete functions."));
+                }
                 span.result("complete");
                 return task_queue::TaskHandlerResult{"all_internal_functions_materialized", false};
             }
@@ -3572,7 +3621,9 @@ private:
                     .parameters_json = project_session_detail::serialize_function_task_parameters(
                         function.function_identity),
                     .parent_task_id = task.task_id,
-                    .restart_if_terminal = state.force_all,
+                    // The page contains only missing/stale functions unless force_all is explicitly set. Restart a
+                    // terminal per-function task in either case so an earlier failure cannot pin this child page.
+                    .restart_if_terminal = true,
                     .restart_payload_json = project_session_detail::serialize_task_options(
                         project_session_detail::DurableTaskOptions{true, true})});
             }
@@ -3594,18 +3645,15 @@ private:
         if (active_children != 0U)
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
         const auto terminal_errors = children->failed + children->cancelled + children->superseded;
-        if (terminal_errors != 0U)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_unavailable,
-                "Project-wide decompilation page has failed or cancelled child tasks",
-                "Inspect task history and restart the project-wide task to retry incomplete functions."));
-        if (children->completed < state.page_functions.size())
+        span.attribute("recode.task_queue.page_completed_functions", static_cast<std::int64_t>(children->completed));
+        span.attribute("recode.task_queue.page_terminal_error_count", static_cast<std::int64_t>(terminal_errors));
+        if (children->completed + terminal_errors < state.page_functions.size())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Project-wide task lost one or more child function rows"));
 
         state.cursor = state.page_end;
         state.completed_functions = std::min<std::uint64_t>(
-            state.total_functions, state.completed_functions + state.page_functions.size());
+            state.total_functions, state.completed_functions + children->completed);
         state.page_start.clear();
         state.page_end.clear();
         state.page_functions.clear();
@@ -3748,6 +3796,7 @@ private:
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.task.id", task.task_id);
         span.attribute("recode.function.id", task.function_identity);
+        const auto handler_started_at = std::chrono::steady_clock::now();
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Decompilation stopped before native work began"));
@@ -3846,7 +3895,12 @@ private:
                     core::DiagnosticCode::resource_unavailable,
                     "Generated-source task publisher is not registered for this project",
                     "Open the project through the backend source service before dispatching source-output tasks."));
+            const auto output_started_at = std::chrono::steady_clock::now();
             const auto output = publisher(selected->value(), artifact, native_decompilation);
+            span.attribute("recode.task.source_output_publish_elapsed_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - output_started_at)
+                               .count());
             if (!output)
                 return std::unexpected(output.error());
             if (stop.stop_requested())
@@ -3854,9 +3908,14 @@ private:
                                                          "Source publication stopped before queue completion"));
             // The queue row already carries function_identity; keep the result key bounded independently of that ID.
             const auto result_key = "source:" + std::to_string(task.task_id);
+            const auto completion_started_at = std::chrono::steady_clock::now();
             const auto completed = dependency_index_->complete_after_output_publication(
                 static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
                 task.function_identity, artifact.input_fingerprint, task.lease_owner, result_key);
+            span.attribute("recode.task.source_completion_elapsed_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - completion_started_at)
+                               .count());
             if (!completed)
                 return std::unexpected(completed.error());
             const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
@@ -3898,7 +3957,16 @@ private:
         request.providers = core::contracts::ProviderContext{
             std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
             image_, query_snapshot, architecture_};
+        span.attribute("recode.task.input_prepare_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - handler_started_at)
+                           .count());
+        const auto native_started_at = std::chrono::steady_clock::now();
         const auto native_result = decompiler_->decompile_now(request);
+        span.attribute("recode.task.native_decompilation_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - native_started_at)
+                           .count());
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                      "Durable decompilation was stopped before publication"));
@@ -3948,15 +4016,25 @@ private:
             return std::unexpected(error);
         }
 
+        const auto snapshot_started_at = std::chrono::steady_clock::now();
         const auto snapshot = decompilation_index::DecompilationSnapshotBuilder::build(
             selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id),
             static_cast<std::uint64_t>(task.active_run_id),
             std::addressof(enum_value_name_index_cache_));
+        span.attribute("recode.task.artifact_build_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - snapshot_started_at)
+                           .count());
         if (!snapshot)
             return std::unexpected(snapshot.error());
         if (publish_source_files) {
+            const auto artifact_publish_started_at = std::chrono::steady_clock::now();
             const auto publication = dependency_index_->publish_before_output_completion(
                 snapshot->artifact, snapshot->dependencies, task.lease_owner);
+            span.attribute("recode.task.artifact_publish_elapsed_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - artifact_publish_started_at)
+                               .count());
             if (!publication)
                 return std::unexpected(publication.error());
             if (*publication == decompilation_index::ArtifactPublicationStatus::superseded) {
@@ -3966,24 +4044,39 @@ private:
             auto published = publish_source_and_complete(snapshot->artifact, std::addressof(*native_result));
             if (!published)
                 return std::unexpected(published.error());
+            const auto reconcile_started_at = std::chrono::steady_clock::now();
             if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
                 telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
                                           "Dependency coverage could not be reconciled after artifact publication",
                                           reconciled.error());
+            span.attribute("recode.task.dependency_reconcile_elapsed_us",
+                           std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - reconcile_started_at)
+                               .count());
             span.attribute("recode.dependency.count",
                            static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
             span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
             return published;
         }
 
+        const auto artifact_publish_started_at = std::chrono::steady_clock::now();
         const auto publication = dependency_index_->publish_and_complete(
             snapshot->artifact, snapshot->dependencies, task.lease_owner);
+        span.attribute("recode.task.artifact_publish_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - artifact_publish_started_at)
+                           .count());
         if (!publication)
             return std::unexpected(publication.error());
+        const auto reconcile_started_at = std::chrono::steady_clock::now();
         if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
             telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
                                       "Dependency coverage could not be reconciled after artifact publication",
                                       reconciled.error());
+        span.attribute("recode.task.dependency_reconcile_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - reconcile_started_at)
+                           .count());
         const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published
                                  ? "published"
                                  : "superseded";

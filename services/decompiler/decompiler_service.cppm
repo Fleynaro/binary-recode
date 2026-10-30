@@ -872,7 +872,19 @@ private:
         if (auto cached = cached_decoder_instruction(address))
             return std::move(*cached);
         memory_read_count_.fetch_add(1U, std::memory_order_relaxed);
-        auto bytes = memory_->read(core::Address{address_space_, address}, 16);
+        constexpr std::size_t maximum_x86_instruction_window{16U};
+        std::size_t read_size = maximum_x86_instruction_window;
+        // A decoder needs at most fifteen bytes for one x86 instruction, but the immutable image provider
+        // requires every read to stay inside a single mapped region. Clip only this missing-row fallback window
+        // at the current region end instead of rejecting a valid final instruction because the sixteenth lookahead
+        // byte crosses into an unmapped gap. Keep the provider's exact-size read contract unchanged.
+        if (const auto region = memory_->region_at(core::Address{address_space_, address});
+            region && region->range.end.offset >= address) {
+            const auto available_after_first = region->range.end.offset - address;
+            if (available_after_first < maximum_x86_instruction_window - 1U)
+                read_size = static_cast<std::size_t>(available_after_first + 1U);
+        }
+        auto bytes = memory_->read(core::Address{address_space_, address}, read_size);
         if (!bytes) {
             memory_read_failure_count_.fetch_add(1U, std::memory_order_relaxed);
             return std::unexpected(recode::decompiler::ProviderError{bytes.error().message});
@@ -2834,13 +2846,15 @@ class QueryTypeProvider final : public recode::decompiler::TypeProvider {
 public:
     /// Retains the shared bounded type cache and this request's immutable query for cache misses.
     QueryTypeProvider(std::shared_ptr<const ProjectTypeSnapshot> types,
-                      std::shared_ptr<const core::contracts::IProjectQuery> query)
-        : types_(std::move(types)), query_(std::move(query)) {}
+                      std::shared_ptr<const core::contracts::IProjectQuery> query, std::uint32_t pointer_size = 8U)
+        : types_(std::move(types)), query_(std::move(query)), pointer_size_(pointer_size) {}
 
     /// Resolves a canonical type ID or source name to native type metadata.
     [[nodiscard]] std::optional<recode::decompiler::TypeDescription> type_named(std::string_view name) const override {
         if (!types_)
             return std::nullopt;
+        if (const auto pointer = synthetic_pointer_type(name))
+            return pointer;
         auto found = types_->type_by_id(name, query_.get());
         if (!found)
             found = types_->type_by_name(name, query_.get());
@@ -2850,6 +2864,42 @@ public:
     }
 
 private:
+    /// Creates a structural pointer description for receiver spellings that have no stored pointer row.
+    /// The underlying class lookup uses the shared bounded type cache and an indexed query only on a cache miss.
+    /// @param source_name Qualified C++ type spelling ending in one pointer marker.
+    /// @return Pointer metadata, using void as a safe pointee fallback when no class descriptor exists.
+    [[nodiscard]] std::optional<recode::decompiler::TypeDescription>
+    synthetic_pointer_type(std::string_view source_name) const {
+        const auto is_space = [](char value) {
+            return value == ' ' || value == '\t' || value == '\r' || value == '\n';
+        };
+        while (!source_name.empty() && is_space(source_name.back()))
+            source_name.remove_suffix(1U);
+        if (source_name.empty() || source_name.back() != '*')
+            return std::nullopt;
+        source_name.remove_suffix(1U);
+        while (!source_name.empty() && is_space(source_name.back()))
+            source_name.remove_suffix(1U);
+        while (!source_name.empty() && is_space(source_name.front()))
+            source_name.remove_prefix(1U);
+        if (source_name.empty() || source_name.find('*') != std::string_view::npos || pointer_size_ == 0U)
+            return std::nullopt;
+
+        std::optional<core::DataTypeDescriptor> pointee;
+        if (source_name != "void") {
+            pointee = types_->type_by_id(source_name, query_.get());
+            if (!pointee)
+                pointee = types_->type_by_name(source_name, query_.get());
+        }
+        recode::decompiler::TypeDescription pointer;
+        pointer.name = std::string{source_name} + " *";
+        pointer.size = pointer_size_;
+        pointer.alignment = pointer_size_;
+        pointer.kind = recode::decompiler::TypeKind::pointer;
+        pointer.element_type = pointee ? qualified_name(*pointee) : "void";
+        return pointer;
+    }
+
     /// Produces the source lookup key for a namespaced canonical declaration.
     /// @param type Canonical descriptor whose namespace and basename form its C++ qualified-id.
     /// @return Unqualified name for global declarations, otherwise `namespace::name`.
@@ -3001,6 +3051,8 @@ private:
 
     std::shared_ptr<const ProjectTypeSnapshot> types_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Target ABI pointer width used when a qualified receiver pointer must be synthesized.
+    std::uint32_t pointer_size_{8U};
 };
 
 /// Builds the Windows x64 CFG dispatcher fixup from the processor contract's RAX storage.
@@ -3300,12 +3352,29 @@ public:
         result.no_return = result.no_return || found->signature->no_return;
         result.inline_function = found->signature->inline_hint;
         result.variadic = found->signature->variadic;
+        const auto& signature = *found->signature;
+        const bool uses_this_pointer = signature.this_call || signature.calling_convention.name == "__thiscall";
+        const bool named_receiver = std::ranges::any_of(signature.parameters, [](const auto& parameter) {
+            return parameter.name == "this";
+        });
+        const bool add_receiver = uses_this_pointer && !named_receiver && !signature.this_call;
+        if (uses_this_pointer && (signature.parameters.empty() || add_receiver)) {
+            // GZF stores a method receiver outside ordinary parameter rows. Reconstruct it before explicit
+            // parameters so Windows x64 ABI assignment places it in RCX and shifts arguments to RDX/R8/R9.
+            result.parameters.push_back(recode::decompiler::PrototypeParameterDescription{
+                .name = "this",
+                .type_name = receiver_pointer_type_name(*found),
+                .this_pointer = true,
+            });
+        }
         for (std::size_t parameter_index = 0; parameter_index < found->signature->parameters.size(); ++parameter_index) {
             const auto& parameter = found->signature->parameters[parameter_index];
             recode::decompiler::PrototypeParameterDescription native_parameter;
             native_parameter.name = parameter.name;
             native_parameter.type_name = parameter.type.value();
             native_parameter.indirect_storage = parameter.indirect;
+            native_parameter.this_pointer =
+                parameter.name == "this" || (signature.this_call && parameter_index == 0U);
             native_parameter.storage_pieces.reserve(parameter.storage.size());
             for (const auto& location : parameter.storage)
                 native_parameter.storage_pieces.push_back(
@@ -3350,6 +3419,15 @@ public:
     }
 
 private:
+    /// Produces the source spelling of a class receiver without requiring a pointer datatype row in the GZF archive.
+    /// @param function Member function whose namespace identifies its owning class.
+    /// @return A qualified class pointer spelling, or `void *` when the function has no namespace.
+    [[nodiscard]] static std::string receiver_pointer_type_name(const core::FunctionSnapshot& function) {
+        if (function.namespace_name.empty())
+            return "void *";
+        return function.namespace_name + " *";
+    }
+
     /// Resolves an omitted Windows x64 scalar-float parameter to its positional XMM argument register.
     /// @param type_id Canonical identity of the parameter's source type.
     /// @param parameter_index Zero-based ABI slot; only the four register-passed slots are considered.
@@ -3406,6 +3484,7 @@ private:
                 captured_parameter.name = parameter.name;
                 captured_parameter.type_name = parameter.type_name;
                 captured_parameter.indirect_storage = parameter.indirect_storage;
+                captured_parameter.this_pointer = parameter.this_pointer;
                 if (parameter.storage)
                     captured_parameter.storage = capture_storage(*parameter.storage);
                 for (const auto& storage : parameter.storage_pieces)
@@ -4143,9 +4222,10 @@ public:
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
         std::string exception_stage{"request_setup"};
         std::shared_ptr<const core::contracts::IProjectQuery> provider_project;
+        std::shared_ptr<QueryInstructionSnapshotCache> instruction_snapshot_cache;
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
-            auto result = fallback(request, provider_project, std::move(diagnostic));
+            auto result = fallback(request, provider_project, instruction_snapshot_cache, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
@@ -4216,7 +4296,7 @@ public:
                 log_failure("project_query_snapshot_unavailable");
                 return std::unexpected(error);
             }
-            auto instruction_snapshot_cache = std::make_shared<QueryInstructionSnapshotCache>(
+            instruction_snapshot_cache = std::make_shared<QueryInstructionSnapshotCache>(
                 provider_project, static_cast<bool>(request.providers.pcode));
             if (provider_project)
                 span.attribute("recode.decompiler.provider.project_revision",
@@ -4439,7 +4519,8 @@ public:
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
-                native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project);
+                native_context.types = std::make_shared<QueryTypeProvider>(project_types, provider_project,
+                                                                           architecture.pointer_size);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
             span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
@@ -4494,6 +4575,23 @@ public:
             const auto native_end = body_end->end.offset + 1U;
             recode::decompiler::FunctionDescription native_function{
                 request.function.name, request.function.key.entry.offset, native_end, true};
+            // Keep the exact disjoint ownership ranges on the root description. Passing only the outer start/end
+            // makes native decode_body walk every byte in large gaps between Ghidra body blocks, which both decodes
+            // unrelated functions and can hit invalid instruction boundaries before reaching a later block.
+            native_function.body_ranges.reserve(ranges.size());
+            for (const auto& range : ranges) {
+                if (range.start.space != request.function.key.entry.space ||
+                    range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
+                    span.fail("Function body range cannot be represented by the native code-space contract");
+                    log_failure("function_body_range_unrepresentable");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Function body range is outside the native function address space"));
+                }
+                native_function.body_ranges.push_back(
+                    recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
+            }
+            native_function.instruction_starts = request.function.instruction_starts;
             exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
             exception_stage = "post_decompilation_recovery";
@@ -5314,23 +5412,47 @@ private:
     /// @return A failed-status decompilation containing bounded listing text and the diagnostic.
     [[nodiscard]] core::Result<core::Decompilation> fallback(
         const core::contracts::DecompileRequest& request,
-        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query, std::string diagnostic) const {
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+        const std::shared_ptr<QueryInstructionSnapshotCache>& instruction_snapshot_cache,
+        std::string diagnostic) const {
         core::Decompilation result;
         result.function = request.function.key;
         result.read_revision = request.read_revision;
         result.status = core::DecompilationStatus::failed;
         result.c_source =
             "void " + (request.function.name.empty() ? std::string("entry") : request.function.name) + "() {\n";
-        if (project_query) {
+        telemetry::Span fallback_span{"decompiler.listing_fallback", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "decompiler"};
+        fallback_span.attribute("recode.function.id", request.function.key.entity.value());
+        fallback_span.attribute("recode.function.address", core::format_address(request.function.key.entry));
+        fallback_span.attribute("recode.decompiler.fallback.body_range_count",
+                                static_cast<std::int64_t>(request.function.body.ranges().size()));
+        bool have_cached_snapshot{};
+        if (instruction_snapshot_cache) {
+            const auto cached = instruction_snapshot_cache->instructions_for(request.function);
+            if (cached) {
+                have_cached_snapshot = true;
+                fallback_span.attribute("recode.decompiler.fallback.instruction_source", "request_snapshot");
+                for (const auto& instruction : **cached) {
+                    result.raw_instructions.push_back(instruction);
+                    result.c_source += "  /* " + instruction.assembly + " */\n";
+                }
+            }
+        }
+        if (!have_cached_snapshot && project_query) {
             // Fallback output is for one function, so resolve only its indexed body ranges. Calling instructions()
             // here silently materialized the complete project listing (6.3M candidates in a GTA5 trace) after a
             // native failure, adding seconds to the failed task and walking unrelated functions.
+            fallback_span.attribute("recode.decompiler.fallback.instruction_source", "project_query_range");
             for (const auto& instruction : project_query->instructions_in(request.function.body)) {
                 result.raw_instructions.push_back(instruction);
                 result.c_source += "  /* " + instruction.assembly + " */\n";
             }
         }
         result.c_source += "}\n";
+        fallback_span.attribute("recode.decompiler.fallback.instruction_count",
+                                static_cast<std::int64_t>(result.raw_instructions.size()));
+        fallback_span.result("returned");
         result.diagnostics.push_back(
             core::Diagnostic{core::Severity::warning, core::DiagnosticCode::parse_failure, std::move(diagnostic),
                              std::nullopt, "Refine the function body or provide complete architecture metadata."});

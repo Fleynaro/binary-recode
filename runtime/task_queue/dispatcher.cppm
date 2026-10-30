@@ -150,6 +150,7 @@ private:
         telemetry::Span span{"task_queue.heartbeat", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "task_queue"};
         span.attribute("recode.task_queue.name", queue_name_);
+        auto next_abandoned_lease_recovery = std::chrono::steady_clock::now() + std::chrono::seconds{10};
         while (!stop.stop_requested()) {
             bool dispatch_enabled{};
             {
@@ -162,6 +163,24 @@ private:
                 const auto released = queue_->release_recovered_batches(session_id_);
                 if (!released)
                     record_dispatch_error(released.error(), "recover_abandoned_batches");
+
+                // Startup recovery may see a just-closed process whose heartbeat is still fresh. Recheck
+                // periodically so its running tasks are not stranded until their much longer task lease expires.
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= next_abandoned_lease_recovery) {
+                    next_abandoned_lease_recovery = now + std::chrono::seconds{10};
+                    const auto recovered = queue_->recover_abandoned_leases(session_id_);
+                    if (!recovered) {
+                        record_dispatch_error(recovered.error(), "recover_abandoned_task_leases");
+                    } else if (*recovered != 0U) {
+                        telemetry::Span recovery_span{"task_queue.recover_abandoned_leases",
+                                                      telemetry::current_operation_id(),
+                                                      telemetry::SpanKind::internal, "task_queue"};
+                        recovery_span.attribute("recode.task_queue.recovered_count",
+                                                static_cast<std::int64_t>(*recovered));
+                        recovery_span.result("recovered");
+                    }
+                }
             }
             wait_for_wake(stop, std::chrono::seconds{1});
         }

@@ -137,6 +137,74 @@ private:
     mutable std::vector<std::uint64_t> requested_addresses_;
 };
 
+/// Emits an indirect call at the end of one owned range and a return after an excluded byte gap.
+class CallAtDisjointRangeEndProvider final : public PcodeProvider {
+public:
+    /// Decodes the captured call and return only; the gap is intentionally not an instruction.
+    /// @param address Requested machine instruction address.
+    /// @return One call instruction or one return instruction from the exact body evidence.
+    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
+        requested_addresses_.push_back(address);
+        Instruction instruction;
+        instruction.address = address;
+        instruction.length = 1;
+        if (address == 0x1000) {
+            instruction.pcode.push_back(PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_CALLIND), std::nullopt,
+                                                       {Storage{"register", 0, 4}}});
+            return instruction;
+        }
+        if (address == 0x1002) {
+            instruction.pcode.push_back(
+                PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_RETURN), std::nullopt,
+                               {Storage{"register", 0, 4}}});
+            return instruction;
+        }
+        return std::unexpected(ProviderError{"Call-at-range-end provider rejected an address outside its body"});
+    }
+
+    /// Returns all native decode requests so the test can assert that the excluded byte was not requested.
+    [[nodiscard]] const std::vector<std::uint64_t>& requested_addresses() const noexcept {
+        return requested_addresses_;
+    }
+
+private:
+    mutable std::vector<std::uint64_t> requested_addresses_;
+};
+
+/// Emits a conditional branch whose fallthrough reaches an excluded body gap while its taken edge enters another range.
+class ConditionalAtDisjointRangeEndProvider final : public PcodeProvider {
+public:
+    /// Decodes the captured conditional branch and return only; address 0x1001 is intentionally unowned.
+    /// @param address Requested machine instruction address.
+    /// @return The branch or return from the two body ranges, or a provider error for the gap.
+    [[nodiscard]] std::expected<Instruction, ProviderError> decode(std::uint64_t address) const override {
+        requested_addresses_.push_back(address);
+        Instruction instruction;
+        instruction.address = address;
+        instruction.length = 1;
+        if (address == 0x1000) {
+            instruction.pcode.push_back(PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_CBRANCH), std::nullopt,
+                                                       {Storage{"code", 0x1002, 4}, Storage{"register", 0, 4}}});
+            return instruction;
+        }
+        if (address == 0x1002) {
+            instruction.pcode.push_back(
+                PcodeOperation{static_cast<std::uint32_t>(ghidra::CPUI_RETURN), std::nullopt,
+                               {Storage{"register", 0, 4}}});
+            return instruction;
+        }
+        return std::unexpected(ProviderError{"Conditional-at-range-end provider rejected an address outside its body"});
+    }
+
+    /// Returns all native decode requests so the test can assert that the excluded byte was not requested.
+    [[nodiscard]] const std::vector<std::uint64_t>& requested_addresses() const noexcept {
+        return requested_addresses_;
+    }
+
+private:
+    mutable std::vector<std::uint64_t> requested_addresses_;
+};
+
 /// Builds an architecture whose data space is `io` and whose addressable unit
 /// size differs from the code space, covering the production Address boundary.
 static ArchitectureDescription contract_architecture() {
@@ -212,6 +280,46 @@ TEST(ProviderContract, FollowsBranchesBetweenDisjointBodyRangesWithoutDecodingGa
     EXPECT_TRUE(std::ranges::all_of(provider->requested_addresses(), [](std::uint64_t address) {
         return address == 0x1000 || address == 0x1003;
     }));
+}
+
+/// Verifies CFG construction omits a sequential edge that falls through an excluded gap between owned ranges.
+TEST(ProviderContract, OmitsFallthroughEdgeAcrossDisjointBodyGap) {
+    auto provider = std::make_shared<CallAtDisjointRangeEndProvider>();
+    auto memory = std::make_shared<SparseMemory>(0x1000, std::vector<std::uint8_t>{0x90, 0x90, 0x90});
+    Decompiler decompiler(contract_architecture(), provider, std::move(memory));
+    FunctionDescription function{"call_at_disjoint_range_end", 0x1000, 0x1003};
+    function.body_ranges = {FunctionCodeRange{0x1000, 0x1001}, FunctionCodeRange{0x1002, 0x1003}};
+    function.instruction_starts = {0x1000, 0x1002};
+
+    const DecompilationResult result = decompiler.decompile(function);
+
+    EXPECT_EQ(result.c_source.find("halt_missing()"), std::string::npos) << result.c_source;
+    EXPECT_TRUE(std::ranges::all_of(provider->requested_addresses(), [](std::uint64_t address) {
+        return address == 0x1000 || address == 0x1002;
+    }));
+}
+
+/// Verifies conditional fallthrough at a disjoint range end becomes a bounded missing edge instead of a target error.
+TEST(ProviderContract, HandlesConditionalFallthroughAtDisjointBodyBoundary) {
+    auto provider = std::make_shared<ConditionalAtDisjointRangeEndProvider>();
+    auto memory = std::make_shared<SparseMemory>(0x1000, std::vector<std::uint8_t>{0x90, 0x90, 0x90});
+    Decompiler decompiler(contract_architecture(), provider, std::move(memory));
+    FunctionDescription function{"conditional_at_disjoint_range_end", 0x1000, 0x1003};
+    function.body_ranges = {FunctionCodeRange{0x1000, 0x1001}, FunctionCodeRange{0x1002, 0x1003}};
+    function.instruction_starts = {0x1000, 0x1002};
+
+    DecompilationResult result;
+    try {
+        result = decompiler.decompile(function);
+    } catch (const ghidra::LowlevelError& error) {
+        FAIL() << error.explain;
+        return;
+    }
+
+    EXPECT_TRUE(std::ranges::all_of(provider->requested_addresses(), [](std::uint64_t address) {
+        return address == 0x1000 || address == 0x1002;
+    }));
+    EXPECT_NE(result.c_source.find("conditional_at_disjoint_range_end"), std::string::npos) << result.c_source;
 }
 
 /// Verifies disjoint candidate ranges and exact instruction starts prevent native flow recovery from decoding a gap.

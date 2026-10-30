@@ -244,6 +244,8 @@ private:
         std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
         /// Native prototypes recovered for function metadata, keyed by stable function ID and source revision.
         std::map<std::string, CachedFunctionSignature> recovered_function_signatures;
+        /// Protects process-local name maps while parallel workers publish artifacts and RPCs edit symbol names.
+        mutable std::shared_mutex symbol_names_mutex;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
         /// Stable symbol names assigned to function parameters.

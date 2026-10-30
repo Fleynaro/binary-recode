@@ -4,7 +4,8 @@ This package contains values and collaborators shared by generated-source
 production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
-temporary-file publication, permission restoration, and generated-root cleanup.
+temporary-file publication, permission restoration, and explicit generated-root cleanup. Normal project close releases
+process-local state but preserves durable function source files for later workspace reopen.
 Clean generated-source reads validate the current native artifact through the
 durable sidecar before consulting the process-local cache. A cached handle is
 therefore only a presentation optimization and cannot bypass a newer task
@@ -27,6 +28,12 @@ decompilation into generated source and mapping values. Backend
 `decompile_function` tasks keep their queue row running after the native artifact
 and dependency rows are committed to `runtime.sqlite`; the source callback then
 writes the matching function `.cpp` and `.h` files before task completion.
+Function-scoped renames, local type bindings, and local symbol names are stored
+in ordered maps shared across generated functions. The builder locates each
+function's contiguous key-prefix range with `lower_bound`, so these lookups cost
+O(log M + K) for M project entries and K entries owned by this function instead
+of scanning unrelated functions on every source publication. This adds no
+project-sized temporary index or persistent storage.
 Dependency-index backfill records function fingerprints and a compact materialization summary without queueing decompilation. On-demand source requests use the durable queue and promote a matching pending function task to interactive priority. Project-wide generation is started explicitly through the persistent task-queue coordinator.
 An indexed entity mutation first admits one durable `dependency_fanout` task per
 changed dependency key; the worker walks reverse-index pages of at most 500
@@ -115,7 +122,7 @@ functions. An identical source request joins the stable task; a new input
 revision or event-gated mutation advances its execution run. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
-The project-wide dependency backfill indexes internal functions in bounded keyset pages and records current input identity. It never queues decompilation. The VS Code status bar and Command Palette explicitly start the stable `decompile_all_functions` task when the indexed summary finds missing or stale artifacts. That coordinator admits at most 250 `decompile_function` child tasks per page and waits for their completion before advancing. It retains only one page of identities at a time. Pause, resume, stop, and restart apply to the same stable task entity; restart intentionally regenerates all eligible internal functions. A task hash includes its handler kind and canonical explicit parameters, while project revision, fingerprints, cursor, and other mutable execution inputs are stored per run and do not change logical task identity. `source/tree` only publishes and inventories generated files; it does not schedule project-wide function work. Opening an individual function still queues that function through the same durable lane at interactive priority.
+The project-wide dependency backfill indexes internal functions in bounded keyset pages and records current input identity. It never queues decompilation. The VS Code status bar and Command Palette explicitly start the stable `decompile_all_functions` task when the indexed summary finds missing or stale artifacts. That coordinator admits at most 2,000 `decompile_function` child tasks per page and waits for their completion before advancing. It retains only one page of identities at a time. Failed or cancelled children do not stop later pages; after the full scan, the parent reports any functions that still lack current source. Pause, resume, stop, and restart apply to the same stable task entity; restart selects missing or stale functions and retries their terminal child tasks. A task hash includes its handler kind and canonical explicit parameters, while project revision, fingerprints, cursor, and other mutable execution inputs are stored per run and do not change logical task identity. `source/tree` only publishes and inventories generated files; it does not schedule project-wide function work. Opening an individual function still queues that function through the same durable lane at interactive priority.
 
 ## Navigation
 

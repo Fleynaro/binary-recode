@@ -5,13 +5,17 @@
 ## Structure and ownership
 
 - [`sqlite_task_queue.cppm`](sqlite_task_queue.cppm) exports the `recode.runtime.task_queue.sqlite_store` module. It defines generic task requests and records, named-lane configuration, pending coalescing, successor rows for requests that arrive after claim, pre-append dispatch gates, atomic claims, retries, leases, status/history queries, and a durable SQLite FTS5 index for literal history search.
-- [`dispatcher.cppm`](dispatcher.cppm) exports `recode.runtime.task_queue.dispatcher`. It runs registered handlers for claimed durable tasks, maintains leases, records bounded completion/retry outcomes, and submits work through the shared runtime worker pool.
+- [`dispatcher.cppm`](dispatcher.cppm) exports `recode.runtime.task_queue.dispatcher`. It runs registered handlers for claimed durable tasks, maintains leases, records bounded completion/retry outcomes, and submits work through the shared runtime worker pool. While dispatch is enabled, its heartbeat renews the current project session each second and rechecks for abandoned leases every 10 seconds; the indexed recovery only considers running task rows whose owning session heartbeat has been stale for two minutes, so a process that exits just before a project opens cannot strand a page until the one-hour task lease expires.
 - [`../runtime.cppm`](../runtime.cppm) includes the public queue modules in the runtime aggregate without importing the decompilation-index package.
 - [`../project/project_session.cppm`](../project/project_session.cppm) is the current composition root. It configures the project's decompilation lane and wires its handler to the separate decompilation-index package; that integration does not make the queue implementation decompiler-owned.
 - [`../rpc/service/task_queue.cppm`](../rpc/service/task_queue.cppm) exposes bounded lane status and task history. Reverse dependency lookup and dependency-index coverage are handled by [`../rpc/service/decompilation_index.cppm`](../rpc/service/decompilation_index.cppm).
 - [`../storage/sqlite_connection.cppm`](../storage/sqlite_connection.cppm) provides the shared connection, prepared statements, SQLite pragmas, and bounded SQL telemetry.
 - [`../tests/task_queue_runtime_tests.cppm`](../tests/task_queue_runtime_tests.cppm) tests queue persistence, pending coalescing, same-input and changed-input running successors, mutation gates, recovery, claims, retries, SQLite history search, and durable dispatch. Registration is in [`../tests/CMakeLists.txt`](../tests/CMakeLists.txt); the current focused executable is `recode_runtime_tests`.
 - [`../../build.bat`](../../build.bat) is the supported build entry point. Use `build.bat rpc --test` for the narrowest registered integration covering runtime and RPC modules.
+
+## Queue status cost
+
+`taskQueue/status` reads one materialized counter row by the `runtime_task_queue_counts.queue_name` primary key. Eight lifecycle counters are maintained in the same SQLite transaction by triggers on task insert, state/paused changes, queue moves, and task deletion. Opening a schema-v6 sidecar performs one bounded queue-row aggregation to seed the counters and advances it to schema v7; later opens do not scan task history to build status counts. The retained summary storage is one small row per queue, while every state transition updates only that row. This keeps repeated status reads independent of retained task history.
 
 ## Contracts and invariants
 
@@ -20,6 +24,8 @@ The queue is keyed by a named lane so callers can persist different classes of r
 Pending coalescing is scoped by lane, task kind, and deduplication key. A repeated request can update a pending row to its newest requested generation. Once a worker claims a row, every later request receives a pending successor, even when its current payload and fingerprint match; a running generation cannot silently absorb work submitted after execution began. A lease-checked publication must not allow an older generation to overwrite the newer task's result.
 
 Pre-append mutation tasks stay unclaimable behind their durable dispatch gate until the project event/projection boundary commits or recovery releases the gate. This preserves event-log consistency even when task creation and event append fail at different points. Queue workers execute handlers outside SQLite write transactions; SQLite serializes only short claim and state-transition operations.
+
+Project opening performs one abandoned-session lease recovery after event/projection recovery. The dispatcher repeats that recovery at a 10-second cadence because an old process can stop heartbeating shortly after the opener's first check. Recovery uses the existing `(status, lease_expires_at_ms)` task index plus `queue_sessions.session_id` primary-key lookups; its work is bounded by currently running task rows rather than the project's function count. Current-session leases and leases owned by sessions with a heartbeat in the last two minutes remain untouched.
 
 History pages are keyset-paged by durable task ID. State, identity-prefix, and literal substring filters run in SQLite before page limits are applied. The durable FTS5 index covers bounded task metadata and excludes opaque handler payloads. Queue schema/application identity checks preserve the sidecar containing pending or retryable work rather than treating it as a disposable projection.
 

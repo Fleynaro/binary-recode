@@ -64,6 +64,8 @@ struct FunctionRpcContext final {
     std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// Stable symbol names assigned to function parameters.
     std::map<std::string, std::string>& parameter_symbol_names;
+    /// Optional lock shared with concurrent generated-source artifact builders.
+    std::shared_mutex* symbol_names_mutex{};
     /// Revision from which the generated source was produced.
     std::uint64_t& source_revision;
     /// Callback that returns generated function source and reports whether it was cached.
@@ -824,11 +826,20 @@ public:
                 native_parameter_names.push_back(native_source_parameter_names[index]);
             } else if (previous_signature && index < previous_signature->parameters.size()) {
                 native_parameter_names.push_back(previous_signature->parameters[index].name);
-            } else if (const auto known = context_.parameter_symbol_names.find(parameter_id);
-                       known != context_.parameter_symbol_names.end()) {
-                native_parameter_names.push_back(known->second);
             } else {
-                native_parameter_names.emplace_back();
+                std::optional<std::string> known_name;
+                {
+                    std::shared_lock<std::shared_mutex> symbol_names_lock;
+                    if (context_.symbol_names_mutex != nullptr)
+                        symbol_names_lock = std::shared_lock<std::shared_mutex>{*context_.symbol_names_mutex};
+                    if (const auto known = context_.parameter_symbol_names.find(parameter_id);
+                        known != context_.parameter_symbol_names.end())
+                        known_name = known->second;
+                }
+                if (known_name)
+                    native_parameter_names.push_back(std::move(*known_name));
+                else
+                    native_parameter_names.emplace_back();
             }
         }
         signature.comment = prototype->find("comment") == nullptr
@@ -899,15 +910,23 @@ public:
         const auto parameter_prefix = function_id + ".parameter.";
         std::erase_if(context_.variable_renames,
                       [&](const auto& rename) { return rename.first.starts_with(parameter_prefix); });
-        std::erase_if(context_.parameter_symbol_names,
-                      [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
+        {
+            std::unique_lock<std::shared_mutex> symbol_names_lock;
+            if (context_.symbol_names_mutex != nullptr)
+                symbol_names_lock = std::unique_lock<std::shared_mutex>{*context_.symbol_names_mutex};
+            std::erase_if(context_.parameter_symbol_names,
+                          [&](const auto& parameter) { return parameter.first.starts_with(parameter_prefix); });
+            for (std::size_t index = 0; index < requested_parameter_names.size(); ++index) {
+                const auto parameter_id = parameter_prefix + std::to_string(index);
+                context_.parameter_symbol_names[parameter_id] = requested_parameter_names[index];
+            }
+        }
         for (std::size_t index = 0; index < requested_parameter_names.size(); ++index) {
             const auto parameter_id = parameter_prefix + std::to_string(index);
             const auto& native_name = native_parameter_names[index];
             const auto& requested_name = requested_parameter_names[index];
             if (!native_name.empty() && native_name != requested_name)
                 context_.variable_renames[parameter_id] = {native_name, requested_name};
-            context_.parameter_symbol_names[parameter_id] = requested_name;
         }
         // A full prototype edit changes one function snapshot; unrelated indexes and source artifacts remain valid.
         context_.refresh_function_snapshot(function_id);

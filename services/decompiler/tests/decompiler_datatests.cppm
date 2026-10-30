@@ -4506,6 +4506,28 @@ TEST(DecompilerDatatests, ProviderExplicitStructureLayoutPreservesPdbSizeAndOffs
     expect_function_body_excludes(result, "pdb_tail_record_access", "WARNING");
 }
 
+/// Keeps a zero-sized GZF forward declaration incomplete instead of rejecting it as an invalid explicit layout.
+TEST(DecompilerDatatests, ProviderIncompleteExplicitStructureRemainsForwardDeclaration) {
+    const std::uint64_t entry = 0x485280;
+    const std::vector<std::uint8_t> bytes{0xc3}; // The pointer parameter is intentionally unused.
+    TypeDescription forward_record;
+    forward_record.name = "GzfForwardRecord";
+    forward_record.kind = TypeKind::structure;
+    forward_record.explicit_layout = true;
+    const PrototypeDescription prototype =
+        make_prototype("__cdecl", "void", std::nullopt,
+                       {PrototypeParameterDescription{"record", "GzfForwardRecord *", Storage{"register", 8, 8}}});
+    const auto metadata = make_metadata(
+        {{entry, "incomplete_forward_record", ""}},
+        {forward_record, pointer_type("GzfForwardRecord *", "GzfForwardRecord")}, {{entry, prototype}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "incomplete_forward_record", metadata);
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "GzfForwardRecord");
+}
+
 /// Starts disjoint flow at the declared entry when an auxiliary reachable block sorts at a lower address.
 TEST(DecompilerDatatests, StartsDisjointFlowAtDeclaredEntry) {
     const std::uint64_t target = 0x486000;

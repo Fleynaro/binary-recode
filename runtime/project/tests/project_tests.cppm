@@ -675,12 +675,12 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies a 16-worker shared pool allows twelve decompilers while reserving three workers for project operations.
+/// Verifies a 16-worker pool allows fourteen decompilers while keeping capacity outside the background queue.
 TEST(ProjectRuntimeTest, DurableDecompilationQueueReservesSharedWorkersForProjectOperations) {
     ProjectConfig config;
     config.id = core::ProjectId{"durable-decompilation-interactive-reserve-project"};
     config.directory = std::filesystem::temp_directory_path() /
-                       ("recode-decompilation-twelve-worker-" +
+                       ("recode-decompilation-fourteen-worker-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -695,7 +695,7 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueReservesSharedWorkersForProjec
 
     const auto configuration = session->runtime_task_configuration();
     ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
-    EXPECT_EQ(configuration->concurrency_limit, 12U);
+    EXPECT_EQ(configuration->concurrency_limit, 14U);
 
     session->close();
     session.reset();

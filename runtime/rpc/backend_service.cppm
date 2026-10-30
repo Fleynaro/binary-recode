@@ -2038,20 +2038,13 @@ private:
         output << JsonValue{std::move(descriptor_fields)}.stringify();
     }
 
-    /// Removes backend-owned generated files and records cleanup failures for the closing RPC.
-    /// @param root_path Project-relative generated-source root to remove.
-    void remove_generated_root(std::string_view root_path) noexcept {
-        if (const auto failure = GeneratedSourceRepository::remove_generated_root(root_path))
-            project_state_.cleanup_error = *failure;
-    }
-
-    /// Stops project source generation before releasing files and clears every project-scoped process-local value.
+    /// Stops project source generation before releasing project-scoped state; durable generated outputs remain on disk.
     /// @param state_lock Owned backend-state lock temporarily released while the worker drains; the request gate keeps
     /// concurrent RPC dispatch from observing the lifecycle transition.
     void close_project(std::unique_lock<std::mutex>& state_lock) noexcept {
         telemetry::Span span{"rpc.backend.project_close", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
-        const auto previous_root = project_state_.descriptor.rootPath;
+        span.attribute("recode.source.generated_files_preserved", true);
         if (!project_state_.descriptor.id.empty())
             trace_analysis_tasks_.cancel_project(core::ProjectId{project_state_.descriptor.id});
         ++source_state_.generation_epoch;
@@ -2103,7 +2096,8 @@ private:
             project_state_.facade->close();
             state_lock.lock();
         }
-        remove_generated_root(previous_root);
+        // Generated C++ files are durable project outputs backed by function_artifacts in runtime.sqlite. Closing
+        // the backend must release process-local state without deleting files that survive a project reopen or crash.
         project_state_.facade.reset();
         query_state_.functions.clear();
         query_state_.project_function_count = 0U;
@@ -2130,6 +2124,7 @@ private:
         source_state_.local_type_overrides.clear();
         source_state_.local_variable_type_bindings.clear();
         source_state_.local_type_signature_overrides.clear();
+        std::unique_lock symbol_names_lock{source_state_.symbol_names_mutex};
         source_state_.global_symbol_names.clear();
         source_state_.repository.clear_generated_global_symbols();
         source_state_.parameter_symbol_names.clear();
@@ -3435,6 +3430,7 @@ private:
             .project_id = project_state_.descriptor.id,
             .variable_renames = source_state_.variable_renames,
             .parameter_symbol_names = source_state_.parameter_symbol_names,
+            .symbol_names_mutex = &source_state_.symbol_names_mutex,
             .source_revision = source_state_.source_revision,
             .generated_source =
                 [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit) {
@@ -3545,7 +3541,12 @@ private:
                 [this](std::string_view id) {
                     auto generated_globals = source_state_.repository.generated_global_symbols();
                     const std::string symbol_id{id};
-                    return source_state_.global_symbol_names.contains(symbol_id) ||
+                    bool known_global{};
+                    {
+                        std::shared_lock symbol_names_lock{source_state_.symbol_names_mutex};
+                        known_global = source_state_.global_symbol_names.contains(symbol_id);
+                    }
+                    return known_global ||
                            (generated_globals && generated_globals->contains(symbol_id));
                 },
             .live_sessions = [this] { return debug_sessions_.handle("debug/sessions", object({})); },

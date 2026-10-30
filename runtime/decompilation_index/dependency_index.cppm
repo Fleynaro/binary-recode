@@ -1,5 +1,9 @@
 ﻿// Module purpose: This module stores durable function dependencies and portable decompilation artifacts. Access paths
 // are normalized into ordered segments so nested fields, pointer steps, and array indexes have no fixed depth limit.
+module;
+
+#include <zstd.h>
+
 export module recode.runtime.decompilation_index.index;
 
 import std;
@@ -110,6 +114,169 @@ namespace core = recode::core;
         material.push_back(';');
     }
     return material;
+}
+
+inline constexpr std::string_view compressed_artifact_prefix{"\x1eRCDZ1:"};
+inline constexpr std::size_t maximum_decoded_artifact_bytes = 512U * 1024U * 1024U;
+inline constexpr std::array<char, 64U> base64_alphabet{
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+    'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
+    's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/'};
+
+/// Appends Base64 blocks directly to the final storage string using no proportional scratch allocation.
+class Base64StreamEncoder final {
+public:
+    /// Starts appending encoded blocks to an already-prefixed wrapper.
+    explicit Base64StreamEncoder(std::string& output, std::size_t raw_size) : output_(output), raw_size_(raw_size) {}
+
+    /// Encodes bytes while preserving up to two trailing bytes between Zstandard output chunks.
+    [[nodiscard]] bool append(std::string_view input) {
+        std::size_t offset{};
+        if (pending_size_ > 0U) {
+            while (pending_size_ < 3U && offset < input.size())
+                pending_[pending_size_++] = static_cast<unsigned char>(input[offset++]);
+            if (pending_size_ == 3U) {
+                if (!emit(pending_[0], pending_[1], pending_[2], 3U))
+                    return false;
+                pending_size_ = 0U;
+            }
+        }
+        while (offset + 3U <= input.size()) {
+            if (!emit(static_cast<unsigned char>(input[offset]), static_cast<unsigned char>(input[offset + 1U]),
+                      static_cast<unsigned char>(input[offset + 2U]), 3U))
+                return false;
+            offset += 3U;
+        }
+        while (offset < input.size())
+            pending_[pending_size_++] = static_cast<unsigned char>(input[offset++]);
+        return true;
+    }
+
+    /// Encodes the final partial block with standard Base64 padding.
+    [[nodiscard]] bool finish() {
+        return pending_size_ == 0U || emit(pending_[0], pending_size_ > 1U ? pending_[1] : 0U, 0U, pending_size_);
+    }
+
+private:
+    /// Emits one complete or final partial three-byte block unless it would exceed the raw storage size.
+    [[nodiscard]] bool emit(unsigned char first, unsigned char second, unsigned char third, std::size_t count) {
+        if (output_.size() + 4U >= raw_size_)
+            return false;
+        output_.push_back(base64_alphabet[first >> 2U]);
+        output_.push_back(base64_alphabet[((first & 0x03U) << 4U) | (second >> 4U)]);
+        output_.push_back(count > 1U ? base64_alphabet[((second & 0x0fU) << 2U) | (third >> 6U)] : '=');
+        output_.push_back(count > 2U ? base64_alphabet[third & 0x3fU] : '=');
+        return true;
+    }
+
+    std::string& output_;
+    std::size_t raw_size_{};
+    std::array<unsigned char, 3U> pending_{};
+    std::size_t pending_size_{};
+};
+
+/// Replaces a field with a compressed frame only when the complete wrapper is smaller than the raw field.
+/// The encoder has a fixed 64 KiB scratch buffer; output grows only with the retained compressed payload.
+[[nodiscard]] core::Result<bool> compress_artifact_field(std::string& value) {
+    constexpr std::size_t minimum_field_bytes = 4096U;
+    constexpr int compression_level = 1;
+    if (value.size() < minimum_field_bytes || value.size() <= compressed_artifact_prefix.size() + 12U)
+        return false;
+
+    std::string encoded{compressed_artifact_prefix};
+    encoded.append(std::to_string(value.size()));
+    encoded.push_back(':');
+    Base64StreamEncoder base64{encoded, value.size()};
+    std::array<char, 64U * 1024U> scratch{};
+    const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context{ZSTD_createCCtx(), &ZSTD_freeCCtx};
+    if (!context)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Unable to allocate a bounded Zstandard artifact context"));
+    const auto configured = ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, compression_level);
+    if (ZSTD_isError(configured) != 0)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Unable to configure Zstandard artifact compression"));
+    ZSTD_inBuffer input{value.data(), value.size(), 0U};
+    std::size_t remaining{};
+    bool end_requested{};
+    do {
+        ZSTD_outBuffer output{scratch.data(), scratch.size(), 0U};
+        const auto directive = input.pos == input.size ? ZSTD_e_end : ZSTD_e_continue;
+        end_requested = directive == ZSTD_e_end;
+        remaining = ZSTD_compressStream2(context.get(), &output, &input, directive);
+        if (ZSTD_isError(remaining) != 0)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Zstandard could not compress a decompilation artifact"));
+        if (!base64.append(std::string_view{scratch.data(), output.pos}))
+            return false;
+    } while (!end_requested || remaining != 0U);
+    if (!base64.finish())
+        return false;
+    value.swap(encoded);
+    return true;
+}
+
+[[nodiscard]] int base64_value(char value) noexcept {
+    if (value >= 'A' && value <= 'Z')
+        return value - 'A';
+    if (value >= 'a' && value <= 'z')
+        return value - 'a' + 26;
+    if (value >= '0' && value <= '9')
+        return value - '0' + 52;
+    if (value == '+')
+        return 62;
+    if (value == '/')
+        return 63;
+    return -1;
+}
+
+/// Restores one legacy raw field or validates and decodes a versioned compressed wrapper.
+[[nodiscard]] core::Result<std::string> restore_artifact_field(std::string_view stored) {
+    if (!stored.starts_with(compressed_artifact_prefix))
+        return std::string{stored};
+    const auto size_begin = compressed_artifact_prefix.size();
+    const auto separator = stored.find(':', size_begin);
+    if (separator == std::string_view::npos)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Compressed artifact wrapper has no payload separator"));
+    std::size_t expected_size{};
+    const auto [size_end, size_error] =
+        std::from_chars(stored.data() + size_begin, stored.data() + separator, expected_size);
+    if (size_error != std::errc{} || size_end != stored.data() + separator ||
+        expected_size > maximum_decoded_artifact_bytes)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Compressed artifact declares an invalid or excessive decoded size"));
+    const auto payload = stored.substr(separator + 1U);
+    if (payload.empty() || payload.size() % 4U != 0U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Compressed artifact has malformed Base64 data (payload length " +
+                                                     std::to_string(payload.size()) + ")"));
+
+    std::string compressed;
+    compressed.reserve(payload.size() / 4U * 3U);
+    for (std::size_t offset = 0U; offset < payload.size(); offset += 4U) {
+        const bool final_block = offset + 4U == payload.size();
+        const auto first_value = base64_value(payload[offset]);
+        const auto second_value = base64_value(payload[offset + 1U]);
+        const auto third_value = payload[offset + 2U] == '=' ? -2 : base64_value(payload[offset + 2U]);
+        const auto fourth_value = payload[offset + 3U] == '=' ? -2 : base64_value(payload[offset + 3U]);
+        if (first_value < 0 || second_value < 0 || third_value == -1 || fourth_value == -1 ||
+            (!final_block && (third_value < 0 || fourth_value < 0)) || (third_value == -2 && fourth_value != -2))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Compressed artifact has invalid Base64 characters or padding"));
+        compressed.push_back(static_cast<char>((first_value << 2) | (second_value >> 4)));
+        if (third_value >= 0)
+            compressed.push_back(static_cast<char>(((second_value & 0x0f) << 4) | (third_value >> 2)));
+        if (fourth_value >= 0)
+            compressed.push_back(static_cast<char>(((third_value & 0x03) << 6) | fourth_value));
+    }
+
+    std::string plain(expected_size, '\0');
+    const auto decoded = ZSTD_decompress(plain.data(), plain.size(), compressed.data(), compressed.size());
+    if (ZSTD_isError(decoded) != 0 || decoded != expected_size)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Compressed artifact failed Zstandard validation"));
+    return plain;
 }
 
 /// Owns a SQLite transaction and rolls it back unless artifact and index rows commit together.
@@ -276,6 +443,8 @@ struct FunctionArtifactEnvelope final {
     std::uint64_t task_id{};
     /// Execution identity for this invocation of the stable task; zero is reserved for non-queued imports/tests.
     std::uint64_t run_id{};
+    /// Compact eligible HighSymbol varnodes used by resumable v1 artifact migration; empty means legacy input.
+    std::string global_dependency_inputs_json;
 };
 
 /// Reports whether a decompilation artifact or its task finalization won the function generation fence.
@@ -756,8 +925,46 @@ private:
         if (const auto valid = validate_dependencies(dependencies); !valid)
             return std::unexpected(valid.error());
 
+        if (artifact.global_dependency_inputs_json.empty())
+            artifact.global_dependency_inputs_json = "[]";
+        const auto raw_artifact_bytes = artifact.artifact_json.size() + artifact.cfg_json.size() + artifact.dfg_json.size() +
+                                        artifact.inferred_prototype_json.size();
         const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
             artifact.artifact_json, artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json));
+        const auto compress_fields = [&]() -> core::Result<void> {
+            for (auto* field : {&artifact.artifact_json, &artifact.cfg_json, &artifact.dfg_json,
+                                &artifact.inferred_prototype_json}) {
+                const auto compressed = dependency_index_detail::compress_artifact_field(*field);
+                if (!compressed)
+                    return std::unexpected(compressed.error());
+            }
+            return {};
+        };
+        if (raw_artifact_bytes >= 16U * 1024U * 1024U) {
+            telemetry::Span span{"decompiler.artifact.storage", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "decompiler"};
+            span.attribute("recode.function.id", artifact.function_identity);
+            span.attribute("recode.decompiler.artifact.raw_bytes", static_cast<std::int64_t>(raw_artifact_bytes));
+            const auto started_at = std::chrono::steady_clock::now();
+            const auto compressed = compress_fields();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started_at);
+            span.attribute("recode.decompiler.artifact.compression_ms", static_cast<std::int64_t>(elapsed.count()));
+            if (!compressed) {
+                span.result("failed");
+                return std::unexpected(compressed.error());
+            }
+            const auto stored_bytes = artifact.artifact_json.size() + artifact.cfg_json.size() + artifact.dfg_json.size() +
+                                      artifact.inferred_prototype_json.size();
+            span.attribute("recode.decompiler.artifact.stored_bytes", static_cast<std::int64_t>(stored_bytes));
+            span.attribute("recode.decompiler.artifact.codec", stored_bytes < raw_artifact_bytes ? "zstd-base64-v1"
+                                                                                                  : "raw");
+            span.result("stored");
+        } else {
+            const auto compressed = compress_fields();
+            if (!compressed)
+                return std::unexpected(compressed.error());
+        }
         const auto now = std::to_string(now_milliseconds());
         std::scoped_lock lock{mutex_};
         auto transaction = begin_transaction();
@@ -799,23 +1006,26 @@ private:
                 return ArtifactPublicationStatus::superseded;
             }
         }
-        const std::array<std::string, 11> artifact_values{
+        const std::array<std::string, 12> artifact_values{
             artifact.function_identity, artifact.input_fingerprint, std::to_string(artifact.project_revision),
             std::to_string(artifact.task_id), std::to_string(artifact.run_id), "1", artifact.artifact_json,
-            artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json, digest};
+            artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json, digest,
+            artifact.global_dependency_inputs_json};
         const auto saved = connection_->execute_cached(
             "INSERT INTO function_artifacts(function_identity,input_fingerprint,project_revision,source_task_id,"
-            "source_task_run_id,schema_version,artifact_json,cfg_json,dfg_json,inferred_prototype_json,digest,updated_at_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(function_identity) DO UPDATE SET "
+            "source_task_run_id,schema_version,artifact_json,cfg_json,dfg_json,inferred_prototype_json,digest,"
+            "global_dependency_inputs_json,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(function_identity) DO UPDATE SET "
             "input_fingerprint=excluded.input_fingerprint,project_revision=excluded.project_revision,"
             "source_task_id=excluded.source_task_id,source_task_run_id=excluded.source_task_run_id,"
             "schema_version=excluded.schema_version,"
             "artifact_json=excluded.artifact_json,cfg_json=excluded.cfg_json,dfg_json=excluded.dfg_json,"
             "inferred_prototype_json=excluded.inferred_prototype_json,digest=excluded.digest,"
+            "global_dependency_inputs_json=excluded.global_dependency_inputs_json,"
             "updated_at_ms=excluded.updated_at_ms WHERE excluded.source_task_run_id>=function_artifacts.source_task_run_id;",
-            std::array<std::string, 12>{artifact_values[0], artifact_values[1], artifact_values[2], artifact_values[3],
+            std::array<std::string, 13>{artifact_values[0], artifact_values[1], artifact_values[2], artifact_values[3],
                                         artifact_values[4], artifact_values[5], artifact_values[6], artifact_values[7],
-                                        artifact_values[8], artifact_values[9], artifact_values[10], now});
+                                        artifact_values[8], artifact_values[9], artifact_values[10], artifact_values[11], now});
         if (!saved)
             return std::unexpected(saved.error());
         if (*saved == 0)
@@ -915,8 +1125,17 @@ public:
         const auto source_run_id = dependency_index_detail::parse_u64(row[3], "artifact source run identity");
         if (!source_run_id)
             return std::unexpected(source_run_id.error());
-        const auto existing_digest = core::sha256_digest_hex(
-            dependency_index_detail::artifact_digest_material(row[5], row[6], row[7], row[8]));
+        auto artifact_json = dependency_index_detail::restore_artifact_field(row[5]);
+        auto cfg_json = dependency_index_detail::restore_artifact_field(row[6]);
+        auto dfg_json = dependency_index_detail::restore_artifact_field(row[7]);
+        auto inferred_prototype_json = dependency_index_detail::restore_artifact_field(row[8]);
+        if (!artifact_json || !cfg_json || !dfg_json || !inferred_prototype_json)
+            return std::unexpected(!artifact_json      ? artifact_json.error()
+                                   : !cfg_json          ? cfg_json.error()
+                                   : !dfg_json          ? dfg_json.error()
+                                                        : inferred_prototype_json.error());
+        const auto existing_digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
+            *artifact_json, *cfg_json, *dfg_json, *inferred_prototype_json));
         if (existing_digest != row[9])
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure,
@@ -941,7 +1160,7 @@ public:
 
         const auto projected = connection_->query_text_rows(
             "SELECT json_set(?, '$.rpcArtifact', json(?));",
-            std::array<std::string, 2>{row[5], std::string(presentation_json)});
+            std::array<std::string, 2>{*artifact_json, std::string(presentation_json)});
         if (!projected || projected->size() != 1U || projected->front().size() != 1U)
             return std::unexpected(projected ? core::Error::make(
                                                   core::DiagnosticCode::projection_failure,
@@ -949,11 +1168,15 @@ public:
                                              : projected.error());
         const auto& updated_artifact_json = projected->front().front();
         const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
-            updated_artifact_json, row[6], row[7], row[8]));
+            updated_artifact_json, *cfg_json, *dfg_json, *inferred_prototype_json));
+        auto stored_artifact_json = updated_artifact_json;
+        const auto compressed_artifact = dependency_index_detail::compress_artifact_field(stored_artifact_json);
+        if (!compressed_artifact)
+            return std::unexpected(compressed_artifact.error());
         const auto updated = connection_->execute_cached(
             "UPDATE function_artifacts SET artifact_json=?,digest=?,updated_at_ms=? "
             "WHERE function_identity=? AND input_fingerprint=? AND source_task_run_id=? AND schema_version=1;",
-            std::array<std::string, 6>{updated_artifact_json, digest, std::to_string(now_milliseconds()),
+            std::array<std::string, 6>{std::move(stored_artifact_json), digest, std::to_string(now_milliseconds()),
                                        std::string(function_identity), std::string(input_fingerprint), row[3]});
         if (!updated)
             return std::unexpected(updated.error());
@@ -975,13 +1198,14 @@ public:
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
             "SELECT input_fingerprint,project_revision,source_task_id,source_task_run_id,schema_version,artifact_json,"
-            "cfg_json,dfg_json,inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
+            "cfg_json,dfg_json,inferred_prototype_json,digest,global_dependency_inputs_json "
+            "FROM function_artifacts WHERE function_identity=?;",
             std::array<std::string, 1>{std::string(function_identity)});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<FunctionArtifactEnvelope>{};
-        if (rows->front().size() != 10U)
+        if (rows->front().size() != 11U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Runtime artifact row has an invalid shape"));
         const auto& row = rows->front();
@@ -998,14 +1222,24 @@ public:
         // Any later durable execution invalidates this result immediately, including pending/retrying runs.
         if (*latest_run_id > *run_id)
             return std::optional<FunctionArtifactEnvelope>{};
-        const auto expected_digest = core::sha256_digest_hex(
-            dependency_index_detail::artifact_digest_material(row[5], row[6], row[7], row[8]));
+        auto artifact_json = dependency_index_detail::restore_artifact_field(row[5]);
+        auto cfg_json = dependency_index_detail::restore_artifact_field(row[6]);
+        auto dfg_json = dependency_index_detail::restore_artifact_field(row[7]);
+        auto inferred_prototype_json = dependency_index_detail::restore_artifact_field(row[8]);
+        if (!artifact_json || !cfg_json || !dfg_json || !inferred_prototype_json)
+            return std::unexpected(!artifact_json      ? artifact_json.error()
+                                   : !cfg_json          ? cfg_json.error()
+                                   : !dfg_json          ? dfg_json.error()
+                                                        : inferred_prototype_json.error());
+        const auto expected_digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
+            *artifact_json, *cfg_json, *dfg_json, *inferred_prototype_json));
         if (expected_digest != row[9])
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "Runtime decompilation artifact failed its digest check",
                 "Requeue this function for decompilation; the sidecar artifact cannot be trusted."));
         return std::optional<FunctionArtifactEnvelope>{FunctionArtifactEnvelope{
-            std::string(function_identity), row[0], *revision, row[5], row[6], row[7], row[8], *task_id, *run_id}};
+            std::string(function_identity), row[0], *revision, std::move(*artifact_json), std::move(*cfg_json),
+            std::move(*dfg_json), std::move(*inferred_prototype_json), *task_id, *run_id, row[10]}};
     }
 
     /// Returns a bounded keyset page using the reverse entity-to-function index.
@@ -1372,7 +1606,8 @@ public:
                                                      "Cached artifact migration returned an empty function identity"));
         const auto insert_edges = connection_->execute_cached(
             "WITH artifact_page AS ("
-            "SELECT a.function_identity,a.input_fingerprint,a.artifact_json FROM function_artifacts a "
+            "SELECT a.function_identity,a.input_fingerprint,a.global_dependency_inputs_json,a.artifact_json "
+            "FROM function_artifacts a "
             "JOIN dependency_backfill_functions f ON f.project_id=? AND f.function_identity=a.function_identity "
             "AND f.input_fingerprint=a.input_fingerprint AND f.status<>'removed' "
             "WHERE a.function_identity>? AND a.function_identity<=? ORDER BY a.function_identity ASC), "
@@ -1381,7 +1616,9 @@ public:
             "'global.'||json_extract(v.value,'$.space')||'.0x'||"
             "printf('%X',CAST(json_extract(v.value,'$.offset') AS INTEGER)) AS entity_id,"
             "MIN(CAST(json_extract(v.value,'$.createIndex') AS INTEGER)) AS create_index "
-            "FROM artifact_page p JOIN json_each(p.artifact_json,'$.rpcBuildInput.varnodes') v "
+            "FROM artifact_page p JOIN json_each(CASE WHEN p.global_dependency_inputs_json<>'' "
+            "THEN p.global_dependency_inputs_json ELSE "
+            "COALESCE(json_extract(p.artifact_json,'$.rpcBuildInput.varnodes'),'[]') END) v "
             "WHERE json_extract(v.value,'$.space')='ram' "
             "AND COALESCE(json_extract(v.value,'$.name'),'')<>'' "
             "AND json_type(v.value,'$.createIndex')='integer' "
@@ -1397,7 +1634,8 @@ public:
             return std::unexpected(insert_edges.error());
         const auto insert_sites = connection_->execute_cached(
             "WITH artifact_page AS ("
-            "SELECT a.function_identity,a.input_fingerprint,a.artifact_json FROM function_artifacts a "
+            "SELECT a.function_identity,a.input_fingerprint,a.global_dependency_inputs_json,a.artifact_json "
+            "FROM function_artifacts a "
             "JOIN dependency_backfill_functions f ON f.project_id=? AND f.function_identity=a.function_identity "
             "AND f.input_fingerprint=a.input_fingerprint AND f.status<>'removed' "
             "WHERE a.function_identity>? AND a.function_identity<=? ORDER BY a.function_identity ASC), "
@@ -1406,7 +1644,9 @@ public:
             "'global.'||json_extract(v.value,'$.space')||'.0x'||"
             "printf('%X',CAST(json_extract(v.value,'$.offset') AS INTEGER)) AS entity_id,"
             "MIN(CAST(json_extract(v.value,'$.createIndex') AS INTEGER)) AS create_index "
-            "FROM artifact_page p JOIN json_each(p.artifact_json,'$.rpcBuildInput.varnodes') v "
+            "FROM artifact_page p JOIN json_each(CASE WHEN p.global_dependency_inputs_json<>'' "
+            "THEN p.global_dependency_inputs_json ELSE "
+            "COALESCE(json_extract(p.artifact_json,'$.rpcBuildInput.varnodes'),'[]') END) v "
             "WHERE json_extract(v.value,'$.space')='ram' "
             "AND COALESCE(json_extract(v.value,'$.name'),'')<>'' "
             "AND json_type(v.value,'$.createIndex')='integer' "
@@ -1679,15 +1919,15 @@ public:
 
     /// Reads a bounded identity-keyset page from the durable function registry.
     /// @param after_function_identity Exclusive identity cursor from the prior page.
-    /// @param limit Requested batch size, bounded to 500.
+    /// @param limit Requested batch size, bounded to 2,000.
     /// @param include_completed Include already-current functions for an explicit full restart.
     [[nodiscard]] core::Result<DecompilationFunctionPage>
     decompilation_function_page(std::string_view after_function_identity, std::uint32_t limit,
                                 bool include_completed = false,
                                 std::string_view through_function_identity = {}) const {
-        if (limit == 0U || limit > 500U)
+        if (limit == 0U || limit > 2'000U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Decompilation page limit must be from 1 through 500"));
+                                                     "Decompilation page limit must be from 1 through 2,000"));
         std::scoped_lock lock{mutex_};
         const std::array<std::string, 4> all_values{
             project_id_, std::string(after_function_identity), std::string(through_function_identity),
@@ -1867,7 +2107,8 @@ private:
                 "NOT NULL,project_revision INTEGER NOT NULL,source_task_id INTEGER NOT NULL,"
                 "source_task_run_id INTEGER NOT NULL DEFAULT 0,schema_version INTEGER NOT NULL,"
                 "artifact_json TEXT NOT NULL,cfg_json TEXT NOT NULL,dfg_json TEXT NOT NULL,inferred_prototype_json TEXT "
-                "NOT NULL,digest TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);"
+                "NOT NULL,digest TEXT NOT NULL,global_dependency_inputs_json TEXT NOT NULL DEFAULT '',"
+                "updated_at_ms INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS dependency_coverage(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
                 "input_fingerprint TEXT NOT NULL,project_revision INTEGER NOT NULL,coverage TEXT NOT NULL CHECK(coverage IN "
                 "('complete','partial','unknown')),PRIMARY KEY(project_id,function_identity));"
@@ -1923,11 +2164,11 @@ private:
                 dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored > 8U)
+            if (*stored > 9U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
                     "Back up the project and open it with a backend that supports this sidecar version."));
-            if (*stored == 8U)
+            if (*stored == 9U)
                 return ensure_source_coverage_support();
             auto current_version = *stored;
             if (current_version < 4U) {
@@ -2101,11 +2342,30 @@ private:
                 if (const auto migrated = connection_->execute_cached(
                         "UPDATE runtime_schema_versions SET version='8' WHERE component='dependency_index';"); !migrated)
                     return std::unexpected(migrated.error());
+                current_version = 8U;
+            }
+            // Version 9 adds a compact HighSymbol projection so SQL migration can keep working after artifact JSON is compressed.
+            if (current_version < 9U) {
+                const auto artifact_columns = connection_->query_text_rows("PRAGMA table_info(function_artifacts);");
+                if (!artifact_columns)
+                    return std::unexpected(artifact_columns.error());
+                const bool has_global_inputs = std::ranges::any_of(*artifact_columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "global_dependency_inputs_json";
+                });
+                if (!has_global_inputs) {
+                    if (const auto altered = connection_->execute(
+                            "ALTER TABLE function_artifacts ADD COLUMN global_dependency_inputs_json TEXT NOT NULL "
+                            "DEFAULT '';" ); !altered)
+                        return std::unexpected(altered.error());
+                }
+                if (const auto migrated = connection_->execute_cached(
+                        "UPDATE runtime_schema_versions SET version='9' WHERE component='dependency_index';"); !migrated)
+                    return std::unexpected(migrated.error());
             }
             return ensure_source_coverage_support();
         }
         if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','8');");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','9');");
             !recorded)
             return std::unexpected(recorded.error());
         return ensure_source_coverage_support();

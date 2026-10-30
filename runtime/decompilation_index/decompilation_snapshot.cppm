@@ -263,6 +263,26 @@ namespace core = recode::core;
     return output;
 }
 
+/// Serializes only named RAM HighSymbols needed by the resumable legacy global-dependency migration.
+/// @param decompilation Native result whose HighSymbol provenance is retained in the full artifact.
+/// @return Compact JSON array with the exact fields consumed by the migration's JSON1 query.
+[[nodiscard]] std::string global_dependency_inputs_json(const core::Decompilation& decompilation) {
+    std::string output{"["};
+    bool first = true;
+    for (const auto& varnode : decompilation.varnode_provenance) {
+        if (varnode.space != "ram" || varnode.high_variable_name.empty())
+            continue;
+        if (!first)
+            output.push_back(',');
+        first = false;
+        output += "{\"createIndex\":" + std::to_string(varnode.create_index);
+        output += ",\"space\":\"ram\",\"offset\":" + quote_json(std::to_string(varnode.offset));
+        output += ",\"name\":" + quote_json(varnode.high_variable_name) + "}";
+    }
+    output.push_back(']');
+    return output;
+}
+
 /// Returns true for the ASCII identifier characters emitted by the generated C printer.
 /// @param value Character inspected by the small source access scanner.
 /// @return Whether the character can begin or continue a C identifier.
@@ -1308,6 +1328,8 @@ public:
         FunctionArtifactEnvelope artifact{function_identity, fingerprint, decompilation.read_revision.value,
                                           std::move(artifact_json), std::move(cfg_json), std::move(dfg_json),
                                           std::move(inferred_prototype), task_id, run_id};
+        artifact.global_dependency_inputs_json =
+            decompilation_snapshot_detail::global_dependency_inputs_json(decompilation);
         dependencies.input_fingerprint = fingerprint;
         dependencies.project_revision = decompilation.read_revision.value;
         telemetry::Span span{"decompilation_index.snapshot.build", telemetry::current_operation_id(),

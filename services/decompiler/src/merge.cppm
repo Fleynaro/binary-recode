@@ -316,13 +316,29 @@ void Merge::mergeRangeMust(VarnodeLocSet::const_iterator startiter, VarnodeLocSe
     vn = *startiter++;
     mergeTestMust(vn);
     high = vn->getHigh();
+    Varnode* firstVarnode = vn;
+    const AddrSpace* const range_space = vn->getSpace();
+    const uintb range_offset = vn->getOffset();
+    const int4 range_size = vn->getSize();
     for (; startiter != enditer; ++startiter) {
         vn = *startiter;
+        // unifyAddress() can insert unique-space COPY varnodes into loc_tree. The old end iterator may then span
+        // beyond this exact address/size range if the unique space sorts before it; those new varnodes are not
+        // address-tied storage instances and must not be pulled into this forced merge.
+        if (vn->getSpace() != range_space || vn->getOffset() != range_offset || vn->getSize() != range_size)
+            break;
         if (vn->getHigh() == high)
             continue;
         mergeTestMust(vn);
-        if (!merge(high, vn->getHigh(), false))
-            throw LowlevelError("Forced merge caused intersection");
+        if (!merge(high, vn->getHigh(), false)) {
+            ostringstream errstr;
+            errstr << "Forced address-tied merge caused intersection after address unification; first=";
+            firstVarnode->printRaw(errstr);
+            errstr << " (instances=" << high->numInstances() << "), conflicting=";
+            vn->printRaw(errstr);
+            errstr << " (instances=" << vn->getHigh()->numInstances() << ")";
+            throw LowlevelError(errstr.str());
+        }
     }
 }
 

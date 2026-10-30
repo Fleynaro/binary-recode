@@ -73,7 +73,8 @@ public:
         }
         const bool work_ready = backfill->has_value() && backfill->value().enumeration_complete &&
                                 backfill->value().project_revision == project_revision &&
-                                work->indexed_revision == project_revision;
+                                work->indexed_revision == project_revision &&
+                                work->eligible_functions == backfill->value().total_functions;
         JsonValue project_task = nullptr;
         if (all_task->has_value()) {
             const auto& task = all_task->value();
@@ -196,7 +197,8 @@ public:
 
     /// Admits a bounded, explicitly selected batch of local functions to the durable decompilation queue.
     /// @param params Object with a unique `functionIds` string array containing at most 500 identities and an
-    /// optional `forceNativeDecompilation` Boolean for controlled regeneration/profile requests.
+    /// optional `forceNativeDecompilation` Boolean for controlled regeneration/profile requests. Set
+    /// `republishGeneratedSource` to restart terminal tasks and reuse current durable artifacts to restore `.cpp`/`.h`.
     /// @return Counts for local functions accepted, imported functions skipped, and unknown identities ignored.
     /// @throws RpcError for malformed input, unavailable project queries, or durable queue failures.
     [[nodiscard]] JsonValue enqueue_functions(const JsonValue& params) const {
@@ -211,6 +213,14 @@ public:
                 throw RpcError{-32602, "forceNativeDecompilation must be a Boolean when provided"};
             force_native_decompilation = force->boolean();
         }
+        bool republish_generated_source{};
+        if (const auto* republish = params.find("republishGeneratedSource"); republish != nullptr) {
+            if (!republish->is_boolean())
+                throw RpcError{-32602, "republishGeneratedSource must be a Boolean when provided"};
+            republish_generated_source = republish->boolean();
+        }
+        if (force_native_decompilation && republish_generated_source)
+            throw RpcError{-32602, "republishGeneratedSource cannot be combined with forceNativeDecompilation"};
 
         std::vector<std::string> identities;
         identities.reserve(requested->array().size());
@@ -227,6 +237,7 @@ public:
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.task_queue.requested_function_count", static_cast<std::int64_t>(identities.size()));
         span.attribute("recode.task_queue.force_native_decompilation", force_native_decompilation);
+        span.attribute("recode.task_queue.republish_generated_source", republish_generated_source);
         const auto live_query = facade->query();
         const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!function_query)
@@ -246,7 +257,7 @@ public:
             local_functions.push_back(function.identity.value());
         }
         if (const auto queued = facade->enqueue_decompilation_refresh(
-                {}, local_functions, force_native_decompilation, true, 0);
+                {}, local_functions, force_native_decompilation, true, 0, {}, republish_generated_source);
             !queued) {
             span.fail(queued.error(), "enqueue_selected_functions");
             throw RpcError{-32000, queued.error().message};

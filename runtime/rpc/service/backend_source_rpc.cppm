@@ -156,13 +156,37 @@ public:
         span.attribute("recode.task.id", static_cast<std::int64_t>(artifact.task_id));
         span.attribute("recode.function.id", function.key.entity.value());
         span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(artifact.project_revision));
+        constexpr auto maximum_state_lock_wait = std::chrono::seconds{30};
+        constexpr auto slow_mutex_wait_warning = std::chrono::seconds{1};
         const auto initial_lock_started_at = std::chrono::steady_clock::now();
         std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
+        bool initial_state_wait_warned{};
         while (!state_lock.try_lock()) {
             // A lock-held RPC may begin waiting after this publisher starts. Recheck the handoff signal so the task
             // does not occupy a worker while waiting for a mutex held by the RPC awaiting this same queue lane.
             if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
                 break;
+            const auto wait = std::chrono::steady_clock::now() - initial_lock_started_at;
+            if (!initial_state_wait_warned && wait >= slow_mutex_wait_warning) {
+                initial_state_wait_warned = true;
+                telemetry::log(
+                    telemetry::Severity::warning, "source",
+                    "Queued function publication is waiting for the project state lock",
+                    std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                               telemetry::Field{"recode.source.task.wait_stage", std::string{"initial_state_mutex"}},
+                               telemetry::Field{"recode.source.task.wait_ms",
+                                                std::chrono::duration_cast<std::chrono::milliseconds>(wait).count()}});
+            }
+            if (wait >= maximum_state_lock_wait) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Timed out waiting for the project state lock before generated-source publication",
+                    "The durable function artifact is retained; retry source publication after the active project request completes.");
+                span.attribute("recode.source.task.initial_state_lock_wait_ms",
+                               std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
+                span.fail(error, "initial_state_lock_timeout");
+                return std::unexpected(error);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
         if (!context_.project_state.facade || artifact.function_identity != function.key.entity.value()) {
@@ -286,11 +310,34 @@ public:
 
             const auto final_lock_started_at = std::chrono::steady_clock::now();
             std::unique_lock final_state_lock{context_.state_mutex, std::defer_lock};
+            bool final_state_wait_warned{};
             while (!final_state_lock.try_lock()) {
                 // An RPC waiting on this queued task owns the state lock and cannot mutate the captured project until
                 // this publisher returns. In that handoff case, serialize only the short pair of file writes.
                 if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
                     break;
+                const auto wait = std::chrono::steady_clock::now() - final_lock_started_at;
+                if (!final_state_wait_warned && wait >= slow_mutex_wait_warning) {
+                    final_state_wait_warned = true;
+                    telemetry::log(
+                        telemetry::Severity::warning, "source",
+                        "Queued function publication is waiting for the project state lock",
+                        std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                   telemetry::Field{"recode.source.task.wait_stage", std::string{"final_state_mutex"}},
+                                   telemetry::Field{"recode.source.task.wait_ms",
+                                                    std::chrono::duration_cast<std::chrono::milliseconds>(wait)
+                                                        .count()}});
+                }
+                if (wait >= maximum_state_lock_wait) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Timed out waiting for the project state lock during generated-source publication",
+                        "The durable function artifact is retained; retry source publication after the active project request completes.");
+                    span.attribute("recode.source.task.final_state_lock_wait_ms",
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
+                    span.fail(error, "final_state_lock_timeout");
+                    return std::unexpected(error);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds{1});
             }
             span.attribute("recode.source.task.final_state_lock_wait_ms",
@@ -308,7 +355,39 @@ public:
             }
             // The state lock is held only for a quick identity/revision fence. All decompiler artifact restoration,
             // type resolution, and source rendering run without it so task workers cannot stall ordinary RPC reads.
-            std::scoped_lock publication_lock{context_.source_publication_mutex};
+            auto publication_lock_started_at = std::chrono::steady_clock::now();
+            std::unique_lock publication_lock{context_.source_publication_mutex, std::defer_lock};
+            bool publication_lock_wait_warned{};
+            while (!publication_lock.try_lock()) {
+                const auto wait = std::chrono::steady_clock::now() - publication_lock_started_at;
+                if (!publication_lock_wait_warned && wait >= slow_mutex_wait_warning) {
+                    publication_lock_wait_warned = true;
+                    telemetry::log(
+                        telemetry::Severity::warning, "source",
+                        "Queued function publication is waiting for the source publication lock",
+                        std::array{telemetry::Field{"recode.function.id", function.key.entity.value()},
+                                   telemetry::Field{"recode.source.task.wait_stage",
+                                                    std::string{"source_publication_mutex"}},
+                                   telemetry::Field{"recode.source.task.wait_ms",
+                                                    std::chrono::duration_cast<std::chrono::milliseconds>(wait)
+                                                        .count()}});
+                }
+                if (wait >= maximum_state_lock_wait) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Timed out waiting for the source publication lock",
+                        "The durable function artifact is retained; retry generated-source publication after the active publisher completes.");
+                    span.attribute("recode.source.task.publication_lock_wait_ms",
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(wait).count());
+                    span.fail(error, "source_publication_lock_timeout");
+                    return std::unexpected(error);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            span.attribute("recode.source.task.publication_lock_wait_ms",
+                           std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - publication_lock_started_at)
+                               .count());
             std::error_code error;
             telemetry::Span files_span{"source.function.files_write", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "source"};
@@ -3819,6 +3898,22 @@ public:
                                       reused_decompiler_snapshot);
             source_map_span.result("function_instruction_snapshot_ready");
         }
+        // Keep the artifact builder's mutable name maps local to this function. A bounded prefix snapshot is enough
+        // for local-name fallback; the shared maps are merged below under their mutex so parallel source tasks do not
+        // mutate std::map internals concurrently.
+        std::map<std::string, std::string> generated_global_symbol_names;
+        std::map<std::string, std::string> generated_parameter_symbol_names;
+        std::map<std::string, std::string> generated_local_symbol_names;
+        const auto local_symbol_prefix = function.key.entity.value() + ".local.";
+        {
+            std::scoped_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+            auto local_symbol = context_.source_state.local_symbol_names.lower_bound(local_symbol_prefix);
+            while (local_symbol != context_.source_state.local_symbol_names.end() &&
+                   local_symbol->first.starts_with(local_symbol_prefix)) {
+                generated_local_symbol_names.emplace(local_symbol->first, local_symbol->second);
+                ++local_symbol;
+            }
+        }
         const source::GeneratedFunctionArtifactBuildContext context{
             .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
             .data_objects = std::span<const core::DataObject>{*selected_data_objects},
@@ -3900,9 +3995,9 @@ public:
             .global_type_overrides = context_.source_state.global_type_overrides,
             .local_type_overrides = context_.source_state.local_type_overrides,
             .local_variable_type_bindings = context_.source_state.local_variable_type_bindings,
-            .global_symbol_names = context_.source_state.global_symbol_names,
-            .parameter_symbol_names = context_.source_state.parameter_symbol_names,
-            .local_symbol_names = context_.source_state.local_symbol_names,
+            .global_symbol_names = generated_global_symbol_names,
+            .parameter_symbol_names = generated_parameter_symbol_names,
+            .local_symbol_names = generated_local_symbol_names,
             .signature_for_source =
                 [this, query, metadata](const auto& target, std::string_view source_text) {
                     return function_signature_for_source(target, source_text, query, metadata.get());
@@ -3954,6 +4049,15 @@ public:
         if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
             build_function.signature = durable_inferred_signature;
         auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context);
+        {
+            std::scoped_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+            for (const auto& [symbol_id, symbol_name] : generated_global_symbol_names)
+                context_.source_state.global_symbol_names.try_emplace(symbol_id, symbol_name);
+            for (const auto& [symbol_id, symbol_name] : generated_parameter_symbol_names)
+                context_.source_state.parameter_symbol_names.try_emplace(symbol_id, symbol_name);
+            for (const auto& [symbol_id, symbol_name] : generated_local_symbol_names)
+                context_.source_state.local_symbol_names.try_emplace(symbol_id, symbol_name);
+        }
         global_context_span.attribute("recode.source.function.type_cache_entries",
                                       static_cast<std::int64_t>(function_type_cache->descriptors.size()));
         global_context_span.attribute("recode.source.function.type_cache_estimated_bytes",
@@ -5279,6 +5383,7 @@ public:
                 .global_symbol_names = context_.source_state.global_symbol_names,
                 .parameter_symbol_names = context_.source_state.parameter_symbol_names,
                 .local_symbol_names = context_.source_state.local_symbol_names,
+                .symbol_names_mutex = context_.source_state.symbol_names_mutex,
                 .global_type_overrides = context_.source_state.global_type_overrides,
                 .local_type_overrides = context_.source_state.local_type_overrides,
                 .local_variable_type_bindings = context_.source_state.local_variable_type_bindings,

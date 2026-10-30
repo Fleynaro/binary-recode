@@ -1723,6 +1723,21 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory
     expect_rpc_error(
         [&] {
             return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"republishGeneratedSource", "true"}}));
+        },
+        -32602, "republishGeneratedSource");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
+                                    object({{"functionIds", JsonValue::Array{JsonValue{"function-1"}}},
+                                            {"forceNativeDecompilation", true},
+                                            {"republishGeneratedSource", true}}));
+        },
+        -32602, "cannot be combined");
+    expect_rpc_error(
+        [&] {
+            return service().handle("taskQueue/enqueueFunctions",
                                     object({{"functionIds", JsonValue::Array{JsonValue{std::int64_t{17}}}}}));
         },
         -32602, "functionIds");
@@ -1834,6 +1849,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     } while (std::chrono::steady_clock::now() < index_deadline);
     ASSERT_TRUE(task_queue_status.at("decompilationWork").at("ready").boolean()) << task_queue_status.stringify();
+    EXPECT_EQ(task_queue_status.at("decompilationWork").at("eligibleFunctions").integer(),
+              task_queue_status.at("backfill").at("totalFunctions").integer())
+        << "Source generation must wait for reconciled coverage totals to match the fully enumerated registry";
     EXPECT_EQ(task_queue_status.at("counts").at("pending").integer(), 0);
     EXPECT_EQ(task_queue_status.at("counts").at("running").integer(), 0);
 

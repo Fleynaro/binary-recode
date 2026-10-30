@@ -31,6 +31,39 @@ inline constexpr std::uint32_t high_pcode_cache_graph_version{8};
 /// Bounds JSON parsing before nlohmann allocates a potentially untrusted cache document.
 inline constexpr std::size_t high_pcode_cache_json_max_bytes{64U * 1024U * 1024U};
 
+/// Describes the process-wide cooperative budget used by native action pipelines.
+struct NativeActionBudgetConfig final {
+    /// Deadline duration applied to each native action pipeline.
+    std::chrono::milliseconds timeout{120'000};
+    /// Configuration origin attached to the pipeline span.
+    std::string_view source{"default"};
+};
+
+/// Reads the optional action budget once so ordinary function requests pay no environment parsing cost.
+[[nodiscard]] static const NativeActionBudgetConfig& native_action_budget_config() noexcept {
+    static const NativeActionBudgetConfig config = [] {
+        constexpr std::uint64_t default_timeout_ms{120'000};
+        constexpr std::uint64_t minimum_timeout_ms{1'000};
+        constexpr std::uint64_t maximum_timeout_ms{600'000};
+        const char* const configured = std::getenv("RECODE_DECOMPILER_ACTION_TIMEOUT_MS");
+        if (configured == nullptr)
+            return NativeActionBudgetConfig{};
+
+        const std::string_view value{configured};
+        std::uint64_t timeout_ms{};
+        const char* const end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, timeout_ms, 10);
+        if (value.empty() || parsed.ec != std::errc{} || parsed.ptr != end || timeout_ms < minimum_timeout_ms ||
+            timeout_ms > maximum_timeout_ms) {
+            return NativeActionBudgetConfig{std::chrono::milliseconds{default_timeout_ms}, "invalid_fallback"};
+        }
+        return NativeActionBudgetConfig{
+            std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(timeout_ms)},
+            "process_environment"};
+    }();
+    return config;
+}
+
 /// Holds validated cache identity and graph values while native graph objects are rebuilt.
 struct HighPcodeCacheJsonPayload final {
     /// Function identity and flow bounds required to match one currently retained cache.
@@ -108,7 +141,8 @@ struct HighPcodeCacheJsonPayload final {
                                             {"storage", parameter.storage ? encode_storage(*parameter.storage)
                                                                            : nlohmann::json{}},
                                             {"storagePieces", encode_storage_sequence(parameter.storage_pieces)},
-                                            {"indirectStorage", parameter.indirect_storage}});
+                                            {"indirectStorage", parameter.indirect_storage},
+                                            {"thisPointer", parameter.this_pointer}});
     }
     return nlohmann::json{
         {"callingConvention", prototype.calling_convention},
@@ -175,6 +209,7 @@ struct HighPcodeCacheJsonPayload final {
         parameter.storage = parse_optional_storage(item.at("storage"), path + ".storage");
         parameter.storage_pieces = parse_storage_sequence(item.at("storagePieces"), path + ".storagePieces");
         parameter.indirect_storage = item.at("indirectStorage").get<bool>();
+        parameter.this_pointer = item.value("thisPointer", false);
         if (parameter.name.empty() || parameter.type_name.empty())
             throw std::invalid_argument("High-Pcode cache JSON root prototype parameter has an empty name or type");
         prototype.parameters.push_back(std::move(parameter));
@@ -1647,10 +1682,35 @@ struct CRenderQuality final {
     return std::to_underlying(opcode);
 }
 
-/// Emits a bounded full-stage snapshot only when decompiler TRACE logging is enabled.
+/// Emits a bounded full-stage snapshot only for an explicitly targeted decompiler TRACE diagnostic.
+[[nodiscard]] static bool trace_details_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* configured = std::getenv("RECODE_DECOMPILER_TRACE_DETAILS");
+        if (configured == nullptr)
+            return false;
+        const std::string_view value{configured};
+        const auto equals_ascii_case_insensitive = [](std::string_view candidate, std::string_view expected) {
+            return candidate.size() == expected.size() &&
+                   std::equal(candidate.begin(), candidate.end(), expected.begin(), [](unsigned char left,
+                                                                                       unsigned char right) {
+                       const auto lower = [](unsigned char character) {
+                           return character >= 'A' && character <= 'Z'
+                                      ? static_cast<unsigned char>(character + ('a' - 'A'))
+                                      : character;
+                       };
+                       return lower(left) == lower(right);
+                   });
+        };
+        return value == "1" || equals_ascii_case_insensitive(value, "true") ||
+               equals_ascii_case_insensitive(value, "yes") || equals_ascii_case_insensitive(value, "on");
+    }();
+    return enabled;
+}
+
+/// Emits a bounded full-stage snapshot only when decompiler TRACE and explicit detail logging are enabled.
 static void trace_stage_snapshot(std::string_view stage, std::string_view snapshot,
                                  const FunctionDescription& function) {
-    if (!telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+    if (!telemetry::enabled(telemetry::Severity::trace, "decompiler") || !trace_details_enabled()) {
         return;
     }
 
@@ -4281,6 +4341,10 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         if (is_union) {
             auto* union_type = static_cast<ghidra::TypeUnion*>(composite);
             types->assignRawFields(union_type, fields);
+        } else if (explicit_layout && description.size == 0U && fields.empty() && bitfields.empty()) {
+            // Ghidra GZF records can contain a forward-declared structure with no known extent or members.
+            // TypeFactory::getTypeStruct already created the correct incomplete native type. Keep it incomplete so
+            // pointers to it remain usable; inventing a one-byte layout would misrepresent by-value storage.
         } else if (explicit_layout) {
             auto* structure = static_cast<ghidra::TypeStruct*>(composite);
             const std::uint64_t final_size = description.size == 0 ? inferred_size : description.size;
@@ -4483,17 +4547,18 @@ static ghidra::ProtoModel* resolve_provider_model(ghidra::Architecture* architec
 
 /// Builds the flags that preserve one provider parameter's declared storage interpretation.
 /// @param parameter Provider parameter whose indirect-storage contract must survive native symbol creation.
-/// @return Type/name/size locks plus the native indirect-storage bit when ABI storage holds a pointer to the value.
+/// @return Type/name/size locks plus native indirect-storage and implicit-receiver bits when requested.
 static ghidra::uint4 provider_parameter_flags(const PrototypeParameterDescription& parameter) {
     // `indirectstorage` changes how native analysis relates the ABI slot to the logical value; pointer spelling alone
     // cannot preserve that distinction when compiler-spec storage and the provider's declared type differ.
     return ghidra::ParameterPieces::typelock | ghidra::ParameterPieces::namelock | ghidra::ParameterPieces::sizelock |
-           (parameter.indirect_storage ? ghidra::ParameterPieces::indirectstorage : 0U);
+           (parameter.indirect_storage ? ghidra::ParameterPieces::indirectstorage : 0U) |
+           (parameter.this_pointer ? ghidra::ParameterPieces::isthis : 0U);
 }
 
-/// Reuses a convention-assigned parameter location while imposing the provider's indirect-value interpretation.
+/// Reuses a convention-assigned parameter location while imposing provider storage, receiver, and indirect-value facts.
 /// @param assigned Native parameter slot whose ABI address and type have already been selected by the model.
-/// @param parameter Provider metadata supplying the logical name and indirect-storage assertion.
+/// @param parameter Provider metadata supplying the logical name and parameter-role assertions.
 /// @return Locked parameter pieces at the assigned location with the indirect-storage bit applied.
 static ghidra::ParameterPieces reflag_assigned_parameter(ghidra::ProtoParameter* assigned,
                                                          const PrototypeParameterDescription& parameter) {
@@ -4531,6 +4596,11 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     prototype_span.attribute("recode.decompiler.prototype.source", "provider_metadata");
     prototype_span.attribute("recode.decompiler.prototype.parameter_count",
                              static_cast<std::int64_t>(prototype.parameters.size()));
+    prototype_span.attribute("recode.decompiler.prototype.this_pointer_count",
+                             static_cast<std::int64_t>(std::ranges::count_if(
+                                 prototype.parameters, [](const PrototypeParameterDescription& parameter) {
+                                     return parameter.this_pointer;
+                                 })));
     prototype_span.attribute("recode.decompiler.prototype.return_storage_piece_count",
                              static_cast<std::int64_t>(prototype.return_storage_pieces.size() +
                                                        static_cast<std::size_t>(prototype.return_storage.has_value())));
@@ -4700,7 +4770,8 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
         }
         for (std::size_t index = 0; index < prototype.parameters.size(); ++index) {
             const PrototypeParameterDescription& parameter = prototype.parameters[index];
-            if (!parameter.indirect_storage || parameter.storage || !parameter.storage_pieces.empty())
+            if ((!parameter.indirect_storage && !parameter.this_pointer) || parameter.storage ||
+                !parameter.storage_pieces.empty())
                 continue;
             const auto parameter_index = static_cast<ghidra::int4>(index + parameter_index_offset);
             const ghidra::ParameterPieces parameter_storage =
@@ -6312,16 +6383,29 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         follow_body(*data, function, reached_ranges_by_entry.at(function.entry));
     }
     if (action != nullptr) {
-    native_stage = "native_action_pipeline";
-    telemetry::Span action_span{"decompiler.native_action_pipeline", telemetry::current_operation_id(),
-                                    telemetry::SpanKind::internal, "decompiler"};
-    annotate_function_complexity(action_span);
+        native_stage = "native_action_pipeline";
+        telemetry::Span action_span{"decompiler.native_action_pipeline", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "decompiler"};
+        const auto& native_action_budget = detail::native_action_budget_config();
+        action_span.attribute("recode.decompiler.action.timeout_ms",
+                              static_cast<std::int64_t>(native_action_budget.timeout.count()));
+        action_span.attribute("recode.decompiler.action.timeout_source", native_action_budget.source);
+        action_span.attribute("recode.decompiler.action.timeout_check_rule_interval",
+                              static_cast<std::int64_t>(256));
+        annotate_function_complexity(action_span);
         action_span.attribute("recode.function.name", function_name.substr(0, 256));
         action_span.attribute("recode.function.address", static_cast<std::int64_t>(function.entry));
         action_span.attribute("recode.decompiler.instruction_count",
                               static_cast<std::int64_t>(result.raw_instructions.size()));
         action_span.attribute("recode.decompiler.action.name", action->getName());
         try {
+            data->setNativeActionDeadline(std::chrono::steady_clock::now() + native_action_budget.timeout);
+            struct NativeActionDeadlineReset final {
+                ghidra::Funcdata& data;
+                ~NativeActionDeadlineReset() {
+                    data.clearNativeActionDeadline();
+                }
+            } deadline_reset{*data};
             action->reset(*data);
             const ghidra::int4 action_changes = action->perform(*data);
             action_span.attribute("recode.decompiler.action.change_count", static_cast<std::int64_t>(action_changes));
@@ -6359,7 +6443,11 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 }
                 action_span.result("ok");
             }
+            action_span.attribute("recode.decompiler.action.timeout_occurred",
+                                  data->nativeActionDeadlineWasExceeded());
         } catch (...) {
+            action_span.attribute("recode.decompiler.action.timeout_occurred",
+                                  data->nativeActionDeadlineWasExceeded());
             action_span.fail("Native action pipeline failed");
             throw;
         }
@@ -7455,8 +7543,9 @@ std::string Decompiler::redecompile_from_high_pcode(const FunctionDescription& f
             const PrototypeParameterDescription& original = original_prototype.parameters[index];
             if (updated.name != original.name || !same_optional_storage(updated.storage, original.storage) ||
                 !same_storage_sequence(updated.storage_pieces, original.storage_pieces) ||
-                updated.indirect_storage != original.indirect_storage) {
-                throw std::invalid_argument("High-Pcode re-decompilation cannot change parameter names or storage");
+                updated.indirect_storage != original.indirect_storage || updated.this_pointer != original.this_pointer) {
+                throw std::invalid_argument(
+                    "High-Pcode re-decompilation cannot change parameter names, storage, or receiver roles");
             }
         }
 

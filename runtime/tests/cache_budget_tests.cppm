@@ -103,10 +103,10 @@ TEST(RuntimeCacheBudget, LeavesBoundedTransientListingHeadroomBesideRetainedScan
                                                 {scope_resident_bytes, 0U, 0U},
                                                 storage::CacheAccessPattern::bounded_transient);
     ASSERT_TRUE(selection_window.has_value());
-    EXPECT_EQ(manager.limits().total_resident_bytes, 256ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(manager.limits().total_resident_bytes, 512ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(manager.limits().category_limits[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
                   .resident_bytes,
-              256ULL * 1024ULL * 1024ULL);
+              512ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(manager.snapshot().by_category[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
                   .resident_bytes,
               scope_resident_bytes * 8U);

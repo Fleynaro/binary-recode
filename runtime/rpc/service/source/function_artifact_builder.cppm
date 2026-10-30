@@ -306,6 +306,21 @@ namespace rpc = recode::runtime::rpc;
 
 } // namespace function_artifact_decoder_detail
 
+namespace function_artifact_builder_detail {
+
+/// Locates the contiguous lexicographic range for one function-scoped identity prefix.
+/// These maps retain entries across generated functions, so iterating the whole map per build scales with project size.
+template <typename Map>
+[[nodiscard]] auto prefix_range(const Map& values, const std::string& prefix) {
+    auto first = values.lower_bound(prefix);
+    auto last = first;
+    while (last != values.end() && last->first.starts_with(prefix))
+        ++last;
+    return std::pair{first, last};
+}
+
+} // namespace function_artifact_builder_detail
+
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
@@ -416,7 +431,12 @@ public:
         // identities applying the same storage edit to the generated source.
         std::map<std::string, std::string> effective_local_type_overrides;
         std::map<std::string, std::string> current_local_names;
+        const std::string function_scope_prefix = function.key.entity.value() + ".";
         const std::string local_scope_prefix = function.key.entity.value() + ".local.";
+        const auto function_variable_rename_range = function_artifact_builder_detail::prefix_range(
+            context.variable_renames, function_scope_prefix);
+        const auto local_type_binding_range = function_artifact_builder_detail::prefix_range(
+            context.local_variable_type_bindings, local_scope_prefix);
         // A mapped storage address plus first-use scope is the durable fallback when assigning a wider type changes
         // the native HighSymbol entry size, and therefore changes its serialized identity on the next decompilation.
         const auto local_type_override_for = [&](std::string_view symbol_id,
@@ -425,20 +445,20 @@ public:
             if (const auto exact = context.local_type_overrides.find(std::string{symbol_id});
                 exact != context.local_type_overrides.end())
                 return exact->second;
-            for (const auto& [binding_id, binding] : context.local_variable_type_bindings) {
-                if (!binding_id.starts_with(local_scope_prefix))
+            for (auto binding = local_type_binding_range.first; binding != local_type_binding_range.second; ++binding) {
+                const auto& binding_value = binding->second;
+                if (binding_value.first_use_address &&
+                    varnode.symbol_first_use_address != binding_value.first_use_address)
                     continue;
-                if (binding.first_use_address && varnode.symbol_first_use_address != binding.first_use_address)
-                    continue;
-                for (const auto& storage : binding.storage.pieces) {
+                for (const auto& storage : binding_value.storage.pieces) {
                     const bool same_storage = storage.space.name() == varnode.space && varnode.offset >= storage.offset &&
                                               varnode.offset - storage.offset < storage.size;
                     // Without first-use metadata, only the mapped object's base can safely recover the identity;
                     // an expanded type range can otherwise capture a different local that reuses the stack slot.
                     const bool same_legacy_base =
-                        binding.first_use_address.has_value() || varnode.offset == storage.offset;
+                        binding_value.first_use_address.has_value() || varnode.offset == storage.offset;
                     if (same_storage && same_legacy_base)
-                        return binding.type.value();
+                        return binding_value.type.value();
                 }
             }
             return std::nullopt;
@@ -524,9 +544,8 @@ public:
             for (const auto& candidate : function.variables)
                 if (candidate.committed)
                     consider_storage(candidate.id.value(), candidate);
-            for (const auto& [candidate_id, candidate] : context.local_variable_type_bindings)
-                if (candidate_id.starts_with(local_scope_prefix))
-                    consider_storage(candidate_id, candidate);
+            for (auto binding = local_type_binding_range.first; binding != local_type_binding_range.second; ++binding)
+                consider_storage(binding->first, binding->second);
             return ambiguous_storage_match ? nullptr : storage_match;
         };
         std::map<std::uint32_t, std::string> value_labels;
@@ -642,10 +661,10 @@ public:
                         symbol_name = rename->second.second;
                     // One source rename applies to every SSA varnode sharing the HighVariable's old identifier.
                     else
-                        for (const auto& [renamed_id, rename] : context.variable_renames)
-                            if (renamed_id.starts_with(function.key.entity.value() + ".") &&
-                                rename.first == varnode.high_variable_name) {
-                                symbol_name = rename.second;
+                        for (auto rename = function_variable_rename_range.first;
+                             rename != function_variable_rename_range.second; ++rename)
+                            if (rename->second.first == varnode.high_variable_name) {
+                                symbol_name = rename->second.second;
                                 break;
                             }
                 }
@@ -909,9 +928,9 @@ public:
         }
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
-        for (const auto& [variable_id, rename] : context.variable_renames)
-            if (variable_id.starts_with(function.key.entity.value() + "."))
-                artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        for (auto rename = function_variable_rename_range.first;
+             rename != function_variable_rename_range.second; ++rename)
+            artifact.source = replace_identifier(std::move(artifact.source), rename->second.first, rename->second.second);
         // Durable edits rebuild native C from the decoder, so reapply only uniquely mapped committed renames.
         for (const auto& [native_name, selected_name] : committed_name_corrections)
             artifact.source = replace_identifier(std::move(artifact.source), native_name, selected_name);
@@ -1139,9 +1158,10 @@ public:
                         effective_content = qualified_name;
                 }
             }
-            for (const auto& [variable_id, rename] : context.variable_renames)
-                if (variable_id.starts_with(function.key.entity.value() + "."))
-                    effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
+            for (auto rename = function_variable_rename_range.first;
+                 rename != function_variable_rename_range.second; ++rename)
+                effective_content = replace_identifier(std::move(effective_content), rename->second.first,
+                                                       rename->second.second);
             for (const auto& [global_id, rename] : context.global_renames) {
                 static_cast<void>(global_id);
                 effective_content = replace_identifier(std::move(effective_content), rename.first, rename.second);
@@ -1852,9 +1872,10 @@ public:
                                                   : function_rename->second.second;
         // Native markup commonly tags local uses but omits declaration tokens; give declarations the same editable
         // source-map identity so F2 and context actions work at the variable's first visible occurrence.
-        for (const auto& [symbol_id, symbol_name] : context.local_symbol_names) {
-            if (!symbol_id.starts_with(function.key.entity.value() + ".local."))
-                continue;
+        const auto local_symbol_range = function_artifact_builder_detail::prefix_range(
+            context.local_symbol_names, local_scope_prefix);
+        for (auto local_symbol = local_symbol_range.first; local_symbol != local_symbol_range.second; ++local_symbol) {
+            const auto& [symbol_id, symbol_name] = *local_symbol;
             const auto declaration = find_local_declaration_range(artifact.source, effective_function_name, symbol_name);
             if (!declaration)
                 continue;

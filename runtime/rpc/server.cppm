@@ -81,8 +81,18 @@ public:
                 }
                 throw;
             }
-            if (!body)
+            if (!body) {
+                telemetry::Span span{"rpc.server.stdin_eof", telemetry::make_operation_id(),
+                                     telemetry::SpanKind::server, "rpc"};
+                span.attribute("rpc.transport", "stdio");
+                span.attribute("rpc.request.stage", "stream_read");
+                span.result("clean_eof");
+                telemetry::log(telemetry::Severity::info, "rpc",
+                               "JSON-RPC stdio request stream reached clean EOF",
+                               std::array{telemetry::Field{"rpc.transport", std::string{"stdio"}},
+                                          telemetry::Field{"recode.result", std::string{"clean_eof"}}});
                 break;
+            }
             const auto frame_read_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                    std::chrono::steady_clock::now() - frame_read_started)
                                                    .count();
