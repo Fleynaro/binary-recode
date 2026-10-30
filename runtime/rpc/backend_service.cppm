@@ -3932,18 +3932,55 @@ private:
         return "primitive";
     }
 
+    /// Resolves one complete C++ type spelling while sharing the bounded Listing page's request-local display cache.
+    /// @param type_id Canonical type identity selected for a root data object or one nested field.
+    /// @param type_query Current project query used to resolve the type and its dependencies.
+    /// @param display_names Request-local cache shared by at most 512 rows and 512 field nodes.
+    /// @param root_type Descriptor already read for this exact root ID when the caller has it available.
+    /// @return Complete abstract C++ declarator, or the stable identity when the descriptor is absent.
+    [[nodiscard]] std::string listing_data_type_display_name(
+        std::string_view type_id, const std::shared_ptr<const core::contracts::IProjectQuery>& type_query,
+        std::unordered_map<std::string, std::string>& display_names,
+        std::optional<core::DataTypeDescriptor> root_type = {}) const {
+        constexpr std::size_t maximum_cached_type_names{1024U};
+        const auto cached = display_names.find(std::string{type_id});
+        if (cached != display_names.end())
+            return cached->second;
+
+        if (!root_type && type_query)
+            root_type = type_query->data_type(type_id);
+        auto spelling = source_rpc_.source_type_declaration_for_id(type_id, {}, type_query, root_type);
+        if (spelling == type_id) {
+            // Retry only unresolved IDs against the source RPC's current type catalog; valid type names stay local to
+            // the page's selected descriptors and do not trigger an extra lookup.
+            spelling = source_rpc_.source_type_declaration_for_id(type_id, {}, {}, root_type);
+        }
+        while (!spelling.empty() && std::isspace(static_cast<unsigned char>(spelling.back())) != 0)
+            spelling.pop_back();
+        // Listing rows and their fields are separately capped at 512, so this cache can retain at most 1,024 names.
+        // The uncached path preserves the full spelling if a future response adds another bounded child family.
+        if (display_names.size() < maximum_cached_type_names)
+            display_names.emplace(std::string{type_id}, spelling);
+        return spelling;
+    }
+
     /// Builds a bounded field tree for aggregates and arrays without expanding the type catalog into source files.
     /// @param type_id Canonical type identity assigned to the listing object or a nested field.
     /// @param depth Current nesting depth, capped to protect malformed recursive type graphs.
     /// @param remaining_nodes Shared response budget consumed by each emitted field or array element.
+    /// @param type_query Current type catalog query for this Listing response.
+    /// @param display_names Bounded request-local cache shared by roots and nested field rows.
     /// @return Ordered direct children with stable identities, comments, and recursively available child descriptors.
     [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth,
-                                                       std::size_t& remaining_nodes) const {
+                                                       std::size_t& remaining_nodes,
+                                                       const std::shared_ptr<const core::contracts::IProjectQuery>&
+                                                           type_query,
+                                                       std::unordered_map<std::string, std::string>& display_names) const {
         JsonValue::Array fields;
         // A malformed type graph or a huge array must not turn one virtualized page into an unbounded response.
-        if (depth >= 8U || remaining_nodes == 0U || !project_state_.facade)
+        if (depth >= 8U || remaining_nodes == 0U || !type_query)
             return fields;
-        const auto type = project_state_.facade->query()->data_type(type_id);
+        const auto type = type_query->data_type(type_id);
         if (!type)
             return fields;
         if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
@@ -3952,12 +3989,15 @@ private:
                 if (remaining_nodes == 0U)
                     break;
                 --remaining_nodes;
-                auto children = listing_data_fields(field.type_id, depth + 1U, remaining_nodes);
-                const auto children_truncated = listing_data_children_truncated(field.type_id, children.size(), depth + 1U);
+                auto children = listing_data_fields(field.type_id, depth + 1U, remaining_nodes, type_query,
+                                                    display_names);
+                const auto children_truncated = listing_data_children_truncated(
+                    field.type_id, children.size(), depth + 1U, type_query);
                 fields.push_back(object({{"id", field.id},
                                          {"name", field.name},
                                          {"typeId", field.type_id},
-                                         {"typeName", source_rpc_.type_name_for_id(field.type_id)},
+                                         {"typeName", listing_data_type_display_name(field.type_id, type_query,
+                                                                                      display_names)},
                                          {"offset", static_cast<std::int64_t>(field.offset)},
                                          {"bytes", ""},
                                          {"value", ""},
@@ -3970,19 +4010,22 @@ private:
 
         if (type->kind != core::DataTypeKind::array || type->element_type.empty() || type->element_count == 0U)
             return fields;
-        const auto element = project_state_.facade->query()->data_type(type->element_type);
+        const auto element = type_query->data_type(type->element_type);
         if (!element || element->size == 0U)
             return fields;
         const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 64U});
         fields.reserve(count);
         for (std::size_t index{}; index < count; ++index) {
             --remaining_nodes;
-            auto children = listing_data_fields(type->element_type, depth + 1U, remaining_nodes);
-            const auto children_truncated = listing_data_children_truncated(type->element_type, children.size(), depth + 1U);
+            auto children = listing_data_fields(type->element_type, depth + 1U, remaining_nodes, type_query,
+                                                display_names);
+            const auto children_truncated = listing_data_children_truncated(
+                type->element_type, children.size(), depth + 1U, type_query);
             fields.push_back(object({{"id", std::string{type_id} + ".element." + std::to_string(index)},
                                      {"name", "[" + std::to_string(index) + "]"},
                                      {"typeId", type->element_type},
-                                     {"typeName", source_rpc_.type_name_for_id(type->element_type)},
+                                     {"typeName", listing_data_type_display_name(type->element_type, type_query,
+                                                                                  display_names)},
                                      {"offset", static_cast<std::int64_t>(index * element->size)},
                                      {"bytes", ""},
                                      {"value", ""},
@@ -3996,12 +4039,15 @@ private:
     /// @param type_id Canonical type identity whose children were materialized.
     /// @param rendered_count Number of direct child rows retained in the response.
     /// @param depth Nesting depth used by the tree builder.
+    /// @param type_query Current type catalog query for this Listing response.
     /// @return True when a user expanding this row would otherwise mistake a bounded partial tree for a complete one.
     [[nodiscard]] bool listing_data_children_truncated(std::string_view type_id, std::size_t rendered_count,
-                                                       std::size_t depth) const {
-        if (!project_state_.facade)
+                                                       std::size_t depth,
+                                                       const std::shared_ptr<const core::contracts::IProjectQuery>&
+                                                           type_query) const {
+        if (!type_query)
             return false;
-        const auto type = project_state_.facade->query()->data_type(type_id);
+        const auto type = type_query->data_type(type_id);
         if (!type)
             return false;
         const auto expected_count = type->kind == core::DataTypeKind::structure ||
@@ -4019,17 +4065,20 @@ private:
     /// @param field_name Optional field name used only for unambiguous magic/signature byte pairs.
     /// @param bytes Available image bytes for the field, already bounded to the declared field width.
     /// @param string_value Whether the persisted data object explicitly requests string display.
+    /// @param type_query Type catalog query for callers building a static Listing response.
     /// @return A quoted string, a typed scalar spelling, or a bounded hexadecimal value.
     [[nodiscard]] std::string listing_data_value(std::string_view type_id, std::string_view field_name,
                                                  std::span<const std::uint8_t> bytes,
-                                                 bool string_value = false) const {
+                                                 bool string_value = false,
+                                                 std::shared_ptr<const core::contracts::IProjectQuery> type_query = {}) const {
         if (bytes.empty())
             return {};
-        const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
-                                                : std::optional<core::DataTypeDescriptor>{};
+        const auto query = type_query ? std::move(type_query)
+                                         : project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto type = query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
         const auto character_type = [&](std::string_view candidate_id) {
-            const auto candidate = project_state_.facade ? project_state_.facade->query()->data_type(candidate_id)
-                                                         : std::optional<core::DataTypeDescriptor>{};
+            const auto candidate = query ? query->data_type(candidate_id)
+                                         : std::optional<core::DataTypeDescriptor>{};
             if (!candidate || candidate->size != 1U ||
                 (candidate->kind != core::DataTypeKind::signed_integer &&
                  candidate->kind != core::DataTypeKind::unsigned_integer))
@@ -4061,15 +4110,17 @@ private:
     /// Fills static child bytes and values from one bounded parent image slice.
     /// @param children Child rows whose offsets are relative to the supplied containing object.
     /// @param parent_bytes Available immutable primary-image bytes for the containing object.
-    void update_listing_data_fields(JsonValue::Array& children, std::span<const std::uint8_t> parent_bytes) const {
+    /// @param type_query Type catalog query that owns the children type IDs.
+    void update_listing_data_fields(JsonValue::Array& children, std::span<const std::uint8_t> parent_bytes,
+                                    const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) const {
         for (auto& child : children) {
             const auto offset_value = child.at("offset").integer();
             if (offset_value < 0 || static_cast<std::uint64_t>(offset_value) >= parent_bytes.size())
                 continue;
             const auto offset = static_cast<std::size_t>(offset_value);
             const auto type_id = child.at("typeId").string();
-            const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
-                                                    : std::optional<core::DataTypeDescriptor>{};
+            const auto type = type_query ? type_query->data_type(type_id)
+                                            : std::optional<core::DataTypeDescriptor>{};
             if (!type || type->size == 0U)
                 continue;
             const auto field_size = std::min<std::size_t>(type->size, parent_bytes.size() - offset);
@@ -4083,19 +4134,21 @@ private:
                                                   field_name != nullptr && field_name->is_string()
                                                       ? std::string_view{field_name->string()}
                                                       : std::string_view{},
-                                                  field_bytes);
+                                                  field_bytes, false, type_query);
             if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
-                update_listing_data_fields(nested->array(), field_bytes);
+                update_listing_data_fields(nested->array(), field_bytes, type_query);
         }
     }
 
     /// Adds canonical and user-assigned type facts to one bounded static Listing page.
     /// @param response Static Listing range response whose data and padding entries may be decorated in place.
     /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
+    /// @param type_query Current type catalog query used for complete display names and nested field types.
     /// @return Nothing; typed roots receive static values and covered continuation rows receive a hidden-row marker.
     void decorate_listing_data_entries(JsonValue& response,
-                                       const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) {
-        if (!project_query)
+                                       const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+                                       const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) {
+        if (!project_query || !type_query)
             return;
         auto& entries = response.at("entries").array();
         std::vector<core::Address> requested_addresses;
@@ -4151,7 +4204,8 @@ private:
         std::size_t remaining_field_nodes = 512U;
         constexpr std::size_t maximum_single_typed_read = 64U * 1024U;
         constexpr std::size_t maximum_displayed_bytes = 16U;
-        std::unordered_map<std::string, std::string> zero_sized_type_names;
+        // One bounded request-local cache is shared by root rows and their visible child rows.
+        std::unordered_map<std::string, std::string> displayed_type_names;
         for (auto& entry : entries) {
             const auto* kind_value = entry.find("kind");
             const auto* region_value = entry.find("region");
@@ -4164,6 +4218,7 @@ private:
             const auto address = parse_address(address_value->string());
             const auto persisted = objects_by_start.find(address);
             const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
+            const auto* listing_type_id = entry.find("dataTypeId");
             const auto* initial_type_name = entry.find("dataTypeName");
             if (data_object == nullptr && initial_type_name != nullptr && initial_type_name->is_string() &&
                 initial_type_name->string() == "external symbol")
@@ -4210,23 +4265,44 @@ private:
                 if (symbol_name.empty() && generated_global != nullptr)
                     symbol_name = generated_global->name;
             }
+            // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
+            // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
+            if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
+                type_id = listing_type_id->string();
             if (type_id.empty())
                 continue;
-            const auto type = project_query->data_type(type_id);
+            auto type = type_query->data_type(type_id);
+            // A migrated symbol can retain an unresolved archive identity while the generated-source catalog has
+            // the same global's resolved canonical type. Use that exact-address artifact only as a fallback, so an
+            // explicit imported data object's selected type remains authoritative.
+            if (!type && data_object == nullptr && generated_global != nullptr &&
+                generated_global->type_id != type_id) {
+                auto generated_type = type_query->data_type(generated_global->type_id);
+                if (generated_type) {
+                    type_id = generated_global->type_id;
+                    type = std::move(generated_type);
+                }
+            }
             if (!type)
                 continue;
+            // Resolve and expose the complete type before checking whether Listing can read its backing bytes.
+            // Imported rows remain semantically typed even when the cached memory-region model cannot decode them.
+            auto& fields = entry.object();
+            if (data_object != nullptr) {
+                fields["id"] = "data." + data_object->id.value();
+                fields["kind"] = "data";
+            }
+            fields["dataTypeId"] = type_id;
+            fields["dataTypeName"] = listing_data_type_display_name(type_id, type_query, displayed_type_names, type);
+            fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
+                                          ? "string"
+                                          : listing_data_type_kind(type->kind);
+            fields["byteLength"] = static_cast<std::int64_t>(type->size);
+            if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
+                fields["eolComment"] = symbol_name;
             if (type->size == 0U) {
                 // Imported GZF pointers can keep size zero when the archive says the length is dynamic. Preserve
                 // their semantic label even though this row cannot expand into a sized memory object.
-                auto [name, inserted] = zero_sized_type_names.try_emplace(type_id);
-                if (inserted)
-                    name->second = source_rpc_.type_name_for_id(type_id, project_query);
-                auto& fields = entry.object();
-                fields["dataTypeId"] = type_id;
-                fields["dataTypeName"] = name->second;
-                fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
-                                              ? "string"
-                                              : listing_data_type_kind(type->kind);
                 continue;
             }
             const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
@@ -4235,20 +4311,6 @@ private:
             if (region == query_state_.memory_regions.end() || region->permissions.executable ||
                 type->size - 1U > region->range.end.offset - address.offset)
                 continue;
-
-            auto& fields = entry.object();
-            if (data_object != nullptr) {
-                fields["id"] = "data." + data_object->id.value();
-                fields["kind"] = "data";
-            }
-            fields["dataTypeId"] = type_id;
-            fields["dataTypeName"] = source_rpc_.type_name_for_id(type_id);
-            fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
-                                          ? "string"
-                                          : listing_data_type_kind(type->kind);
-            fields["byteLength"] = static_cast<std::int64_t>(type->size);
-            if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
-                fields["eolComment"] = symbol_name;
 
             const auto read_size = std::min<std::size_t>({type->size, maximum_single_typed_read,
                                                           remaining_image_read_bytes});
@@ -4264,13 +4326,13 @@ private:
             fields["bytes"] = bytes_string(bytes.first(displayed_size)) +
                                (displayed_size < bytes.size() || bytes.size() < type->size ? " ..." : "");
             fields["value"] = listing_data_value(type_id, {}, bytes,
-                                                  data_object != nullptr && data_object->string_value);
+                                                  data_object != nullptr && data_object->string_value, type_query);
             const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
             std::size_t field_budget = initial_field_budget;
-            auto children = listing_data_fields(type_id, 0U, field_budget);
+            auto children = listing_data_fields(type_id, 0U, field_budget, type_query, displayed_type_names);
             remaining_field_nodes -= initial_field_budget - field_budget;
-            const auto children_truncated = listing_data_children_truncated(type_id, children.size(), 0U);
-            update_listing_data_fields(children, bytes);
+            const auto children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
+            update_listing_data_fields(children, bytes, type_query);
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
             fields["children"] = JsonValue{std::move(children)};
@@ -4475,9 +4537,18 @@ private:
     /// @return Static rows when no session is selected, otherwise the same rows overlaid with session memory facts.
     /// @throws RpcError When the session cannot be mapped to this image or a debugger memory request fails.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) {
-        const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        // Migration can replace the facade before the long-lived listing model is refreshed. Resolve this bounded
+        // page against the current projection and pin that revision once for both its rows and type decorations.
+        const auto live_query = project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto project_query = live_query ? live_query->pinned_snapshot()
+                                              : query_state_.project_query
+                                                    ? query_state_.project_query->pinned_snapshot()
+                                                    : nullptr;
+        // Data rows can carry an imported symbol type even when the matching DataObject has no type of its own.
+        // Keep row ordering and object selection pinned while resolving those type identities through the live catalog.
+        const auto type_query = live_query ? live_query : project_query;
         auto response = listing_rpc_service(project_query).listing_range(params);
-        decorate_listing_data_entries(response, project_query);
+        decorate_listing_data_entries(response, project_query, type_query);
         const auto* session_parameter = params.find("debugSessionId");
         if (session_parameter == nullptr)
             return response;

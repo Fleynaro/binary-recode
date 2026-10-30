@@ -393,6 +393,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     generated_global_header.close();
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
+    ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
+    const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
+    const auto c_exit_declaration_line_end = generated_global_text.find('\n', c_exit_declaration_position);
+    const auto c_exit_declaration_line = generated_global_text.substr(
+        c_exit_declaration_line_start == std::string::npos ? 0U : c_exit_declaration_line_start + 1U,
+        (c_exit_declaration_line_end == std::string::npos ? generated_global_text.size()
+                                                          : c_exit_declaration_line_end) -
+            (c_exit_declaration_line_start == std::string::npos ? 0U : c_exit_declaration_line_start + 1U));
+    EXPECT_NE(c_exit_declaration_line.find("bool"), std::string::npos) << c_exit_declaration_line;
     EXPECT_EQ(generated_global_text.find("ghidra.type.18446744073709551615"), std::string::npos)
         << "Ghidra's NULL_DATATYPE_ID must render as ReCode's canonical void type";
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "sdk" / "patch" / "VERSION"));
@@ -527,6 +537,74 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
     EXPECT_TRUE(found_migrated_instruction) << migrated_function_listing.stringify();
     EXPECT_TRUE(found_migrated_function_header) << migrated_function_listing.stringify();
+
+    // Imported Listing types must use the complete source declarator and nested function-pointer signatures rather
+    // than exposing raw Ghidra manager IDs or stopping at a pointer's base type.
+    const auto c_exit_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140017AF8"}}));
+    const auto c_exit_listing = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", c_exit_position.at("position").integer()},
+                                  {"count", std::int64_t{1}}}));
+    const auto c_exit_entry = std::ranges::find_if(c_exit_listing.at("entries").array(), [](const auto& entry) {
+        return entry.at("address").string() == "0x140017AF8";
+    });
+    ASSERT_NE(c_exit_entry, c_exit_listing.at("entries").array().end()) << c_exit_listing.stringify();
+    ASSERT_NE(c_exit_entry->find("dataTypeName"), nullptr) << c_exit_entry->stringify();
+    const auto c_exit_type_detail = migration_service.handle(
+        "type/get", object({{"typeId", c_exit_entry->at("dataTypeId").string()}}));
+    EXPECT_EQ(c_exit_type_detail.at("name").string(), "bool") << c_exit_type_detail.stringify();
+    EXPECT_EQ(c_exit_entry->at("dataTypeName").string(), "bool") << c_exit_entry->stringify();
+
+    const auto ctrlc_position = migration_service.handle(
+        "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
+                                            {"address", "0x140017B00"}}));
+    const auto ctrlc_listing = migration_service.handle(
+        "listing/range", object({{"imageId", workspace.at("image").at("imageId")},
+                                  {"startPosition", ctrlc_position.at("position").integer()},
+                                  {"count", std::int64_t{1}}}));
+    const auto ctrlc_entry = std::ranges::find_if(ctrlc_listing.at("entries").array(), [](const auto& entry) {
+        return entry.at("address").string() == "0x140017B00";
+    });
+    ASSERT_NE(ctrlc_entry, ctrlc_listing.at("entries").array().end()) << ctrlc_listing.stringify();
+    ASSERT_NE(ctrlc_entry->find("dataTypeName"), nullptr) << ctrlc_entry->stringify();
+    const auto& ctrlc_type_name = ctrlc_entry->at("dataTypeName").string();
+    EXPECT_EQ(ctrlc_type_name.find("ghidra.type."), std::string::npos) << ctrlc_entry->stringify();
+    const auto* ctrlc_fields = ctrlc_entry->find("children");
+    ASSERT_NE(ctrlc_fields, nullptr) << ctrlc_entry->stringify();
+    ASSERT_TRUE(ctrlc_fields->is_array()) << ctrlc_entry->stringify();
+    ASSERT_FALSE(ctrlc_fields->array().empty()) << ctrlc_entry->stringify();
+    const auto& function_pointer_type_name = ctrlc_fields->array().front().at("typeName").string();
+    EXPECT_EQ(function_pointer_type_name.find("ghidra.type."), std::string::npos)
+        << "The nested field must display its type instead of its stable identity";
+    EXPECT_NE(function_pointer_type_name.find('*'), std::string::npos)
+        << "Function-pointer field type must include its pointer declarator: " << ctrlc_entry->stringify();
+    EXPECT_NE(function_pointer_type_name.find("(__cdecl"), std::string::npos)
+        << "Function-pointer field type must include its calling convention: " << ctrlc_entry->stringify();
+    EXPECT_NE(function_pointer_type_name.find("(int4 param_0)"), std::string::npos)
+        << "Function-pointer field type must include its complete parameter signature: " << ctrlc_entry->stringify();
+    const auto ctrlc_declaration_position = generated_global_text.find("ctrlc_action");
+    ASSERT_NE(ctrlc_declaration_position, std::string::npos) << generated_global_text;
+    const auto ctrlc_declaration_line_start = generated_global_text.rfind('\n', ctrlc_declaration_position);
+    const auto ctrlc_declaration_line_end = generated_global_text.find('\n', ctrlc_declaration_position);
+    auto ctrlc_declaration_line = generated_global_text.substr(
+        ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U,
+        (ctrlc_declaration_line_end == std::string::npos ? generated_global_text.size()
+                                                         : ctrlc_declaration_line_end) -
+            (ctrlc_declaration_line_start == std::string::npos ? 0U : ctrlc_declaration_line_start + 1U));
+    const auto ctrlc_name_in_declaration = ctrlc_declaration_line.find("ctrlc_action");
+    ASSERT_NE(ctrlc_name_in_declaration, std::string::npos) << ctrlc_declaration_line;
+    ctrlc_declaration_line.erase(ctrlc_name_in_declaration, std::string_view{"ctrlc_action"}.size());
+    ASSERT_TRUE(ctrlc_declaration_line.starts_with("extern ")) << ctrlc_declaration_line;
+    ctrlc_declaration_line.erase(0U, std::string_view{"extern "}.size());
+    while (!ctrlc_declaration_line.empty() &&
+           (ctrlc_declaration_line.back() == ';' || ctrlc_declaration_line.back() == ' ' ||
+            ctrlc_declaration_line.back() == '\t'))
+        ctrlc_declaration_line.pop_back();
+    EXPECT_EQ(ctrlc_type_name, ctrlc_declaration_line)
+        << "Listing must show the same full type spelling as the generated global declaration";
+
     for (const auto& function : workspace.at("functions").array()) {
         EXPECT_FALSE(function.at("name").string().empty()) << function.stringify();
         EXPECT_FALSE(function.at("entry").string().empty()) << function.stringify();
@@ -535,6 +613,12 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // spelling used by generated source instead of leaking Ghidra's raw manager identity into declarations.
     const auto imported_types = migration_service.handle("types/get", object({}));
     EXPECT_EQ(imported_types.array().size(), 4'837U);
+    EXPECT_TRUE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.127";
+    })) << "Listing referenced a Ghidra type ID absent from the migrated datatype catalog";
+    EXPECT_TRUE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
+        return type.at("id").string() == "ghidra.type.72057594037928062";
+    })) << "Listing referenced a Ghidra function-pointer type ID absent from the migrated datatype catalog";
     EXPECT_FALSE(std::ranges::any_of(imported_types.array(), [](const auto& type) {
         return type.at("id").string() == "ghidra.type.18446744073709551615";
     })) << "The reserved unsigned -1 sentinel must not enter the migrated datatype catalog";

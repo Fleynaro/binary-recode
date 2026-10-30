@@ -5359,10 +5359,23 @@ public:
     /// Produces a valid C++ declarator for arrays and pointers while preserving the caller's stable source name.
     /// @param id Stable ID of the data type being declared.
     /// @param declarator Name or abstract declarator to place in the generated declaration.
+    /// @param project_query Optional current or revision-pinned query reused with the surrounding RPC operation.
+    /// @param root_type Optional descriptor already resolved by the caller for this exact root identity.
     /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
-    [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
-        const auto query = type_lookup_query();
-        const auto resolver = [query](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+    [[nodiscard]] std::string source_type_declaration_for_id(
+        std::string_view id, std::string declarator,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+        std::optional<core::DataTypeDescriptor> root_type = {}) const {
+        // Keep a caller-supplied query view intact so the root descriptor and dependent type lookups use the same
+        // current or pinned catalog. Callers without one get a fresh pinned source query.
+        const auto query = project_query ? std::move(project_query) : [&] {
+            const auto live_query = type_lookup_query();
+            return live_query ? live_query->pinned_snapshot() : nullptr;
+        }();
+        const auto resolver = [query, id, root_type = std::move(root_type)](
+                                  std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            if (root_type && type_id == id)
+                return root_type;
             return query ? query->data_type(type_id) : std::nullopt;
         };
         return TypeRendering::source_declaration(id, std::move(declarator), resolver);
