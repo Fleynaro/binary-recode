@@ -56,8 +56,9 @@ set(RECODE_DISABLE_PDB "${_recode_disable_pdb_value}" CACHE BOOL
     "Disable MSVC compiler and linker PDB generation" FORCE
 )
 
-# PDB-free builds avoid compiler symbol databases and strip CMake's default linker debug switches.
-# This leaves optimized RelWithDebInfo code enabled while removing the large sidecar files.
+# PDB-free builds avoid compiler symbol databases and strip CMake's default linker debug and
+# incremental-link switches. MSVC incremental linking writes a PDB even without /DEBUG, so both
+# switches must be removed while this option is enabled.
 if(MSVC AND RECODE_DISABLE_PDB)
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "")
     set(_recode_linker_flag_variables)
@@ -74,10 +75,27 @@ if(MSVC AND RECODE_DISABLE_PDB)
             string(REGEX REPLACE "(^|[ \t])/[Dd][Ee][Bb][Uu][Gg](:[^ \t]*)?" ""
                 _recode_linker_flags "${${_recode_linker_flag_variable}}"
             )
+            string(REGEX REPLACE "(^|[ \t])/[Ii][Nn][Cc][Rr][Ee][Mm][Ee][Nn][Tt][Aa][Ll](:[^ \t]*)?" ""
+                _recode_linker_flags "${_recode_linker_flags}"
+            )
             string(STRIP "${_recode_linker_flags}" _recode_linker_flags)
             set(${_recode_linker_flag_variable} "${_recode_linker_flags}")
         endif()
     endforeach()
+    # CMake does not consistently list MSVC's linker/compiler PDB sidecars as clean outputs.
+    # Include existing project build PDBs so a PDB-free clean rebuild removes stale sidecars,
+    # but leave vcpkg package artifacts and task diagnostics untouched.
+    file(GLOB_RECURSE _recode_existing_pdb_outputs LIST_DIRECTORIES FALSE "${CMAKE_BINARY_DIR}/*.pdb")
+    set(_recode_clean_pdb_outputs)
+    foreach(_recode_pdb_output IN LISTS _recode_existing_pdb_outputs)
+        file(RELATIVE_PATH _recode_pdb_relative "${CMAKE_BINARY_DIR}" "${_recode_pdb_output}")
+        if(NOT _recode_pdb_relative MATCHES "^(vcpkg_installed|test-reports|task_diagnostics)/")
+            list(APPEND _recode_clean_pdb_outputs "${_recode_pdb_output}")
+        endif()
+    endforeach()
+    if(_recode_clean_pdb_outputs)
+        set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES "${_recode_clean_pdb_outputs}")
+    endif()
     message(STATUS "MSVC PDB generation disabled by RECODE_DISABLE_PDB (${_recode_disable_pdb_source})")
 endif()
 set(CMAKE_CXX_STANDARD 23)

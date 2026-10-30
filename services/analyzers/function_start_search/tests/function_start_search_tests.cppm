@@ -70,7 +70,7 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     // state. This harmless existing-entry candidate reproduces a nonempty pre-search result before main scanning.
     ASSERT_TRUE(context.mark_potential_function_start(0x140001100ULL, 999U));
     auto& options = context.options();
-    options.disassemble_entry_points = true;
+    options.disassemble_entry_points = false;
     options.pattern_root = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_start_search" / "data" / "patterns";
     options.subroutine_references = false;
     options.reference = false;
@@ -88,7 +88,6 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
                                                       owner ? std::format("0x{:X}", *owner) : "none"));
         });
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartFunctionAnalyzer>());
@@ -101,13 +100,13 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
         << ::testing::PrintToString(candidate_decisions);
     EXPECT_TRUE(context.functions().contains(second_pattern_mark))
         << ::testing::PrintToString(candidate_decisions);
-    // Disassemble Entry Points also promotes each exported byte-array base independently of Function Start marks.
-    EXPECT_TRUE(context.functions().contains(first_pattern->address_va));
-    EXPECT_TRUE(context.functions().contains(second_pattern->address_va));
-    EXPECT_TRUE(context.functions().contains(unreferenced_leaf->address_va));
+    // The oracle runs only Function Start Search: export labels and unrelated valid code do not become functions.
+    EXPECT_FALSE(context.functions().contains(first_pattern->address_va));
+    EXPECT_FALSE(context.functions().contains(second_pattern->address_va));
+    EXPECT_FALSE(context.functions().contains(unreferenced_leaf->address_va));
     EXPECT_TRUE(context.functions().contains(0x140001000));
     EXPECT_TRUE(context.functions().contains(0x140001080));
-    EXPECT_EQ(context.functions().size(), 8U);
+    EXPECT_EQ(context.functions().size(), 5U);
     EXPECT_EQ(std::count_if(context.bookmarks().begin(), context.bookmarks().end(),
                             [](const Bookmark& bookmark) { return bookmark.category == "Function Start Search"; }),
               2U);

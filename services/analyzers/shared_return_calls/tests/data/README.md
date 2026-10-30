@@ -206,6 +206,27 @@ is a `Label`, so Ghidra follows it in the raw flow walk and removes it only when
 body. This evidence prevents treating every secondary body range as a flow boundary; the final body ownership check
 remains the regression contract.
 
+## Owned forward thunk target creation
+
+[`test_shared_return_owned_forward_thunk_target.exe`](test_shared_return_owned_forward_thunk_target.exe) covers both
+orders around a direct-jump wrapper and its target. When the wrapper is inside an earlier owner body, creating it
+must carve both wrapper and target, recognize the wrapper as a thunk, and create the target as a side effect. When the
+wrapper is below a later owner's entry and the target lies beyond that entry, only the wrapper is carved; the target
+must remain owned and cannot be promoted to an overlapping function. The native tests
+`CreatesForwardOwnedThunkTargetAsCreateFunctionSideEffect` and
+`PreservesOwnedTargetBeyondLaterFunctionEntry` check both outcomes.
+
+- [`shared_return_owned_forward_thunk_target.asm`](shared_return_owned_forward_thunk_target.asm) defines both owner,
+  wrapper, and forward-target orderings.
+- [`build.bat`](build.bat) builds the PE fixture alongside the other Shared Return binaries.
+- [`run_ghidra.py`](run_ghidra.py) invokes Ghidra's `CreateFunctionCmd` and verifies both thunk promotion and target
+  preservation; use `--owned-forward-thunk-only` or `--later-owner-thunk-only` for one focused case.
+- Run the focused native check with
+  `build.bat shared_return_calls --test --gtest_filter=SharedReturnCallsIntegrationTest.CreatesForwardOwnedThunkTargetAsCreateFunctionSideEffect`.
+- Run only one Ghidra command probe with
+  `scripts\run_ghidra_python.bat services\analyzers\shared_return_calls\tests\data\run_ghidra.py <fixture.exe> --owned-forward-thunk-only`
+  or `--later-owner-thunk-only`.
+
 ## Backward target body during thunk placeholder repair
 
 [`shared_return_thunk_backward_body_repair.asm`](shared_return_thunk_backward_body_repair.asm)

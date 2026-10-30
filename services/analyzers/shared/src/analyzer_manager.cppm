@@ -1947,6 +1947,13 @@ public:
             if (function_creation_command_precedes_disassembly) {
                 const PendingFunctionCreationCommand command = function_creation_command_queue.top();
                 function_creation_command_queue.pop();
+                // Deferred CreateFunctionCmd-equivalent work runs after its analyzer detail stream has closed; this
+                // temporary observer keeps nested thunk-target decisions attached to the originating command.
+                std::unique_ptr<AnalyzerJsonlTraceDeferredFunctionCreationScope> command_trace_scope;
+                if (jsonl_trace) {
+                    command_trace_scope = std::make_unique<AnalyzerJsonlTraceDeferredFunctionCreationScope>(
+                        context_, *jsonl_trace, command.sequence, command.parent_invocation_id);
+                }
                 const auto command_started = std::chrono::steady_clock::now();
                 telemetry::Span command_span{"analysis.deferred_function_creation",
                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,

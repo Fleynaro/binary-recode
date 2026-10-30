@@ -1502,6 +1502,43 @@ TEST(AnalyzerPipelineTest, RemovesDefaultProviderEntryDuringNoReturnFlowRepair) 
     EXPECT_FALSE(context.functions().contains(provider_entry));
 }
 
+/// Verifies flow repair follows an ordinary call made from code after a newly non-returning call.
+TEST(AnalyzerPipelineTest, ClearsCallTargetReachedOnlyFromDeadPostNoReturnCode) {
+    auto context = load_fixture("non_returning_functions_discovered", "test_non_returning_dead_call_edge.exe");
+    auto& options = context.options();
+    options.function_start_search = false;
+    options.known_non_returning_functions = false;
+    options.discovered_non_returning_functions = true;
+    options.non_returning_repair_flow_damage = true;
+    options.non_return_threshold = 3;
+
+    AutoAnalysisManager listing_manager(context);
+    listing_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    listing_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const auto listing_result = listing_manager.analyze();
+    ASSERT_TRUE(listing_result.completed);
+
+    // The ordinary call target is reached only from the dead tail after the call to noreturn_target.
+    constexpr Address repair_only_callee = 0x140001053U;
+    ASSERT_NE(context.function_at(repair_only_callee), nullptr);
+    ASSERT_TRUE(context.instructions().contains(repair_only_callee));
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [](const Reference& reference) {
+        return reference.source == 0x140001045U && reference.target == repair_only_callee &&
+               reference.kind == ReferenceKind::unconditional_call;
+    }));
+
+    DiscoveredNoReturnFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_NE(context.function_at(0x140001017U), nullptr);
+    EXPECT_TRUE(context.function_at(0x140001017U)->no_return);
+    EXPECT_FALSE(context.instructions().contains(repair_only_callee))
+        << "flow repair should follow the ordinary call edge from unreachable post-call code";
+    EXPECT_EQ(context.function_at(repair_only_callee), nullptr)
+        << "a function reached only from the repaired dead call edge should be removed";
+}
+
 /// Verifies the priority-202 callback runs after CALL_RETURN changes but before no-return flow repair clears code.
 TEST(AnalyzerPipelineTest, ReentersAfterCallFlowChangesBeforeNoReturnFlowRepair) {
     auto context = load_fixture("non_returning_functions_discovered");

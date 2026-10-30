@@ -872,7 +872,7 @@ private:
     /// live in an append-only ordered map for the context's lifetime.
     [[nodiscard]] static std::vector<FunctionBodyInstructionIterator> follow_function_body(
         AnalysisContext& context, Address entry, std::size_t work_item_index = 0U,
-        std::size_t work_item_total = 0U) {
+        std::size_t work_item_total = 0U, bool shared_return_command_body = false) {
         std::vector<FunctionBodyInstructionIterator> body;
         using InstructionIterator = decltype(context.instructions_.begin());
         std::vector<InstructionIterator> work;
@@ -897,7 +897,10 @@ private:
         if (const auto start = context.instructions_.find(entry); start != context.instructions_.end()) {
             enqueue_once(start);
         }
-        const bool report_shared_return_progress = context.active_analyzer_name_ == "Shared Return Calls";
+        // Shared Return queues function creation until its callback scope has closed. Preserve the producer identity
+        // on that deferred body walk so it still uses the bounded iterator cache and reports its long-body progress.
+        const bool report_shared_return_progress = shared_return_command_body ||
+                                                   context.active_analyzer_name_ == "Shared Return Calls";
         std::string progress_phase;
         if (report_shared_return_progress) {
             progress_phase = work_item_total == 0U
@@ -1634,7 +1637,8 @@ private:
     /// @sideeffects Retains a bounded exact result only while Shared Return Calls is the active analyzer.
     [[nodiscard]] std::vector<Function*> function_body_page_intersections(
         const std::vector<AddressRange>& candidate_body, std::size_t& pages_examined,
-        std::size_t& owner_page_records_examined, std::size_t& cached_pages, std::size_t& uncached_pages) {
+        std::size_t& owner_page_records_examined, std::size_t& cached_pages, std::size_t& uncached_pages,
+        bool shared_return_command_body = false) {
         std::vector<Function*> candidates;
         std::unordered_set<Function*> matched_owners;
         std::vector<AddressRange> page_candidate_ranges;
@@ -1645,7 +1649,9 @@ private:
         owner_page_records_examined = 0U;
         cached_pages = 0U;
         uncached_pages = 0U;
-        const bool cache_enabled = active_analyzer_name_ == "Shared Return Calls";
+        // Deferred CreateFunctionCmd-style work may execute after the analyzer callback has returned, so retain the
+        // producer identity passed with the command when deciding whether this bounded cache is eligible.
+        const bool cache_enabled = shared_return_command_body || active_analyzer_name_ == "Shared Return Calls";
         // A positive owner match often recurs on hundreds of body pages; hash only those matches rather than paying
         // for a red-black-tree lookup on every owner-page record, then restore entry order before transactional edits.
         const std::size_t expected_owner_count =
@@ -4693,11 +4699,14 @@ public:
             const bool target_instruction_was_decoded = instructions_.contains(*thunk_target);
             const Function* target_owner = function_containing(*thunk_target);
             bool candidate_releases_owned_target = target_owner == nullptr;
+            std::vector<FunctionBodyInstructionIterator> candidate_body;
+            std::optional<Address> candidate_carve_end;
             if (target_owner != nullptr && target_instruction_was_decoded) {
                 // New-function creation in Ghidra computes its full body and subtracts overlapping owners before
                 // CreateThunkFunctionCmd resolves this target. Reproduce that order only when the wrapper's body
                 // reaches the target and Ghidra's directional carve interval would remove the target from its owner.
-                const auto candidate_body = follow_function_body(*this, entry, work_item_index, work_item_total);
+                candidate_body = follow_function_body(*this, entry, work_item_index, work_item_total,
+                                                     producer == "Shared Return Calls");
                 if (!candidate_body.empty() &&
                     std::ranges::any_of(candidate_body, [thunk_target](FunctionBodyInstructionIterator instruction) {
                         return instruction->first == *thunk_target;
@@ -4705,13 +4714,13 @@ public:
                     const auto last_instruction = candidate_body.back();
                     const auto candidate_end = instruction_end(last_instruction->first,
                                                                last_instruction->second.instruction.length);
-                    const std::optional<Address> carve_end = target_owner->entry < entry
-                                                                 ? candidate_end
-                                                                 : target_owner->entry == 0U
-                                                                       ? std::nullopt
-                                                                       : std::optional<Address>{target_owner->entry - 1U};
-                    candidate_releases_owned_target = carve_end && entry <= *thunk_target &&
-                                                       *thunk_target <= *carve_end;
+                    candidate_carve_end = target_owner->entry < entry
+                                              ? candidate_end
+                                              : target_owner->entry == 0U
+                                                    ? std::nullopt
+                                                    : std::optional<Address>{target_owner->entry - 1U};
+                    candidate_releases_owned_target = candidate_carve_end && entry <= *thunk_target &&
+                                                       *thunk_target <= *candidate_carve_end;
                 }
             }
             if (!functions_.contains(*thunk_target) && target_instruction_was_decoded &&
@@ -4729,15 +4738,58 @@ public:
                     return false;
                 }
             } else if (!functions_.contains(*thunk_target)) {
-                report_function_candidate_decision(entry, decision_producer, "deferred",
-                                                   !target_instruction_was_decoded
-                                                       ? "thunk_target_instruction_not_decoded_at_creation"
-                                                       : target_owner == nullptr
-                                                             ? "thunk_target_creation_not_attempted"
-                                                             : "thunk_target_owned_outside_candidate_carve_interval",
-                                                   target_owner == nullptr
-                                                       ? std::nullopt
-                                                       : std::optional<Address>{target_owner->entry});
+                const std::string_view deferred_reason =
+                    !target_instruction_was_decoded
+                        ? "thunk_target_instruction_not_decoded_at_creation"
+                        : target_owner == nullptr ? "thunk_target_creation_not_attempted"
+                                                  : "thunk_target_owned_outside_candidate_carve_interval";
+                if (has_function_candidate_decision_facts_handler()) {
+                    FunctionCandidateDecisionFacts facts;
+                    const auto trace_address = [](Address address) { return std::format("0x{:X}", address); };
+                    facts.emplace("thunk_target", trace_address(*thunk_target));
+                    facts.emplace("target_instruction_decoded", target_instruction_was_decoded ? "true" : "false");
+                    facts.emplace("target_owner_present", target_owner != nullptr ? "true" : "false");
+                    facts.emplace("candidate_body_instruction_count", std::format("{}", candidate_body.size()));
+                    facts.emplace("candidate_body_contains_target",
+                                  std::ranges::any_of(candidate_body, [thunk_target](FunctionBodyInstructionIterator item) {
+                                      return item->first == *thunk_target;
+                                  })
+                                      ? "true"
+                                      : "false");
+                    if (!candidate_body.empty()) {
+                        facts.emplace("candidate_body_first_instruction",
+                                      trace_address(candidate_body.front()->first));
+                        facts.emplace("candidate_body_last_instruction",
+                                      trace_address(candidate_body.back()->first));
+                    }
+                    if (candidate_carve_end) {
+                        facts.emplace("candidate_carve_start", trace_address(entry));
+                        facts.emplace("candidate_carve_end", trace_address(*candidate_carve_end));
+                    }
+                    facts.emplace("candidate_releases_owned_target",
+                                  candidate_releases_owned_target ? "true" : "false");
+                    if (target_owner != nullptr) {
+                        facts.emplace("target_owner_entry", trace_address(target_owner->entry));
+                        facts.emplace("target_owner_body_range_count",
+                                      std::format("{}", target_owner->body_ranges.size()));
+                        facts.emplace("target_owner_instruction_count",
+                                      std::format("{}", target_owner->instruction_starts.size()));
+                        const auto containing_range = std::ranges::find_if(
+                            target_owner->body_ranges,
+                            [thunk_target](const AddressRange& range) { return range.contains(*thunk_target); });
+                        if (containing_range != target_owner->body_ranges.end()) {
+                            facts.emplace("target_owner_range_start", trace_address(containing_range->start));
+                            facts.emplace("target_owner_range_end", trace_address(containing_range->end));
+                        }
+                    }
+                    report_function_candidate_decision_with_facts(
+                        entry, decision_producer, "deferred", deferred_reason, facts,
+                        target_owner == nullptr ? std::nullopt : std::optional<Address>{target_owner->entry});
+                } else {
+                    report_function_candidate_decision(
+                        entry, decision_producer, "deferred", deferred_reason,
+                        target_owner == nullptr ? std::nullopt : std::optional<Address>{target_owner->entry});
+                }
             }
         }
         const bool has_resolved_local_thunk_target =
@@ -4747,7 +4799,8 @@ public:
         // fall-through instructions and terminal jump even when the thunk target is already decoded; the target
         // function entry is the flow-walk barrier that prevents its body from being absorbed.
         std::vector<FunctionBodyInstructionIterator> discovered =
-            follow_function_body(*this, entry, work_item_index, work_item_total);
+            follow_function_body(*this, entry, work_item_index, work_item_total,
+                                 producer == "Shared Return Calls");
         if (discovered.empty()) {
             discovered.push_back(instructions_.find(entry));
         }
@@ -4768,7 +4821,8 @@ public:
         // Only very large Shared Return bodies emit per-stage timings; this keeps short candidates out of the live
         // history while still exposing the work that can dominate a GTA5-scale tail.
         const bool report_candidate_stages =
-            active_analyzer_name_ == "Shared Return Calls" && discovered.size() >= 4096U;
+            (active_analyzer_name_ == "Shared Return Calls" || decision_producer == "Shared Return Calls") &&
+            discovered.size() >= 4096U;
         const auto report_candidate_stage = [&](std::string_view stage, std::chrono::steady_clock::time_point started,
                                                 std::string details = {}) {
             if (!report_candidate_stages) {
@@ -4942,7 +4996,8 @@ public:
                                             : function_body_page_intersections(new_body_ranges, overlap_pages_examined,
                                                                                 owner_page_records_examined,
                                                                                 cached_overlap_pages,
-                                                                                uncached_overlap_pages);
+                                                                                uncached_overlap_pages,
+                                                                                decision_producer == "Shared Return Calls");
         report_candidate_stage("page-local exact overlap query", overlap_query_started,
                                std::format("{} pages, {} cached, {} recomputed, {} owner-page records, "
                                            "{} exact candidate overlaps",
@@ -6973,18 +7028,30 @@ public:
                     continue;
                 }
                 const Reference& reference = references_[reference_index];
-                if (is_flow_reference(reference.kind)) {
+                if (is_call_reference(reference.kind)) {
+                    if (reference.flow_override == FlowOverride::call_return) {
+                        // This call is terminal in the current Listing; its dead fall-through is repaired from the
+                        // separately grouped call-site root, and the no-return callee itself must not become part of
+                        // the caller's clear graph.
+                        stops_at_nonreturning_call = true;
+                        continue;
+                    }
+                    if (flow_edge_work_items >= maximum_repair_flow_edges) {
+                        exceeded_flow_budget = true;
+                        break;
+                    }
+                    // SimpleBlockModel.getDestinations() includes ordinary call destinations along with jumps.
+                    // The separate fall-through edge below models the call's return path; including the target here
+                    // is needed to clear callees reached only through an already-unreachable tail.
+                    successors.push_back(reference.target);
+                    ++flow_edge_work_items;
+                } else if (is_flow_reference(reference.kind)) {
                     if (flow_edge_work_items >= maximum_repair_flow_edges) {
                         exceeded_flow_budget = true;
                         break;
                     }
                     successors.push_back(reference.target);
                     ++flow_edge_work_items;
-                } else if (is_call_reference(reference.kind) &&
-                           reference.flow_override == FlowOverride::call_return) {
-                    // Calls are block boundaries. A CALL_RETURN override marks the call as terminal in this Listing;
-                    // its fall-through is handled by the separate no-return repair root for that call site.
-                    stops_at_nonreturning_call = true;
                 }
             }
             if (exceeded_flow_budget) {
@@ -7238,6 +7305,13 @@ public:
             emit(EventKind::code_added, address, true, std::nullopt, false, nullptr, end);
         }
         for (const Address entry : affected_functions) {
+            if (removable_instructions.contains(entry)) {
+                // Ghidra's ClearFlowAndRepairCmd removes a function whose entry code unit was cleared and is no
+                // longer a code-block start. Keeping an empty native function here makes flow repair appear complete
+                // in the Listing while leaving the analyzer-visible function inventory out of sync.
+                static_cast<void>(remove_function(entry));
+                continue;
+            }
             static_cast<void>(rebuild_function_body(entry));
         }
 
@@ -7587,6 +7661,15 @@ public:
     /// Returns references in insertion order, which is also event order.
     [[nodiscard]] const std::vector<Reference>& references() const noexcept {
         return references_;
+    }
+
+    /// Transfers references out after analysis has finished so a caller can publish them without copying the full set.
+    /// @return All references in their original insertion/event order.
+    /// @remarks This is rvalue-only because the context's instruction reference indices refer to the moved records.
+    [[nodiscard]] std::vector<Reference> take_references() && noexcept {
+        std::vector<Reference> result;
+        result.swap(references_);
+        return result;
     }
 
     /// Returns stable relation indices whose destination is one address, building the index on first use.

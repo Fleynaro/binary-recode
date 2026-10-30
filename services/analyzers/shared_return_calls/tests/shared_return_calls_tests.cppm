@@ -567,6 +567,15 @@ TEST(SharedReturnCallsDifferentialTest, PreservesSeparateReferenceTableCallbackS
     options.subroutine_references = true;
     options.shared_return_calls = true;
 
+    std::vector<std::string> candidate_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> owner) {
+            candidate_decisions.push_back(std::format(
+                "address=0x{:X} producer={} outcome={} reason={} owner={}", address, producer, outcome, reason,
+                owner ? std::format("0x{:X}", *owner) : "none"));
+        });
+
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
     manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
@@ -588,7 +597,9 @@ TEST(SharedReturnCallsDifferentialTest, PreservesSeparateReferenceTableCallbackS
         }
     }
     ASSERT_TRUE(result.completed);
-    EXPECT_EQ(context.functions().size(), 4U);
+    EXPECT_EQ(context.functions().size(), 4U)
+        << "functions=" << ::testing::PrintToString(context.functions())
+        << "; candidate decisions=" << ::testing::PrintToString(candidate_decisions);
     EXPECT_EQ(context.function_at(0x140001046ULL), nullptr)
         << "Ghidra decodes the second table's backward jump after its Shared Return callback scope has passed";
     const auto late_jump = std::ranges::find_if(context.references(), [](const Reference& reference) {
@@ -1303,6 +1314,114 @@ TEST(SharedReturnCallsIntegrationTest, CreatesBackwardOwnedThunkFromPeFixture) {
     ASSERT_NE(converted_jump, context.references().end());
     EXPECT_EQ(converted_jump->kind, ReferenceKind::unconditional_call);
     EXPECT_EQ(converted_jump->flow_override, FlowOverride::call_return);
+}
+
+/// Verifies creating an owned forward-jump thunk also creates its decoded local target, as Ghidra does.
+TEST(SharedReturnCallsIntegrationTest, CreatesForwardOwnedThunkTargetAsCreateFunctionSideEffect) {
+    auto context = load_fixture("shared_return_calls", "test_shared_return_owned_forward_thunk_target.exe");
+    context.options().seed_provider_functions = false;
+    context.options().retain_decoded_pcode = false;
+    prepare_fixture_listing(context);
+
+    const auto find_export = [&context](std::string_view name) -> std::optional<Address> {
+        const auto& symbols = context.image().exported_symbols();
+        const auto found = std::ranges::find_if(symbols, [name](const pe::ExportedSymbol& symbol) {
+            return symbol.name == name;
+        });
+        return found == symbols.end() ? std::nullopt : std::optional<Address>{found->address_va};
+    };
+    const auto owner_entry = find_export("shared_return_owned_forward_thunk_owner");
+    const auto wrapper_entry = find_export("shared_return_owned_forward_thunk_wrapper");
+    const auto target_entry = find_export("shared_return_owned_forward_thunk_target");
+    ASSERT_TRUE(owner_entry.has_value());
+    ASSERT_TRUE(wrapper_entry.has_value());
+    ASSERT_TRUE(target_entry.has_value());
+    ASSERT_LT(*owner_entry, *wrapper_entry);
+    ASSERT_LT(*wrapper_entry, *target_entry);
+
+    const auto wrapper_instruction = context.instructions().find(*wrapper_entry);
+    ASSERT_NE(wrapper_instruction, context.instructions().end());
+    ASSERT_EQ(wrapper_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::branch);
+    ASSERT_TRUE(wrapper_instruction->second.instruction.flow.target.has_value());
+    EXPECT_EQ(wrapper_instruction->second.instruction.flow.target->offset, *target_entry);
+    EXPECT_EQ(context.thunk_target(*wrapper_entry), target_entry);
+
+    ASSERT_TRUE(context.create_function(*owner_entry));
+    const Function* owner_before = context.function_at(*owner_entry);
+    ASSERT_NE(owner_before, nullptr);
+    const Function* wrapper_owner_before = context.function_containing(*wrapper_entry);
+    const Function* target_owner_before = context.function_containing(*target_entry);
+    ASSERT_NE(wrapper_owner_before, nullptr);
+    ASSERT_NE(target_owner_before, nullptr);
+    EXPECT_EQ(wrapper_owner_before->entry, *owner_entry);
+    EXPECT_EQ(target_owner_before->entry, *owner_entry);
+    EXPECT_EQ(context.function_at(*wrapper_entry), nullptr);
+    EXPECT_EQ(context.function_at(*target_entry), nullptr);
+
+    ASSERT_TRUE(context.create_function(*wrapper_entry));
+    const Function* wrapper = context.function_at(*wrapper_entry);
+    const Function* target = context.function_at(*target_entry);
+    const Function* owner_after = context.function_at(*owner_entry);
+    ASSERT_NE(wrapper, nullptr);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(owner_after, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, target_entry);
+    EXPECT_EQ(wrapper->body_ranges,
+              (std::vector<AddressRange>{{*wrapper_entry, *wrapper_entry +
+                                                               wrapper_instruction->second.instruction.length - 1U}}));
+    EXPECT_EQ(target->body_ranges, (std::vector<AddressRange>{{*target_entry, *target_entry}}));
+    EXPECT_FALSE(std::ranges::any_of(owner_after->body_ranges, [wrapper_entry](const AddressRange& range) {
+        return range.contains(*wrapper_entry);
+    }));
+    EXPECT_FALSE(std::ranges::any_of(owner_after->body_ranges, [target_entry](const AddressRange& range) {
+        return range.contains(*target_entry);
+    }));
+}
+
+/// Verifies a candidate below a later owner's entry cannot promote a target retained beyond that entry.
+TEST(SharedReturnCallsIntegrationTest, PreservesOwnedTargetBeyondLaterFunctionEntry) {
+    auto context = load_fixture("shared_return_calls", "test_shared_return_owned_forward_thunk_target.exe");
+    context.options().seed_provider_functions = false;
+    context.options().retain_decoded_pcode = false;
+    prepare_fixture_listing(context);
+
+    const auto find_export = [&context](std::string_view name) -> std::optional<Address> {
+        const auto& symbols = context.image().exported_symbols();
+        const auto found = std::ranges::find_if(symbols, [name](const pe::ExportedSymbol& symbol) {
+            return symbol.name == name;
+        });
+        return found == symbols.end() ? std::nullopt : std::optional<Address>{found->address_va};
+    };
+    const auto wrapper_entry = find_export("shared_return_later_owner_thunk_wrapper");
+    const auto owner_entry = find_export("shared_return_later_owner_thunk_owner");
+    const auto target_entry = find_export("shared_return_later_owner_thunk_target");
+    ASSERT_TRUE(wrapper_entry.has_value());
+    ASSERT_TRUE(owner_entry.has_value());
+    ASSERT_TRUE(target_entry.has_value());
+    ASSERT_LT(*wrapper_entry, *owner_entry);
+    ASSERT_LT(*owner_entry, *target_entry);
+
+    ASSERT_TRUE(context.create_function(*owner_entry));
+    const Function* owner_before = context.function_at(*owner_entry);
+    ASSERT_NE(owner_before, nullptr);
+    ASSERT_EQ(context.function_containing(*target_entry), owner_before);
+    EXPECT_EQ(context.function_at(*target_entry), nullptr);
+    EXPECT_EQ(context.function_containing(*wrapper_entry), nullptr);
+
+    // Ghidra subtracts only [candidate entry, next function entry - 1] from a later owner. The target lies after that
+    // boundary, so it remains owned and CreateThunkFunctionCmd must not manufacture an overlapping target function.
+    ASSERT_TRUE(context.create_function(*wrapper_entry));
+    const Function* wrapper = context.function_at(*wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_FALSE(wrapper->thunk_target.has_value());
+    EXPECT_EQ(context.function_at(*target_entry), nullptr);
+    EXPECT_EQ(context.function_containing(*target_entry), context.function_at(*owner_entry));
+    EXPECT_EQ(context.function_containing(*wrapper_entry), wrapper);
+    EXPECT_FALSE(std::ranges::any_of(wrapper->body_ranges, [target_entry](const AddressRange& range) {
+        return range.contains(*target_entry);
+    }));
 }
 
 /// Verifies a lower function candidate cannot steal a forward disjoint range already owned by a higher function.

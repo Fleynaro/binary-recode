@@ -60,9 +60,10 @@ propagation must not add the PE image base to an indirect control-flow value.
 
 [`test_computed_call_within_parent.asm`](test_computed_call_within_parent.asm) builds
 [`test_computed_call_within_parent.exe`](test_computed_call_within_parent.exe). Its `CALL RAX` target is a later
-instruction already reached by the caller's fall-through path. The fixture isolates whether Ghidra's x86 constant
-reference phase materializes this computed call and whether `Subroutine References` then creates a nested entry that
-carves the caller's body. Capture Ghidra's analyzer-stage result with
+instruction already reached by the caller's fall-through path. The fixture checks that constant propagation records
+the computed call while preserving the caller's body. Ghidra's `FunctionAnalyzer` is queued by `CODE_ADDED` source
+addresses, not by `REFERENCE_ADDED`, and the constant-propagation evaluator does not create a function inside an
+existing function body. Capture Ghidra's analyzer-stage result with
 [`run_ghidra_computed_call_within_parent.py`](run_ghidra_computed_call_within_parent.py).
 
 [`test_call_return_stack_alias.asm`](test_call_return_stack_alias.asm) builds

@@ -59,6 +59,17 @@ returning call.
 - The regression is [`RemovesDefaultProviderEntryDuringNoReturnFlowRepair`](../non_returning_functions_discovered_tests.cppm).
 
 Rebuild it with `cmd /c build_repair_flow.bat` from this directory. Run PyGhidra only through the repository wrapper and enable the exact analyzer profile being compared; the existing discovered-only report runner intentionally disables repair and does not serve as the oracle for this scenario.
+
+## Dead Call-Edge Repair Fixture
+
+`test_non_returning_dead_call_edge.exe` has three `INT3` evidence callers and a fourth function whose no-return call is followed by an ordinary call to `repair_only_callee`. That callee has no incoming reference except from the post-call tail that becomes unreachable. With `Repair Flow Damage` enabled, Ghidra clears the callee's instructions and removes its function. This fixture isolates whether the repair graph follows call destinations inside dead code.
+
+- [`test_non_returning_dead_call_edge.asm`](test_non_returning_dead_call_edge.asm) defines the five functions and the dead call edge.
+- [`build_dead_call_edge.bat`](build_dead_call_edge.bat) assembles and links the CRT-free executable with an address map.
+- The native regression is [`ClearsCallTargetReachedOnlyFromDeadPostNoReturnCode`](../non_returning_functions_discovered_tests.cppm).
+- The oracle run uses the same fixture with `Disassemble Entry Points`, `Subroutine References`, and `Non-Returning Functions - Discovered`, keeping the test focused on repair reachability.
+
+Rebuild it with `cmd /c build_dead_call_edge.bat` from this directory.
 ## Navigation
 
 - [`test_non_returning_functions_discovered.cpp`](test_non_returning_functions_discovered.cpp) defines the direct evidence target, its threshold callers, indirect import counterexamples, and a returning import wrapper with one single-evidence caller.

@@ -559,6 +559,187 @@ def verify_separate_instruction_callback_scopes(input_path: Path) -> str:
             project.close()
         shutil.rmtree(project_parent, ignore_errors=True)
 
+def verify_owned_forward_thunk_target(input_path: Path) -> str:
+    """Verify Ghidra creates an unowned decoded jump target while creating a wrapper inside an owner's body.
+
+    @param input_path PE fixture where an ordinary owner reaches a forward direct-jump wrapper and its target.
+    @return Markdown evidence containing the raw wrapper body and final owner, wrapper, and target bodies.
+    @raises RuntimeError if the fixture topology or Ghidra's thunk-target side effect differs from expectations.
+    @sideeffects Creates and removes a temporary project, disassembles the fixture, and executes two function commands.
+    """
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    from ghidra.base.project import GhidraProject
+    from ghidra.util.task import TaskMonitor
+
+    project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_owned_forward_thunk_"))
+    project = None
+    try:
+        project = GhidraProject.createProject(str(project_parent), "owned_forward_thunk", False)
+        program = import_and_reopen(project, input_path)
+        prepare_disassembly(program)
+        symbols = program.getSymbolTable()
+        addresses = {}
+        for name in (
+            "shared_return_owned_forward_thunk_owner",
+            "shared_return_owned_forward_thunk_wrapper",
+            "shared_return_owned_forward_thunk_target",
+        ):
+            iterator = symbols.getSymbols(name)
+            if not iterator.hasNext():
+                raise RuntimeError(f"Owned-forward-thunk fixture symbol was not imported: {name}")
+            addresses[name] = iterator.next().getAddress()
+
+        owner_entry = addresses["shared_return_owned_forward_thunk_owner"]
+        wrapper_entry = addresses["shared_return_owned_forward_thunk_wrapper"]
+        target_entry = addresses["shared_return_owned_forward_thunk_target"]
+        if not owner_entry.compareTo(wrapper_entry) < 0 or not wrapper_entry.compareTo(target_entry) < 0:
+            raise RuntimeError(
+                f"Owned-forward-thunk fixture order is invalid: owner={owner_entry}, "
+                f"wrapper={wrapper_entry}, target={target_entry}"
+            )
+
+        function_manager = program.getFunctionManager()
+        if not CreateFunctionCmd(owner_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the body owner at {owner_entry}")
+        owner = function_manager.getFunctionAt(owner_entry)
+        if owner is None or not owner.getBody().contains(wrapper_entry) or not owner.getBody().contains(target_entry):
+            raise RuntimeError(
+                f"Owner did not acquire both wrapper and target before the side effect: {owner.getBody() if owner else None}"
+            )
+        if function_manager.getFunctionAt(target_entry) is not None:
+            raise RuntimeError(f"Target unexpectedly has an exact function before wrapper creation: {target_entry}")
+
+        raw_wrapper_body = CreateFunctionCmd.getFunctionBody(program, wrapper_entry, TaskMonitor.DUMMY)
+        if not raw_wrapper_body.contains(target_entry):
+            raise RuntimeError(f"Raw wrapper flow body did not reach the local target: {raw_wrapper_body}")
+        if not CreateFunctionCmd(wrapper_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the interior wrapper at {wrapper_entry}")
+
+        wrapper = function_manager.getFunctionAt(wrapper_entry)
+        target = function_manager.getFunctionAt(target_entry)
+        if wrapper is None or target is None:
+            raise RuntimeError(
+                f"CreateFunctionCmd did not create both the wrapper and target: wrapper={wrapper}, target={target}"
+            )
+        if not wrapper.isThunk():
+            raise RuntimeError(f"Created wrapper was not recognized as a thunk: {wrapper}")
+        thunk_target = wrapper.getThunkedFunction(True)
+        if thunk_target is None or thunk_target.getEntryPoint() != target_entry:
+            raise RuntimeError(f"Wrapper thunk target mismatch: expected {target_entry}, found {thunk_target}")
+        if owner.getBody().contains(wrapper_entry) or owner.getBody().contains(target_entry):
+            raise RuntimeError(f"Owner did not relinquish the wrapper/target bytes: {owner.getBody()}")
+
+        owner_body = str(owner.getBody())
+        wrapper_body = str(wrapper.getBody())
+        target_body = str(target.getBody())
+        print(
+            f"[owned-forward-thunk] owner={owner_entry}; wrapper={wrapper_entry}; target={target_entry}; "
+            f"raw_wrapper_body={raw_wrapper_body}; owner_body={owner_body}; wrapper_body={wrapper_body}; "
+            f"target_body={target_body}; wrapper_thunk={wrapper.isThunk()}",
+            flush=True,
+        )
+        return (
+            "## Owned Forward Thunk Target Creation\n\n"
+            f"- Existing body owner: `{owner_entry}`; body before wrapper creation contains both wrapper and target.\n"
+            f"- Wrapper entry: `{wrapper_entry}`; local target: `{target_entry}`; exact target function initially absent.\n"
+            f"- Raw `CreateFunctionCmd.getFunctionBody()` for the wrapper: `{raw_wrapper_body}`.\n"
+            f"- Owner body after creation: `{owner_body}`.\n"
+            f"- Wrapper body after creation: `{wrapper_body}`; thunk target resolves to `{target_entry}`.\n"
+            f"- Target body created as a side effect: `{target_body}`.\n"
+        )
+    finally:
+        if project is not None:
+            project.close()
+        shutil.rmtree(project_parent, ignore_errors=True)
+
+
+def verify_later_owner_target_preserved(input_path: Path) -> str:
+    """Verify a later owner's target remains owned when a lower wrapper is created.
+
+    @param input_path PE fixture with wrapper < owner entry < direct-jump target.
+    @return Markdown evidence for the preserved target ownership after creating the wrapper.
+    @raises RuntimeError if the setup or Ghidra's later-owner carve behavior differs from expectations.
+    @sideeffects Creates and removes a temporary project, disassembles the fixture, and executes two function commands.
+    """
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    from ghidra.base.project import GhidraProject
+    from ghidra.util.task import TaskMonitor
+
+    project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_later_owner_thunk_"))
+    project = None
+    try:
+        project = GhidraProject.createProject(str(project_parent), "later_owner_thunk", False)
+        program = import_and_reopen(project, input_path)
+        prepare_disassembly(program)
+        symbols = program.getSymbolTable()
+        addresses = {}
+        for name in (
+            "shared_return_later_owner_thunk_wrapper",
+            "shared_return_later_owner_thunk_owner",
+            "shared_return_later_owner_thunk_target",
+        ):
+            iterator = symbols.getSymbols(name)
+            if not iterator.hasNext():
+                raise RuntimeError(f"Later-owner-thunk fixture symbol was not imported: {name}")
+            addresses[name] = iterator.next().getAddress()
+
+        wrapper_entry = addresses["shared_return_later_owner_thunk_wrapper"]
+        owner_entry = addresses["shared_return_later_owner_thunk_owner"]
+        target_entry = addresses["shared_return_later_owner_thunk_target"]
+        if not wrapper_entry.compareTo(owner_entry) < 0 or not owner_entry.compareTo(target_entry) < 0:
+            raise RuntimeError(
+                f"Later-owner-thunk fixture order is invalid: wrapper={wrapper_entry}, "
+                f"owner={owner_entry}, target={target_entry}"
+            )
+
+        function_manager = program.getFunctionManager()
+        if not CreateFunctionCmd(owner_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the later body owner at {owner_entry}")
+        owner = function_manager.getFunctionAt(owner_entry)
+        if owner is None or not owner.getBody().contains(target_entry):
+            raise RuntimeError(
+                f"Later owner did not acquire its direct-jump target: {owner.getBody() if owner else None}"
+            )
+        if function_manager.getFunctionAt(target_entry) is not None:
+            raise RuntimeError(f"Target unexpectedly has an exact function before wrapper creation: {target_entry}")
+
+        raw_wrapper_body = CreateFunctionCmd.getFunctionBody(program, wrapper_entry, TaskMonitor.DUMMY)
+        if not raw_wrapper_body.contains(target_entry):
+            raise RuntimeError(f"Raw wrapper flow body did not reach the local target: {raw_wrapper_body}")
+        if not CreateFunctionCmd(wrapper_entry).applyTo(program):
+            raise RuntimeError(f"Ghidra could not create the lower wrapper at {wrapper_entry}")
+
+        wrapper = function_manager.getFunctionAt(wrapper_entry)
+        target = function_manager.getFunctionAt(target_entry)
+        if wrapper is None or target is not None:
+            raise RuntimeError(f"Unexpected function results: wrapper={wrapper}, exact target={target}")
+        if wrapper.isThunk():
+            raise RuntimeError(f"Wrapper became a thunk despite its target remaining owned: {wrapper}")
+        if owner.getBody().contains(wrapper_entry) or not owner.getBody().contains(target_entry):
+            raise RuntimeError(f"Later-owner carve changed the wrong bytes: owner body={owner.getBody()}")
+        if wrapper.getBody().contains(target_entry):
+            raise RuntimeError(f"New wrapper retained bytes still owned by the later function: {wrapper.getBody()}")
+
+        print(
+            f"[later-owner-thunk] wrapper={wrapper_entry}; owner={owner_entry}; target={target_entry}; "
+            f"raw_wrapper_body={raw_wrapper_body}; owner_body={owner.getBody()}; "
+            f"wrapper_body={wrapper.getBody()}; exact_target_present={target is not None}; "
+            f"wrapper_thunk={wrapper.isThunk()}",
+            flush=True,
+        )
+        return (
+            "## Target Beyond a Later Owner Entry\n\n"
+            f"- Wrapper entry: `{wrapper_entry}`; later owner: `{owner_entry}`; jump target: `{target_entry}`.\n"
+            f"- Raw `CreateFunctionCmd.getFunctionBody()` contains the target: `true`.\n"
+            f"- Owner body after creating the wrapper: `{owner.getBody()}`; it retains the target and releases the wrapper.\n"
+            f"- Wrapper body: `{wrapper.getBody()}`; thunk: `false`; exact target function remains absent.\n"
+        )
+    finally:
+        if project is not None:
+            project.close()
+        shutil.rmtree(project_parent, ignore_errors=True)
+
+
 def verify_forward_disjoint_body_overlap(input_path: Path) -> str:
     """Compare Ghidra's body ownership when a lower candidate reaches a higher owner's disjoint range.
 
@@ -2084,12 +2265,32 @@ def main() -> int:
     """Run the isolated analyzer and cleanly save and close its temporary project."""
     fixture_dir = Path(__file__).resolve().parent
     input_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else fixture_dir / "test_shared_return_calls.exe"
-    output_path = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else fixture_dir / "test_shared_return_calls.md"
+    owned_forward_thunk_only = len(sys.argv) > 2 and sys.argv[2] == "--owned-forward-thunk-only"
+    later_owner_thunk_only = len(sys.argv) > 2 and sys.argv[2] == "--later-owner-thunk-only"
+    output_path = (
+        Path(sys.argv[2]).resolve()
+        if len(sys.argv) > 2 and not owned_forward_thunk_only and not later_owner_thunk_only
+        else fixture_dir / "test_shared_return_calls.md"
+    )
     if not input_path.is_file():
         print(f"ERROR: executable does not exist: {input_path}", file=sys.stderr)
         return 2
     import pyghidra
     pyghidra.start()
+    if owned_forward_thunk_only:
+        try:
+            print(verify_owned_forward_thunk_target(input_path))
+            return 0
+        except Exception as error:
+            print(f"ERROR: Owned-forward-thunk fixture failed: {error}", file=sys.stderr)
+            return 1
+    if later_owner_thunk_only:
+        try:
+            print(verify_later_owner_target_preserved(input_path))
+            return 0
+        except Exception as error:
+            print(f"ERROR: Later-owner-thunk fixture failed: {error}", file=sys.stderr)
+            return 1
     from ghidra.base.project import GhidraProject
 
     project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_calls_"))
@@ -2110,6 +2311,13 @@ def main() -> int:
                 f"Forward-body-overlap fixture executable is missing; build it with {fixture_dir / 'build.bat'}"
             )
         forward_body_overlap_report = verify_forward_disjoint_body_overlap(forward_body_fixture)
+        owned_forward_thunk_fixture = fixture_dir / "test_shared_return_owned_forward_thunk_target.exe"
+        if not owned_forward_thunk_fixture.is_file():
+            raise RuntimeError(
+                f"Owned-forward-thunk fixture executable is missing; build it with {fixture_dir / 'build.bat'}"
+            )
+        owned_forward_thunk_report = verify_owned_forward_thunk_target(owned_forward_thunk_fixture)
+        later_owner_thunk_report = verify_later_owner_target_preserved(owned_forward_thunk_fixture)
         thunk_placeholder_fixture = fixture_dir / "test_shared_return_thunk_placeholder_repair.exe"
         if not thunk_placeholder_fixture.is_file():
             raise RuntimeError(
@@ -2399,6 +2607,8 @@ def main() -> int:
         report_text += "\n" + callback_batching_report
         report_text += "\n" + function_callback_batching_report
         report_text += "\n" + forward_body_overlap_report
+        report_text += "\n" + owned_forward_thunk_report
+        report_text += "\n" + later_owner_thunk_report
         report_text += "\n" + thunk_placeholder_report
         report_text += "\n" + backward_thunk_placeholder_report
         report_text += "\n" + interleaved_thunk_placeholder_report

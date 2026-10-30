@@ -3736,7 +3736,9 @@ TEST(AnalyzerPipelineTest, ConvertsSharedReturnJumpToCallReturn) {
     const auto& reference = context.references().back();
     EXPECT_EQ(reference.kind, ReferenceKind::unconditional_call);
     EXPECT_EQ(reference.flow_override, FlowOverride::call_return);
-    EXPECT_EQ(reference.fallthrough, std::optional<Address>{source + 2U});
+    // The source is an unconditional JMP. Converting its reference to CALL_RETURN does not make the instruction
+    // itself fall through; the Listing must not invent a sequential edge for a terminal branch.
+    EXPECT_EQ(reference.fallthrough, std::nullopt);
     ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
     EXPECT_EQ(context.references().back().kind, ReferenceKind::unconditional_jump);
     EXPECT_EQ(context.references().back().flow_override, FlowOverride::none);

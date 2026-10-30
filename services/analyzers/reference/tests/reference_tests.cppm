@@ -8,6 +8,7 @@ import analyzer_ascii_strings;
 import analyzer_constant_propagation;
 import analyzer_create_address_tables;
 import analyzer_disassemble_entry_points;
+import analyzer_external_entry_references;
 import analyzer_function_start_search;
 import analyzer_reference;
 import analyzer_shared_return_calls;
@@ -196,12 +197,14 @@ TEST(ReferenceAnalyzerTest, PreservesImportedCallPointerReadsFromPreindexedIatAd
 
     context.options() = {};
     context.options().disassemble_entry_points = true;
+    context.options().external_entry_references = true;
     context.options().reference = true;
     context.options().constant_propagation = false;
     context.options().seed_provider_functions = false;
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ExternalEntryReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
     manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
     const auto result = manager.analyze();

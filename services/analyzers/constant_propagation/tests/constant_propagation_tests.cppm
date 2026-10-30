@@ -535,8 +535,8 @@ TEST(ConstantPropagationAnalyzer, DoesNotRebaseIndirectCallTargetFromPeRva) {
         << "Constant Propagation must not disassemble a target produced only by adding the PE image base";
 }
 
-/// Verifies Ghidra's integration-image CALLIND target and that its late call-reference event reaches function discovery.
-TEST(ConstantPropagationAnalyzer, ResolvesGuardCheckIndirectCallFromIntegrationImage) {
+/// Verifies Ghidra's integration-image CALLIND target and that a late reference does not requeue Subroutine References.
+TEST(ConstantPropagationAnalyzer, ResolvesGuardCheckIndirectCallWithoutReferenceTriggeredSubroutineReentry) {
     const auto image_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
                             "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(image_path);
@@ -579,7 +579,7 @@ TEST(ConstantPropagationAnalyzer, ResolvesGuardCheckIndirectCallFromIntegrationI
 }
 
 /// Reproduces the event ordering where code is decoded before Constant Propagation adds its computed CALL reference.
-TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunctionDiscovery) {
+TEST(ConstantPropagationAnalyzer, DoesNotRequeueSubroutineReferencesFromLateComputedCall) {
     const auto image_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
                             "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(image_path);
@@ -595,6 +595,7 @@ TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunction
     constexpr Address expected_target = 0x140005040U;
     ASSERT_GT(context.disassemble_flow(caller_entry), 0U);
     ASSERT_TRUE(context.create_function(caller_entry));
+    const Function* target_function_before_initial_code_event = context.function_at(expected_target);
 
     SubroutineReferencesAnalyzer subroutine_references;
     ConstantPropagationAnalyzer constant_propagation;
@@ -608,6 +609,7 @@ TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunction
     }
     const std::array initial_code_event{AnalysisEvent{EventKind::code_added, std::move(initially_decoded_sources)}};
     subroutine_references.analyze(context, initial_code_event, cancellation);
+    const Function* target_function_after_initial_code_event = context.function_at(expected_target);
     /// Checks the exact computed-call edge this test expects Constant Propagation to add later.
     /// @return True when the CALLIND source already has an analysis or listing call reference to the expected target.
     const auto has_expected_computed_call = [&] {
@@ -618,6 +620,8 @@ TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunction
     };
     ASSERT_FALSE(has_expected_computed_call())
         << "The initial code-added callback must run before Constant Propagation materializes this CALLIND edge";
+    EXPECT_EQ(target_function_after_initial_code_event, context.function_at(expected_target))
+        << "The test's initial callback must establish the target state before the late computed reference is added";
 
     std::vector<AnalysisMutation> propagation_mutations;
     context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation& mutation) {
@@ -626,6 +630,8 @@ TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunction
     constant_propagation.analyze(context, std::span<const AnalysisEvent>{}, cancellation);
     std::map<EventKind, std::vector<Address>> scheduled_addresses_by_kind;
     for (const auto& mutation : propagation_mutations) {
+        // AutoAnalysisManager subscribes only to descriptor.triggers. The legacy priority_reentry_triggers field is
+        // serialized metadata, not a dispatch gate; Ghidra's FunctionAnalyzer is likewise queued by CODE_ADDED.
         if (descriptor.triggers.contains(mutation.kind)) {
             scheduled_addresses_by_kind[mutation.kind].push_back(mutation.address);
         }
@@ -638,15 +644,24 @@ TEST(ConstantPropagationAnalyzer, SchedulesLateComputedCallForSubroutineFunction
         return reference.source == call_source && reference.target == expected_target &&
                reference.kind == ReferenceKind::computed_call;
     })) << "Ghidra's oracle contains a call from CALLIND to _guard_check_icall at 0x140005040";
-    EXPECT_TRUE(std::any_of(scheduled_subroutine_events.begin(), scheduled_subroutine_events.end(),
+    EXPECT_FALSE(std::any_of(scheduled_subroutine_events.begin(), scheduled_subroutine_events.end(),
                             [&](const AnalysisEvent& event) {
                                 return event.kind == EventKind::reference_added &&
                                        std::ranges::find(event.addresses, call_source) != event.addresses.end();
-                            })) << "A new call edge from an already-decoded instruction must reschedule function discovery";
+                            })) << "Ghidra does not requeue FunctionAnalyzer from REFERENCE_ADDED; its scheduler listens "
+                                   "for CODE_ADDED source addresses";
+    EXPECT_FALSE(std::any_of(scheduled_subroutine_events.begin(), scheduled_subroutine_events.end(),
+                            [&](const AnalysisEvent& event) {
+                                return event.kind == EventKind::code_added &&
+                                       std::ranges::find(event.addresses, call_source) != event.addresses.end();
+                            })) << "The CALLIND source was already decoded, so a computed reference alone must not "
+                                   "re-enter FunctionAnalyzer; only a later CODE_ADDED event containing this source "
+                                   "would make Ghidra inspect its outgoing references again";
 
     subroutine_references.analyze(context, scheduled_subroutine_events, cancellation);
-    EXPECT_NE(context.function_at(expected_target), nullptr)
-        << "The late computed call target should become the same function found in the Ghidra fixture oracle";
+    EXPECT_EQ(context.function_at(expected_target), target_function_after_initial_code_event)
+        << "The late computed CALLIND edge must not change this target's function state unless Ghidra's "
+           "CODE_ADDED event actually includes the CALLIND source; baseline function state is preserved";
 }
 
 /// Verifies call-return stack cleanup prevents a stale return address from becoming a computed function target.
@@ -660,6 +675,15 @@ TEST(ConstantPropagationAnalyzer, RestoresCallerStackBeforeResolvingLaterIndirec
     context.options().x86_constant_reference = true;
     context.options().seed_provider_functions = false;
     context.options().maximum_disassembly_instructions = 10000;
+
+    std::vector<std::string> candidate_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> owner) {
+            candidate_decisions.push_back(std::format(
+                "address=0x{:X} producer={} outcome={} reason={} owner={}", address, producer, outcome, reason,
+                owner ? std::format("0x{:X}", *owner) : "none"));
+        });
 
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
@@ -679,7 +703,9 @@ TEST(ConstantPropagationAnalyzer, RestoresCallerStackBeforeResolvingLaterIndirec
     })) << "Ghidra's x86 Constant Reference Analyzer leaves [RSP+8] unresolved after the prior calls return";
     EXPECT_EQ(context.function_at(computed_target), nullptr)
         << "The stale return address must not split the caller body into an extra function";
-    ASSERT_NE(context.function_at(entry), nullptr);
+    ASSERT_NE(context.function_at(entry), nullptr)
+        << "decoded_entry=" << context.instructions().contains(entry) << "; functions=" << context.functions().size()
+        << "; candidate decisions=" << ::testing::PrintToString(candidate_decisions);
     expect_function_bodies(context, std::array{ExpectedFunctionBody{entry, {{entry, 0x140001017U}}}});
     EXPECT_EQ(context.functions().size(), 3U)
         << "Only the entry function and the two direct-call helpers should exist";
@@ -816,6 +842,15 @@ TEST(ConstantPropagationAnalyzer, PreservesValidComputedCallIntoExistingFunction
     context.options().seed_provider_functions = false;
     context.options().maximum_disassembly_instructions = 10000;
 
+    std::vector<std::string> candidate_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> owner) {
+            candidate_decisions.push_back(std::format(
+                "address=0x{:X} producer={} outcome={} reason={} owner={}", address, producer, outcome, reason,
+                owner ? std::format("0x{:X}", *owner) : "none"));
+        });
+
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
@@ -832,9 +867,14 @@ TEST(ConstantPropagationAnalyzer, PreservesValidComputedCallIntoExistingFunction
         return reference.source == call_site && reference.target == computed_target &&
                reference.kind == ReferenceKind::computed_call;
     })) << "The known LEA/RAX target must remain a real computed-call edge";
-    EXPECT_NE(context.function_at(computed_target), nullptr);
+    EXPECT_EQ(context.function_at(computed_target), nullptr)
+        << "The target is already owned by the caller; Ghidra's ConstantPropagationContextEvaluator will not create "
+           "a nested function inside an existing function body; functions="
+        << context.functions().size() << "; candidate decisions=" << ::testing::PrintToString(candidate_decisions);
+    ASSERT_NE(context.function_containing(computed_target), nullptr);
+    EXPECT_EQ(context.function_containing(computed_target)->entry, entry);
     EXPECT_EQ(context.function_at(entry)->body_ranges,
-              (std::vector<AddressRange>{{entry, 0x140001009U}}));
+              (std::vector<AddressRange>{{entry, computed_target}}));
 }
 
 /// Verifies Ghidra's x64 default calling convention emits a PARAM reference from the last argument write to an

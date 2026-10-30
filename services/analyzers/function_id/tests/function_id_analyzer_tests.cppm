@@ -140,9 +140,8 @@ TEST(FunctionIdAnalyzerTest, SuppressesAmbiguousMatchesBelowTheMultipleNameThres
     }
 }
 
-/// Verifies a late FID name change does not wake Ghidra's earlier Call-Fixup analyzer.
-/// Function names are not FUNCTION_MODIFIERS notifications, so the one-time FID rename cannot install a late fixup.
-TEST(FunctionIdAnalyzerTest, FIDNameChangeDoesNotRequeueCallFixupInstaller) {
+/// Verifies Ghidra's FID modifier notification runs CallFixupChangeAnalyzer after the FID name is applied.
+TEST(FunctionIdAnalyzerTest, FIDNameChangeDispatchesCallFixupModifierAnalyzer) {
     auto context = load_fixture("function_id");
     context.options().seed_provider_functions = false;
     context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
@@ -165,7 +164,8 @@ TEST(FunctionIdAnalyzerTest, FIDNameChangeDoesNotRequeueCallFixupInstaller) {
     ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
     ASSERT_NE(context.function_at(entry), nullptr);
     EXPECT_EQ(context.function_at(entry)->name, "known_library_function");
-    EXPECT_FALSE(context.function_at(entry)->call_fixup_name.has_value());
+    EXPECT_EQ(context.function_at(entry)->call_fixup_name, "fixture_call_fixup");
+    EXPECT_TRUE(context.function_at(entry)->call_fixup_fallthrough);
 }
 
 /// Verifies metadata-only function events reuse a database result without hashing the unchanged body again.

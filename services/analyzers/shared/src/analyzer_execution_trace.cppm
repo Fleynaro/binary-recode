@@ -16,16 +16,18 @@ struct AnalyzerTraceArtifactCount {
     std::uint64_t count{};
 };
 
-/// Writes one shared invocation stream and a detailed JSONL file for each analyzer scheduler callback.
+/// Writes shared invocation and command streams plus full, decision-focused, or command-only callback details.
 ///
-/// Tracing is opt-in through `RECODE_ANALYZER_JSONL_TRACE_DIR`. The writer streams records to disk and does not retain
-/// event address arrays after the corresponding row is written.
+/// Tracing is opt-in through `RECODE_ANALYZER_JSONL_TRACE_DIR`; `decisions` keeps causal decisions and `commands` keeps
+/// only callback boundaries in detail files. Both compact modes retain shared invocation and deferred-command streams.
+/// The writer streams records to disk and does not retain event address arrays after the corresponding row is written.
 class AnalyzerJsonlTrace final {
 public:
     /// Creates a uniquely named run directory beneath the supplied root and opens its shared invocation stream.
     /// @param root Directory beneath which this analysis run receives a new `run-*` folder.
     /// @throws std::runtime_error When a directory or trace file cannot be created.
-    explicit AnalyzerJsonlTrace(std::filesystem::path root) : root_(std::filesystem::absolute(root).lexically_normal()) {
+    explicit AnalyzerJsonlTrace(std::filesystem::path root)
+        : root_(std::filesystem::absolute(root).lexically_normal()), detail_mode_(read_detail_mode()) {
         std::error_code error;
         std::filesystem::create_directories(root_, error);
         if (error) {
@@ -233,6 +235,53 @@ public:
         });
     }
 
+    /// Records a function-candidate decision emitted while a deferred creation command is executing.
+    /// @param command_id Manager scheduler sequence identifying the enclosing deferred creation command.
+    /// @param parent_invocation_id Analyzer callback that submitted the command, or zero for restored work.
+    /// @param entry Candidate function entry whose creation path emitted the decision.
+    /// @param producer Analyzer name that requested the enclosing command.
+    /// @param outcome Stable candidate decision outcome such as observed, accepted, rejected, or deferred.
+    /// @param reason Stable reason explaining the candidate decision.
+    /// @param conflicting_owner Existing function entry that prevented or affected the decision, when present.
+    /// @param facts Bounded causal facts attached by the function-creation path.
+    /// @sideeffects Streams a command-scoped diagnostic row to the deferred-command JSONL file.
+    void record_deferred_function_creation_decision(
+        std::uint64_t command_id, std::uint64_t parent_invocation_id, Address entry,
+        std::string_view producer, std::string_view outcome, std::string_view reason,
+        std::optional<Address> conflicting_owner,
+        const FunctionCandidateDecisionFacts& facts) noexcept {
+        write_command_record([&](std::ostream& output) {
+            output << ",\"record_type\":\"function_creation_command_decision\",\"command_id\":"
+                   << command_id << ",\"parent_invocation_id\":" << parent_invocation_id
+                   << ",\"entry\":";
+            write_address(output, entry);
+            output << ",\"producer\":";
+            write_string(output, producer);
+            output << ",\"outcome\":";
+            write_string(output, outcome);
+            output << ",\"reason\":";
+            write_string(output, reason);
+            output << ",\"conflicting_owner\":";
+            if (conflicting_owner) {
+                write_address(output, *conflicting_owner);
+            } else {
+                output << "null";
+            }
+            output << ",\"facts\":{";
+            bool first = true;
+            for (const auto& [key, value] : facts) {
+                if (!first) {
+                    output.put(',');
+                }
+                first = false;
+                write_string(output, key);
+                output.put(':');
+                write_string(output, value);
+            }
+            output << '}';
+        });
+    }
+
     /// Records one EntryPointAnalyzer seed discovery or validation decision.
     void record_entry_point_seed_decision(Address entry, std::string_view stage, std::string_view outcome,
                                           std::string_view reason,
@@ -426,6 +475,44 @@ public:
     }
 
 private:
+    /// Selects the detail stream density while leaving shared invocation and command records intact.
+    enum class DetailMode : std::uint8_t {
+        full,
+        decisions,
+        commands
+    };
+
+    /// Reads the optional detail mode so large runs can retain causal decisions without per-instruction rows.
+    /// @return Full tracing when unset, or decision tracing when explicitly requested.
+    /// @throws std::runtime_error When the environment value is unsupported.
+    [[nodiscard]] static DetailMode read_detail_mode() {
+        const char* const value = std::getenv("RECODE_ANALYZER_JSONL_TRACE_DETAIL");
+        if (value == nullptr || std::string_view{value}.empty() || std::string_view{value} == "full") {
+            return DetailMode::full;
+        }
+        if (std::string_view{value} == "decisions") {
+            return DetailMode::decisions;
+        }
+        if (std::string_view{value} == "commands") {
+            return DetailMode::commands;
+        }
+        throw std::runtime_error("RECODE_ANALYZER_JSONL_TRACE_DETAIL must be 'full', 'decisions', or 'commands'.");
+    }
+
+    /// Returns whether a detail record belongs in the compact decision stream.
+    /// @param record_type Stable JSONL detail record label supplied by the caller.
+    /// @return True for callback boundaries and causal decisions retained by decision mode.
+    [[nodiscard]] bool keep_detail_record(std::string_view record_type) const noexcept {
+        if (detail_mode_ == DetailMode::full) {
+            return true;
+        }
+        const bool invocation_boundary =
+            record_type == "invocation_started" || record_type == "invocation_finished";
+        return invocation_boundary ||
+               (detail_mode_ == DetailMode::decisions &&
+                (record_type == "function_candidate_decision" || record_type == "entry_point_seed_decision"));
+    }
+
     /// Computes the unique address-set cardinality without expanding ranges into individual addresses.
     /// External ranges remain separate from PE memory ranges because their numeric offsets may overlap RAM VAs.
     [[nodiscard]] static std::uint64_t address_set_cardinality(std::span<const AnalysisEvent> events) {
@@ -858,7 +945,7 @@ private:
 
     template <typename Writer>
     void write_detail_record(std::string_view record_type, Writer&& writer) noexcept {
-        if (!is_active()) {
+        if (!is_active() || !keep_detail_record(record_type)) {
             return;
         }
         try {
@@ -999,6 +1086,7 @@ private:
     }
 
     std::filesystem::path root_;
+    DetailMode detail_mode_{DetailMode::full};
     std::filesystem::path run_directory_;
     std::ofstream invocation_stream_;
     std::ofstream command_stream_;
@@ -1075,6 +1163,54 @@ private:
     AnalyzerWorkProgressHandler previous_work_progress_handler_;
     DisassemblyFlowInstructionHandler previous_disassembly_instruction_handler_;
     bool previous_trace_callback_ranges_enabled_{};
+};
+
+/// Captures candidate decisions generated after an analyzer callback has queued deferred function creation.
+class AnalyzerJsonlTraceDeferredFunctionCreationScope final {
+public:
+    /// Installs a temporary decision observer that routes nested creation decisions to the command stream.
+    /// @param context Analysis context whose creation callback is active for the deferred command.
+    /// @param trace Trace writer that owns the shared deferred-command JSONL stream.
+    /// @param command_id Scheduler sequence identifying the command being applied.
+    /// @param parent_invocation_id Analyzer callback that submitted the command, or zero for restored work.
+    /// @remarks Existing decision handlers are chained and restored on destruction, so instrumentation does not alter
+    /// analyzer callback ownership or lifetime.
+    AnalyzerJsonlTraceDeferredFunctionCreationScope(AnalysisContext& context, AnalyzerJsonlTrace& trace,
+                                                     std::uint64_t command_id,
+                                                     std::uint64_t parent_invocation_id)
+        : context_(context), trace_(trace), command_id_(command_id),
+          parent_invocation_id_(parent_invocation_id) {
+        previous_handler_ = context_.exchange_function_candidate_decision_facts_handler(
+            [this](Address entry, std::string_view producer, std::string_view outcome,
+                   std::string_view reason, std::optional<Address> owner,
+                   const FunctionCandidateDecisionFacts& facts) {
+                trace_.record_deferred_function_creation_decision(
+                    command_id_, parent_invocation_id_, entry, producer, outcome, reason, owner, facts);
+                if (previous_handler_) {
+                    previous_handler_(entry, producer, outcome, reason, owner, facts);
+                }
+            });
+    }
+
+    /// Restores the decision handler that was installed before this command began.
+    ~AnalyzerJsonlTraceDeferredFunctionCreationScope() {
+        static_cast<void>(context_.exchange_function_candidate_decision_facts_handler(
+            std::move(previous_handler_)));
+    }
+
+    /// Prevents copying the scoped callback owner and installing duplicate restoration actions.
+    AnalyzerJsonlTraceDeferredFunctionCreationScope(const AnalyzerJsonlTraceDeferredFunctionCreationScope&) = delete;
+
+    /// Prevents assigning a scoped callback owner whose references and restoration target are fixed at construction.
+    AnalyzerJsonlTraceDeferredFunctionCreationScope& operator=(
+        const AnalyzerJsonlTraceDeferredFunctionCreationScope&) = delete;
+
+private:
+    AnalysisContext& context_;
+    AnalyzerJsonlTrace& trace_;
+    std::uint64_t command_id_{};
+    std::uint64_t parent_invocation_id_{};
+    FunctionCandidateDecisionFactsHandler previous_handler_;
 };
 
 } // namespace recode::analyzer

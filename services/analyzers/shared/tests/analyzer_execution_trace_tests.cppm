@@ -365,6 +365,7 @@ TEST(AnalyzerExecutionTraceTest, RecordsExternalAddressSpaceAndFunctionIdentity)
     }));
 }
 
+/// Verifies compact detail mode retains candidate causes and deferred-command decisions while omitting hot mutation rows.
 TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput) {
     const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::system_clock::now().time_since_epoch())
@@ -373,6 +374,7 @@ TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput)
                             std::format("recode-analyzer-jsonl-deferred-function-test-{}", token);
     [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
     ScopedEnvironmentValue trace_environment{"RECODE_ANALYZER_JSONL_TRACE_DIR", trace_root.string()};
+    ScopedEnvironmentValue detail_environment{"RECODE_ANALYZER_JSONL_TRACE_DETAIL", "decisions"};
     auto context = load_shared_fixture("body_ranges");
     const auto owner = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
         return symbol.name == "body_overlap_owner";
@@ -415,6 +417,14 @@ TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput)
                line.find(command_id_field) != std::string::npos;
     });
     ASSERT_NE(command_finish, command_lines.end());
+    EXPECT_NE(std::ranges::find_if(command_lines, [&](const std::string& line) {
+                  return line.find("\"record_type\":\"function_creation_command_decision\"") !=
+                             std::string::npos &&
+                         line.find("\"parent_invocation_id\":1") != std::string::npos &&
+                         line.find(command_id_field) != std::string::npos &&
+                         line.find("\"reason\":\"function_creation_requested\"") != std::string::npos;
+              }),
+              command_lines.end());
     EXPECT_EQ(std::ranges::count_if(command_lines, [&](const std::string& line) {
                   return line.find("\"record_type\":\"function_creation_command_started\"") !=
                              std::string::npos &&
@@ -422,6 +432,145 @@ TEST(AnalyzerExecutionTraceTest, CapturesDeferredFunctionCreationInputAndOutput)
               }),
               1);
     EXPECT_NE(command_finish->find("\"target_outcome_counts\":{"), std::string::npos);
+
+    bool saw_invocation_boundary = false;
+    for (const auto& detail_entry : std::filesystem::directory_iterator(run_directory / "details")) {
+        const auto detail_rows = read_lines(detail_entry.path());
+        saw_invocation_boundary = saw_invocation_boundary || std::ranges::any_of(
+            detail_rows, [](const std::string& line) {
+                return line.find("\"record_type\":\"invocation_started\"") != std::string::npos ||
+                       line.find("\"record_type\":\"invocation_finished\"") != std::string::npos;
+            });
+        EXPECT_FALSE(std::ranges::any_of(detail_rows, [](const std::string& line) {
+            return line.find("\"record_type\":\"mutation\"") != std::string::npos ||
+                   line.find("\"record_type\":\"work_progress\"") != std::string::npos ||
+                   line.find("\"record_type\":\"disassembly_instruction\"") != std::string::npos;
+        }));
+    }
+    EXPECT_TRUE(saw_invocation_boundary);
+}
+
+/// Verifies command-only details preserve callback boundaries while the shared command stream remains available.
+TEST(AnalyzerExecutionTraceTest, CommandDetailModeKeepsBoundariesAndDeferredCommands) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-command-mode-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    ScopedEnvironmentValue trace_environment{"RECODE_ANALYZER_JSONL_TRACE_DIR", trace_root.string()};
+    ScopedEnvironmentValue detail_environment{"RECODE_ANALYZER_JSONL_TRACE_DETAIL", "commands"};
+    auto context = load_shared_fixture("body_ranges");
+    const auto owner = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "body_overlap_owner";
+    });
+    ASSERT_NE(owner, context.image().exported_symbols().end());
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<JsonlTraceDeferredCreationProbeAnalyzer>(owner->address_va));
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_FALSE(result.jsonl_trace_directory.empty());
+
+    const std::filesystem::path run_directory{result.jsonl_trace_directory};
+    const auto command_rows = read_lines(run_directory / "deferred-function-creations.jsonl");
+    EXPECT_TRUE(std::ranges::any_of(command_rows, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_creation_command_started\"") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(command_rows, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_creation_command_finished\"") != std::string::npos;
+    }));
+
+    bool saw_invocation_boundary = false;
+    for (const auto& detail_entry : std::filesystem::directory_iterator(run_directory / "details")) {
+        for (const std::string& line : read_lines(detail_entry.path())) {
+            const auto parsed = nlohmann::json::parse(line, nullptr, false);
+            ASSERT_FALSE(parsed.is_discarded()) << line;
+            const auto record_type = parsed.value("record_type", std::string{});
+            saw_invocation_boundary = saw_invocation_boundary || record_type == "invocation_started" ||
+                                      record_type == "invocation_finished";
+            EXPECT_TRUE(record_type == "invocation_started" || record_type == "invocation_finished") << line;
+        }
+    }
+    EXPECT_TRUE(saw_invocation_boundary);
+}
+
+/// Verifies deferred-thunk decisions expose the exact owner range and candidate carve bound that prevented recursion.
+TEST(AnalyzerExecutionTraceTest, CapturesOwnedThunkTargetCarveFacts) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-thunk-facts-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    ScopedEnvironmentValue trace_environment{"RECODE_ANALYZER_JSONL_TRACE_DIR", trace_root.string()};
+    ScopedEnvironmentValue detail_environment{"RECODE_ANALYZER_JSONL_TRACE_DETAIL", "decisions"};
+    auto context = load_fixture("shared_return_calls", "test_shared_return_owned_forward_thunk_target.exe");
+    context.options().seed_provider_functions = false;
+
+    const auto find_export = [&context](std::string_view name) -> std::optional<Address> {
+        const auto& symbols = context.image().exported_symbols();
+        const auto found = std::ranges::find_if(symbols, [name](const pe::ExportedSymbol& symbol) {
+            return symbol.name == name;
+        });
+        return found == symbols.end() ? std::nullopt : std::optional<Address>{found->address_va};
+    };
+    const auto wrapper_entry = find_export("shared_return_later_owner_thunk_wrapper");
+    const auto owner_entry = find_export("shared_return_later_owner_thunk_owner");
+    const auto target_entry = find_export("shared_return_later_owner_thunk_target");
+    ASSERT_TRUE(wrapper_entry.has_value());
+    ASSERT_TRUE(owner_entry.has_value());
+    ASSERT_TRUE(target_entry.has_value());
+    const auto address_text = [](Address address) { return std::format("0x{:X}", address); };
+
+    AnalysisEvent input;
+    input.kind = EventKind::memory_added;
+    input.addresses = {*wrapper_entry};
+    const std::array<EventKind, 1> triggers{EventKind::memory_added};
+    const std::array<std::string_view, 1> callbacks{"analyze"};
+    const std::array<AnalyzerTraceArtifactCount, 0> artifacts{};
+    const std::array<AnalysisEvent, 1> events{std::move(input)};
+    AnalyzerJsonlTrace trace{trace_root};
+    const auto invocation_id = trace.begin_invocation("Owned Thunk Facts Probe", 101, triggers, callbacks, events,
+                                                      artifacts, false);
+    ASSERT_NE(invocation_id, 0U);
+    auto previous_handler = context.exchange_function_candidate_decision_facts_handler(
+        [&trace](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+                 std::optional<Address> conflicting_owner, const FunctionCandidateDecisionFacts& facts) {
+            trace.record_candidate_decision(entry, producer, outcome, reason, conflicting_owner, facts);
+        });
+    EXPECT_GT(context.disassemble_flow(*owner_entry), 0U);
+    EXPECT_GT(context.disassemble_flow(*wrapper_entry), 0U);
+    ASSERT_TRUE(context.create_function(*owner_entry));
+    ASSERT_EQ(context.function_containing(*target_entry), context.function_at(*owner_entry));
+    ASSERT_TRUE(context.create_function(*wrapper_entry));
+    static_cast<void>(context.exchange_function_candidate_decision_facts_handler(std::move(previous_handler)));
+    trace.finish_invocation({}, artifacts, 0U, "completed");
+
+    const auto detail_path = trace.run_directory() / "details" / "00000001_owned_thunk_facts_probe.jsonl";
+    const auto lines = read_lines(detail_path);
+    const auto deferred = std::ranges::find_if(lines, [&](const std::string& line) {
+        return line.find("\"entry\":\"" + address_text(*wrapper_entry) + "\"") != std::string::npos &&
+               line.find("\"outcome\":\"deferred\"") != std::string::npos &&
+               line.find("\"reason\":\"thunk_target_owned_outside_candidate_carve_interval\"") !=
+                   std::string::npos;
+    });
+    ASSERT_NE(deferred, lines.end());
+    const auto row = nlohmann::json::parse(*deferred);
+    EXPECT_EQ(row.value("thunk_target", std::string{}), address_text(*target_entry));
+    EXPECT_EQ(row.value("target_instruction_decoded", std::string{}), "true");
+    EXPECT_EQ(row.value("target_owner_entry", std::string{}), address_text(*owner_entry));
+    EXPECT_EQ(row.value("candidate_body_contains_target", std::string{}), "true");
+    EXPECT_EQ(row.value("candidate_releases_owned_target", std::string{}), "false");
+    const auto target_owner_range_start = std::stoull(
+        row.value("target_owner_range_start", std::string{"0x0"}).substr(2), nullptr, 16);
+    const auto target_owner_range_end = std::stoull(
+        row.value("target_owner_range_end", std::string{"0x0"}).substr(2), nullptr, 16);
+    const auto candidate_carve_end = std::stoull(
+        row.value("candidate_carve_end", std::string{"0x0"}).substr(2), nullptr, 16);
+    EXPECT_LE(target_owner_range_start, *target_entry);
+    EXPECT_GE(target_owner_range_end, *target_entry);
+    EXPECT_LT(candidate_carve_end, *target_entry);
 }
 
 TEST(AnalyzerExecutionTraceTest, CountsUniquePointAndRangeAddressesWithoutExpandingRanges) {

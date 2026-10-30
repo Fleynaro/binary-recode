@@ -44,6 +44,8 @@ ml64 /nologo /c shared_return_callback_batch.asm /Fo:shared_return_callback_batc
 if errorlevel 1 exit /b 1
 ml64 /nologo /c shared_return_forward_body_overlap.asm /Fo:shared_return_forward_body_overlap.obj
 if errorlevel 1 exit /b 1
+ml64 /nologo /c shared_return_owned_forward_thunk_target.asm /Fo:shared_return_owned_forward_thunk_target.obj
+if errorlevel 1 exit /b 1
 ml64 /nologo /c shared_return_thunk_placeholder_repair.asm /Fo:shared_return_thunk_placeholder_repair.obj
 if errorlevel 1 exit /b 1
 ml64 /nologo /c shared_return_thunk_backward_body_repair.asm /Fo:shared_return_thunk_backward_body_repair.obj
@@ -65,6 +67,8 @@ link /nologo shared_return_callback_batch.obj /OUT:test_shared_return_callback_b
 if errorlevel 1 exit /b 1
 link /nologo shared_return_forward_body_overlap.obj /OUT:test_shared_return_forward_body_overlap.exe /SUBSYSTEM:CONSOLE /ENTRY:shared_return_forward_body_candidate /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro /EXPORT:shared_return_forward_body_candidate /EXPORT:shared_return_forward_body_owner /EXPORT:shared_return_forward_body_target
 if errorlevel 1 exit /b 1
+link /nologo shared_return_owned_forward_thunk_target.obj /OUT:test_shared_return_owned_forward_thunk_target.exe /SUBSYSTEM:CONSOLE /ENTRY:shared_return_owned_forward_thunk_owner /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro /EXPORT:shared_return_owned_forward_thunk_owner /EXPORT:shared_return_owned_forward_thunk_wrapper /EXPORT:shared_return_owned_forward_thunk_target /EXPORT:shared_return_later_owner_thunk_wrapper /EXPORT:shared_return_later_owner_thunk_owner /EXPORT:shared_return_later_owner_thunk_target
+if errorlevel 1 exit /b 1
 link /nologo shared_return_thunk_placeholder_repair.obj /OUT:test_shared_return_thunk_placeholder_repair.exe /SUBSYSTEM:CONSOLE /ENTRY:shared_return_thunk_placeholder_wrapper /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro /EXPORT:shared_return_thunk_placeholder_wrapper
 if errorlevel 1 exit /b 1
 link /nologo shared_return_thunk_backward_body_repair.obj /OUT:test_shared_return_thunk_backward_body_repair.exe /SUBSYSTEM:CONSOLE /ENTRY:shared_return_thunk_placeholder_backward_wrapper /NODEFAULTLIB /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO /DEBUG:NONE /Brepro /EXPORT:shared_return_thunk_placeholder_backward_wrapper
@@ -82,6 +86,7 @@ echo Built test_shared_return_calls.exe
 echo Built test_shared_return_cache_history.exe
 echo Built test_shared_return_callback_batch.exe
 echo Built test_shared_return_forward_body_overlap.exe
+echo Built test_shared_return_owned_forward_thunk_target.exe
 echo Built test_shared_return_thunk_placeholder_repair.exe
 echo Built test_shared_return_thunk_backward_body_repair.exe
 echo Built test_shared_return_thunk_interleaved_body.exe
@@ -89,4 +94,5 @@ echo Built test_shared_return_backward_owned_thunk.exe
 echo Built test_shared_return_backward_separate_source_owned_thunk.exe
 echo Built test_shared_return_embedded_tailjump_thunk.exe
 del /q shared_return_thunk_interleaved_body.obj test_shared_return_thunk_interleaved_body.lib test_shared_return_thunk_interleaved_body.exp shared_return_backward_separate_source_owned_thunk.obj test_shared_return_backward_separate_source_owned_thunk.lib test_shared_return_backward_separate_source_owned_thunk.exp shared_return_embedded_tailjump_thunk.obj test_shared_return_embedded_tailjump_thunk.lib test_shared_return_embedded_tailjump_thunk.exp >nul 2>&1
+del /q shared_return_owned_forward_thunk_target.obj test_shared_return_owned_forward_thunk_target.lib test_shared_return_owned_forward_thunk_target.exp >nul 2>&1
 exit /b 0

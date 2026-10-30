@@ -105,9 +105,11 @@ $env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'build\analyzer-traces'
 ~~~
 
 The shared runtime README documents the schema, record types, and current granularity in
-[`../../shared/README.md#jsonl-execution-traces`](../../shared/README.md#jsonl-execution-traces). Traces preserve event
-addresses and grow with callback, mutation, and progress volume, so use them for focused comparisons and remove old
-run folders when they are no longer needed.
+[`../../shared/README.md#jsonl-execution-traces`](../../shared/README.md#jsonl-execution-traces). Full traces preserve
+per-event addresses and grow with callback, mutation, and progress volume. Set
+`RECODE_ANALYZER_JSONL_TRACE_DETAIL=decisions` to keep invocation inputs/outputs and causal decisions, or
+`RECODE_ANALYZER_JSONL_TRACE_DETAIL=commands` to keep only callback boundaries in per-callback files; both modes
+retain shared invocation/deferred-command streams while skipping high-volume mutation, progress, and instruction rows.
 
 ## Optional analyzer phase cache
 

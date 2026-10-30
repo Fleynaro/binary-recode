@@ -364,18 +364,27 @@ TEST(AnalyzerPipelineTest, DoesNotPromoteAnExternalEntryAlreadyDecodedBeforeItsS
     EXPECT_EQ(context.function_at(entry), nullptr);
 }
 
-/// Verifies a decoded PE export keeps its imported symbol name so name-based analyzers can match compiler rules.
+/// Verifies the decoded export flow promotes a valid external function with its imported symbol name.
 TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
     auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
     context.options().seed_provider_functions = false;
     const auto exported = std::find_if(
         context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
         [](const pe::ExportedSymbol& symbol) {
-            return symbol.name && *symbol.name == "__security_check_cookie";
+            return symbol.name && *symbol.name == "branch_queue_entry";
         });
     ASSERT_NE(exported, context.image().exported_symbols().end());
     ASSERT_EQ(context.function_at(exported->address_va), nullptr);
     const auto named_functions_before = context.artifact_statistics().named_functions;
+
+    std::vector<std::string> candidate_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> owner) {
+            candidate_decisions.push_back(std::format(
+                "address=0x{:X} producer={} outcome={} reason={} owner={}", address, producer, outcome, reason,
+                owner ? std::format("0x{:X}", *owner) : "none"));
+        });
 
     std::size_t function_added_with_imported_name{};
     std::size_t late_function_name_mutations{};
@@ -386,7 +395,7 @@ TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
         if (mutation.kind == EventKind::function_added) {
             const Function* function = observed.function_at(exported->address_va);
             ASSERT_NE(function, nullptr);
-            EXPECT_EQ(function->name, "__security_check_cookie");
+            EXPECT_EQ(function->name, "branch_queue_entry");
             EXPECT_EQ(function->name_source, SymbolSource::imported);
             ++function_added_with_imported_name;
         } else if (mutation.kind == EventKind::function_name_changed) {
@@ -396,17 +405,24 @@ TEST(AnalyzerPipelineTest, PreservesExportNameOnPromotedExternalEntry) {
 
     DisassembleEntryPointsAnalyzer analyzer;
     CancellationToken cancellation;
-    const std::array events{
-        AnalysisEvent{.kind = EventKind::external_entry_added, .addresses = {exported->address_va}}};
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {exported->address_va},
+                                          .memory_ranges = {{exported->address_va, exported->address_va}}}};
     analyzer.analyze(context, events, cancellation);
 
     const Function* function = context.function_at(exported->address_va);
-    ASSERT_NE(function, nullptr);
-    EXPECT_EQ(function->name, "__security_check_cookie");
+    ASSERT_NE(function, nullptr) << "decoded=" << context.instructions().contains(exported->address_va)
+                                 << "; candidate decisions=" << ::testing::PrintToString(candidate_decisions);
+    EXPECT_EQ(function->name, "branch_queue_entry");
     EXPECT_EQ(function->name_source, SymbolSource::imported);
     EXPECT_EQ(function_added_with_imported_name, 1U);
     EXPECT_EQ(late_function_name_mutations, 0U);
-    EXPECT_EQ(context.artifact_statistics().named_functions, named_functions_before + 1U);
+    const auto image_entry = context.image().entry_point_va();
+    ASSERT_TRUE(image_entry.has_value());
+    ASSERT_NE(context.function_at(*image_entry), nullptr);
+    EXPECT_EQ(context.function_at(*image_entry)->name, "fixture_entry");
+    EXPECT_EQ(context.artifact_statistics().named_functions, named_functions_before + 2U)
+        << "Ghidra's code-map phase creates fixture_entry before the requested branch_queue_entry seed";
 }
 
 /// Verifies Ghidra's call queue keeps caller fall-through work ahead of a discovered callee entry.

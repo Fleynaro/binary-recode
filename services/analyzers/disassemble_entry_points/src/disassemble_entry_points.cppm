@@ -610,6 +610,19 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             code_map_instructions_decoded += decoded;
             seeds_with_new_instructions += decoded > 0U ? 1U : 0U;
             cancelled = cancellation.is_cancelled();
+            // EntryPointAnalyzer.doDisassembly() creates a function for an external-entry seed in the importer
+            // code map immediately after its flow is decoded. The PE code map currently has the image entry point
+            // as its only seed; creating it here preserves the Java phase boundary and ensures later analyzers see
+            // the same function_added event before ordinary external-symbol and reference work begins.
+            const auto image_entry = context.image().entry_point_va();
+            const bool code_map_seed_is_external_entry = context.external_entries().contains(*code_map_entry) ||
+                                                          (image_entry && *image_entry == *code_map_entry);
+            if (code_map_seed_is_external_entry && context.instructions().contains(*code_map_entry) &&
+                context.function_containing(*code_map_entry) == nullptr) {
+                context.report_function_candidate_decision(*code_map_entry, "Disassemble Entry Points", "scheduled",
+                                                           "decoded_external_entry_not_owned_by_function");
+                static_cast<void>(context.create_function(*code_map_entry, {}, "Disassemble Entry Points"));
+            }
         } else {
             ++non_disassemblable_seeds;
         }
