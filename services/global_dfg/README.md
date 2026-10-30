@@ -13,6 +13,10 @@ both outcomes retain the bounded success class for metric aggregation. Batch con
 the aggregate span reports `batch_exceptional_control_edge_count` and `batch_non_returning_edge_count` across staged
 and dependent graphs. Single-function construction keeps detailed builder-stage instrumentation for diagnosis, while
 a target-driven dependent rebuild reports `no_return_dependent_terminal_edge_count` on the enclosing publication span.
+Append-only call-free batches update only touched address-qualified no-return summaries and new function-entry rows;
+their `batch.returnability_entry_delta_count` and `batch.function_index_update_strategy` attributes make that bounded
+path visible. Batches that replace functions, introduce calls or indexed absolute-memory accesses, or interact with
+existing call-target indexes retain the conservative full reverse-index rebuild.
 Consumers can use
 `get_function_inventory_page`
 to enumerate bounded function metadata without copying
@@ -162,6 +166,13 @@ constructing FunctionKey values. Address candidates remain attached before their
 or residual-target uncertainty stays explicit until graph publication resolves it. A terminal BRANCHIND with no
 recovered local successors has a tail-transfer boundary for this same late target discovery, while a jump table with
 explicit local successors stays local control flow.
+
+Local typed guard construction preserves disjunctive CFG routes independently from the bounded legacy guard-string
+renderer. It retains up to 64 typed alternatives per block; cycles, unsupported predicates, and fan-in beyond that cap
+mark route coverage incomplete instead of silently presenting a truncated formula as exhaustive. The
+`global_dfg.build_local_guards` span reports the effective typed path cap, the maximum alternatives and predicate
+atoms observed, incomplete blocks, and blocks that reached the path cap. A textual `unknown(join_budget)` can therefore
+coexist with a complete typed DNF when only the human-readable OR expression exceeded its smaller display budget.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
 return covered chunks only, preserve unmapped gaps, and carry relocation formulas, read/write/execute permissions,

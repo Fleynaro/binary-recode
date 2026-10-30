@@ -7,8 +7,8 @@ A leaf field read demands an ABI receiver through a relay whose body has no loca
 | Item | Value |
 |---|---|
 | Program identity | `call-only-relay-abi-formal-v1` |
-| Model identity | `psm-model-sha256-v24-3980e444d2397650c9ee9f8eb863d5d2f677f3213843aa274c5b386d496574b9` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-4e4cc1d106de4f756511f802cf8abd2a6c5ee0553c1c5e80cfff4beb1289d364` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v24-3549ae5ed679711bcad95a3b9d03b4c313c9ad1b694bc01b238ca21333a2040f` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-591f69990a7f4d1e016ba7b3828a4080eca81e15f14d6d41ec4650aa0175bab9` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -81,6 +81,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O10"])
   STATIC_FLOW_0_11["fx_known_or_external_vptr_dispatch/O3 / STORE"]
   STATIC_FLOW_0_15["fx_known_or_external_vptr_dispatch/O7 / LOAD"]

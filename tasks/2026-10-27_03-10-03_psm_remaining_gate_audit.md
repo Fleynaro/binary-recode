@@ -569,3 +569,121 @@ Two full snapshot modes were each run once because the rule vocabulary changes e
 
 The packed affine guard regression is real and passes. The complete v41 Class Recovery REWRITE and VERIFY both pass, including all current report snapshots and Mermaid syntax validation. The P5 affine guard work is validated locally, but cross-function scalar-index substitution and the rest of P5 remain open. P2/P4/P8/P10/P11/P12 and the full Program Semantic Model objective remain incomplete.
 
+## Rule-Set v42 Exact Scalar-Index Call Projection — 2026-10-27 (completed ~13:19 UTC)
+
+### Execution Timeline
+
+- ~12:59–13:07 UTC: Completed the full snapshot REWRITE after adding exact scalar-index substitution through direct call arguments; CTest took 504.01 seconds.
+- ~13:07–13:10 UTC: Switched the build to snapshot VERIFY. CMake reconfigured for the compile-time snapshot mode and rebuilt the class-recovery test dependency set before CTest began; the build portion took about two minutes based on the process start records and tool-call interval.
+- ~13:10–13:19 UTC: Completed the full snapshot VERIFY; CTest took 544.80 seconds.
+- 13:19 UTC: Reviewed the CTest result, `git diff --check`, and worktree status. The task worktree has no Git-detected path rename.
+
+### Implementation Details
+
+- Direct-call field projection can now substitute a callee-local affine index only when one exact full-width argument edge identifies the actual for that same callsite, invocation context, and guard. Ambiguous or missing actuals withhold the projection and retain a frontier.
+- The sorted call-argument handle index is built during the existing binding pass, bounded at 4,000,000 rows (64 MiB row payload), instrumented, and released after projection.
+- The Low P-code regression exercises two calls to one helper with different actual indexes and verifies distinct projected caller terms, array stride, field offset, absence of false exact-bits identity, telemetry, and traversal paths. Its paired semantic-model and raw-DFG reports are in the categorized report directories.
+- Rule identity is v42; older rule versions remain readable. No snapshot row layout changed.
+- The separate main checkout contains the unrelated event-store/SQLite work recorded in its own worktree. No SQLite source or rename was introduced by this class-recovery increment.
+
+### Problems and Resolutions
+
+- The first integration attempt exposed that a callee formal was leaking into caller field evidence instead of the callsite actual. Exact call-boundary rebasing now handles the supported scalar-index case; ambiguity remains explicit rather than being guessed.
+- The report's first source sketch used inconsistent element offsets/stride, and the second index was clobbered by a volatile call. The fixture and oracle were corrected to use a consistent 0x20-byte element layout and preserve the second index before the first call.
+- Snapshot VERIFY required an incremental rebuild because the mode is a compile-time setting. The rebuild succeeded; no source or snapshot mismatch remained.
+
+### Validation
+
+- Passed focused test: `services\class-recovery\build.bat --test --snapshot-mode=rewrite --gtest_filter=ClassRecoveryRegularTypeGraph.RebasesScalarIndexArgumentForAffineFieldProjectionPerCallsite`; CTest 2/2, selected GoogleTest passed.
+- Passed full REWRITE: `services\class-recovery\build.bat --test --snapshot-mode=rewrite`; CTest 3/3, main class-recovery executable 473.53 seconds, Mermaid validation 30.46 seconds, total 504.01 seconds.
+- Passed full VERIFY: `services\class-recovery\build.bat --test --snapshot-mode=verify`; CTest 3/3, main class-recovery executable 520.03 seconds, Mermaid validation 24.38 seconds, total 544.80 seconds. The loader-identity test also passed.
+- `git diff --check` passed; Git emitted the configured LF-to-CRLF working-copy advisories. Snapshot verification and the Mermaid parser accepted the generated reports.
+
+### Performance and Process Reflection
+
+This validation increment took about 20 minutes wall-clock. The focused CTest was quick; full REWRITE consumed 8.4 minutes, full VERIFY consumed 9.1 minutes, and the snapshot-mode rebuild/configuration added about two minutes before the VERIFY test run. Each full snapshot mode was run once because changing the rule vocabulary invalidates derived report identities. No tests were rerun after a failure in these final full runs. Waiting for the two full modes accounted for almost all wall time; during those waits, only bounded process/log/status inspection was done. No agents, worktree conflicts, rebases, duplicated source edits, or unrelated SQLite changes occurred.
+
+### Final Outcome
+
+The exact direct-formal affine index projection case now has a dedicated integration regression and paired reports; the full REWRITE, full VERIFY, and report parser pass at rule set v42. Computed callee-local indexes, multi-route scalar mappings, and guard-specific array-element contexts remain unsupported. P5 is still open, as are P2/P4/P8/P10/P11/P12 and the complete Program Semantic Model objective.
+
+## Rule-Set v43 Computed Affine Index Projection — 2026-10-27 (focused gate passed ~13:50 UTC)
+
+### Execution Timeline
+
+- ~13:20–13:25 UTC: Extended address-index normalization to retain a source, coefficient, and nonnegative constant only when the complete unsigned range fits each intermediate P-code width.
+- ~13:25 UTC: The first focused compile failed because the new fixture named the wrong instruction type and passed traversal origins to the wrong `verify_semantic_reports` parameter. Corrected both test-builder errors.
+- ~13:27 UTC: The first semantic test run then correctly rejected the fixture's same-width 32-bit `index + 1`: the source can wrap at `UINT32_MAX`. Changed the positive fixture to zero-extend the 32-bit formal and add one in 64 bits; added a separate negative case that expects an explicit projection frontier.
+- ~13:30–13:50 UTC: Advanced the rule identity to v43, updated rule compatibility and documentation, regenerated the complete regular-type graph report family, ran focused VERIFY, migration tests, and Mermaid validation.
+
+### Implementation Details
+
+- `scaled_index` now returns one affine source, a positive coefficient, and a nonnegative constant. It supports exact same-width COPY/CAST, zero-extension, safe shifts, single-source additions/subtractions, and positive constant multiplication. Every intermediate operation checks the source's full unsigned domain against its result width; mixed-source, negative-coefficient, unsupported, or wrapping expressions remain opaque.
+- `resolve_address_expression` folds the affine constant into the byte displacement for `INT_ADD` and multiplies it by the element stride for `PTRADD`, while retaining the source occurrence. Exact direct call-argument projection can then substitute the original formal at each callsite.
+- Added positive `RebasesComputedScalarIndexArgumentForAffineFieldProjectionPerCallsite` and negative `KeepsWrappingComputedScalarIndexLocalAndReportsProjectionFrontier`. The former projects a widened `index + 1` into two distinct caller views at stride 0x20 and field offset +0x28; the latter retains the computed local value and records one unresolved frontier per callsite.
+- Both tests generate paired semantic-model and raw Global DFG reports with backward/forward traversals. Rule identity advances to v43; the serialized row schema is unchanged. Updated class-recovery and test documentation and the design changelog.
+- The unrelated SQLite edits remain in the main checkout only. This task worktree has no SQLite paths in its diff and no Git-detected path rename.
+
+### Problems and Resolutions
+
+- The first C++ build failed in test scaffolding: the fixture needs `std::vector<recode::core::Instruction>`, and the report helper takes the three semantic assertion lists before its value-flow and slice-traversal origins. Both were corrected before the next build.
+- The initial positive fixture expected same-width unsigned `index + 1` to be affine. That expectation was unsound: the operation wraps for the maximum input. The implementation conservatively left it opaque; the positive fixture was changed to explicit zero-extension, and the negative fixture now locks down the wrapping boundary.
+- Switching snapshot mode requires a dependent C++ module rebuild. The rebuilds completed successfully; no test or snapshot mismatch remained after the v43 identity-gate correction.
+- The first full v43 REWRITE reached 277 GoogleTests (273 passed, one intentionally skipped, three failed) and exposed that v43 had not been added to two model-identity feature gates inherited from v42. Legacy snapshot migration therefore produced a v23 ID instead of v24, and dependency-resume tests observed unchanged IDs. Added v43 to both gates; the focused rerun of all three formerly failing tests passed, and the second full REWRITE then passed. Full VERIFY remains pending.
+
+### Validation
+
+- Passed: `services\class-recovery\build.bat --test --snapshot-mode=rewrite --gtest_filter=ClassRecoveryRegularTypeGraph.*`; CTest 2/2, full regular-type graph filter including both new cases.
+- Passed: `services\class-recovery\build.bat --test --snapshot-mode=verify --gtest_filter=ClassRecoveryRegularTypeGraph.*`; CTest 2/2, snapshots matched.
+- Passed: `services\class-recovery\build.bat --test --snapshot-mode=verify --gtest_filter=ClassRecoverySnapshotTest.RejectsSnapshotsWithoutRuleSetIdentity:ClassRecoverySnapshotTest.RoundTripsRelationProofPremisesAndMigratesLegacyBundlesConservatively`; CTest 2/2.
+- Passed: `ctest --test-dir build -R class_recovery_mermaid_validation --output-on-failure`; 1/1, all categorized reports parsed.
+- Passed: `git diff --check` (exit 0; only the configured LF-to-CRLF advisories appeared). Git status showed no path renames and no SQLite changes in this task worktree.
+- The newly added v43 reports show the positive +0x28 result and the negative two `field_projection_scalar_index_argument_unresolved` frontiers. Forward traversals are complete; backward traversal stops at the caller's implicit-entry boundary, as expected.
+- Focused post-fix validation: `services\class-recovery\build.bat --test --snapshot-mode=rewrite --gtest_filter=ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState:ProgramSemanticModelDependencyResume.SnapshotPreservesAndDrainsPointerDeltaWorklist:ProgramSemanticModelDependencyResume.RelationUseCursorSurvivesSnapshotAndDrainsBoundedRows`; CTest 2/2 passed, including all three selected GoogleTests. The incremental C++ module rebuild took about 3 minutes 37 seconds; the final test phase took 0.36 seconds.
+- First full v43 REWRITE (failed before the identity-gate fix): the main executable ran 277 tests (273 passed, one skipped, three failed) in 447.39 seconds; loader identity and Mermaid checks passed, Mermaid took 31.07 seconds, and total CTest time was 479.00 seconds.
+- Post-fix full REWRITE: `services\class-recovery\build.bat --test --snapshot-mode=rewrite`; CTest 3/3 passed, main class-recovery executable 443.78 seconds, Mermaid validator 22.79 seconds, total CTest time 466.60 seconds. Reports were regenerated successfully.
+- Post-fix full VERIFY: `services\class-recovery\build.bat --test --snapshot-mode=verify`; CTest 3/3 passed, main class-recovery executable 570.78 seconds, Mermaid validator 18.94 seconds, total CTest time 590.54 seconds. All rewritten reports matched their verification snapshots.
+
+### Performance and Process Reflection
+
+This focused increment took about 52 minutes wall-clock, including the first failed full REWRITE, identity-gate fix, successful full REWRITE and VERIFY, and mode-switch rebuilds. The three-test focused CTest phase took 0.36 seconds after about 3 minutes 37 seconds of incremental C++ module rebuilding. The first full REWRITE took 479.00 seconds and failed three identity/resume tests; the corrected full REWRITE took 466.60 seconds and passed all three CTest targets, including Mermaid validation. The full VERIFY took 590.54 seconds and passed all three targets after an approximately 100-second compile-time mode reconfiguration/rebuild. One initial build failed on test scaffolding, and one fast semantic run rejected the unsafe 32-bit fixture; both findings led to corrections rather than repeated full-suite runs. No agents, worktree conflicts, rebases, or duplicated source implementation occurred.
+
+### Final Outcome
+
+The computed-index projection case is implemented with an explicit no-wrap proof and positive/negative integration coverage. Its categorized reports match the test oracle and parse correctly. The first full v43 report refresh found and localized an inherited identity-version gate omission; the gate is fixed, all three affected focused tests pass, and the complete post-fix REWRITE and VERIFY pass, including report Mermaid validation. P5's multi-route mappings, computed guard-array contexts, pointer-capability variance, and regular recursive-type closure remain open. P2/P4/P8/P10/P11/P12 and the overall Program Semantic Model objective remain incomplete.
+
+## Rule-Set v44 Transitive Computed-Index Projection — 2026-10-27 (implementation in progress)
+
+### Execution Timeline
+
+- 14:30–14:38 UTC: Completed the v43 full REWRITE/VERIFY gate, then traced the remaining P5 gap in field projection: a computed scalar actual can be retained in an intermediate caller view but cannot yet be reduced to that function's formal on the next projection hop.
+- 14:38 UTC: Started v44 implementation. The projection pass now parses a computed callee-local index, composes its coefficient and constant into the byte stride/field displacement, resolves the underlying formal through the same exact callsite/context/guard index, and publishes a frontier on missing durable source or checked signed overflow.
+- 14:38 UTC: Added a three-function A→B→C Low P-code integration fixture and assertions for the two-hop parent chain, final `base + 0x28 + index * 0x20` equation, traversal origins, and aggregate telemetry.
+- 14:45–14:49 UTC: Corrected the raw-report navigation link and clarified the oracle’s caller-index COPY aliases. The focused test passed after these edits; the Mermaid validator parsed 5,349 diagrams across 758 Markdown reports. Full v44 REWRITE/VERIFY remains pending.
+
+### Implementation Details
+
+- Rule set advances from v43 to v44; the snapshot row schema remains unchanged. Equal-width COPY/CAST wrappers are transparent while recovering the local affine source. Successful transitive affine rebases report expansion counts; unsafe or missing mappings remain explicit incomplete frontiers.
+- Added paired semantic-model and raw Global DFG report generation to `RebasesComputedIndexAcrossTransitiveCallProjectionHops`; updated class-recovery and test navigation docs.
+
+### Problems and Resolutions
+
+- The first build failed because test scaffolding used an unqualified `StorageLocation` type; switching the lambda parameter to `const auto&` fixed compilation. A later semantic run found the caller fixture had no exact local RDX slice; adding a COPY-out/COPY-back pair materialized the argument. A subsequent assertion expected the caller entry instead of its exact COPY result; it now checks the caller-local COPY alias. Finally, the raw-report README link was corrected from `control_flow` to `interprocedural`.
+- Several bookkeeping commands also failed without changing product files: one patch used a mismatched context, a relative patch path resolved against the main checkout instead of the task worktree, and two JavaScript payload encoders were unavailable in the execution isolate (`TextEncoder` and `btoa`). A PowerShell report-edit command also failed parsing because of embedded apostrophes. Re-reading exact lines and using absolute worktree paths resolved these. One CTest inventory command named the nonexistent `services/class-recovery/build` directory; the actual configured build directory is the repository-level `build`. These attempts each returned promptly; exact durations were not captured.
+
+### Validation
+
+- Passed latest focused run: `services\class-recovery\build.bat --test --snapshot-mode=rewrite --gtest_filter=ClassRecoveryRegularTypeGraph.RebasesComputedIndexAcrossTransitiveCallProjectionHops`; CTest 2/2 (selected test executable and loader identity), test phase 0.13 seconds.
+- Passed `ctest --test-dir build -R '^class_recovery_mermaid_validation$' --output-on-failure`; 1/1, 5,349 diagrams in 758 reports parsed in 37.97 seconds. The generated caller-forward traversal shows the expected COPY, ZEXT, ADD, two call boundaries, PTRADD, and field LOAD path. Its result is marked partial for `unmodeled_dependency_relation`; backward slices are partial at the implicit caller boundary.
+- Passed full REWRITE: `services\class-recovery\build.bat --test --snapshot-mode=rewrite`; CTest 3/3, main suite 486.51 seconds, Mermaid validation 35.40 seconds, total CTest 521.95 seconds.
+- Passed full VERIFY: `services\class-recovery\build.bat --test --snapshot-mode=verify`; CTest 3/3, main suite 508.92 seconds, Mermaid validation 36.50 seconds, total CTest 548.87 seconds. The VERIFY mode reconfigured vcpkg/CMake and rebuilt the class-recovery test modules in about three minutes before CTest.
+- Passed `git diff --check` (exit 0; Git emitted only configured LF-to-CRLF advisories). Final task worktree status has 346 modified paths, including 335 regenerated report baselines; `git diff --summary` reports zero renames and there are zero SQLite/event-store paths.
+
+### Performance and Process Reflection
+
+- V44 took about 35 minutes wall-clock from the 14:38 UTC implementation start through the 15:13 UTC final check. The first ~8 minutes were investigation; code/test edits took several minutes (estimate), and full validation plus waits used about 22 minutes. The initial build/filter attempt failed after about 2.5 minutes on a test compile error; two semantic runs exposed the fixture and assertion issues listed above, but their individual durations were not captured. The focused command ran five times total: one compile failure, two semantic failures, then two passes; the latest CTest phase took 0.13 seconds and its incremental rebuild about 10 seconds. The Mermaid validator ran three times total: standalone 37.97 seconds, REWRITE 35.40 seconds, and VERIFY 36.50 seconds. Full REWRITE ran once (CTest 521.95 seconds); full VERIFY ran once (about three minutes of reconfiguration/build plus CTest 548.87 seconds). `git diff --check` ran twice and passed. The report-edit/patch/path mistakes above consumed roughly one to two minutes (estimate). No agent, worktree conflict, rebase, or duplicated implementation occurred. The v44 identity bump intentionally updates 335 report baselines; the successful full VERIFY confirmed the snapshots match the new generation.
+
+### Final Outcome
+
+- V44 transitive affine-index projection is complete and validated: the three-function fixture, paired reports, corrected navigation, focused test, full REWRITE, full VERIFY, Mermaid parsing, and diff whitespace check all pass. The broader Program Semantic Model objective remains incomplete; P2/P4/P5/P8/P10/P11/P12 and other follow-up items recorded in the design plan remain open.
+

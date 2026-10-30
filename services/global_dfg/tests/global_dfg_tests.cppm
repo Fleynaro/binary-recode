@@ -5224,6 +5224,98 @@ TEST(GlobalDfgLocalGraph, KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnk
         << "Removing the only closed target removes the no-return proof and restores conservative fallthrough.";
 }
 
+/// Verifies call-free function batches update entry and returnability indexes from local facts only.
+/// Two identities at one address ensure the fast path preserves alias-aware no-return semantics and candidates.
+TEST(GlobalDfgServiceBatchPublication, CallFreeBatchesAppendEntryRowsAndApplyNoReturnDeltas) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t shared_entry = 0x9030U;
+    constexpr std::uint64_t caller_entry = 0x23f0U;
+
+    auto non_returning_alias = function_input(
+        "batch_append_nonreturning_alias", "ram", shared_entry,
+        {one_operation_instruction("batch_append_nonreturning_alias", "ram", shared_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", shared_entry, 8U)}),
+                                   branch_flow("ram", shared_entry))});
+    non_returning_alias.function.no_return = true;
+    auto returning_alias = function_input(
+        "batch_append_returning_alias", "ram", shared_entry,
+        {one_operation_instruction("batch_append_returning_alias", "ram", shared_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}),
+                                   return_flow())});
+
+    GlobalDfgServiceOptions options;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+    const std::array first_batch{non_returning_alias};
+    {
+        const auto published = service.build_functions(first_batch);
+        ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+        ASSERT_EQ(published->size(), 1U);
+    }
+    const std::array second_batch{returning_alias};
+    {
+        const auto published = service.build_functions(second_batch);
+        ASSERT_TRUE(published) << (published ? std::string{} : published.error().message);
+        ASSERT_EQ(published->size(), 1U);
+    }
+
+    const auto append_batch_count = std::ranges::count_if(spans.spans(), [](const auto& record) {
+        if (record.name != "global_dfg.service.build_functions")
+            return false;
+        return std::ranges::any_of(record.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<std::string>(&field.value);
+            return field.key == "recode.global_dfg.batch.function_index_update_strategy" && value &&
+                   *value == "append_only_entry_rows";
+        });
+    });
+    EXPECT_EQ(append_batch_count, 2)
+        << "Each call-free batch should append only its own function-entry rows instead of rescanning the catalog.";
+    const auto returnability_delta_count = std::ranges::count_if(spans.spans(), [](const auto& record) {
+        if (record.name != "global_dfg.service.build_functions")
+            return false;
+        return std::ranges::any_of(record.attributes, [](const telemetry::Field& field) {
+            const auto* value = std::get_if<std::int64_t>(&field.value);
+            return field.key == "recode.global_dfg.batch.returnability_entry_delta_count" && value && *value == 1;
+        });
+    });
+    EXPECT_EQ(returnability_delta_count, 2)
+        << "No-return additions and alias invalidation should be reported as local entry-summary deltas.";
+
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, shared_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "batch_append_alias_caller", "ram", caller_entry,
+        {one_operation_instruction("batch_append_alias_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", shared_entry, 8U)}),
+                                   call_flow),
+         one_operation_instruction("batch_append_alias_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}),
+                                   return_flow())});
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph) << (caller_graph ? std::string{} : caller_graph.error().message);
+    const auto call = std::ranges::find_if((*caller_graph)->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == shared_entry;
+    });
+    ASSERT_NE(call, (*caller_graph)->call_boundaries.end());
+    const auto call_targets = service.get_call_targets(call->id);
+    ASSERT_TRUE(call_targets) << (call_targets ? std::string{} : call_targets.error().message);
+    EXPECT_FALSE(call_targets->residual_unknown);
+    EXPECT_EQ(call_targets->functions.size(), 2U);
+    EXPECT_TRUE(std::ranges::find(call_targets->functions, non_returning_alias.function.key) !=
+                call_targets->functions.end());
+    EXPECT_TRUE(std::ranges::find(call_targets->functions, returning_alias.function.key) !=
+                call_targets->functions.end());
+    EXPECT_TRUE(std::ranges::any_of((*caller_graph)->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::normal && edge.destination.has_value();
+    })) << "A returning alias at the shared entry must remove the all-aliases no-return proof.";
+}
+
 /// Verifies store-backed services release Low P-code inputs yet can still rebuild callers after returnability changes.
 /// The zero-byte body cache forces the published caller to be reconstructed only from its immutable canonical record.
 TEST(GlobalDfgServiceBodyStore, RebuildsNoReturnDependentsWithoutRetainingInputs) {

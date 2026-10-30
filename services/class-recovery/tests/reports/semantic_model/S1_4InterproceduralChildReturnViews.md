@@ -7,8 +7,8 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v24-0c03e97ac229a47706144045beb85bcb7731a3697d424d0c0674a5e776de2011` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-2bb544265fd55fab1a486d26b8f3dd07ae2c5924cb2d0de8084d82d91b880073` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -571,4 +571,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **call_return_incomplete** at `s1_4_child_return_caller/V3` / context C6 / bits [0,32): Callee return binding includes an unresolved target, clobber, or execution path.
-- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `s1_4_choose_next_or_self/V4` / G9 / bits [0,64): An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands across every call hop. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `s1_4_choose_next_or_self/V4` / G9 / bits [0,64): An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.

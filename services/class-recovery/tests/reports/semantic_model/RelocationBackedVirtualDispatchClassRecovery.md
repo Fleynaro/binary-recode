@@ -7,8 +7,8 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-44f0d00956a8c298c3289203abef2ce0a130378d5132eeccfc41152754720e2b` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-4c27b87bc7a2eede4a523ae2e7046b4b4e816a5119ed83ed5bed6d27abcd8674` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -91,6 +91,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O4"])
   STATIC_FLOW_0_18["relocation_virtual_dispatch_caller/O1 / LOAD"]
   STATIC_FLOW_0_19["relocation_virtual_dispatch_caller/O2 / INT_ADD"]

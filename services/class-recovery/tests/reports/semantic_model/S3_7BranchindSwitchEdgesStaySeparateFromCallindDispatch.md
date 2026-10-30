@@ -7,8 +7,8 @@ A recovered local BRANCHIND switch reaches either one block with a real CALLIND 
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-branchind-versus-callind` |
-| Model identity | `psm-model-sha256-v24-a6d6373ee0c82794c6a49902fcf29845b10f4a8effdf92978107df1bb634a65f` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-43cc7ae541d425f8eb6dc6f048e1f1ed57d56fd0d1184a960c2535f7e48c2347` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

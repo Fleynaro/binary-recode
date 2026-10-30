@@ -1555,9 +1555,15 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
 
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
+    std::uint64_t successful_build_cancellation_polls{};
+    auto successful_build_policy =
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy();
+    successful_build_policy.is_cancelled = [&] {
+        ++successful_build_cancellation_polls;
+        return false;
+    };
     const auto model_result = semantic_service->build(
-        *global_dfg, "S2.10_optional_vtable_metadata_schemas",
-        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy(), source_manifest);
+        *global_dfg, "S2.10_optional_vtable_metadata_schemas", successful_build_policy, source_manifest);
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
@@ -1701,6 +1707,73 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
     const auto metadata_span = std::ranges::find(
         spans.spans(), "class_recovery.probe_virtual_table_metadata", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(metadata_span, spans.spans().end());
+    const auto metadata_poll_count_before_scan = std::ranges::find(
+        metadata_span->attributes,
+        "class_recovery.virtual_table_metadata.cancellation_poll_count_before_scan", &telemetry::Field::key);
+    ASSERT_NE(metadata_poll_count_before_scan, metadata_span->attributes.end());
+    const auto* metadata_poll_count_value = std::get_if<std::int64_t>(&metadata_poll_count_before_scan->value);
+    ASSERT_NE(metadata_poll_count_value, nullptr);
+    ASSERT_GE(*metadata_poll_count_value, 0);
+    EXPECT_LE(static_cast<std::uint64_t>(*metadata_poll_count_value), successful_build_cancellation_polls);
+    const auto successful_build_span = std::ranges::find(
+        spans.spans(), "class_recovery.build", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(successful_build_span, spans.spans().end());
+    const auto successful_poll_count_attribute = std::ranges::find(
+        successful_build_span->attributes, "class_recovery.cancellation_poll_count", &telemetry::Field::key);
+    ASSERT_NE(successful_poll_count_attribute, successful_build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&successful_poll_count_attribute->value), nullptr);
+    EXPECT_EQ(static_cast<std::uint64_t>(*std::get_if<std::int64_t>(&successful_poll_count_attribute->value)),
+              successful_build_cancellation_polls);
+
+    // Cancel at the first metadata-scan checkpoint. A one-shot callback is intentional: the build must return a
+    // cancellation error immediately instead of silently breaking the scan and later publishing an incomplete model.
+    const auto cancel_on_poll = static_cast<std::uint64_t>(*metadata_poll_count_value) + 1U;
+    std::uint64_t cancelled_build_poll_count{};
+    auto cancelled_build_policy =
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy();
+    cancelled_build_policy.is_cancelled = [&] {
+        ++cancelled_build_poll_count;
+        return cancelled_build_poll_count == cancel_on_poll;
+    };
+    telemetry::SpanCaptureScope cancellation_spans;
+    const auto cancelled_model = semantic_service->build(
+        *global_dfg, "S2.10_optional_vtable_metadata_schemas", cancelled_build_policy, source_manifest);
+    ASSERT_FALSE(cancelled_model);
+    EXPECT_EQ(cancelled_model.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_EQ(cancelled_build_poll_count, cancel_on_poll)
+        << "The one-shot cancellation must be observed on the first metadata-scan checkpoint.";
+    const auto cancelled_metadata_span = std::ranges::find(
+        cancellation_spans.spans(), "class_recovery.probe_virtual_table_metadata",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(cancelled_metadata_span, cancellation_spans.spans().end());
+    EXPECT_EQ(cancelled_metadata_span->outcome, "error");
+    EXPECT_TRUE(std::ranges::any_of(cancelled_metadata_span->attributes, [](const telemetry::Field& field) {
+        const auto* value = std::get_if<std::string>(&field.value);
+        return field.key == "recode.error.stage" && value != nullptr &&
+            *value == "cancelled_during_virtual_table_metadata_probe";
+    }));
+    const auto metadata_poll_count_at_cancel = std::ranges::find(
+        cancelled_metadata_span->attributes,
+        "class_recovery.virtual_table_metadata.cancellation_poll_count_at_cancel", &telemetry::Field::key);
+    ASSERT_NE(metadata_poll_count_at_cancel, cancelled_metadata_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&metadata_poll_count_at_cancel->value), nullptr);
+    EXPECT_EQ(static_cast<std::uint64_t>(*std::get_if<std::int64_t>(&metadata_poll_count_at_cancel->value)),
+              cancel_on_poll);
+    const auto cancelled_build_span = std::ranges::find(
+        cancellation_spans.spans(), "class_recovery.build", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(cancelled_build_span, cancellation_spans.spans().end());
+    EXPECT_EQ(cancelled_build_span->outcome, "error");
+    const auto cancelled_build_poll_count_attribute = std::ranges::find(
+        cancelled_build_span->attributes, "class_recovery.cancellation_poll_count", &telemetry::Field::key);
+    ASSERT_NE(cancelled_build_poll_count_attribute, cancelled_build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&cancelled_build_poll_count_attribute->value), nullptr);
+    EXPECT_EQ(static_cast<std::uint64_t>(*std::get_if<std::int64_t>(&cancelled_build_poll_count_attribute->value)),
+              cancel_on_poll);
+    EXPECT_TRUE(std::ranges::any_of(cancelled_build_span->attributes, [](const telemetry::Field& field) {
+        const auto* value = std::get_if<std::string>(&field.value);
+        return field.key == "recode.error.stage" && value != nullptr &&
+            *value == "cancelled_during_virtual_table_metadata_probe";
+    }));
     const auto captured_spans = spans.spans();
     const auto relocation_index_release = std::ranges::find(
         captured_spans, "class_recovery.release_consumed_relocation_probe_index",

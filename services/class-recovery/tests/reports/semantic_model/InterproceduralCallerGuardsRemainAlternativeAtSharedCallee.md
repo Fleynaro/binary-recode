@@ -7,8 +7,8 @@ Two functions call one shared callee with the same object argument under distinc
 | Item | Value |
 |---|---|
 | Program identity | `distinct-caller-guards-shared-callee-v1` |
-| Model identity | `psm-model-sha256-v24-7c763e48ce6aeeeb090ac00d85d4d140da34fb475611d00608256d080a9b4fd1` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-ba967dc1725378d7a678d7fe1fe296b7d46c41de2432e8635e4fa00d4900dba8` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

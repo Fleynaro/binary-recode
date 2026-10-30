@@ -2666,6 +2666,40 @@ TEST(RuntimeTelemetryTest, OperationIdentityIsStrongAndUniquelyGenerated) {
     EXPECT_NE(first, second);
 }
 
+/// Verifies exporter-free runs suppress production telemetry but preserve explicit bounded test capture.
+TEST(RuntimeTelemetryTest, TelemetryDisableSwitchKeepsOnlyExplicitCapture) {
+    telemetry::initialize("runtime-test");
+    if (!telemetry::telemetry_disabled())
+        GTEST_SKIP() << "Run this focused test with RECODE_DISABLE_TELEMETRY=1.";
+
+    EXPECT_FALSE(telemetry::enabled(telemetry::Severity::error, "telemetry"));
+    {
+        telemetry::Span production_span{"test.disabled.production_span"};
+        EXPECT_FALSE(production_span.valid());
+    }
+
+    telemetry::DiagnosticCaptureScope diagnostics;
+    telemetry::log_required(telemetry::Severity::warning, "telemetry", "captured without an exporter",
+                            std::array{telemetry::Field{"recode.test.capture", true}});
+    ASSERT_EQ(diagnostics.logs().size(), 1U);
+    EXPECT_EQ(diagnostics.logs().front().message, "captured without an exporter");
+
+    telemetry::SpanCaptureScope spans;
+    {
+        telemetry::Span captured_span{"class_recovery.test.disabled_capture", {}, telemetry::SpanKind::internal,
+                                       "class_recovery"};
+        ASSERT_TRUE(captured_span.valid());
+        captured_span.attribute("class_recovery.test.disabled_capture_marker", std::int64_t{1});
+    }
+    const auto completed = spans.snapshot_spans();
+    ASSERT_EQ(completed.size(), 1U);
+    EXPECT_EQ(completed.front().name, "class_recovery.test.disabled_capture");
+    EXPECT_TRUE(std::ranges::any_of(completed.front().attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.test.disabled_capture_marker" &&
+               std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) == 1;
+    }));
+}
+
 /// Verifies W3C extraction preserves the parent trace and independent operation identity.
 TEST(RuntimeTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContext) {
     const core::OperationId operation_id{"op_test_operation"};
@@ -2740,6 +2774,55 @@ TEST(RuntimeTelemetryTest, SpanCaptureSnapshotIncludesConcurrentWorkerCompletion
         return span.name.starts_with("test.concurrent_capture.worker_");
     });
     EXPECT_EQ(worker_span_count, worker_task_count);
+}
+
+/// Keeps large but bounded Class Recovery span summaries intact in the in-memory telemetry test seam.
+TEST(RuntimeTelemetryTest, SpanCaptureRetainsDetailedServiceSummaryBeyondLegacyLimit) {
+    telemetry::initialize("runtime-test");
+    telemetry::SpanCaptureScope capture;
+    constexpr std::size_t summary_attribute_count{192U};
+    {
+        telemetry::Span summary{"class_recovery.test.detailed_summary", {}, telemetry::SpanKind::internal,
+                                "class_recovery"};
+        ASSERT_TRUE(summary.valid());
+        for (std::size_t index = 0U; index < summary_attribute_count; ++index) {
+            summary.attribute(std::format("class_recovery.test.summary_attribute_{}", index),
+                              static_cast<std::int64_t>(index));
+        }
+    }
+
+    const auto completed_spans = capture.snapshot_spans();
+    const auto summary = std::ranges::find(completed_spans, "class_recovery.test.detailed_summary",
+                                           &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(summary, completed_spans.end());
+    ASSERT_EQ(summary->attributes.size(), summary_attribute_count);
+    EXPECT_TRUE(std::ranges::any_of(summary->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.test.summary_attribute_191" &&
+               std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) == 191;
+    })) << "The bounded test capture must retain the last row of a complete service-level summary.";
+}
+
+/// Verifies an explicit span-name allowlist preserves aggregate spans amid more than 4,096 unrelated spans.
+TEST(RuntimeTelemetryTest, SpanCaptureAllowlistSkipsUnselectedHighVolumeSpans) {
+    telemetry::initialize("runtime-test");
+    constexpr std::array<std::string_view, 1U> included_names{"test.filtered_capture.summary"};
+    telemetry::SpanCaptureScope capture{included_names};
+    constexpr std::size_t ignored_span_count{4097U};
+    for (std::size_t index = 0U; index < ignored_span_count; ++index) {
+        telemetry::Span ignored{std::format("test.filtered_capture.noise_{}", index)};
+        ASSERT_TRUE(ignored.valid());
+    }
+    {
+        telemetry::Span summary{"test.filtered_capture.summary"};
+        ASSERT_TRUE(summary.valid());
+        summary.attribute("test.filtered_capture.marker", std::int64_t{1});
+    }
+
+    const auto captured = capture.snapshot_spans();
+    ASSERT_EQ(captured.size(), 1U);
+    EXPECT_EQ(captured.front().name, "test.filtered_capture.summary");
+    EXPECT_EQ(capture.truncated_span_count(), 0U)
+        << "Spans excluded by the explicit allowlist must not consume capacity or count as truncation.";
 }
 
 /// Verifies test-only mandatory-log and typed-event capture stay bounded and report every omitted record.

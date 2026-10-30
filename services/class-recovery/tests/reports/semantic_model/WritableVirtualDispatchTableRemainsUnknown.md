@@ -7,8 +7,8 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-a60469675ec731cbbbeb2c6c5f2b768b072f7f2b51c3e7b7b51f2d9769e8678d` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-f1953bb25842c8b84675e2e8853afaa50b1a2cb1c72fd0c83621c615a2331a67` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
 | Completeness | partial |
@@ -89,6 +89,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O4"])
   STATIC_FLOW_0_18["relocation_virtual_dispatch_caller/O1 / LOAD"]
   STATIC_FLOW_0_19["relocation_virtual_dispatch_caller/O2 / INT_ADD"]

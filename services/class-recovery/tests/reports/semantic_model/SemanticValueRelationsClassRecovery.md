@@ -7,8 +7,8 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Item | Value |
 |---|---|
 | Program identity | `automatic-value-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-6d5b14cd5b82e16fd8553399a7518758d7671186c952ada7830465f8bc6ec508` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-29a298ea041e00c9abe3dacf91541bfa68f8bb07e40032fa5d8efb477b491957` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

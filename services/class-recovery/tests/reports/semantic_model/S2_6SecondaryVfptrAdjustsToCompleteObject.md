@@ -7,8 +7,8 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v24-45b341910412324240c456a07cc8977e673e8d038b211517edbc0f51d5d21584` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-bdad08e25398a26f475986d4f71d5555e7aeb231efcfbc19be1347b152fb22ab` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -114,6 +114,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F3/O10"])
   STATIC_FLOW_0_32["complete_object_secondary_dispatch/O1 / STORE"]
   STATIC_FLOW_0_37["complete_object_secondary_dispatch/O6 / LOAD"]

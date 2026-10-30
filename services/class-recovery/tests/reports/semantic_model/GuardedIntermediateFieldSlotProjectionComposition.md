@@ -7,8 +7,8 @@ A type==1 writer calls a type==1 guarded relay and may constrain the leaf reader
 | Item | Value |
 |---|---|
 | Program identity | `guarded-intermediate-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-f3c552dad8b22ea9973513a8aa180c3f65ed48268c7f2de893568d17522bbd0d` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-2c7bb9954cd1d56ba2908e0d5b2c7a0fe09a88887d148f0f54906d014b2b8bdd` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -805,7 +805,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `shared_guard_projection_callee/V2` / G3: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands across every call hop. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
+- **guarded_interprocedural_field_slot_type_constraint_unsupported** at `shared_guard_projection_callee/V2` / G3: An exact projected field crosses a function-local guard that the complete typed caller context does not prove after rebasing exact field operands and full-width scalar ABI operands across every call hop. Scalar argument mappings must be unique for the exact callsite and invocation context. Field and call-boundary provenance remain available, but field-slot type compatibility is withheld.
 
 ## Matching discriminator guards compose across the relay
 

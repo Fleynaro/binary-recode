@@ -7,8 +7,8 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Item | Value |
 |---|---|
 | Program identity | `xmm-field-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-12242cf436c579145c30dba6daaa2367a962a9b29d4143009f59b67f3baad346` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-82cca3b6f46f73763972e35b8d2ceeb6e8f585be6e281b8f7f54eb0a0e219f13` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

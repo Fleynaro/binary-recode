@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v24-c03409e23e6e313b5309f156adb739d794d6835dfac69045b71257de59d499fe` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-63fdf694a9cadde441eca60c08444f161ae6d67e410ff014c6be669116eaa51c` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -84,6 +84,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O13"])
   STATIC_FLOW_0_15["late_may_target_driver/O2 / STORE"]
   STATIC_FLOW_0_20["late_may_target_driver/O7 / LOAD"]

@@ -28,6 +28,7 @@ module;
 #include <opentelemetry/sdk/trace/batch_span_processor.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
 #include <opentelemetry/trace/context.h>
+#include <opentelemetry/trace/noop.h>
 #include <opentelemetry/trace/propagation/http_trace_context.h>
 #include <opentelemetry/trace/provider.h>
 #include <opentelemetry/trace/scope.h>
@@ -118,6 +119,10 @@ class SpanCaptureScope final {
 public:
     /// Installs a new capture and restores the enclosing capture when destroyed.
     SpanCaptureScope();
+
+    /// Installs a bounded capture for only the named span types, avoiding unrelated high-volume child spans.
+    /// @param included_span_names Exact span names to retain; filtered spans do not consume the capture cap.
+    explicit SpanCaptureScope(std::span<const std::string_view> included_span_names);
 
     /// Restores the previous capture without changing records already observed.
     ~SpanCaptureScope();
@@ -412,6 +417,10 @@ private:
 /// working directory. Explicit process environment variables take precedence over this file.
 void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
 
+/// Reports whether process-wide telemetry exporters and production emission were disabled at initialization.
+/// @return True when RECODE_DISABLE_TELEMETRY selected the exporter-free mode.
+[[nodiscard]] bool telemetry_disabled() noexcept;
+
 /// Flushes and shuts down configured exporters before process exit.
 void shutdown() noexcept;
 
@@ -590,6 +599,8 @@ struct DotEnvLoggingConfiguration {
     std::optional<std::string> global_level;
     /// Optional per-component severity overrides parsed from the local dotenv file.
     std::optional<std::string> component_levels;
+    /// Optional telemetry-exporter switch parsed from the local dotenv file.
+    std::optional<std::string> disable_telemetry;
 };
 
 /// Removes surrounding ASCII whitespace without modifying the source buffer.
@@ -604,9 +615,25 @@ struct DotEnvLoggingConfiguration {
     return value.substr(first, last - first + 1U);
 }
 
-/// Loads bounded logging keys from a local dotenv file without importing unrelated or secret settings.
+/// Parses the documented true spellings of a boolean environment switch without locale-sensitive conversions.
+/// @param value Environment setting after dotenv quote removal and whitespace trimming.
+/// @return True only for `1`, `true`, `yes`, or `on`, case-insensitively; all other values keep telemetry enabled.
+[[nodiscard]] bool parse_disable_switch(std::string_view value) noexcept {
+    value = trim_ascii(value);
+    const auto equals = [value](std::string_view expected) {
+        return value.size() == expected.size() &&
+               std::equal(value.begin(), value.end(), expected.begin(), [](unsigned char actual, unsigned char wanted) {
+                   if (actual >= 'A' && actual <= 'Z')
+                       actual = static_cast<unsigned char>(actual + ('a' - 'A'));
+                   return actual == wanted;
+               });
+    };
+    return value == "1" || equals("true") || equals("yes") || equals("on");
+}
+
+/// Loads bounded telemetry settings from a local dotenv file without importing unrelated or secret settings.
 /// @param preferred_file Executable-adjacent dotenv path, or empty to start from the current working directory.
-/// @return The last valid values for RECODE_LOG_LEVEL and RECODE_LOG_LEVELS, if present.
+/// @return The selected RECODE_LOG_LEVEL, RECODE_LOG_LEVELS, and RECODE_DISABLE_TELEMETRY values, if present.
 [[nodiscard]] DotEnvLoggingConfiguration
 read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
     std::vector<std::filesystem::path> candidates;
@@ -652,7 +679,7 @@ read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
                 ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\'')))
                 value = value.substr(1U, value.size() - 2U);
             if (value.size() > 4096U) {
-                if (key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS")
+                if (key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS" || key == "RECODE_DISABLE_TELEMETRY")
                     std::cerr << "ReCode telemetry ignored an oversized logging setting in .env.\n";
                 continue;
             }
@@ -662,6 +689,9 @@ read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
                 configuration.global_level = std::string(value);
             else if (key == "RECODE_LOG_LEVELS" && (candidate_index == 0U || !configuration.component_levels))
                 configuration.component_levels = std::string(value);
+            else if (key == "RECODE_DISABLE_TELEMETRY" &&
+                     (candidate_index == 0U || !configuration.disable_telemetry))
+                configuration.disable_telemetry = std::string(value);
         }
     }
     return configuration;
@@ -702,6 +732,8 @@ struct State {
     std::shared_ptr<SdkInternalLogHandler> sdk_internal_log_handler;
     /// Tracer used to create spans for runtime operations.
     otel::nostd::shared_ptr<otel::trace::Tracer> tracer;
+    /// No-op tracer used only when disabled telemetry still has an explicit bounded test capture.
+    otel::nostd::shared_ptr<otel::trace::Tracer> capture_tracer;
     /// Logger used to emit structured runtime records.
     otel::nostd::shared_ptr<otel::logs::Logger> logger;
     /// Meter used to construct stable operation counters and duration histograms.
@@ -724,6 +756,8 @@ struct State {
     std::unordered_map<std::string, Severity> component_levels;
     /// Service identity attached to exported telemetry resources.
     std::string service_name;
+    /// Whether providers and production telemetry emission were disabled before exporter startup.
+    bool telemetry_disabled{};
     /// Minimum log severity used when no component-specific override exists.
     Severity global_level{Severity::info};
     /// Optional configured threshold for a WARN on a pathological decompiler stage.
@@ -792,10 +826,34 @@ struct DiagnosticCaptureBuffer final {
 struct SpanCaptureBuffer final {
     /// Protects records when nested or parallel work completes spans concurrently.
     mutable std::mutex mutex;
+    /// Optional exact-name allowlist keeps high-volume tests focused on requested aggregate spans.
+    std::vector<std::string> included_span_names;
+    /// Distinguishes an explicit empty allowlist from the default capture-everything behavior.
+    bool filter_span_names{};
     /// Completed spans retained before the fixed cap is reached.
     std::vector<CapturedSpanRecord> spans;
     /// Records omitted after reaching the global cap or after an allocation failure.
     std::size_t truncated_span_count{};
+
+    /// Captures every span until the fixed record limit is reached.
+    SpanCaptureBuffer() = default;
+
+    /// Owns a bounded span-name allowlist for the lifetime of this capture.
+    /// @param names Exact names selected by the test scope.
+    explicit SpanCaptureBuffer(const std::span<const std::string_view> names) : filter_span_names{true} {
+        included_span_names.reserve(names.size());
+        for (const auto name : names)
+            included_span_names.emplace_back(name);
+    }
+
+    /// Reports whether the completed span passes the optional exact-name filter.
+    /// @param name Span name being completed.
+    /// @return Whether the span should consume one of this scope's bounded records.
+    [[nodiscard]] bool includes(std::string_view name) const noexcept {
+        return !filter_span_names || std::ranges::any_of(included_span_names, [name](const std::string& included) {
+            return name == included;
+        });
+    }
 
     /// Appends one completed span while enforcing the test-only capture cap.
     /// @param name Stable instrumentation span name.
@@ -805,6 +863,8 @@ struct SpanCaptureBuffer final {
     void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
                       std::span<const Field> attributes) noexcept {
         constexpr std::size_t maximum_captured_spans = 4096U;
+        if (!includes(name))
+            return;
         const std::scoped_lock lock(mutex);
         if (spans.size() >= maximum_captured_spans) {
             if (truncated_span_count != (std::numeric_limits<std::size_t>::max)())
@@ -1307,9 +1367,11 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
             *existing = std::move(field);
             return;
         }
-        // Program Semantic Model build spans expose many aggregate counters; keep the test seam bounded while
-        // retaining enough of that service-level summary for assertions on its late-stage diagnostics.
-        constexpr std::size_t maximum_captured_attributes_per_span = 128U;
+        // Program Semantic Model spill spans expose one bounded aggregate per compact table family. Keep the
+        // test seam bounded, but allow the complete service summary (currently about 160 attributes) to survive.
+        // The production SDK provider uses SpanLimits::NoLimits unless configured otherwise, so this is a test
+        // capture bound rather than an exported-span truncation policy.
+        constexpr std::size_t maximum_captured_attributes_per_span = 256U;
         if (span.captured_attributes.size() >= maximum_captured_attributes_per_span)
             return;
         span.captured_attributes.push_back(std::move(field));
@@ -1565,6 +1627,14 @@ SpanCaptureScope::SpanCaptureScope() {
     active_span_capture_state = state_;
 }
 
+/// Installs a capture with an exact-name allowlist for bounded high-volume diagnostics.
+/// @param included_span_names Exact span names retained by this scope.
+SpanCaptureScope::SpanCaptureScope(const std::span<const std::string_view> included_span_names) {
+    previous_state_ = active_span_capture_state;
+    state_ = std::make_shared<SpanCaptureBuffer>(included_span_names);
+    active_span_capture_state = state_;
+}
+
 /// Restores the enclosing buffer while queued snapshots retain a safe shared lifetime.
 SpanCaptureScope::~SpanCaptureScope() {
     if (active_span_capture_state == state_)
@@ -1663,7 +1733,11 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
         return;
     initialize("recode-backend");
     auto& current = state();
-    if (!current.tracer)
+    const bool capture_only = current.telemetry_disabled && active_span_capture_state != nullptr;
+    if (current.telemetry_disabled && !capture_only)
+        return;
+    const auto tracer = current.telemetry_disabled ? current.capture_tracer : current.tracer;
+    if (!tracer)
         return;
 
     const core::OperationId effective_id = operation_id.empty() ? active_operation_id() : operation_id;
@@ -1700,7 +1774,7 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
             options.kind = otel::trace::SpanKind::kServer;
             break;
     }
-    span_state->span = current.tracer->StartSpan(otel_view(name), options);
+    span_state->span = tracer->StartSpan(otel_view(name), options);
     if (!span_state->span)
         return;
     span_state->scope = std::make_unique<otel::trace::Scope>(span_state->span);
@@ -2045,12 +2119,20 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             const auto dotenv = read_dotenv_logging_configuration(environment_file);
             const char* process_level = std::getenv("RECODE_LOG_LEVEL");
             const char* process_levels = std::getenv("RECODE_LOG_LEVELS");
+            const char* process_disable_telemetry = std::getenv("RECODE_DISABLE_TELEMETRY");
             const auto configured_level = process_level != nullptr ? std::string_view{process_level}
                                           : dotenv.global_level    ? std::string_view{*dotenv.global_level}
                                                                    : std::string_view{};
             const auto configured_levels = process_levels != nullptr ? std::string_view{process_levels}
                                            : dotenv.component_levels ? std::string_view{*dotenv.component_levels}
                                                                      : std::string_view{};
+            std::optional<std::string_view> configured_disable_telemetry;
+            if (process_disable_telemetry != nullptr)
+                configured_disable_telemetry = std::string_view{process_disable_telemetry};
+            else if (dotenv.disable_telemetry)
+                configured_disable_telemetry = std::string_view{*dotenv.disable_telemetry};
+            current.telemetry_disabled = configured_disable_telemetry &&
+                                         parse_disable_switch(*configured_disable_telemetry);
             const std::string_view global_level_source = process_level != nullptr ? "process_environment"
                                                          : dotenv.global_level    ? "dotenv"
                                                                                   : "default";
@@ -2067,6 +2149,15 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
             std::string service_name(default_service_name);
             if (const char* configured = std::getenv("OTEL_SERVICE_NAME"); configured != nullptr && *configured != '\0')
                 service_name = configured;
+            current.service_name = service_name;
+            if (current.telemetry_disabled) {
+                // The explicit test capture still needs a Span object to collect attributes, but must not start an
+                // exporter-backed SDK, emit production spans, or generate SDK retry warnings.
+                const otel::nostd::shared_ptr<otel::trace::TracerProvider> no_op_provider{
+                    new otel::trace::NoopTracerProvider{}};
+                current.capture_tracer = no_op_provider->GetTracer("recode.runtime", "");
+                return;
+            }
             // `service.version` remains the product release; the exact source build is separate resource metadata.
             const std::string service_version{RECODE_BUILD_VERSION};
             const std::string environment = "development";
@@ -2079,7 +2170,6 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
                 {"recode.build.configuration", std::string{RECODE_BUILD_CONFIGURATION}}};
             if (const char* attributes = std::getenv("OTEL_RESOURCE_ATTRIBUTES"); attributes != nullptr)
                 parse_resource_attributes(attributes, resource_attributes);
-            current.service_name = service_name;
             const auto resource = otel::sdk::resource::Resource::Create(resource_attributes);
 
             // Install the SDK-supported internal diagnostic hook before constructing providers so asynchronous
@@ -2252,6 +2342,17 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
         std::cerr << "ReCode telemetry initialization failed; analysis will continue: " << error.what() << '\n';
     } catch (...) {
         std::cerr << "ReCode telemetry initialization failed; analysis will continue.\n";
+    }
+}
+
+/// Returns whether exporter construction was disabled before telemetry provider startup.
+/// @return True when RECODE_DISABLE_TELEMETRY selected the exporter-free mode.
+bool telemetry_disabled() noexcept {
+    try {
+        initialize("recode-backend");
+        return state().telemetry_disabled;
+    } catch (...) {
+        return false;
     }
 }
 

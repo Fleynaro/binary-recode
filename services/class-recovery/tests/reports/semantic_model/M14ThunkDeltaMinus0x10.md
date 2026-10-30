@@ -7,8 +7,8 @@ A receiver is adjusted by -0x10 and then advanced by +0x20 before a field read. 
 | Item | Value |
 |---|---|
 | Program identity | `m14-thunk-delta-mutation-v1` |
-| Model identity | `psm-model-sha256-v24-efc3e974c27ec1aeca76294a86542b880d8bf49d00d9e8e3c626b6f986d63b79` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-e3832de9c25eced41555cd95943c7da4f7be8b1129a1f9da3bbe94be1910d714` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

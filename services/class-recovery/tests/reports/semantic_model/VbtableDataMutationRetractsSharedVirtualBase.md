@@ -7,8 +7,8 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v24-d4714c5c298bd4ae16b459702456f3e6cb044be5f94e0103f5e75fe48b8a2b51` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-6f338c6a94316cf078afc272ea30421a8f8dcfe2dbf3026bb381b4b585230bcb` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
@@ -114,6 +114,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O26"])
   STATIC_FLOW_0_0["vbtable_diamond_shared_virtual_base/O1 / COPY"]
   STATIC_FLOW_0_2["vbtable_diamond_shared_virtual_base/O3 / INT_ADD"]

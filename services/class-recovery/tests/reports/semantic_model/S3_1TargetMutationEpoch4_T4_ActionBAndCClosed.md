@@ -7,8 +7,8 @@ S3.1 stage T4_ActionBAndCClosed: T4 closes the same {action_B, action_C} set; bo
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-c4e79ba6b84cc4dfeffbb37ddab8e933c03c648d57a58529e8897a7fd835f417` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-0e3e5968859e80c3df6799540bd3abae296feb516467e34ac09c0a5fac24924b` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -58,6 +58,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O8"])
   STATIC_TARGET_0_0(["ram:0xe31200"])
   STATIC_TARGET_0_0 --> STATIC_CALL_0

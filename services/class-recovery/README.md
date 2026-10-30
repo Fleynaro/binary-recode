@@ -371,6 +371,32 @@ When a Low P-code operand's exact storage equals the associated SSA input/output
 omits that duplicate `StorageLocation`; the per-operation side bitmap records the verified equivalence. Identity and
 packed-operand logic read the exact storage from the SSA value, while any mismatched or missing source mapping retains
 the original P-code descriptors. Handoff telemetry reports elided rows and avoided input-vector capacity.
+Detached operations use compact `FunctionWorkOperation` rows rather than copying the public operation row's two
+heap-owning input vectors. Ordered SSA input IDs and any retained nonredundant P-code storage inputs live in two
+contiguous projection-owned arenas; each operation carries immutable spans into those arenas. The arenas reserve their
+complete payload before spans are assigned, and the projection is noncopyable/nonmovable so those views cannot be
+invalidated by relocating their owner. Handoff telemetry reports flattened operand counts, removed per-operation
+vector allocations, fixed row bytes reduced, and retained arena capacities. The 10,000-function density fixture checks
+that all 500,000 operation inputs survive this representation and are consumed by the complete semantic build. The
+Global DFG builder selects only instructions in the owning function entry address space, so each detached operation
+stores only its 64-bit instruction offset; the full address is reconstructed from the function key for durable
+identity and content fingerprints. Projection checks this address-space invariant before dropping the repeated
+address-space field. The density sample measures 288-byte public operation rows and 240-byte projected rows, or
+24,000,000 fewer fixed row bytes for 500,000 operations (16,000,000 bytes come from repeated address-space objects
+embedded in those rows). This is a row-payload reduction, not a whole-build RSS claim.
+Detached memory-access rows also replace their owning `may_reach_accesses` vector with an immutable span into a
+projection-owned predecessor-ID arena. The ordered immediate-predecessor chain is preserved, so transitive memory
+reachability remains queryable while the detached projection avoids one separately allocated predecessor vector per
+nonempty row. The routine L7 fixture measured 200-byte public rows versus 192-byte projected rows, 8,000 fewer fixed
+row bytes across 1,000 accesses, and 900 predecessor IDs in a 7,200-byte arena; this is 800 fewer row-plus-ID payload
+bytes before allocator bookkeeping, while avoiding 900 per-access allocations in the detached copy. The public source
+graph still owns its original vectors during handoff, and the sample does not prove a whole-build RSS reduction.
+Detached SSA value rows use the private 248-byte `FunctionWorkValue` representation instead of copying 288-byte
+`GlobalDfgValue` rows. Ordered input IDs and PHI incoming-edge IDs use projection-owned flat arenas; the duplicated
+reverse `uses` adjacency is omitted because Class Recovery derives consumers from operation inputs. The density test
+accounts for 20,000,000 fewer fixed row bytes across 500,000 values, while `PhiEdgeAlternativesDoNotMergeObjects`
+checks that nonempty PHI input and incoming-edge spans remain exact. This row-size saving does not establish a matching
+whole-process RSS reduction: arena contents and allocator/build-stage costs must be measured separately.
 After local CFG lifetime epochs are projected, the build releases every copied basic block and its nested instruction,
 operation-membership, predecessor, and successor vectors before memory-state and packed-flow analysis. The
 `class_recovery.release_consumed_cfg_blocks` span reports released row counts and a vector-capacity-only byte
@@ -592,6 +618,10 @@ canonicalization, then moved into the model after graph identities are precomput
 the existing function-work resolver use that durable copy for later interprocedural anchors. The handoff span/log report
 module-row parity, source vector capacity, and zero remaining staging modules rather than retaining a duplicate manifest
 through the whole-program passes.
+The machine-data, graph-handoff, durable-identity, CFG-release, and type-seeding spans close at their individual stage
+boundaries. The representative-density regression sums six sequential stages and checks that they remain shorter than
+the enclosing build span, preventing a late RAII destructor from making an earlier stage appear to take the entire
+remaining build duration.
 After graph-backed stages finish, only the sorted unique-space alpha slots remain needed from `FunctionWork`. Their
 rows already occupy one shared flat arena, so the builder copies fixed begin/count descriptors into a compact
 index-preserving directory and releases the larger `FunctionWork` backing array before guard normalization. Its
@@ -642,6 +672,10 @@ available to service clients; automatic runtime registration remains outside thi
   build policy, query APIs, and persistence boundaries.
 - Build cancellation is polled inside large semantic-use scans every 256 operation, field, or relation rows. A
   cancelled staging model is discarded; the use-observation span records the exact stage and bounded scan counts.
+- The whole-program build routes its cancellation checks and cancellation-aware helper stages through one counted
+  probe. Optional virtual-table metadata discovery polls at target, slot-read, and address-point boundaries; a request
+  there returns a typed cancellation error instead of silently publishing a model with a partially scanned metadata
+  set. Build and metadata-probe spans expose the poll count and exact cancellation stage.
 - [Source modules](src/README.md) document the service implementation and its relation to Global DFG.
 - [Tests](tests/README.md) document unit and whole-program fixture coverage. The S1.11 affine-array case combines a
   16-byte shift-scaled record, an exact strength-reduced 20-byte stride, a wrapped-shift negative case, a
@@ -692,6 +726,12 @@ they seed only the build's query overlay and never mutate Global DFG's shared ta
 can widen a seeded candidate set and reopens a seeded closed row if it finds an omitted address. The selected target
 facts and residual status are retained in the immutable model's indirect-call table, while the build policy remains
 focused on bounded computation controls.
+Before the build installs its private target overlay, it imports explicit service-wide producer rows from the pinned
+Global DFG snapshot using body-free indexed callsite lookups. This preserves targets already published by other
+analysis producers while keeping later PSM feedback isolated; explicit `initial_analysis_call_targets` rows override
+the imported row for the same callsite. A caller-supplied query overlay remains isolated and is not merged with the
+shared producer registry. The import work is linear in staged indirect callsites, bounded by `maximum_work_items`,
+and retains only callsites with an explicit or resolved target row.
 
 `ClassRecoveryBuildPolicy::external_callback_relation_contracts` supports selected asynchronous callback lifecycles
 across opaque registration and dispatch calls. It validates exact callsite graph references, ABI storage slices, and
@@ -815,6 +855,29 @@ modeled yet.
 Rule set v39 discovers ABI register formals that are only forwarded through direct-call relays, even when the relay has
 no local P-code read of that register; it materializes the existing implicit-entry-port fact and derives call-argument
 bindings from the bounded reverse demand chain.
+Rule set v42 rebases callee-local affine field indexes through one exact full-width call-argument relation from the
+same callsite, invocation context, and guard. Missing or competing actual bindings withhold the caller field view and
+record a frontier rather than leaking a function-local occurrence into caller coordinates. Its sorted scratch index
+stores 16-byte relation handles, is capped at 4,000,000 rows (64 MiB payload at the cap, excluding vector allocator
+slack), and is released after field projection; span and structured-log fields report candidate/substituted/unresolved
+counts, capacity, and release state. This adds caller-relative affine coordinate evidence only; it proves neither
+index-value equality nor object identity.
+Rule set v43 extends affine-index normalization to a single scalar source plus a nonnegative constant when every
+intermediate unsigned P-code range proves that no wrap or truncation occurs. For example, a 32-bit formal explicitly
+zero-extended to 64 bits and incremented by one projects as the original caller index with one element-stride added
+to the field offset. A same-width `i + 1`, mixed-source expression, or negative coefficient remains an opaque local
+coordinate; the service does not silently assume an index-range guard.
+Rule set v44 carries that checked affine form across successive direct-call field projections. If an intermediate
+function passes `index + 1` to a leaf, the leaf field first retains that computed actual in the relay view; the next
+projection resolves the expression to the relay's scalar formal, multiplies the existing byte stride by its affine
+coefficient, and adds the checked constant contribution to the caller-relative field offset. Equal-width COPY/CAST
+wrappers remain transparent only when their bit-vector range is unchanged. Missing scalar bindings and signed-stride
+overflow keep the field local and publish a structured frontier. An aggregate span/log reports successful affine
+expansions and rejected overflow cases; no exact-value or object-identity relation is added.
+Rule set v45 allows scalar guard rebasing to match a same-width local COPY/CAST through its existing exact-value group,
+after exact interprocedural argument substitutions. Constants keep canonical identity; computed, sliced, extended, or
+unknown-width values do not become aliases. This changes derived guarded constraints, so new snapshots use v45 while
+older snapshots retain their original rule vocabulary and migration behavior.
 This bounded derivation scans at most 2,000,000 call-binding relation rows, stores at most 1,000,000 16-byte tuples, and
 canonicalizes at most 1,000,000 64-bit guard tokens. Container overhead is additional; exhausting a cap records an
 incomplete frontier. These

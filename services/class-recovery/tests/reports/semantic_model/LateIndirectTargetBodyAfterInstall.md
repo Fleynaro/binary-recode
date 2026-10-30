@@ -7,8 +7,8 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v24-28df42636354d939edaa14c85060e2c428c9b62aece088af3999746c0b87fae9` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-91424aa916b9ab0f83ba3ac012c55f16356d5a39ca26cbff4c5d18f4772fb42b` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -54,6 +54,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O2"])
   STATIC_FLOW_0_0["late_body_dispatch_caller/O1 / COPY"]
   STATIC_FLOW_0_1["late_body_dispatch_caller/O2 / CALLIND"]

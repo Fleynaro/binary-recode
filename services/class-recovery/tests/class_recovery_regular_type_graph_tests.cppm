@@ -9,6 +9,8 @@ export module recode.service.class_recovery.regular_type_graph_tests;
 
 import std;
 import recode.core.abi_calling_convention;
+import recode.core.address;
+import recode.core.address_space;
 import recode.core.contracts.class_recovery;
 import recode.core.contracts.global_dfg;
 import recode.core.pcode_opcode;
@@ -22,11 +24,15 @@ import global_dfg.test_support;
 namespace recode::services::class_recovery::regular_type_graph_tests {
 
 using namespace recode::core::contracts;
+using recode::core::Address;
+using recode::core::AddressSpaceId;
 using recode::core::PcodeOpcode;
 namespace telemetry = recode::runtime::telemetry;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
+using recode::services::global_dfg::tests::conditional_flow;
 using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::memory_space;
 using recode::services::global_dfg::tests::microsoft_x64_test_profile;
 using recode::services::global_dfg::tests::one_operation_instruction;
@@ -234,6 +240,52 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Builds an array-element caller that guards the element discriminator before passing that exact element to a helper.
+/// @param name Stable caller function name that scopes Low P-code and guard identities.
+/// @param entry Caller code address used for unique-space identities.
+/// @param callee_entry Direct target address of the shared field reader.
+/// @param tag_value Discriminator constant required before the helper call.
+/// @return A Low-P-code caller that computes `items[(uint64_t)index + 1]`, reads its tag, and calls with that element.
+/// @invariants The guard field and call receiver share the exact affine element pointer and index occurrence.
+[[nodiscard]] GlobalDfgFunctionInput guarded_array_element_caller_fixture(
+    std::string name, std::uint64_t entry, std::uint64_t callee_entry, std::uint32_t tag_value) {
+    const auto items = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto widened_index = storage("unique", entry + 0x200U, 8U);
+    const auto next_index = storage("unique", entry + 0x208U, 8U);
+    const auto element = storage("unique", entry + 0x100U, 8U);
+    const auto tag_address = storage("unique", entry + 0x108U, 8U);
+    const auto tag = storage("unique", entry + 0x110U, 4U);
+    const auto condition = storage("unique", entry + 0x118U, 1U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_zext, widened_index, {index})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, next_index, {widened_index, storage("const", 1U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::ptradd, element, {items, next_index, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::int_add, tag_address, {element, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::load, tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::int_equal, condition, {tag, storage("const", tag_value, 4U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 8U, 8U), condition}),
+            recode::services::global_dfg::tests::conditional_flow("ram", entry + 8U)),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::copy, items, {element})),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Builds a guarded caller that writes a value to +0x10 and then passes the same object to a shared field reader.
 /// @param name Stable function name that scopes the caller's guard and SSA occurrences.
 /// @param entry Caller code and unique-space identity.
@@ -415,6 +467,261 @@ using recode::services::global_dfg::tests::storage;
             operation(PcodeOpcode::copy, receiver, {indexed_receiver})),
         one_operation_instruction(name, "ram", entry + 4U,
             operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds a helper that receives an object pointer and a separate scalar index, then reads one array field.
+/// @param entry Function entry address used by Low P-code and unique-space identities.
+/// @param add_one When true, computes the scalar expression `index + 1` before applying PTRADD.
+/// @param widen_before_add When true, zero-extends the 32-bit index before adding in 64 bits; false leaves possible
+///        32-bit unsigned wrap in the expression.
+/// @return A two-argument helper whose field address is `receiver + index * 0x20 + 8`, optionally with `index + 1`.
+/// @invariants The index is a function-local RDX formal and is not folded into the receiver pointer.
+[[nodiscard]] GlobalDfgFunctionInput affine_scalar_index_callee_fixture(std::uint64_t entry,
+                                                                         bool add_one = false,
+                                                                         bool widen_before_add = true) {
+    const std::string name{"affine_scalar_index_field_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto wide_index = storage("unique", entry + 0x100U, 8U);
+    const auto adjusted_index = storage("unique", entry + 0x108U, widen_before_add ? 8U : 4U);
+    const auto element = storage("unique", entry + (add_one ? 0x110U : 0x100U), 8U);
+    const auto field_address = storage("unique", entry + (add_one ? 0x118U : 0x108U), 8U);
+    const auto field_value = storage("unique", entry + (add_one ? 0x120U : 0x110U), 4U);
+    std::vector<recode::core::Instruction> instructions;
+    if (add_one && widen_before_add) {
+        instructions.push_back(one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_zext, wide_index, {index})));
+        instructions.push_back(one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, adjusted_index, {wide_index, storage("const", 1U, 8U)})));
+    } else if (add_one) {
+        instructions.push_back(one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, adjusted_index, {index, storage("const", 1U, 4U)})));
+    }
+    const auto first_non_index_instruction = add_one ? (widen_before_add ? 2U : 1U) : 0U;
+    instructions.push_back(one_operation_instruction(name, "ram", entry + first_non_index_instruction,
+        operation(PcodeOpcode::ptradd, element,
+                  {receiver, add_one ? adjusted_index : index, storage("const", 0x20U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + first_non_index_instruction + 1U,
+            operation(PcodeOpcode::int_add, field_address,
+                      {element, storage("const", 0x08U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + first_non_index_instruction + 2U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + first_non_index_instruction + 3U,
+        operation(PcodeOpcode::return_op, std::nullopt, {field_value}), return_flow()));
+    return function_input(name, "ram", entry, std::move(instructions));
+}
+
+/// Builds a reader whose payload access is guarded by the discriminator at the same affine array element.
+/// @param entry Function entry address used for Low P-code and unique-space identities.
+/// @return Helper reading `base[index].payload` only when `base[index].tag == 1`.
+/// @invariants Guard, receiver, and index remain function-local until exact call-route projection.
+[[nodiscard]] GlobalDfgFunctionInput guarded_affine_array_payload_reader_fixture(std::uint64_t entry) {
+    const std::string name{"guarded_affine_array_payload_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto element = storage("unique", entry + 0x100U, 8U);
+    const auto tag_address = storage("unique", entry + 0x108U, 8U);
+    const auto tag = storage("unique", entry + 0x110U, 4U);
+    const auto condition = storage("unique", entry + 0x118U, 1U);
+    const auto payload_address = storage("unique", entry + 0x120U, 8U);
+    const auto payload = storage("unique", entry + 0x128U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::ptradd, element,
+                      {receiver, index, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, tag_address, {element, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, condition, {tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), condition}),
+        }, conditional_flow("ram", entry + 2U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::int_add, payload_address, {element, storage("const", 0x0cU, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {payload}),
+        }, return_flow()),
+    });
+    input.memory_big_endian = false;
+    return input;
+}
+
+/// Builds an unguarded relay that forwards its receiver and affine index unchanged to the guarded payload reader.
+/// @param entry Relay entry address used for stable Low P-code identities.
+/// @param callee_entry Exact direct target address of the guarded array reader.
+/// @return A call-only relay with Microsoft x64 receiver/index ABI formals and one helper call.
+/// @invariants The relay adds no discriminator evidence and does not rewrite the caller's array index.
+[[nodiscard]] GlobalDfgFunctionInput guarded_affine_array_payload_relay_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"guarded_affine_array_payload_relay"};
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+    });
+}
+
+/// Builds a caller that guards array element i and then calls one helper with i and another with j.
+/// @param entry Caller entry address for stable operation identities.
+/// @param callee_entry Exact direct target of the guarded element reader.
+/// @return Low P-code with one typed `base[i].tag == 1` branch and two distinct scalar-index callsites.
+/// @invariants Only the i-call can inherit the guard; equal array stride does not make the j element guarded.
+[[nodiscard]] GlobalDfgFunctionInput guarded_affine_array_projection_caller_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"guarded_affine_array_projection_caller"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index_i = storage("register", 0x10U, 4U);
+    const auto index_j = storage("register", 0x40U, 4U);
+    const auto saved_receiver = storage("register", 0x30U, 8U);
+    const auto captured_j = storage("unique", entry + 0x100U, 4U);
+    const auto element_i = storage("unique", entry + 0x108U, 8U);
+    const auto tag_address = storage("unique", entry + 0x110U, 8U);
+    const auto tag = storage("unique", entry + 0x118U, 4U);
+    const auto condition = storage("unique", entry + 0x120U, 1U);
+    const auto payload_address = storage("unique", entry + 0x128U, 8U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::copy, saved_receiver, {receiver})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::copy, captured_j, {index_j})),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::ptradd, element_i,
+                      {receiver, index_i, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::int_add, tag_address, {element_i, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, condition, {tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 5U, 8U), condition}),
+        }, conditional_flow("ram", entry + 5U)),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::int_add, payload_address, {element_i, storage("const", 0x0cU, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), payload_address, storage("register", 0x48U, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::copy, receiver, {saved_receiver})),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::copy, index_i, {captured_j})),
+        one_operation_instruction(name, "ram", entry + 10U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 11U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+    });
+}
+
+/// Builds a caller that invokes the same scalar-index helper for two distinct index values.
+/// @param entry Function entry address used for Low P-code and unique-space identities.
+/// @param callee_entry Direct target address of the affine field reader.
+/// @return A caller that passes `(base, i)` and then `(base, j)` through the Microsoft x64 ABI.
+/// @invariants A local base-field read anchors the object view; RBX preserves the base and a unique-space COPY preserves
+///             the R8 index across the first call before the second call transfers that saved value into RDX.
+[[nodiscard]] GlobalDfgFunctionInput affine_scalar_index_caller_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"affine_scalar_index_two_callsite_caller"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index_i = storage("register", 0x10U, 4U);
+    const auto index_j = storage("register", 0x40U, 4U);
+    const auto preserved_receiver = storage("register", 0x30U, 8U);
+    const auto index_i_capture = storage("unique", entry + 0x110U, 4U);
+    const auto index_j_capture = storage("unique", entry + 0x118U, 4U);
+    const auto marker_address = storage("unique", entry + 0x100U, 8U);
+    const auto marker_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, marker_address,
+                      {receiver, storage("const", 0x04U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, marker_value,
+                      {storage("const", 1U, 8U), marker_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, preserved_receiver, {receiver})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, index_j_capture, {index_j})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::copy, index_i_capture, {index_i})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::copy, index_i, {index_i_capture})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::copy, receiver, {preserved_receiver})),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::copy, index_i, {index_j_capture})),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds a relay whose 16-bit index formal is widened and incremented before calling a field reader.
+/// @param entry Function entry address used for Low P-code and unique-space identities.
+/// @param callee_entry Direct target address of the leaf field reader.
+/// @return A relay that calls the leaf with `(receiver, zero_extend(index) + 1)`.
+/// @invariants The 32-bit call actual is a nonwrapping affine expression of the 16-bit formal.
+[[nodiscard]] GlobalDfgFunctionInput transitive_affine_index_relay_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"transitive_affine_index_relay"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 2U);
+    const auto widened_index = storage("unique", entry + 0x100U, 4U);
+    const auto adjusted_index = storage("unique", entry + 0x108U, 4U);
+    const auto call_index = storage("register", 0x10U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_zext, widened_index, {index})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, adjusted_index,
+                      {widened_index, storage("const", 1U, 4U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, call_index, {adjusted_index})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds an outer caller that passes its exact 16-bit index formal into an affine-index relay.
+/// @param entry Function entry address used for operation and unique-space identities.
+/// @param relay_entry Direct target address of the affine-index relay.
+/// @return A caller with one marker LOAD to anchor the object and one call to the relay.
+/// @invariants The pointer and index remain independent ABI values at the A-to-B boundary.
+[[nodiscard]] GlobalDfgFunctionInput transitive_affine_index_caller_fixture(
+    std::uint64_t entry, std::uint64_t relay_entry) {
+    const std::string name{"transitive_affine_index_caller"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 2U);
+    const auto index_capture = storage("unique", entry + 0x110U, 2U);
+    const auto marker_address = storage("unique", entry + 0x100U, 8U);
+    const auto marker_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, marker_address,
+                      {receiver, storage("const", 0x04U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, marker_value,
+                      {storage("const", 1U, 8U), marker_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, index_capture, {index})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, index, {index_capture})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)})),
         one_operation_instruction(name, "ram", entry + 5U,
             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
     });
@@ -1098,6 +1405,79 @@ TEST(ClassRecoveryRegularTypeGraph, ReportsNodeAndEdgeBudgetFrontiersAndRejectsZ
     return model;
 }
 
+/// Replaces the terminal self-cycle in the recursive pointer fixture with a two-view mutual cycle.
+/// @return A model whose nested pointee constraints follow A -> B -> A and retain distinct field evidence.
+[[nodiscard]] ProgramSemanticModel mutually_recursive_pointer_shape_model() {
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    auto model = recursive_pointer_shape_model();
+    for (const auto group_id : {5U, 6U}) {
+        SemanticObjectGroup group;
+        group.id = group_id;
+        model.object_groups.push_back(std::move(group));
+    }
+    model.occurrences.resize(8U);
+
+    // Preserve the canonical support rows while redirecting the previous terminal targets to a second pair.
+    std::vector<SemanticPointsToFact> points_to_facts;
+    points_to_facts.reserve(model.points_to_facts.size());
+    for (std::size_t row_index = 0U; row_index < model.points_to_facts.size(); ++row_index) {
+        const auto row = model.points_to_facts.read(row_index);
+        if (!row)
+            throw std::runtime_error{"Cannot read points-to row while building mutual-cycle fixture"};
+        auto fact = semantic_points_to_fact(model, *row);
+        if (fact.pointer_occurrence == 4U)
+            fact.target_object_group = 5U;
+        else if (fact.pointer_occurrence == 5U)
+            fact.target_object_group = 6U;
+        points_to_facts.push_back(std::move(fact));
+    }
+    model.points_to_facts.clear();
+    model.points_to_support_occurrences.clear();
+    for (auto& fact : points_to_facts)
+        append_semantic_points_to_fact(model, std::move(fact));
+
+    /// Adds a direct pointer field whose contents have one closed object-view target.
+    /// @param owner Candidate object view containing the pointer field.
+    /// @param occurrence Value stored in the field.
+    /// @param target Candidate object view targeted by the value.
+    /// @param region Stable model-local abstract region identifier.
+    const auto append_pointer_field_and_target = [&](std::uint32_t owner, std::uint32_t occurrence,
+                                                      std::uint32_t target, std::uint32_t region) {
+        SemanticFieldObservation field;
+        field.owner_group = owner;
+        field.byte_offset = 0x30;
+        field.access_width_bytes = 8U;
+        field.operation_occurrence = occurrence;
+        field.content_occurrence = occurrence;
+        field.strength = SemanticEvidenceStrength::must;
+        field.context_id = no_context;
+        model.fields.push_back(std::move(field));
+
+        SemanticPointsToFact fact;
+        fact.pointer_occurrence = occurrence;
+        fact.region_id = region;
+        fact.target_object_group = target;
+        fact.context_id = no_context;
+        fact.support_occurrences = {occurrence};
+        fact.strength = SemanticEvidenceStrength::must;
+        fact.target_set_open = false;
+        append_semantic_points_to_fact(model, std::move(fact));
+    };
+    append_pointer_field_and_target(5U, 6U, 3U, 700U);
+    append_pointer_field_and_target(6U, 7U, 4U, 800U);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        .subject_occurrence = 7U,
+        .kind = SemanticTypeKind::data_pointer,
+        .bit_width = 64U,
+        .provenance_occurrence = 7U,
+        .strength = SemanticEvidenceStrength::must,
+        .context_id = no_context,
+        .bound_kind = SemanticTypeBoundKind::upper_requirement,
+        .pointer_capability = SemanticPointerAccessCapability::read_pointee});
+    rebuild_semantic_query_index(model);
+    return model;
+}
+
 /// Projects read and write requirements with the correct pointer-target variance and provenance.
 /// The generated constraints retain their weakest support certainty and remain separate from ordinary points-to edges.
 TEST(ClassRecoveryRegularTypeGraph, ProjectsPointerSlotCovarianceAndContravarianceSeparately) {
@@ -1334,6 +1714,86 @@ TEST(ClassRecoveryRegularTypeGraph, RecursivelyDecomposesPointerFieldsWithComple
         return log.message == "Built a finite contextual type-shape graph" && field != log.fields.end() &&
                std::get_if<std::int64_t>(&field->value) && *std::get_if<std::int64_t>(&field->value) == 3;
     }));
+}
+
+/// Proves mutually recursive pointee constraints close to a two-member equation SCC instead of an infinite tree.
+TEST(ClassRecoveryRegularTypeGraph, ClosesMutuallyRecursivePointerConstraintComponent) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto model = mutually_recursive_pointer_shape_model();
+    const auto graph = service->query_regular_type_graph(model, SemanticRegularTypeGraphQuery{0U});
+    ASSERT_TRUE(graph) << graph.error().message;
+    EXPECT_TRUE(graph->complete);
+    ASSERT_EQ(graph->type_constraints.size(), 4U);
+    EXPECT_EQ(graph->recursive_constraint_equation_component_count, 1U);
+
+    /// Returns the candidate group represented by one query-local type constraint endpoint.
+    /// @param constraint Type constraint being inspected.
+    /// @param source True for the source endpoint, false for destination.
+    /// @return Group identifier, or the invalid sentinel if the graph row is malformed.
+    const auto endpoint_group = [&](const SemanticRegularTypeGraphTypeConstraint& constraint, bool source) {
+        const auto node_index = source ? constraint.source_node_index : constraint.destination_node_index;
+        return node_index < graph->nodes.size() ? graph->nodes[node_index].object_group_id
+                                                : std::numeric_limits<std::uint32_t>::max();
+    };
+    std::optional<std::uint32_t> a_to_b;
+    for (std::uint32_t index = 0U; index < graph->type_constraints.size(); ++index) {
+        const auto& constraint = graph->type_constraints[index];
+        if (endpoint_group(constraint, true) == 5U && endpoint_group(constraint, false) == 6U)
+            a_to_b = index;
+    }
+    ASSERT_TRUE(a_to_b) << "The first recursive layer must retain the distinct B-view pair.";
+
+    std::optional<std::uint32_t> b_to_a;
+    for (std::uint32_t index = 0U; index < graph->type_constraints.size(); ++index) {
+        const auto& constraint = graph->type_constraints[index];
+        if (endpoint_group(constraint, true) == 3U && endpoint_group(constraint, false) == 4U &&
+            constraint.parent_constraint_index == a_to_b)
+            b_to_a = index;
+    }
+    ASSERT_TRUE(b_to_a) << "The reverse layer must retain the A-view pair under B's parent constraint.";
+    EXPECT_EQ(graph->type_constraints[*a_to_b].source_field_index, 4U);
+    EXPECT_EQ(graph->type_constraints[*a_to_b].destination_field_index, 5U);
+    EXPECT_EQ(graph->type_constraints[*a_to_b].source_content_occurrence, 4U);
+    EXPECT_EQ(graph->type_constraints[*a_to_b].destination_content_occurrence, 5U);
+    EXPECT_EQ(graph->type_constraints[*b_to_a].source_field_index, 6U);
+    EXPECT_EQ(graph->type_constraints[*b_to_a].destination_field_index, 7U);
+    EXPECT_EQ(graph->type_constraints[*b_to_a].source_content_occurrence, 6U);
+    EXPECT_EQ(graph->type_constraints[*b_to_a].destination_content_occurrence, 7U);
+    const auto component = graph->type_constraints[*a_to_b].recursive_equation_component;
+    ASSERT_TRUE(component);
+    EXPECT_EQ(graph->type_constraints[*b_to_a].recursive_equation_component, component);
+
+    const auto has_equation = [&](std::uint32_t source, std::uint32_t destination) {
+        return std::ranges::any_of(graph->constraint_dependencies,
+                                   [&](const SemanticRegularTypeGraphConstraintDependency& dependency) {
+                                       return dependency.source_constraint_index == source &&
+                                              dependency.destination_constraint_index == destination;
+                                   });
+    };
+    EXPECT_TRUE(has_equation(*a_to_b, *b_to_a));
+    EXPECT_TRUE(has_equation(*b_to_a, *a_to_b));
+    EXPECT_FALSE(graph->type_constraints[0U].recursive_equation_component);
+    EXPECT_FALSE(graph->type_constraints[1U].recursive_equation_component);
+    EXPECT_TRUE(std::ranges::none_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
+    })) << "A finite recursive shape equation is not nominal type identity or exact value flow.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.query_regular_type_graph" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key ==
+                              "class_recovery.regular_type_graph_recursive_constraint_equation_component_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) == 1;
+               });
+    })) << "The recursive equation SCC is visible as a bounded aggregate span attribute.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        const auto field = std::ranges::find(log.fields, "recursive_constraint_equation_component_count",
+                                             &telemetry::Field::key);
+        return log.message == "Built a finite contextual type-shape graph" && field != log.fields.end() &&
+               std::get_if<std::int64_t>(&field->value) && *std::get_if<std::int64_t>(&field->value) == 1;
+    })) << "The structured query log distinguishes a two-member equation cycle from a self-cycle.";
 }
 
 /// Keeps a nested pointer write requirement contravariant while preserving the matched field-slot provenance.
@@ -2097,6 +2557,368 @@ TEST(ClassRecoveryRegularTypeGraph, ImportsDistinctCallerGuardsIntoOneSharedCall
                           std::get<std::int64_t>(field.value) >= 2;
                });
     })) << "The lifecycle log reports route preservation as one bounded aggregate.";
+}
+
+/// Imports caller discriminator guards through affine element receivers into one shared callee field view.
+/// The two callers use different indices and tag constants; each projected field must preserve its own exact index,
+/// call context, and caller-scoped guard instead of treating equal element stride as shared object identity.
+TEST(ClassRecoveryRegularTypeGraph, ProjectsIndexedCallerGuardOntoExactSharedElement) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t callee_entry = 0x9da000U;
+    constexpr std::uint64_t vehicle_caller_entry = 0x9db000U;
+    constexpr std::uint64_t pedestrian_caller_entry = 0x9dc000U;
+    auto callee = shared_guard_projection_callee_fixture(callee_entry);
+    auto vehicle_caller = guarded_array_element_caller_fixture(
+        "guarded_vehicle_array_element", vehicle_caller_entry, callee_entry, 1U);
+    auto pedestrian_caller = guarded_array_element_caller_fixture(
+        "guarded_pedestrian_array_element", pedestrian_caller_entry, callee_entry, 2U);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    callee.calling_convention_profile = **profile_result;
+    vehicle_caller.calling_convention_profile = **profile_result;
+    pedestrian_caller.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto callee_graph_result = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
+    const auto vehicle_graph_result = global_dfg->build_function(vehicle_caller);
+    ASSERT_TRUE(vehicle_graph_result) << vehicle_graph_result.error().message;
+    const auto pedestrian_graph_result = global_dfg->build_function(pedestrian_caller);
+    ASSERT_TRUE(pedestrian_graph_result) << pedestrian_graph_result.error().message;
+    ASSERT_EQ((*vehicle_graph_result)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*pedestrian_graph_result)->call_boundaries.size(), 1U);
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*vehicle_graph_result)->call_boundaries.front().id, {callee.function.key}, false));
+    ASSERT_TRUE(global_dfg->update_call_targets(
+        (*pedestrian_graph_result)->call_boundaries.front().id, {callee.function.key}, false));
+
+    const auto callee_field_access = std::ranges::find_if(
+        (*callee_graph_result)->memory_accesses, [](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == 0x10 && access.size_bytes == 4U;
+        });
+    ASSERT_NE(callee_field_access, (*callee_graph_result)->memory_accesses.end());
+    const auto model_result = semantic_service->build(*global_dfg, "indexed-caller-guards-shared-callee-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto callee_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == callee.function.key;
+    });
+    const auto vehicle_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == vehicle_caller.function.key;
+    });
+    const auto pedestrian_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == pedestrian_caller.function.key;
+    });
+    ASSERT_NE(callee_function, model.functions.end());
+    ASSERT_NE(vehicle_function, model.functions.end());
+    ASSERT_NE(pedestrian_function, model.functions.end());
+    const auto callee_function_index = static_cast<std::uint32_t>(callee_function - model.functions.begin());
+    const auto vehicle_function_index = static_cast<std::uint32_t>(vehicle_function - model.functions.begin());
+    const auto pedestrian_function_index = static_cast<std::uint32_t>(pedestrian_function - model.functions.begin());
+    const auto callee_access_occurrence_row = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == callee_function_index &&
+                   occurrence.kind == SemanticNodeKind::operation &&
+                   occurrence.local_id == callee_field_access->operation;
+        });
+    ASSERT_NE(callee_access_occurrence_row, model.occurrences.end());
+    const auto callee_access_occurrence = static_cast<std::uint32_t>(
+        callee_access_occurrence_row - model.occurrences.begin());
+    const auto stable_callee_access = stable_node_reference(model, callee_access_occurrence);
+    ASSERT_TRUE(stable_callee_access) << stable_callee_access.error().message;
+    const auto views_result = semantic_service->find_node_views(model, *stable_callee_access);
+    ASSERT_TRUE(views_result) << views_result.error().message;
+
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == callee_access_occurrence && !field.is_write &&
+               field.byte_offset == 0x10 && field.access_width_bytes == 4U && !field.projection_source_field;
+    });
+    ASSERT_NE(source_field, model.fields.end());
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+    EXPECT_EQ(source_field->guard, "true")
+        << "Invocation guards remain separate from the callee's unconditional local field evidence.";
+
+    std::set<std::uint32_t> route_functions;
+    std::set<std::uint32_t> route_contexts;
+    std::set<std::uint64_t> projected_indexes;
+    std::size_t invocation_route_count{};
+    for (const auto& view : *views_result) {
+        if (!view.invocation_route)
+            continue;
+        ++invocation_route_count;
+        const auto& route = *view.invocation_route;
+        ASSERT_EQ(route.call_binding_relation_indexes.size(), 1U);
+        ASSERT_EQ(route.context_ids.size(), 1U);
+        const auto binding_index = route.call_binding_relation_indexes.front();
+        ASSERT_LT(binding_index, model.relations.size());
+        const auto& binding = model.relations[binding_index];
+        ASSERT_EQ(binding.kind, SemanticRelationKind::call_argument);
+        ASSERT_TRUE(binding.boundary_occurrence);
+        ASSERT_LT(binding.source_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[binding.destination_occurrence].function_index, callee_function_index);
+        std::ostringstream route_diagnostic;
+        route_diagnostic << "reason=" << route.incomplete_reason << " local_edges="
+                         << route.local_value_relation_indexes.size();
+        auto untraversed_local_source = binding.source_occurrence;
+        for (auto relation_index = route.local_value_relation_indexes.rbegin();
+             relation_index != route.local_value_relation_indexes.rend(); ++relation_index) {
+            ASSERT_LT(*relation_index, model.relations.size());
+            const auto relation = model.relations.view(*relation_index);
+            route_diagnostic << " path(" << *relation_index << ",kind="
+                             << static_cast<unsigned>(std::to_underlying(relation.kind)) << ",transform="
+                             << static_cast<unsigned>(std::to_underlying(relation.transformation)) << ')';
+            if (relation.destination_occurrence == untraversed_local_source)
+                untraversed_local_source = relation.source_occurrence;
+        }
+        route_diagnostic << " stopped_at=" << untraversed_local_source << " incoming=";
+        if (untraversed_local_source < model.occurrences.size()) {
+            const auto& stopped = model.occurrences[untraversed_local_source];
+            route_diagnostic << "stop_fn=" << stopped.function_index << ":stop_local=" << stopped.local_id << ';';
+            for (std::uint32_t group_index = 0U; group_index < model.object_groups.size(); ++group_index) {
+                const auto group = model.object_groups.view(group_index);
+                if (std::ranges::find(group.root_occurrences, untraversed_local_source) !=
+                    group.root_occurrences.end())
+                    route_diagnostic << "root_group=" << group_index << ';';
+            }
+        }
+        for (const auto& candidate : model.relations.views())
+            if (candidate.destination_occurrence == untraversed_local_source)
+                route_diagnostic << static_cast<unsigned>(std::to_underlying(candidate.kind)) << '/'
+                                 << static_cast<unsigned>(std::to_underlying(candidate.transformation)) << "<-"
+                                 << candidate.source_occurrence << ',';
+        ASSERT_TRUE(route.exact_complete) << route_diagnostic.str();
+        ASSERT_EQ(route.local_value_relation_indexes.size(), 1U)
+            << "The route traverses the exact COPY from the indexed element object into the ABI argument register.";
+        const auto local_copy = model.relations.view(route.local_value_relation_indexes.front());
+        EXPECT_EQ(local_copy.kind, SemanticRelationKind::exact_bits);
+        EXPECT_EQ(local_copy.transformation, SemanticTransformationKind::exact_identity);
+        ASSERT_TRUE(local_copy.source_bits);
+        ASSERT_TRUE(local_copy.destination_bits);
+        EXPECT_EQ(*local_copy.source_bits, *local_copy.destination_bits);
+        EXPECT_EQ(local_copy.destination_occurrence, binding.source_occurrence);
+        EXPECT_EQ(route.strength, SemanticEvidenceStrength::may)
+            << "A complete argument map preserves the call's may certainty instead of upgrading it to must.";
+
+        const auto context_id = route.context_ids.front();
+        ASSERT_LT(context_id, model.contexts.size());
+        route_contexts.insert(context_id);
+        const auto caller_index = model.occurrences[*binding.boundary_occurrence].function_index;
+        route_functions.insert(caller_index);
+        ASSERT_TRUE(caller_index == vehicle_function_index || caller_index == pedestrian_function_index);
+        const auto expected_tag = caller_index == vehicle_function_index ? 1U : 2U;
+        const auto& caller_context = model.contexts[context_id];
+        EXPECT_EQ(caller_context.function_index, caller_index);
+        ASSERT_EQ(caller_context.guard_alternatives.size(), 1U);
+        const auto& alternative = caller_context.guard_alternatives.front();
+        ASSERT_TRUE(alternative.complete);
+        ASSERT_EQ(alternative.predicates.size(), 1U);
+        ASSERT_TRUE(alternative.predicates.front().left_occurrence < model.occurrences.size());
+        ASSERT_TRUE(alternative.predicates.front().right_occurrence);
+        const auto guarded_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return !field.is_write && field.content_occurrence ==
+                       alternative.predicates.front().left_occurrence &&
+                   field.operation_occurrence < model.occurrences.size() &&
+                   model.occurrences[field.operation_occurrence].function_index == caller_index;
+        });
+        ASSERT_NE(guarded_field, model.fields.end())
+            << "The caller context must guard a real field load from the exact computed element object.";
+        ASSERT_LT(guarded_field->owner_group, model.object_groups.size());
+        ASSERT_EQ(guarded_field->address_terms.size(), 1U);
+        EXPECT_EQ(guarded_field->address_terms.front().stride_bytes, 0x20);
+        const auto constant_occurrence = *alternative.predicates.front().right_occurrence;
+        ASSERT_LT(constant_occurrence, model.occurrences.size());
+        const auto& constant_identity = model.occurrences[constant_occurrence];
+        const auto caller_graph = caller_index == vehicle_function_index
+            ? *vehicle_graph_result
+            : *pedestrian_graph_result;
+        const auto constant_value = std::ranges::find(caller_graph->values, constant_identity.local_id,
+                                                       &GlobalDfgValue::id);
+        ASSERT_NE(constant_value, caller_graph->values.end());
+        ASSERT_TRUE(constant_value->constant_value);
+        EXPECT_EQ(*constant_value->constant_value, expected_tag)
+            << "The route keeps its caller's exact discriminator constant.";
+
+        const auto index_entry = std::ranges::find_if(caller_graph->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                   *value.storage == storage("register", 0x10U, 4U);
+        });
+        ASSERT_NE(index_entry, caller_graph->values.end());
+        const auto element_pointer_occurrence = model.occurrences[local_copy.source_occurrence];
+        ASSERT_EQ(element_pointer_occurrence.function_index, caller_index);
+        const auto element_pointer = std::ranges::find(caller_graph->values, element_pointer_occurrence.local_id,
+                                                       &GlobalDfgValue::id);
+        ASSERT_NE(element_pointer, caller_graph->values.end());
+        const auto element_pointer_definition = std::ranges::find_if(
+            caller_graph->operations, [&](const GlobalDfgOperation& operation) {
+                return operation.output == element_pointer->id;
+            });
+        ASSERT_NE(element_pointer_definition, caller_graph->operations.end());
+        EXPECT_EQ(element_pointer_definition->low_pcode.opcode, PcodeOpcode::ptradd);
+        ASSERT_EQ(element_pointer_definition->inputs.size(), 3U);
+        const auto base_root = std::ranges::find_if(
+            model.object_groups[guarded_field->owner_group].root_occurrences,
+            [&](std::uint32_t root_occurrence) {
+                return root_occurrence < model.occurrences.size() &&
+                       model.occurrences[root_occurrence].function_index == caller_index;
+            });
+        ASSERT_NE(base_root, model.object_groups[guarded_field->owner_group].root_occurrences.end());
+        const auto base_root_value = std::ranges::find(
+            caller_graph->values, model.occurrences[*base_root].local_id, &GlobalDfgValue::id);
+        ASSERT_NE(base_root_value, caller_graph->values.end());
+        ASSERT_TRUE(base_root_value->storage);
+        EXPECT_EQ(*base_root_value->storage, storage("register", 0x08U, 8U));
+        EXPECT_EQ(element_pointer_definition->inputs[0], base_root_value->id)
+            << "The guarded field's object root is the same array base used by the computed call receiver.";
+        const auto computed_index = std::ranges::find(caller_graph->values, element_pointer_definition->inputs[1],
+                                                      &GlobalDfgValue::id);
+        ASSERT_NE(computed_index, caller_graph->values.end());
+        ASSERT_TRUE(computed_index->defining_operation);
+        const auto computed_index_operation = std::ranges::find(
+            caller_graph->operations, *computed_index->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(computed_index_operation, caller_graph->operations.end());
+        ASSERT_EQ(computed_index_operation->low_pcode.opcode, PcodeOpcode::int_add);
+        ASSERT_EQ(computed_index_operation->inputs.size(), 2U);
+        const auto widened_index = std::ranges::find(caller_graph->values, computed_index_operation->inputs[0],
+                                                     &GlobalDfgValue::id);
+        ASSERT_NE(widened_index, caller_graph->values.end());
+        ASSERT_TRUE(widened_index->defining_operation);
+        const auto widen_operation = std::ranges::find(
+            caller_graph->operations, *widened_index->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(widen_operation, caller_graph->operations.end());
+        ASSERT_EQ(widen_operation->low_pcode.opcode, PcodeOpcode::int_zext);
+        ASSERT_EQ(widen_operation->inputs.size(), 1U);
+        EXPECT_EQ(widen_operation->inputs.front(), index_entry->id)
+            << "The index addition widens before adding one, so the affine coordinate cannot wrap at 32 bits.";
+        const auto index_increment = std::ranges::find(caller_graph->values, computed_index_operation->inputs[1],
+                                                       &GlobalDfgValue::id);
+        ASSERT_NE(index_increment, caller_graph->values.end());
+        ASSERT_TRUE(index_increment->constant_value);
+        EXPECT_EQ(*index_increment->constant_value, 1U);
+        const auto stride_value = std::ranges::find(caller_graph->values, element_pointer_definition->inputs[2],
+                                                    &GlobalDfgValue::id);
+        ASSERT_NE(stride_value, caller_graph->values.end());
+        ASSERT_TRUE(stride_value->constant_value);
+        EXPECT_EQ(*stride_value->constant_value, 0x20U);
+        const auto index_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+            return item.function_index == caller_index && item.kind == SemanticNodeKind::value &&
+                   item.local_id == index_entry->id;
+        });
+        ASSERT_NE(index_occurrence, model.occurrences.end());
+        const auto index_occurrence_id = static_cast<std::uint32_t>(index_occurrence - model.occurrences.begin());
+        projected_indexes.insert(index_occurrence_id);
+        const auto projected_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+                   field.projection_call_occurrence == binding.boundary_occurrence &&
+                   field.owner_group < model.object_groups.size() &&
+                   field.operation_occurrence < model.occurrences.size() &&
+                   model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+        });
+        ASSERT_NE(projected_field, model.fields.end())
+            << "The callee field must project through the exact element receiver callsite.";
+        EXPECT_EQ(projected_field->owner_group, guarded_field->owner_group)
+            << "The projected helper field and guarded tag access belong to the same indexed caller object view.";
+        EXPECT_EQ(projected_field->byte_offset, 0x30)
+            << "The exact widened `index + 1` contributes one 0x20-byte element before the callee's +0x10 field.";
+        ASSERT_EQ(projected_field->address_terms.size(), 1U);
+        EXPECT_EQ(projected_field->address_terms.front().index_occurrence, index_occurrence_id);
+        EXPECT_EQ(projected_field->address_terms.front().stride_bytes, 0x20);
+        EXPECT_EQ(guarded_field->byte_offset, 0x28)
+            << "The caller's +0x08 discriminator load includes the same nonwrapping index increment.";
+        EXPECT_EQ(guarded_field->address_terms.front().index_occurrence, index_occurrence_id)
+            << "The discriminator guard and helper field share the caller's exact dynamic element index.";
+    }
+    EXPECT_EQ(route_functions.size(), 2U);
+    EXPECT_EQ(invocation_route_count, 2U)
+        << "The static callee LOAD must have exactly two caller-specific affine receiver routes.";
+    EXPECT_EQ(route_contexts.size(), 2U)
+        << "Caller predicates remain separate even though both calls enter the same static callee field.";
+    EXPECT_EQ(projected_indexes.size(), 2U)
+        << "Equal stride never merges distinct caller-local dynamic element indexes.";
+    EXPECT_TRUE(std::ranges::all_of(*views_result, [&](const SemanticNodeViews& view) {
+        if (!view.invocation_route)
+            return true;
+        const auto& route = *view.invocation_route;
+        if (route.call_binding_relation_indexes.size() != 1U || route.local_value_relation_indexes.size() != 1U)
+            return false;
+        const auto binding = model.relations.view(route.call_binding_relation_indexes.front());
+        const auto local_copy = model.relations.view(route.local_value_relation_indexes.front());
+        return binding.kind == SemanticRelationKind::call_argument &&
+               local_copy.kind == SemanticRelationKind::exact_bits &&
+               model.occurrences[local_copy.source_occurrence].function_index ==
+                   model.occurrences[local_copy.destination_occurrence].function_index &&
+               model.occurrences[binding.destination_occurrence].function_index == callee_function_index;
+    })) << "The call boundary stays explicit; only the caller-local COPY has exact bit identity, with no cross-function ExactBits or SameObject claim.";
+
+    const auto vehicle_index_value = std::ranges::find_if((*vehicle_graph_result)->values,
+        [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                   *value.storage == storage("register", 0x10U, 4U);
+        });
+    const auto pedestrian_index_value = std::ranges::find_if((*pedestrian_graph_result)->values,
+        [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                   *value.storage == storage("register", 0x10U, 4U);
+        });
+    ASSERT_NE(vehicle_index_value, (*vehicle_graph_result)->values.end());
+    ASSERT_NE(pedestrian_index_value, (*pedestrian_graph_result)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{vehicle_caller.function.key, vehicle_index_value->id, false,
+                             (*vehicle_graph_result)->graph_version},
+        GlobalDfgSliceOrigin{pedestrian_caller.function.key, pedestrian_index_value->id, false,
+                             (*pedestrian_graph_result)->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {callee, *callee_graph_result,
+         "unsigned int shared_guard_projection_callee(Element *p) { return p->payload; }"},
+        {vehicle_caller, *vehicle_graph_result,
+         "void guarded_vehicle_array_element(Element *items, unsigned int i) {\n"
+         "    if (items[(uint64_t)i + 1].type == 1) "
+         "(void)shared_guard_projection_callee(&items[(uint64_t)i + 1]);\n"
+         "}"},
+        {pedestrian_caller, *pedestrian_graph_result,
+         "void guarded_pedestrian_array_element(Element *items, unsigned int j) {\n"
+         "    if (items[(uint64_t)j + 1].type == 2) "
+         "(void)shared_guard_projection_callee(&items[(uint64_t)j + 1]);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "IndexedCallerGuardsProjectToExactSharedElement",
+        "Two independent callers widen an index, add one without bit-vector wrap, guard that affine array element's "
+        "discriminator, then pass that exact computed element "
+        "pointer to one shared callee. The caller guards and dynamic indexes must remain scoped to their own exact "
+        "invocation and project onto the callee field without being rewritten as local predicates.",
+        report_functions, model,
+        {"Each invocation route carries its caller's typed discriminator constant and a full-width element pointer.",
+         "The callee's +0x10 field projects to the caller's `(index + 1) * 0x20 + 0x10` coordinate after proving the "
+         "32-to-64-bit widening is nonwrapping.",
+         "The two caller guards, index occurrences, and object groups remain separate."},
+        {"The fixture does not establish array bounds or a nominal C++ inheritance relationship."},
+        {"Equal element strides do not merge the two caller object groups. The local PTRADD stays a computed "
+         "address dependency; any exact pointer transport is represented by its own call argument and local COPY "
+         "relations, not inferred from matching array layout."},
+        {}, traversal_origins,
+        {"Forward traversals start at each caller's index and show the affine receiver, discriminator guard, matched "
+         "call boundary, and projected callee field."});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.find_node_views" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.invocation_route_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) == 2;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.find_node_views" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.invocation_route_computed_object_root_stop_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) >= 2;
+               });
+    })) << "The query span records when a route ends at a field-grounded computed object root.";
 }
 
 /// Projects one field through A -> B -> C -> A and verifies both the two-hop caller view and recursive termination.
@@ -4230,6 +5052,1228 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "original_field_row_count"), original_field_rows);
     EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "durable_field_row_count"), durable_field_rows);
     EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "estimated_capacity_bytes"), bookkeeping_bytes);
+}
+
+/// Rebases a callee-local affine index formal to the exact caller actual at each independent callsite.
+/// Both calls use the same base pointer and helper body, but one passes `i` and the other passes `j`; each projected
+/// field equation must retain its own caller-local occurrence rather than leaking the callee's RDX formal.
+TEST(ClassRecoveryRegularTypeGraph, RebasesScalarIndexArgumentForAffineFieldProjectionPerCallsite) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9e2000U;
+    constexpr std::uint64_t callee_entry = 0x9e3000U;
+    auto caller = affine_scalar_index_caller_fixture(caller_entry, callee_entry);
+    auto callee = affine_scalar_index_callee_fixture(callee_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "affine-scalar-index-callsite-rebase-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_TRUE(model.complete) << "All two direct-formal affine index bindings must resolve exactly.";
+    EXPECT_TRUE(model.frontiers.empty());
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+
+    const auto graph_for = [&](const auto& key) {
+        const auto graph = std::ranges::find_if(*graph_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return graph == graph_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *graph;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto callee_graph = graph_for(callee.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(callee_graph);
+
+    const auto index_formal_value = std::ranges::find_if(callee_graph->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(index_formal_value, callee_graph->values.end())
+        << "The helper's independent scalar index must remain a formal RDX entry value.";
+    const auto index_formal = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == callee_function_index &&
+               occurrence.kind == SemanticNodeKind::value && occurrence.local_id == index_formal_value->id;
+    });
+    ASSERT_NE(index_formal, model.occurrences.end());
+    const auto index_formal_occurrence = static_cast<std::uint32_t>(index_formal - model.occurrences.begin());
+
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x08 &&
+               field.access_width_bytes == 4U && field.address_terms.size() == 1U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(source_field, model.fields.end())
+        << "The helper must retain its original indexed LOAD as the source of both callsite views.";
+    ASSERT_EQ(source_field->address_terms.front().index_occurrence, index_formal_occurrence);
+    EXPECT_EQ(source_field->address_terms.front().stride_bytes, 0x20);
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+
+    std::vector<SemanticRelationFact> scalar_index_bindings;
+    for (const auto& relation : model.relations)
+        if (relation.kind == SemanticRelationKind::call_argument && relation.boundary_occurrence &&
+            relation.destination_occurrence == index_formal_occurrence &&
+            relation.source_occurrence < model.occurrences.size() &&
+            model.occurrences[relation.source_occurrence].function_index == caller_function_index)
+            scalar_index_bindings.push_back(relation);
+    std::ranges::sort(scalar_index_bindings, {}, &SemanticRelationFact::boundary_occurrence);
+    ASSERT_EQ(scalar_index_bindings.size(), 2U)
+        << "The scalar formal must have one exact actual-to-formal call relation per helper callsite.";
+    ASSERT_NE(scalar_index_bindings[0].source_occurrence, scalar_index_bindings[1].source_occurrence)
+        << "The first RDX actual (`i`) and second RDX actual (copied from R8, `j`) are distinct SSA values.";
+
+    std::vector<std::uint32_t> projected_index_occurrences;
+    for (const auto& binding : scalar_index_bindings) {
+        ASSERT_TRUE(binding.boundary_occurrence);
+        const auto projected = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+                   field.projection_call_occurrence == binding.boundary_occurrence &&
+                   field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+        });
+        ASSERT_NE(projected, model.fields.end())
+            << "Each exact pointer call binding must project the helper LOAD into the caller's object view.";
+        ASSERT_EQ(projected->address_terms.size(), 1U);
+        EXPECT_EQ(projected->address_terms.front().index_occurrence, binding.source_occurrence)
+            << "The projected affine coordinate must substitute the callee formal with this call's actual.";
+        EXPECT_EQ(projected->address_terms.front().stride_bytes, 0x20);
+        EXPECT_NE(projected->address_terms.front().index_occurrence, index_formal_occurrence)
+            << "A function-local formal occurrence must not escape into a caller-owned field equation.";
+        projected_index_occurrences.push_back(projected->address_terms.front().index_occurrence);
+    }
+    ASSERT_NE(projected_index_occurrences[0], projected_index_occurrences[1])
+        << "Per-callsite rebasing must not collapse two runtime array indices into one coordinate.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               ((relation.source_occurrence == scalar_index_bindings[0].source_occurrence &&
+                 relation.destination_occurrence == scalar_index_bindings[1].source_occurrence) ||
+                (relation.source_occurrence == scalar_index_bindings[1].source_occurrence &&
+                 relation.destination_occurrence == scalar_index_bindings[0].source_occurrence));
+    })) << "Sharing a helper and an element stride does not prove the two actual values have identical bits.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved; unsigned int marker; unsigned int value; "
+         "unsigned char tail[0x14]; };\n"
+         "unsigned int use_elements(Element *base, unsigned int i, unsigned int j) {\n"
+         "    (void)base->marker;\n"
+         "    unsigned int first = read_element_value(base, i);\n"
+         "    unsigned int second = read_element_value(base, j);\n"
+         "    return first + second;\n"
+         "}"},
+        {callee, callee_graph,
+         "unsigned int read_element_value(Element *base, unsigned int index) {\n"
+         "    return base[index].value;\n"
+         "}"},
+    };
+    const auto caller_index_i = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x110U;
+    });
+    const auto caller_index_j = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x118U;
+    });
+    ASSERT_NE(caller_index_i, caller_graph->values.end());
+    ASSERT_NE(caller_index_j, caller_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> index_traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_i->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_j->id, false, caller_graph->graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphScalarIndexCallArgumentProjection",
+        "The caller invokes one helper twice with the same base pointer but distinct scalar indices. The helper computes "
+        "base + index * 0x20 + 8 locally. Its projected field equations must substitute the callee's RDX formal with "
+        "the exact caller actual at each callsite, preserving the distinct `i` and `j` coordinates.",
+        report_functions, model,
+        {"The helper's original indexed LOAD remains the provenance source for both caller views.",
+         "The first projected field uses the actual index passed at the first callsite; the second uses the value copied "
+         "from R8 into RDX at the second callsite.",
+         "Each projected field retains the helper's 0x20-byte stride and +0x08 field offset."},
+        {"The two callsite-specific field views have the same element shape but retain distinct runtime index values."},
+        {"The projection does not claim that the two actual index values differ at runtime or that their loaded values "
+         "are equal."},
+        {}, index_traversal_origins,
+        {"The two forward traversals start at raw caller COPY outputs capturing i and j. Each follows its matching COPY "
+         "into RDX before entering that helper call and affine field read."});
+
+    const auto argument_index_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_projection_scalar_argument_index",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(argument_index_span, spans.spans().end());
+    const auto integer_attribute = [](const auto& attributes, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(attributes, key, &telemetry::Field::key);
+        if (found == attributes.end())
+            return std::nullopt;
+        const auto value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.substitution_count"),
+              std::optional<std::int64_t>{2});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.candidate_relation_count"),
+              std::optional<std::int64_t>{4});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.retained_relation_count"),
+              std::optional<std::int64_t>{4});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.unresolved_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.ambiguous_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.maximum_relation_count"),
+              std::optional<std::int64_t>{4'000'000});
+    EXPECT_EQ(integer_attribute(argument_index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.remaining_row_count"),
+              std::optional<std::int64_t>{0});
+    const auto argument_index_budget = std::ranges::find(
+        argument_index_span->attributes, "class_recovery.scalar_argument_projection_index.budget_exhausted",
+        &telemetry::Field::key);
+    ASSERT_NE(argument_index_budget, argument_index_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(argument_index_budget->value));
+    EXPECT_FALSE(std::get<bool>(argument_index_budget->value));
+    const auto argument_index_log = std::ranges::find_if(logs.logs(), [](const auto& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Built and released exact call-argument index for affine field projection";
+    });
+    ASSERT_NE(argument_index_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(argument_index_log->fields, "substitution_count"),
+              std::optional<std::int64_t>{2});
+    const auto argument_index_released = std::ranges::find(
+        argument_index_log->fields, "storage_released", &telemetry::Field::key);
+    ASSERT_NE(argument_index_released, argument_index_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(argument_index_released->value));
+    EXPECT_TRUE(std::get<bool>(argument_index_released->value));
+}
+
+/// Rebases an affine index expression through its scalar formal while preserving the expression's constant element
+/// displacement. The helper computes `index + 1`, so its field view is one 0x20-byte element past the formal index.
+TEST(ClassRecoveryRegularTypeGraph, RebasesComputedScalarIndexArgumentForAffineFieldProjectionPerCallsite) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x9e4000U;
+    constexpr std::uint64_t callee_entry = 0x9e5000U;
+    auto caller = affine_scalar_index_caller_fixture(caller_entry, callee_entry);
+    auto callee = affine_scalar_index_callee_fixture(callee_entry, true);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "computed-affine-index-callsite-rebase-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_TRUE(model.complete) << "The checked `index + 1` expression must resolve at both exact callsites.";
+    EXPECT_TRUE(model.frontiers.empty());
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto graph_for = [&](const auto& key) {
+        const auto graph = std::ranges::find_if(*graph_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return graph == graph_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *graph;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto callee_graph = graph_for(callee.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(callee_graph);
+
+    const auto index_formal_value = std::ranges::find_if(callee_graph->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(index_formal_value, callee_graph->values.end());
+    const auto index_formal = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == callee_function_index &&
+               occurrence.kind == SemanticNodeKind::value && occurrence.local_id == index_formal_value->id;
+    });
+    ASSERT_NE(index_formal, model.occurrences.end());
+    const auto index_formal_occurrence = static_cast<std::uint32_t>(index_formal - model.occurrences.begin());
+
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x28 &&
+               field.access_width_bytes == 4U && field.address_terms.size() == 1U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(source_field, model.fields.end())
+        << "The local address normalizer must express (index + 1) * 0x20 as index * 0x20 + 0x20.";
+    EXPECT_EQ(source_field->address_terms.front().index_occurrence, index_formal_occurrence);
+    EXPECT_EQ(source_field->address_terms.front().stride_bytes, 0x20);
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+
+    std::vector<SemanticRelationFact> scalar_index_bindings;
+    for (const auto& relation : model.relations)
+        if (relation.kind == SemanticRelationKind::call_argument && relation.boundary_occurrence &&
+            relation.destination_occurrence == index_formal_occurrence &&
+            relation.source_occurrence < model.occurrences.size() &&
+            model.occurrences[relation.source_occurrence].function_index == caller_function_index)
+            scalar_index_bindings.push_back(relation);
+    std::ranges::sort(scalar_index_bindings, {}, &SemanticRelationFact::boundary_occurrence);
+    ASSERT_EQ(scalar_index_bindings.size(), 2U);
+    ASSERT_NE(scalar_index_bindings[0].source_occurrence, scalar_index_bindings[1].source_occurrence);
+
+    for (const auto& binding : scalar_index_bindings) {
+        const auto projected = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+                   field.projection_call_occurrence == binding.boundary_occurrence &&
+                   field.byte_offset == 0x28 && field.access_width_bytes == 4U;
+        });
+        ASSERT_NE(projected, model.fields.end())
+            << "The constant array-element adjustment must survive formal-to-actual substitution.";
+        ASSERT_EQ(projected->address_terms.size(), 1U);
+        EXPECT_EQ(projected->address_terms.front().index_occurrence, binding.source_occurrence);
+        EXPECT_EQ(projected->address_terms.front().stride_bytes, 0x20);
+        EXPECT_NE(projected->address_terms.front().index_occurrence, index_formal_occurrence);
+    }
+
+    const auto caller_index_i = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x110U;
+    });
+    const auto caller_index_j = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x118U;
+    });
+    ASSERT_NE(caller_index_i, caller_graph->values.end());
+    ASSERT_NE(caller_index_j, caller_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_i->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_j->id, false, caller_graph->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved; unsigned int marker; unsigned int value; "
+         "unsigned char tail[0x14]; };\n"
+         "unsigned int use_elements(Element *base, unsigned int i, unsigned int j) {\n"
+         "    (void)base->marker;\n"
+         "    unsigned int first = read_next_element_value(base, i);\n"
+         "    unsigned int second = read_next_element_value(base, j);\n"
+         "    return first + second;\n"
+         "}"},
+        {callee, callee_graph,
+         "unsigned int read_next_element_value(Element *base, unsigned int index) {\n"
+         "    return base[(unsigned long long)index + 1].value;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphComputedScalarIndexCallArgumentProjection",
+        "One helper computes `index + 1` before applying a 0x20-byte PTRADD. The callsite projection must normalize "
+        "that expression to the exact caller actual plus a 0x20-byte element displacement, retaining the field's "
+        "+0x08 offset and keeping the two independent callsite indexes separate.",
+        report_functions, model,
+        {"The helper's original LOAD remains the provenance source for both caller-specific field views.",
+         "Each projected equation uses its own caller actual as the dynamic index and retains stride 0x20.",
+         "The helper's `index + 1` contributes a constant 0x20-byte adjustment, so the observed field offset is 0x28."},
+        {"Equal helper code and element stride do not prove the two runtime index values equal."},
+        {"The index actuals are not unified with each other and are not treated as exact copies."},
+        {}, traversal_origins,
+        {"Forward traversals start from the caller's two captured index values and show their distinct call paths "
+         "through the helper's computed index and field LOAD."});
+
+    const auto index_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_projection_scalar_argument_index",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(index_span, spans.spans().end());
+    const auto integer_attribute = [](const auto& attributes, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(attributes, key, &telemetry::Field::key);
+        if (found == attributes.end())
+            return std::nullopt;
+        const auto value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_EQ(integer_attribute(index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.substitution_count"),
+              std::optional<std::int64_t>{2});
+    EXPECT_EQ(integer_attribute(index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.unresolved_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_EQ(integer_attribute(index_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.ambiguous_count"),
+              std::optional<std::int64_t>{0});
+}
+
+/// Verifies that an affine array-element guard is composed only onto the exact matching call-projected element.
+/// The caller guards and stores `base[i]`, then calls a guarded reader with both `i` and `j`; the second route must
+/// retain its own `base[j].tag` requirement and must not inherit the caller's unrelated `base[i].tag` fact.
+TEST(ClassRecoveryRegularTypeGraph, ProjectsAffineArrayGuardOnlyToMatchingCallsiteIndex) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9e6000U;
+    constexpr std::uint64_t callee_entry = 0x9e7000U;
+    auto caller = guarded_affine_array_projection_caller_fixture(caller_entry, callee_entry);
+    auto callee = guarded_affine_array_payload_reader_fixture(callee_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "guarded-affine-array-call-projection-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto graph_for = [&](const auto& key) {
+        const auto graph = std::ranges::find_if(*graph_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return graph == graph_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *graph;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto callee_graph = graph_for(callee.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(callee_graph);
+
+    const auto callee_index_formal_value = std::ranges::find_if(callee_graph->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(callee_index_formal_value, callee_graph->values.end());
+    const auto callee_index_formal = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index == callee_function_index &&
+               occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == callee_index_formal_value->id;
+    });
+    ASSERT_NE(callee_index_formal, model.occurrences.end());
+    const auto callee_index_formal_occurrence =
+        static_cast<std::uint32_t>(callee_index_formal - model.occurrences.begin());
+
+    std::vector<SemanticRelationFact> index_bindings;
+    for (const auto& relation : model.relations)
+        if (relation.kind == SemanticRelationKind::call_argument && relation.boundary_occurrence &&
+            relation.destination_occurrence == callee_index_formal_occurrence &&
+            relation.source_occurrence < model.occurrences.size() &&
+            model.occurrences[relation.source_occurrence].function_index == caller_function_index)
+            index_bindings.push_back(relation);
+    std::ranges::sort(index_bindings, {}, &SemanticRelationFact::boundary_occurrence);
+    ASSERT_EQ(index_bindings.size(), 2U)
+        << "Both callsites must expose their exact caller-local array index actual.";
+    ASSERT_NE(index_bindings[0].boundary_occurrence, index_bindings[1].boundary_occurrence);
+    ASSERT_NE(index_bindings[0].source_occurrence, index_bindings[1].source_occurrence);
+
+    const auto source_payload_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x0c &&
+               field.access_width_bytes == 4U && field.content_occurrence &&
+               field.context_id != std::numeric_limits<std::uint32_t>::max() &&
+               field.address_terms.size() == 1U &&
+               field.address_terms.front().index_occurrence == callee_index_formal_occurrence &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(source_payload_field, model.fields.end())
+        << "The helper's payload LOAD must keep its own typed array-element tag guard.";
+    const auto source_payload_field_index = static_cast<std::uint32_t>(source_payload_field - model.fields.begin());
+    const auto payload_value_occurrence = *source_payload_field->content_occurrence;
+    const auto projected_for_call = [&](std::uint32_t call_occurrence) {
+        return std::ranges::find_if(model.fields, [&](const auto& field) {
+            return field.projection_source_field ==
+                       std::optional<std::uint32_t>{source_payload_field_index} &&
+                   field.projection_call_occurrence == std::optional<std::uint32_t>{call_occurrence};
+        });
+    };
+    const auto projected_i = projected_for_call(*index_bindings[0].boundary_occurrence);
+    const auto projected_j = projected_for_call(*index_bindings[1].boundary_occurrence);
+    ASSERT_NE(projected_i, model.fields.end());
+    ASSERT_NE(projected_j, model.fields.end());
+    ASSERT_EQ(projected_i->address_terms.size(), 1U);
+    ASSERT_EQ(projected_j->address_terms.size(), 1U);
+    EXPECT_EQ(projected_i->address_terms.front().index_occurrence, index_bindings[0].source_occurrence);
+    EXPECT_EQ(projected_j->address_terms.front().index_occurrence, index_bindings[1].source_occurrence);
+    EXPECT_EQ(projected_i->address_terms.front().stride_bytes, 0x20);
+    EXPECT_EQ(projected_j->address_terms.front().stride_bytes, 0x20);
+
+    const auto caller_store = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.is_write && field.byte_offset == 0x0c && field.access_width_bytes == 4U &&
+               field.content_occurrence && field.address_terms.size() == 1U &&
+               field.address_terms.front().index_occurrence == index_bindings[0].source_occurrence &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == caller_function_index;
+    });
+    ASSERT_NE(caller_store, model.fields.end())
+        << "The caller's branch-local STORE must be indexed to the same element i.";
+    ASSERT_EQ(caller_store->owner_group, projected_i->owner_group);
+    const auto stored_value_occurrence = *caller_store->content_occurrence;
+    const auto has_slot_relation_for_call = [&](std::uint32_t call_occurrence) {
+        return std::ranges::any_of(model.relations, [&](const auto& relation) {
+            return (relation.kind == SemanticRelationKind::type_assignability ||
+                    relation.kind == SemanticRelationKind::compatible_type) &&
+                   relation.source_occurrence == stored_value_occurrence &&
+                   relation.destination_occurrence == payload_value_occurrence &&
+                   std::ranges::contains(relation.support_occurrences, call_occurrence);
+        });
+    };
+    EXPECT_TRUE(has_slot_relation_for_call(*index_bindings[0].boundary_occurrence))
+        << "The caller's i-guard implies the helper's i-element guard, so the matching STORE/LOAD slot has a MAY type relation.";
+    EXPECT_FALSE(has_slot_relation_for_call(*index_bindings[1].boundary_occurrence))
+        << "The caller's i-guard must not qualify a projected j-element payload access.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.source_occurrence == stored_value_occurrence &&
+               relation.destination_occurrence == payload_value_occurrence &&
+               (relation.kind == SemanticRelationKind::same_object ||
+                relation.kind == SemanticRelationKind::same_type ||
+                relation.kind == SemanticRelationKind::exact_bits);
+    })) << "Shared field shape and guard projection must not fabricate value identity or object identity.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported";
+    })) << "The unmatched j guard route must remain visible as a guarded-projection frontier.";
+
+    const auto caller_index_i = std::ranges::find_if(caller_graph->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    const auto caller_index_j = std::ranges::find_if(caller_graph->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               *value.storage == storage("unique", caller_entry + 0x100U, 4U);
+    });
+    ASSERT_NE(caller_index_i, caller_graph->values.end());
+    ASSERT_NE(caller_index_j, caller_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_i->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_j->id, false, caller_graph->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved[2]; unsigned int tag; unsigned int payload; };\n"
+         "unsigned int caller(Element *base, unsigned int i, unsigned int j, unsigned int value) {\n"
+         "    if (base[i].tag == 1) {\n"
+         "        base[i].payload = value;\n"
+         "        unsigned int a = read_guarded_payload(base, i);\n"
+         "        unsigned int b = read_guarded_payload(base, j);\n"
+         "        return a + b;\n"
+         "    }\n"
+         "    return 0;\n"
+         "}"},
+        {callee, callee_graph,
+         "unsigned int read_guarded_payload(Element *base, unsigned int index) {\n"
+         "    if (base[index].tag != 1) return 0;\n"
+         "    return base[index].payload;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphGuardedAffineArrayCallProjection",
+        "The caller guards and writes element i, then invokes one helper with i and another time with j. The semantic "
+        "report must show the exact affine-index substitutions, retain the matching guarded field-slot relation, and "
+        "leave the unrelated j route explicitly unresolved rather than importing i's guard.",
+        report_functions, model,
+        {"The callee's tag and payload reads use the same formal index and 0x20-byte element stride.",
+         "The first call projects the helper payload onto caller element i and keeps the MAY STORE-to-LOAD type relation.",
+         "The second call projects to element j but receives no field-slot relation from the caller's i-guard."},
+        {"Equal array stride does not make i and j the same runtime element or discriminator value."},
+        {"No SameObject, SameType, or ExactBits fact is inferred from compatible guarded field shapes."},
+        {}, traversal_origins,
+        {"The forward traversals start at i and the saved j value. They expose the guard/load route and then the "
+         "separate callsite-specific affine projection into the helper."});
+
+    const auto type_constraint_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_slot_type_constraints", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(type_constraint_span, spans.spans().end());
+    const auto integer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(type_constraint_span->attributes, key, &telemetry::Field::key);
+        if (field == type_constraint_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_GT(integer_attribute("class_recovery.field_slot_type_projected_guarded_candidate_count").value_or(0), 0);
+    const auto frontier_attribute = std::ranges::find(
+        type_constraint_span->attributes,
+        "class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted", &telemetry::Field::key);
+    ASSERT_NE(frontier_attribute, type_constraint_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(frontier_attribute->value));
+    EXPECT_TRUE(std::get<bool>(frontier_attribute->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "guarded_projection_chain_frontier_emitted" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "The aggregate lifecycle log must report the rejected cross-index guard route.";
+}
+
+/// Verifies that an exact affine array-element guard survives caller -> relay -> reader projection without index bleed.
+/// The caller guards/stores element i and invokes an unguarded relay with both i and j; only the i route may compose
+/// with the reader's own `base[index].tag == 1` requirement after the relay forwards its formal unchanged.
+TEST(ClassRecoveryRegularTypeGraph, ComposesAffineArrayGuardAcrossTwoCallsiteHopsWithoutCrossIndexLeakage) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9eb000U;
+    constexpr std::uint64_t relay_entry = 0x9ec000U;
+    constexpr std::uint64_t reader_entry = 0x9ed000U;
+    auto caller = guarded_affine_array_projection_caller_fixture(caller_entry, relay_entry);
+    auto relay = guarded_affine_array_payload_relay_fixture(relay_entry, reader_entry);
+    auto reader = guarded_affine_array_payload_reader_fixture(reader_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    relay.calling_convention_profile = **profile_result;
+    reader.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, relay, reader};
+    const auto graphs_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graphs_result) << graphs_result.error().message;
+    ASSERT_EQ(graphs_result->size(), 3U);
+    const auto model_result = semantic_service->build(*global_dfg, "guarded-affine-array-two-hop-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto found = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return found == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(found - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto relay_function_index = function_index_for(relay.function.key);
+    const auto reader_function_index = function_index_for(reader.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(relay_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(reader_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto graph_for = [&](const auto& key) {
+        const auto found = std::ranges::find_if(*graphs_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return found == graphs_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *found;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto relay_graph = graph_for(relay.function.key);
+    const auto reader_graph = graph_for(reader.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(relay_graph);
+    ASSERT_TRUE(reader_graph);
+
+    const auto local_entry_occurrence = [&](std::uint32_t function_index, const GlobalDfgLocalGraph& graph,
+                                            const auto& expected_storage) -> std::optional<std::uint32_t> {
+        const auto value = std::ranges::find_if(graph.values, [&](const auto& candidate) {
+            return candidate.kind == GlobalDfgValueKind::local_entry && candidate.storage &&
+                   *candidate.storage == expected_storage;
+        });
+        if (value == graph.values.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.kind == SemanticNodeKind::value && candidate.function_index == function_index &&
+                   candidate.local_id == value->id;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto reader_index_formal = local_entry_occurrence(
+        reader_function_index, *reader_graph, storage("register", 0x10U, 4U));
+    ASSERT_TRUE(reader_index_formal);
+    std::optional<std::uint32_t> relay_index_formal;
+    std::string relay_formal_inventory;
+    for (std::size_t port_index = 0U; port_index < model.implicit_entry_ports.size(); ++port_index) {
+        const auto port = model.implicit_entry_ports.read(port_index);
+        ASSERT_TRUE(port) << port.error().message;
+        if (port->occurrence_index >= model.occurrences.size() ||
+            model.occurrences[port->occurrence_index].function_index != relay_function_index)
+            continue;
+        const auto port_storage = semantic_implicit_entry_port_storage(model, port->occurrence_index);
+        if (port_storage) {
+            if (!relay_formal_inventory.empty())
+                relay_formal_inventory += ", ";
+            relay_formal_inventory += std::string{port_storage->space.name()} + ":" +
+                std::to_string(port_storage->offset) + ":" + std::to_string(port_storage->size);
+        }
+        if (port_storage ==
+            std::optional<recode::core::StorageLocation>{storage("register", 0x10U, 4U)}) {
+            relay_index_formal = port->occurrence_index;
+            break;
+        }
+    }
+    ASSERT_TRUE(relay_index_formal)
+        << "The call-only relay must acquire the exact four-byte RDX index slice from its downstream demand; found: "
+        << relay_formal_inventory;
+    EXPECT_EQ(model.occurrences[*relay_index_formal].kind, SemanticNodeKind::implicit_entry_port)
+        << "The relay's ABI formal is a symbolic semantic value, not a fabricated local graph value.";
+
+    std::vector<SemanticRelationFact> outer_index_bindings;
+    std::optional<SemanticRelationFact> inner_index_binding;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
+            relation.source_occurrence >= model.occurrences.size())
+            continue;
+        const auto source_function = model.occurrences[relation.source_occurrence].function_index;
+        if (relation.destination_occurrence == *relay_index_formal && source_function == caller_function_index)
+            outer_index_bindings.push_back(relation);
+        if (relation.destination_occurrence == *reader_index_formal && source_function == relay_function_index) {
+            ASSERT_FALSE(inner_index_binding) << "The relay has exactly one callsite to the reader.";
+            inner_index_binding = relation;
+        }
+    }
+    std::ranges::sort(outer_index_bindings, {}, &SemanticRelationFact::boundary_occurrence);
+    ASSERT_EQ(outer_index_bindings.size(), 2U);
+    ASSERT_TRUE(inner_index_binding);
+    const auto reader_call_occurrence = *inner_index_binding->boundary_occurrence;
+
+    const auto reader_payload_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x0c &&
+               field.access_width_bytes == 4U && field.content_occurrence &&
+               field.context_id != std::numeric_limits<std::uint32_t>::max() && field.address_terms.size() == 1U &&
+               field.address_terms.front().index_occurrence == *reader_index_formal &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == reader_function_index;
+    });
+    ASSERT_NE(reader_payload_field, model.fields.end());
+    const auto reader_payload_index = static_cast<std::uint32_t>(reader_payload_field - model.fields.begin());
+    const auto payload_value_occurrence = *reader_payload_field->content_occurrence;
+    const auto relay_payload_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{reader_payload_index} &&
+               field.projection_call_occurrence == std::optional<std::uint32_t>{reader_call_occurrence};
+    });
+    ASSERT_NE(relay_payload_field, model.fields.end())
+        << "The reader payload observation must first project into the call-only relay.";
+    ASSERT_EQ(relay_payload_field->address_terms.size(), 1U);
+    EXPECT_EQ(model.occurrences[relay_payload_field->address_terms.front().index_occurrence].kind,
+              SemanticNodeKind::implicit_entry_port)
+        << "The projected affine index must keep the relay's symbolic RDX entry port.";
+    const auto relay_payload_index = static_cast<std::uint32_t>(relay_payload_field - model.fields.begin());
+    const auto projected_for_outer_call = [&](std::uint32_t call_occurrence) {
+        return std::ranges::find_if(model.fields, [&](const auto& field) {
+            return field.projection_source_field == std::optional<std::uint32_t>{relay_payload_index} &&
+                   field.projection_call_occurrence == std::optional<std::uint32_t>{call_occurrence};
+        });
+    };
+    const auto projected_i = projected_for_outer_call(*outer_index_bindings[0].boundary_occurrence);
+    const auto projected_j = projected_for_outer_call(*outer_index_bindings[1].boundary_occurrence);
+    ASSERT_NE(projected_i, model.fields.end());
+    ASSERT_NE(projected_j, model.fields.end());
+    ASSERT_EQ(projected_i->address_terms.size(), 1U);
+    ASSERT_EQ(projected_j->address_terms.size(), 1U);
+    EXPECT_EQ(projected_i->address_terms.front().index_occurrence, outer_index_bindings[0].source_occurrence);
+    EXPECT_EQ(projected_j->address_terms.front().index_occurrence, outer_index_bindings[1].source_occurrence);
+    EXPECT_EQ(relay_payload_field->address_terms.front().index_occurrence, inner_index_binding->source_occurrence);
+    EXPECT_EQ(projected_i->address_terms.front().stride_bytes, 0x20);
+    EXPECT_EQ(projected_j->address_terms.front().stride_bytes, 0x20);
+
+    const auto caller_store = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.is_write && field.byte_offset == 0x0c && field.access_width_bytes == 4U &&
+               field.content_occurrence && field.address_terms.size() == 1U &&
+               field.address_terms.front().index_occurrence == outer_index_bindings[0].source_occurrence &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == caller_function_index;
+    });
+    ASSERT_NE(caller_store, model.fields.end());
+    ASSERT_EQ(caller_store->owner_group, projected_i->owner_group);
+    const auto stored_value_occurrence = *caller_store->content_occurrence;
+    const auto matching_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == stored_value_occurrence &&
+               relation.destination_occurrence == payload_value_occurrence &&
+               relation.strength == SemanticEvidenceStrength::may &&
+               std::ranges::contains(relation.support_occurrences, *outer_index_bindings[0].boundary_occurrence) &&
+               std::ranges::contains(relation.support_occurrences, reader_call_occurrence);
+    });
+    ASSERT_NE(matching_relation, model.relations.end())
+        << "The exact i guard must compose through both call hops as a MAY field-slot relation.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return (relation.kind == SemanticRelationKind::type_assignability ||
+                relation.kind == SemanticRelationKind::compatible_type) &&
+               relation.source_occurrence == stored_value_occurrence &&
+               relation.destination_occurrence == payload_value_occurrence &&
+               std::ranges::contains(relation.support_occurrences, *outer_index_bindings[1].boundary_occurrence);
+    })) << "The j call must not inherit i's guard through the intermediate relay.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
+               frontier.occurrence == payload_value_occurrence &&
+               frontier.object_group == relay_payload_field->owner_group;
+    })) << "The context-free relay projection must remain an explicit frontier; the separate j call must not "
+           "inherit i's guard.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.source_occurrence == stored_value_occurrence &&
+               relation.destination_occurrence == payload_value_occurrence &&
+               (relation.kind == SemanticRelationKind::same_object ||
+                relation.kind == SemanticRelationKind::same_type ||
+                relation.kind == SemanticRelationKind::exact_bits);
+    })) << "Two-hop guard composition must never invent object or value identity.";
+
+    const auto caller_i = std::ranges::find_if(caller_graph->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    const auto caller_j = std::ranges::find_if(caller_graph->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               *value.storage == storage("unique", caller_entry + 0x100U, 4U);
+    });
+    ASSERT_NE(caller_i, caller_graph->values.end());
+    ASSERT_NE(caller_j, caller_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_i->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_j->id, false, caller_graph->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved[2]; unsigned int tag; unsigned int payload; };\n"
+         "void caller(Element *base, unsigned int i, unsigned int j, unsigned int value) {\n"
+         "    if (base[i].tag == 1) {\n"
+         "        base[i].payload = value;\n"
+         "        payload_relay(base, i);\n"
+         "        payload_relay(base, j);\n"
+         "    }\n"
+         "}"},
+        {relay, relay_graph,
+         "void payload_relay(Element *base, unsigned int index) {\n"
+         "    (void)read_guarded_payload(base, index);\n"
+         "}"},
+        {reader, reader_graph,
+         "unsigned int read_guarded_payload(Element *base, unsigned int index) {\n"
+         "    if (base[index].tag != 1) return 0;\n"
+         "    return base[index].payload;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphGuardedAffineArrayTwoHopCallProjection",
+        "A caller guards and stores element i, then invokes an unguarded relay with i and j. The relay forwards its "
+        "index unchanged to a guarded reader. Only the i route may compose the caller discriminator across both call "
+        "hops; the j route keeps its independent reader guard and a visible type-constraint frontier.",
+        report_functions, model,
+        {"The reader's tag and payload accesses use one formal index and 0x20-byte element stride.",
+         "The relay and caller projections retain each exact callsite index occurrence and both call hops.",
+         "Only the i route has MAY type-assignability support from the caller STORE to the reader LOAD."},
+        {"The j invocation occurs under the caller's i branch, but equal stride does not prove that j selects i."},
+        {"The composed route creates no SameObject, SameType, or ExactBits fact."},
+        {}, traversal_origins,
+        {"The paired forward slices start at i and the saved j value, then visualize their distinct paths through "
+         "the relay callsite into the same reader formal and guarded field operations."});
+
+    const auto type_constraint_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_slot_type_constraints", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(type_constraint_span, spans.spans().end());
+    const auto guarded_candidate_count = std::ranges::find(
+        type_constraint_span->attributes,
+        "class_recovery.field_slot_type_projected_guarded_candidate_count", &telemetry::Field::key);
+    ASSERT_NE(guarded_candidate_count, type_constraint_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(guarded_candidate_count->value));
+    EXPECT_GT(std::get<std::int64_t>(guarded_candidate_count->value), 0);
+    for (const auto* counter_name : {
+             "class_recovery.field_slot_type_invalid_affine_shape_rejection_count",
+             "class_recovery.field_slot_type_invalid_projection_chain_rejection_count"}) {
+        const auto counter = std::ranges::find(type_constraint_span->attributes, counter_name,
+                                               &telemetry::Field::key);
+        ASSERT_NE(counter, type_constraint_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(counter->value));
+        EXPECT_EQ(std::get<std::int64_t>(counter->value), 0) << counter_name;
+    }
+    const auto frontier_attribute = std::ranges::find(
+        type_constraint_span->attributes,
+        "class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted", &telemetry::Field::key);
+    ASSERT_NE(frontier_attribute, type_constraint_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(frontier_attribute->value));
+    EXPECT_TRUE(std::get<bool>(frontier_attribute->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "guarded_projection_chain_frontier_emitted" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "The build-level log must expose the rejected cross-index route.";
+}
+
+/// Rewrites a computed scalar index to each intermediate function's formal while projecting one field through two calls.
+/// C indexes a field, B passes `index + 1`, and A supplies the original 16-bit index; the final equation must be
+/// `A.base + 0x28 + A.index * 0x20`, with both call-boundary edges retained as provenance.
+TEST(ClassRecoveryRegularTypeGraph, RebasesComputedIndexAcrossTransitiveCallProjectionHops) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9e8000U;
+    constexpr std::uint64_t relay_entry = 0x9e9000U;
+    constexpr std::uint64_t leaf_entry = 0x9ea000U;
+    auto caller = transitive_affine_index_caller_fixture(caller_entry, relay_entry);
+    auto relay = transitive_affine_index_relay_fixture(relay_entry, leaf_entry);
+    auto leaf = affine_scalar_index_callee_fixture(leaf_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    relay.calling_convention_profile = **profile_result;
+    leaf.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, relay, leaf};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 3U);
+    const auto model_result = semantic_service->build(*global_dfg, "transitive-computed-index-call-projection-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_TRUE(model.complete) << "The checked affine index must remain projectable through both call boundaries.";
+    EXPECT_TRUE(model.frontiers.empty());
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto relay_function_index = function_index_for(relay.function.key);
+    const auto leaf_function_index = function_index_for(leaf.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(relay_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(leaf_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto graph_for = [&](const auto& key) {
+        const auto graph = std::ranges::find_if(*graph_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return graph == graph_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *graph;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto relay_graph = graph_for(relay.function.key);
+    const auto leaf_graph = graph_for(leaf.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(relay_graph);
+    ASSERT_TRUE(leaf_graph);
+    const auto occurrence_for_entry = [&](const auto& graph, std::uint32_t function_index,
+                                          const auto& location) {
+        const auto value = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.kind == GlobalDfgValueKind::local_entry && candidate.storage &&
+                   *candidate.storage == location;
+        });
+        if (value == graph->values.end())
+            return std::numeric_limits<std::uint32_t>::max();
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::value &&
+                   candidate.local_id == value->id;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+    const auto caller_index = occurrence_for_entry(caller_graph, caller_function_index,
+                                                   storage("register", 0x10U, 2U));
+    const auto relay_index = occurrence_for_entry(relay_graph, relay_function_index,
+                                                  storage("register", 0x10U, 2U));
+    const auto leaf_index = occurrence_for_entry(leaf_graph, leaf_function_index,
+                                                 storage("register", 0x10U, 4U));
+    ASSERT_NE(caller_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(relay_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(leaf_index, std::numeric_limits<std::uint32_t>::max());
+
+    const auto field_view_belongs_to = [&](const SemanticFieldObservation& field, std::uint32_t function_index) {
+        return field.owner_group < model.object_groups.size() &&
+               std::ranges::any_of(model.object_groups[field.owner_group].root_occurrences,
+                   [&](std::uint32_t root) {
+                       return root < model.occurrences.size() &&
+                              model.occurrences[root].function_index == function_index;
+                   });
+    };
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x08 &&
+               field.access_width_bytes == 4U && field.address_terms.size() == 1U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == leaf_function_index;
+    });
+    ASSERT_NE(source_field, model.fields.end());
+    EXPECT_EQ(source_field->address_terms.front().index_occurrence, leaf_index);
+    EXPECT_EQ(source_field->address_terms.front().stride_bytes, 0x20);
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+
+    const auto leaf_index_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.destination_occurrence == leaf_index && relation.boundary_occurrence &&
+               *relation.boundary_occurrence < model.occurrences.size() &&
+               model.occurrences[*relation.boundary_occurrence].function_index == relay_function_index;
+    });
+    ASSERT_NE(leaf_index_binding, model.relations.end());
+    const auto relay_index_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.destination_occurrence == relay_index && relation.boundary_occurrence &&
+               *relation.boundary_occurrence < model.occurrences.size() &&
+               model.occurrences[*relation.boundary_occurrence].function_index == caller_function_index;
+    });
+    ASSERT_NE(relay_index_binding, model.relations.end());
+    ASSERT_LT(relay_index_binding->source_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[relay_index_binding->source_occurrence].function_index, caller_function_index);
+    EXPECT_NE(relay_index_binding->source_occurrence, caller_index)
+        << "The callsite actual is the caller's explicit COPY result, not the original entry node.";
+
+    const auto relay_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{source_field_index} &&
+               field.projection_call_occurrence == leaf_index_binding->boundary_occurrence &&
+               field_view_belongs_to(field, relay_function_index);
+    });
+    ASSERT_NE(relay_field, model.fields.end()) << "The leaf's field must first project into the relay's object view.";
+    ASSERT_EQ(relay_field->address_terms.size(), 1U);
+    EXPECT_EQ(relay_field->byte_offset, 0x08);
+    EXPECT_EQ(model.occurrences[relay_field->address_terms.front().index_occurrence].function_index,
+              relay_function_index);
+    EXPECT_EQ(relay_field->address_terms.front().stride_bytes, 0x20);
+    const auto relay_field_index = static_cast<std::uint32_t>(relay_field - model.fields.begin());
+
+    const auto caller_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{relay_field_index} &&
+               field.projection_call_occurrence == relay_index_binding->boundary_occurrence &&
+               field_view_belongs_to(field, caller_function_index);
+    });
+    ASSERT_NE(caller_field, model.fields.end())
+        << "The relay's computed index must be decomposed and substituted through the outer call boundary.";
+    ASSERT_EQ(caller_field->address_terms.size(), 1U);
+    EXPECT_EQ(caller_field->byte_offset, 0x28)
+        << "The relay's +1 contributes one 0x20-byte element stride to the leaf's +0x08 field offset.";
+    EXPECT_EQ(caller_field->address_terms.front().index_occurrence, relay_index_binding->source_occurrence);
+    EXPECT_EQ(caller_field->address_terms.front().stride_bytes, 0x20);
+    EXPECT_EQ(caller_field->projection_source_field, std::optional<std::uint32_t>{relay_field_index});
+
+    const auto caller_index_value = std::ranges::find(
+        caller_graph->values, model.occurrences[caller_index].local_id, &GlobalDfgValue::id);
+    ASSERT_NE(caller_index_value, caller_graph->values.end());
+    const auto relay_adjusted_index = std::ranges::find_if(relay_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == relay_entry + 0x108U;
+    });
+    ASSERT_NE(relay_adjusted_index, relay_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> report_traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_value->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{relay.function.key, relay_adjusted_index->id, false, relay_graph->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved; unsigned int marker; unsigned int value; "
+         "unsigned char tail[0x14]; };\n"
+         "unsigned int read_transitively(Element *base, uint16_t index);\n"
+         "unsigned int caller(Element *base, uint16_t index) {\n"
+         "    (void)base->marker;\n"
+         "    return read_transitively(base, index);\n"
+         "}"},
+        {relay, relay_graph,
+         "unsigned int relay(Element *base, uint16_t index) {\n"
+         "    return read_leaf_value(base, (uint32_t)index + 1);\n"
+         "}"},
+        {leaf, leaf_graph,
+         "unsigned int read_leaf_value(Element *base, uint32_t index) {\n"
+         "    return base[index].value;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphTransitiveComputedIndexCallProjection",
+        "A relay widens its 16-bit index and computes `index + 1` before calling a leaf that reads an element at "
+        "stride 0x20 and field offset +0x08. The leaf-to-relay projection must retain the computed value; the next "
+        "projection must recover the relay formal and compose the affine constant into the caller field offset.",
+        report_functions, model,
+        {"The leaf field remains the machine-evidence source and the relay projection keeps the computed index value.",
+         "The outer view is represented as `base + 0x28 + index * 0x20` with the original 16-bit caller index, preserved through its exact local COPY aliases.",
+         "Both call boundaries remain explicit in the field-projection parent chain."},
+        {"Different caller or relay index values are not unified by sharing the same element stride."},
+        {"No ExactBits, SameType, or SameObject relation is inferred from the affine address equation."},
+        {}, report_traversal_origins,
+        {"Forward traversals start at the caller index and the relay's computed index to show the two-hop route "
+         "through the zero-extension, addition, call boundaries, PTRADD, and field LOAD."});
+
+    const auto projection_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_projection_scalar_argument_index",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(projection_span, spans.spans().end());
+    const auto integer_attribute = [](const auto& attributes, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(attributes, key, &telemetry::Field::key);
+        if (found == attributes.end())
+            return std::nullopt;
+        const auto value = std::get_if<std::int64_t>(&found->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_EQ(integer_attribute(projection_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.affine_expansion_count"),
+              std::optional<std::int64_t>{1});
+    EXPECT_EQ(integer_attribute(projection_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.affine_overflow_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_EQ(integer_attribute(projection_span->attributes,
+                                "class_recovery.scalar_argument_projection_index.unresolved_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Built and released exact call-argument index for affine field projection";
+    }));
+}
+
+/// Refuses to rebase a same-width wrapping index expression as if it were an unbounded affine equation.
+TEST(ClassRecoveryRegularTypeGraph, KeepsWrappingComputedScalarIndexLocalAndReportsProjectionFrontier) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x9e6000U;
+    constexpr std::uint64_t callee_entry = 0x9e7000U;
+    auto caller = affine_scalar_index_caller_fixture(caller_entry, callee_entry);
+    auto callee = affine_scalar_index_callee_fixture(callee_entry, true, false);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "wrapping-affine-index-callsite-frontier-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_FALSE(model.complete);
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto function = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return function == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(function - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto graph_for = [&](const auto& key) {
+        const auto graph = std::ranges::find_if(*graph_result, [&](const auto& candidate) {
+            return candidate->function == key;
+        });
+        return graph == graph_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *graph;
+    };
+    const auto caller_graph = graph_for(caller.function.key);
+    const auto callee_graph = graph_for(callee.function.key);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(callee_graph);
+
+    const auto wrapped_index_value = std::ranges::find_if(callee_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == callee_entry + 0x108U &&
+               value.storage->size == 4U;
+    });
+    ASSERT_NE(wrapped_index_value, callee_graph->values.end());
+    const auto wrapped_index = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == callee_function_index &&
+               occurrence.kind == SemanticNodeKind::value && occurrence.local_id == wrapped_index_value->id;
+    });
+    ASSERT_NE(wrapped_index, model.occurrences.end());
+    const auto wrapped_index_occurrence = static_cast<std::uint32_t>(wrapped_index - model.occurrences.begin());
+
+    const auto source_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x08 &&
+               field.address_terms.size() == 1U && field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(source_field, model.fields.end());
+    EXPECT_EQ(source_field->address_terms.front().index_occurrence, wrapped_index_occurrence)
+        << "The lossy local expression remains the symbolic index; it is not replaced by its input formal.";
+    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{source_field_index};
+    })) << "A wrapping index has no exact caller-coordinate projection.";
+    ASSERT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_projection_scalar_index_argument_unresolved";
+    })) << "The missing exact caller coordinate must remain explicit in the model.";
+
+    const auto caller_index_i = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x110U;
+    });
+    const auto caller_index_j = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage &&
+               value.storage->space.name() == "unique" && value.storage->offset == caller_entry + 0x118U;
+    });
+    ASSERT_NE(caller_index_i, caller_graph->values.end());
+    ASSERT_NE(caller_index_j, caller_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_i->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_index_j->id, false, caller_graph->graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Element { unsigned int reserved; unsigned int marker; unsigned int value; "
+         "unsigned char tail[0x14]; };\n"
+         "unsigned int use_elements(Element *base, unsigned int i, unsigned int j) {\n"
+         "    (void)base->marker;\n"
+         "    unsigned int first = read_wrapping_element_value(base, i);\n"
+         "    unsigned int second = read_wrapping_element_value(base, j);\n"
+         "    return first + second;\n"
+         "}"},
+        {callee, callee_graph,
+         "unsigned int read_wrapping_element_value(Element *base, unsigned int index) {\n"
+         "    unsigned int next = index + 1U; // wraps modulo 2^32\n"
+         "    return base[next].value;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphWrappingScalarIndexCallArgumentProjection",
+        "The helper computes `index + 1` in the same 32-bit width as its input. At the maximum input this operation "
+        "wraps, so field projection must preserve the local computed index and report an unresolved caller coordinate.",
+        report_functions, model,
+        {"The callee's original +0x08 LOAD remains visible with the computed local index as its affine term.",
+         "The caller's two direct scalar argument bindings remain available independently of the field projection."},
+        {"If the expression were widened before addition, it would fit the single-source affine subset."},
+        {"No caller field view is published by substituting the wrapping expression with the original formal."},
+        {}, traversal_origins,
+        {"Forward and backward traversals start from each caller's captured index value and retain the arithmetic "
+         "operation on the path to the callee field access."});
+
+    const auto index_span = std::ranges::find(
+        spans.spans(), "class_recovery.field_projection_scalar_argument_index",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(index_span, spans.spans().end());
+    const auto unresolved = std::ranges::find(
+        index_span->attributes, "class_recovery.scalar_argument_projection_index.unresolved_count",
+        &telemetry::Field::key);
+    ASSERT_NE(unresolved, index_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(unresolved->value));
+    EXPECT_EQ(std::get<std::int64_t>(unresolved->value), 2);
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests

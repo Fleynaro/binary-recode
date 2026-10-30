@@ -7,8 +7,8 @@ S3.1 stage T5_ActionBOnly: T5 removes action_C; its write and +0x10 read disappe
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-0a88c9938dcfd979fce3558cb4950fd6cadfe2c33a52d160817f7a980b80b9be` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-1bc99b5fe0d4e5bd05e409a9f1eeb14aa4355d37454500a7dc44abbc7b38768a` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -58,6 +58,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O8"])
   STATIC_TARGET_0_0(["ram:0xe31200"])
   STATIC_TARGET_0_0 --> STATIC_CALL_0

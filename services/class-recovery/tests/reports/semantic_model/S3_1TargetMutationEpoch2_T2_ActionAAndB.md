@@ -7,8 +7,8 @@ S3.1 stage T2_ActionAAndB: T2 adds action_B while preserving action_A support an
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-94b69a9a9d727d7551e5cdeb51e909bfbfe820de6fd66f685ab0725891206a4e` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-f070c68a2c30d086ce33f966174ee6bd520f8c11a792590bcfd5c5493b6a778b` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -58,6 +58,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O8"])
   STATIC_TARGET_0_0(["ram:0xe31100"])
   STATIC_TARGET_0_0 --> STATIC_CALL_0

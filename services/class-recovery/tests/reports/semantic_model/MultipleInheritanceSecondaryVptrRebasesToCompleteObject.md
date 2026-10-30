@@ -7,8 +7,8 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v24-cb140a982553c3136a7a97df6583a8c0bdc2437a6ce36ce94a21154778e7bad7` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-a3703faf2cd07bdede3c8b330f12e4c112037a9087467182a4d003c5b1d5fc22` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -93,6 +93,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O5"])
   STATIC_FLOW_0_22["mi_primary_virtual_call/O2 / LOAD"]
   STATIC_FLOW_0_23["mi_primary_virtual_call/O3 / INT_ADD"]

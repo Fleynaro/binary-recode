@@ -355,52 +355,6 @@ void adjust_returnability_summary(FunctionEntryReturnabilitySummary& summary,
     return delta;
 }
 
-/// Selects exact entry keys for which every installed function identity is marked non-returning.
-/// @param facts One current fact per stable function identity in the service's closed local graph view.
-/// @return Constant-time lookup set safe for suppressing direct normal-call continuation; aliases must agree.
-[[nodiscard]] std::unordered_set<std::string> known_no_return_entry_keys(
-    const std::map<std::string, FunctionReturnabilityFact, std::less<>>& facts) {
-    std::map<std::string, FunctionEntryReturnabilitySummary, std::less<>> summaries;
-    for (const auto& [identity, fact] : facts) {
-        static_cast<void>(identity);
-        auto& summary = summaries[function_entry_key(fact.entry.space.name(), fact.entry.offset)];
-        ++summary.identity_count;
-        summary.no_return_count += fact.no_return ? 1U : 0U;
-    }
-
-    std::unordered_set<std::string> result;
-    result.reserve(summaries.size());
-    for (const auto& [entry_key, summary] : summaries) {
-        // Multiple project entities can share one machine address; a returning alias keeps the call continuation.
-        if (proves_no_return(summary))
-            result.insert(entry_key);
-    }
-    return result;
-}
-
-/// Finds changed no-return entry eligibility between two immutable service catalogs.
-/// @param before Previously published per-function returnability facts.
-/// @param after Proposed catalog after one graph publication or removal.
-/// @return Sorted address keys whose all-aliases no-return proof changed.
-[[nodiscard]] std::vector<std::string> changed_no_return_entries(
-    const std::map<std::string, FunctionReturnabilityFact, std::less<>>& before,
-    const std::map<std::string, FunctionReturnabilityFact, std::less<>>& after) {
-    const auto previous = known_no_return_entry_keys(before);
-    const auto current = known_no_return_entry_keys(after);
-    std::vector<std::string> changed;
-    changed.reserve(previous.size() + current.size());
-    for (const auto& entry : previous) {
-        if (!current.contains(entry))
-            changed.push_back(entry);
-    }
-    for (const auto& entry : current) {
-        if (!previous.contains(entry))
-            changed.push_back(entry);
-    }
-    std::ranges::sort(changed);
-    return changed;
-}
-
 /// Removes only redundant copies of the same conjunct from a readable path-condition expression.
 /// @param expression Existing and newly accumulated guard expression.
 /// @param maximum_length Upper bound for the rendered result; overflow becomes an explicit unknown guard.
@@ -3264,11 +3218,6 @@ public:
         std::set<std::string, std::less<>> staged_keys;
         std::vector<GlobalDfgFunctionInput> staged_inputs;
         std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> staged_graphs;
-        std::map<std::string, FunctionReturnabilityFact, std::less<>> returnability_before;
-        {
-            std::shared_lock lock{mutex_};
-            returnability_before = function_returnability_catalog_locked();
-        }
         staged_inputs.reserve(inputs.size());
         staged_graphs.reserve(inputs.size());
         std::size_t batch_exceptional_control_edge_count{};
@@ -3299,14 +3248,67 @@ public:
             }
         }
 
-        auto returnability_after = returnability_before;
-        for (const auto& input : inputs) {
-            const auto identity = function_key(input.function.key);
-            returnability_after.insert_or_assign(
-                identity, FunctionReturnabilityFact{input.function.key.entry, input.function.no_return});
+        /// Retains only the before/after no-return counts for entry addresses touched by this batch.
+        /// This replaces two full copies and repeated scans of the program-wide returnability catalog.
+        struct ReturnabilitySummaryTransition final {
+            FunctionEntryReturnabilitySummary before;
+            FunctionEntryReturnabilitySummary after;
+        };
+        std::unordered_map<std::string, ReturnabilitySummaryTransition> returnability_transitions;
+        returnability_transitions.reserve(inputs.size());
+        std::unordered_set<std::string> no_return_targets;
+        std::vector<std::string> changed_entries;
+        bool append_only_index_candidate{};
+        {
+            std::shared_lock lock{mutex_};
+            no_return_targets = known_no_return_entry_keys_;
+            append_only_index_candidate = call_site_owners_.empty() && call_site_facts_.empty() &&
+                direct_callers_by_entry_.empty() && incoming_calls_.empty() && incoming_targets_by_site_.empty() &&
+                target_sets_.empty() && analysis_target_sources_.empty() && analysis_target_sets_by_site_.empty() &&
+                global_memory_accesses_by_space_.empty();
+
+            const auto touch_entry = [&](std::string key) -> ReturnabilitySummaryTransition& {
+                auto [transition, inserted] = returnability_transitions.try_emplace(std::move(key));
+                if (inserted) {
+                    if (const auto current = no_return_entry_summaries_.find(transition->first);
+                        current != no_return_entry_summaries_.end()) {
+                        transition->second.before = current->second;
+                        transition->second.after = current->second;
+                    }
+                }
+                return transition->second;
+            };
+            for (const auto& input : inputs) {
+                const auto identity = function_key(input.function.key);
+                if (functions_.contains(identity))
+                    append_only_index_candidate = false;
+                const auto previous = function_returnability_facts_.find(identity);
+                if (previous != function_returnability_facts_.end()) {
+                    auto& transition = touch_entry(function_entry_key(
+                        previous->second.entry.space.name(), previous->second.entry.offset));
+                    adjust_returnability_summary(transition.after, previous->second, false);
+                }
+                const FunctionReturnabilityFact replacement{input.function.key.entry, input.function.no_return};
+                auto& transition = touch_entry(function_entry_key(
+                    replacement.entry.space.name(), replacement.entry.offset));
+                adjust_returnability_summary(transition.after, replacement, true);
+            }
+            changed_entries.reserve(returnability_transitions.size());
+            for (const auto& [entry_key, transition] : returnability_transitions) {
+                const bool was_proven = proves_no_return(transition.before);
+                const bool is_proven = proves_no_return(transition.after);
+                if (was_proven == is_proven)
+                    continue;
+                changed_entries.push_back(entry_key);
+                if (is_proven)
+                    no_return_targets.insert(entry_key);
+                else
+                    no_return_targets.erase(entry_key);
+            }
         }
-        const auto no_return_targets = known_no_return_entry_keys(returnability_after);
-        const auto changed_entries = changed_no_return_entries(returnability_before, returnability_after);
+        std::ranges::sort(changed_entries);
+        span.attribute("recode.global_dfg.batch.returnability_entry_delta_count",
+                       static_cast<std::int64_t>(changed_entries.size()));
         std::vector<std::string> dependent_keys_to_rebuild;
         if (!changed_entries.empty()) {
             std::shared_lock lock{mutex_};
@@ -3376,6 +3378,22 @@ public:
                 std::make_shared<const GlobalDfgLocalGraph>(std::move(*dependent_graph)));
         }
 
+        // The density fixture appends call-free functions in bounded batches. When neither this batch nor the
+        // installed service state owns call or absolute-memory indexes, updating the function-entry directory from
+        // these new bodies is sufficient; a full catalog scan would repeat the same work for every batch.
+        bool append_only_index_update = append_only_index_candidate && revised_dependent_graphs.empty();
+        if (append_only_index_update) {
+            for (const auto& graph : staged_graphs) {
+                if (!graph->call_boundaries.empty() ||
+                    std::ranges::any_of(graph->memory_accesses, [](const auto& access) {
+                        return absolute_memory_interval(access).has_value();
+                    })) {
+                    append_only_index_update = false;
+                    break;
+                }
+            }
+        }
+
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
         const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
                                              const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
@@ -3438,6 +3456,13 @@ public:
                 functions_.insert_or_assign(
                     key, staged_graphs[index],
                     body_locator == body_records_to_publish.end() ? std::string{} : body_locator->second);
+                const auto previous_returnability = function_returnability_facts_.find(key);
+                const auto previous_fact = previous_returnability == function_returnability_facts_.end()
+                    ? std::optional<FunctionReturnabilityFact>{}
+                    : std::optional<FunctionReturnabilityFact>{previous_returnability->second};
+                const FunctionReturnabilityFact replacement{
+                    staged_inputs[index].function.key.entry, staged_inputs[index].function.no_return};
+                replace_returnability_summary_locked(key, previous_fact, replacement);
                 retain_source_input_if_needed(key, std::move(staged_inputs[index]));
             }
             for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
@@ -3451,11 +3476,32 @@ public:
                     body_locator == body_records_to_publish.end() ? std::string{} : body_locator->second);
                 retain_source_input_if_needed(key, std::move(revised_dependent_inputs[index]));
             }
-            function_returnability_facts_ = std::move(returnability_after);
-            rebuild_no_return_summary_index_locked();
-            rebuild_reverse_callers_locked(
-                std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{staged_graphs},
-                std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{revised_dependent_graphs});
+            const bool service_indexes_still_append_only = call_site_owners_.empty() && call_site_facts_.empty() &&
+                direct_callers_by_entry_.empty() && incoming_calls_.empty() && incoming_targets_by_site_.empty() &&
+                target_sets_.empty() && analysis_target_sources_.empty() && analysis_target_sets_by_site_.empty() &&
+                global_memory_accesses_by_space_.empty();
+            if (append_only_index_update && service_indexes_still_append_only) {
+                std::unordered_set<std::string> touched_entry_keys;
+                touched_entry_keys.reserve(staged_graphs.size());
+                for (const auto& graph : staged_graphs) {
+                    const auto owner_key = function_key(graph->function);
+                    const auto entry_key = function_entry_key(graph->function.entry.space.name(),
+                                                              graph->function.entry.offset);
+                    functions_by_entry_[entry_key].push_back(owner_key);
+                    touched_entry_keys.insert(entry_key);
+                }
+                for (const auto& entry_key : touched_entry_keys) {
+                    auto& function_keys = functions_by_entry_[entry_key];
+                    std::ranges::sort(function_keys);
+                    function_keys.erase(std::unique(function_keys.begin(), function_keys.end()), function_keys.end());
+                }
+                append_only_index_update = true;
+            } else {
+                append_only_index_update = false;
+                rebuild_reverse_callers_locked(
+                    std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{staged_graphs},
+                    std::span<const GlobalDfgFunctionGraphDirectory::GraphHandle>{revised_dependent_graphs});
+            }
             discard_orphaned_target_sets_locked();
             ++target_snapshot_version_;
         }
@@ -3468,6 +3514,9 @@ public:
                        static_cast<std::int64_t>(invalidated_target_set_count));
         span.attribute("recode.global_dfg.no_return_dependent_graph_count",
                        static_cast<std::int64_t>(revised_dependent_graphs.size()));
+        span.attribute("recode.global_dfg.batch.function_index_update_strategy",
+                       append_only_index_update ? "append_only_entry_rows" : "full_reverse_index_rebuild");
+        span.attribute("recode.global_dfg.batch.returnability_update_strategy", "affected_entry_deltas");
         span.attribute("recode.global_dfg.batch_exceptional_control_edge_count",
                        static_cast<std::int64_t>(batch_exceptional_control_edge_count));
         span.attribute("recode.global_dfg.batch_non_returning_edge_count",
@@ -3482,6 +3531,11 @@ public:
                                                    static_cast<std::int64_t>(staged_graphs.size())},
                                   telemetry::Field{"recode.global_dfg.no_return_dependent_graph_count",
                                                    static_cast<std::int64_t>(revised_dependent_graphs.size())},
+                                  telemetry::Field{"recode.global_dfg.batch.returnability_entry_delta_count",
+                                                   static_cast<std::int64_t>(changed_entries.size())},
+                                  telemetry::Field{"recode.global_dfg.batch.function_index_update_strategy",
+                                                   append_only_index_update ? "append_only_entry_rows"
+                                                                            : "full_reverse_index_rebuild"},
                                   telemetry::Field{"recode.global_dfg.batch_exceptional_control_edge_count",
                                                    static_cast<std::int64_t>(batch_exceptional_control_edge_count)},
                                   telemetry::Field{"recode.global_dfg.batch_non_returning_edge_count",
@@ -6815,14 +6869,21 @@ public:
             // A condition printed inside a widened loop predicate is one observed route, not a condition that
             // holds for every execution reaching this access. Only complete typed paths may establish a specific
             // discriminator value; presentation text is never reparsed as machine evidence.
-            const bool exact_local_guard = field_guard->second.complete &&
-                                           field_guard->second.precision == GlobalDfgGuardPrecision::exact_under_cfg &&
-                                           field_guard->second.typed_alternatives_complete;
+            // Guard-string rendering has a deliberately small presentation budget and may label a large but fully
+            // enumerated OR as unknown(join_budget). Discriminator reasoning consumes the typed routes directly:
+            // require exhaustive coverage, complete typed atoms, and no widened route, but never let display text
+            // erase exact machine predicates.
+            const auto& local_routes = field_guard->second.typed_alternatives;
+            const bool exact_local_guard = local_routes && !local_routes->empty() &&
+                                           field_guard->second.typed_alternatives_complete &&
+                                           field_guard->second.typed_route_coverage_complete &&
+                std::ranges::all_of(*local_routes, [](const GlobalDfgGuardAlternative& route) {
+                    return route.complete && !route.atoms.empty();
+                });
             const auto local_constraints = exact_local_guard
                                                ? guard_tag_constraints(graph_body, candidate.base_storage,
                                                                        field_guard->second)
                                                : std::vector<GuardTagConstraint>{};
-            const auto& local_routes = field_guard->second.typed_alternatives;
             const bool every_local_route_infeasible = exact_local_guard && local_routes && !local_routes->empty() &&
                 std::ranges::all_of(std::views::iota(std::size_t{0U}, local_routes->size()),
                     [&](std::size_t route_index) {
@@ -8282,15 +8343,6 @@ private:
             }
         }
         return true;
-    }
-
-    /// Copies the service's compact address-qualified returnability catalog for a batch rebuild.
-    /// @return One entry and no-return fact per stable function identity; the caller must hold the graph-state lock.
-    [[nodiscard]] std::map<std::string, FunctionReturnabilityFact, std::less<>>
-    function_returnability_catalog_locked() const {
-        std::map<std::string, FunctionReturnabilityFact, std::less<>> result;
-        result = function_returnability_facts_;
-        return result;
     }
 
     /// Replaces the compact no-return proof contribution for one function identity.

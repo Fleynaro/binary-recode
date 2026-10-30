@@ -7,8 +7,8 @@ Two valid traces installed the same caller and target in different orders, tempo
 | Item | Value |
 |---|---|
 | Program identity | `mutation-order-replay-v1` |
-| Model identity | `psm-model-sha256-v24-1fab894fbc33dd6758d39188242f8b8db9981b9c999a08fffc97ed06680190fc` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-ee894ef7b97e4647fab63cf87a06d8333bf28e4f427a05d75f4fe0d15bece2a3` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -52,6 +52,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O2"])
   STATIC_FLOW_0_0["late_body_dispatch_caller/O1 / COPY"]
   STATIC_FLOW_0_1["late_body_dispatch_caller/O2 / CALLIND"]

@@ -7,8 +7,8 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v24-8ee7f46eac7e4f68bec62d7e95d4564c3534b991cc3b403d7a9459d0d684860a` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-40841bb08e002264e88dc6557f3b1b85ef2e027f8e37d6d29d86e9032eaa12b6` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -99,6 +99,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O8"])
   STATIC_FLOW_0_14["lowering_sequence/O4 / LOAD"]
   STATIC_FLOW_0_15["lowering_sequence/O5 / INT_ADD"]

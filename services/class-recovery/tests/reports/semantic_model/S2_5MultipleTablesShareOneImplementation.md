@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v24-855613706e9d70a85e0ff9f3136e2ff74119708881102d8c8ac5c79ad3c63ae0` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-4513e3d840a377bd908eccbceb2b9176d3476cd58032cf70e2f70c49a5e3095f` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -96,6 +96,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O5"])
   STATIC_FLOW_0_0["dispatch_view_b/O1 / LOAD"]
   STATIC_FLOW_0_1["dispatch_view_b/O2 / INT_ADD"]

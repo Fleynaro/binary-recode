@@ -26,6 +26,12 @@ Markdown golden snapshot comparison.
   read, discovers the otherwise unread RCX formal of an intermediate relay, and shows both caller-to-relay and
   relay-to-leaf bindings before projecting the field into the outer caller. The paired raw call graph and local DFGs
   are under `global_dfg/control_flow/`.
+- [Guarded affine two-hop report](semantic_model/RegularTypeGraphGuardedAffineArrayTwoHopCallProjection.md) follows
+  two caller indexes through a call-only relay into a guarded array reader. The `i` route inherits the exact caller
+  tag guard and yields one MAY STORE-to-LOAD type constraint with both call boundaries; `j` stays separate, while
+  the context-free relay observation remains an explicit frontier. The semantic projection rows retain the relay's
+  symbolic index port, and forward traversal diagrams show both caller routes. Its paired raw CFG/DFG report is under
+  `global_dfg/control_flow/`.
 - [Residual shared-callee target report](semantic_model/KnownAndResidualSharedCalleeMemoryRoutesRemainOpen.md) keeps
   the known writer STORE on both guarded routes while showing the relay's residual target as a frontier; the paired
   raw Global DFG report is under `global_dfg/memory/`.
@@ -84,9 +90,19 @@ Markdown golden snapshot comparison.
   discriminator field read from `items[i]`, the branch-qualified MAY type relation between two `payload[i]`
   reads, and rejection of `payload[j]` despite the equal stride. Its paired raw Low P-code/CFG report is under
   `global_dfg/control_flow/`.
+- [Guarded affine array call projection](semantic_model/RegularTypeGraphGuardedAffineArrayCallProjection.md) follows a
+  caller guard and payload STORE through two calls to one guarded helper. It shows the helper's `+0x0c` payload
+  read projected separately to caller indices `i` and `j`: only the matching `i` route receives the caller's
+  guarded STORE-to-LOAD MAY type relation, while the `j` route retains an explicit unsupported-guard frontier.
+  The paired [raw Low P-code/CFG/DFG report](global_dfg/control_flow/RegularTypeGraphGuardedAffineArrayCallProjection.md)
+  includes forward and backward traversal diagrams from both index values.
 - [Disjunctive typed-guard snapshot](semantic_model/DisjunctiveTypedGuardRoutes.md) distinguishes the direct
   `first == 1` route from the nested `first != 1 AND second == 2` route, retaining the OR/AND structure in a durable
   snapshot; its raw Low P-code and CFG are under `global_dfg/control_flow/`.
+- [L9 typed-guard fan-in report](semantic_model/OneThousandGuardedReadsInternTypedPathAlternativesAndWiden.md) samples
+  one thousand independently scoped two-route formulas and one thousand repeated field reads under a shared 64-route
+  discriminator formula, alongside the explicit 65th-route widening frontier. The paired [raw CFG report](global_dfg/control_flow/OneThousandGuardedReadsInternTypedPathAlternativesAndWiden.md)
+  retains the full Low P-code and CFG while bounding the local diagram size.
 - [M14 interprocedural adjustor snapshots](semantic_model/M14InterproceduralAdjustorDeltaMinus0x10.md) and
   [the replacement generation](semantic_model/M14InterproceduralAdjustorDeltaMinus0x18.md) show a real RCX receiver
   adjustment crossing into a separate callee. The callsite context binds the -0x10/-0x18 thunk delta to the callee's
@@ -97,6 +113,11 @@ Markdown golden snapshot comparison.
   view. The report preserves the RDX occurrence and stride in both the field formula and recursive type-shape graph,
   while leaving the computed address distinct from exact-copy and same-object identity; the paired raw Low-P-code/DFG
   report is [here](global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
+- [Scalar-index call-argument projection](semantic_model/RegularTypeGraphScalarIndexCallArgumentProjection.md) shows
+  one helper computing an indexed field from separate pointer/index arguments and two caller invocations supplying
+  distinct index occurrences. The semantic report checks that each projected field equation substitutes its own
+  callsite actual while preserving the callee field offset and array stride; the paired raw Low P-code/DFG report is
+  [here](global_dfg/control_flow/RegularTypeGraphScalarIndexCallArgumentProjection.md).
 - [Packed demand through a copy](semantic_model/PackedDemandAcrossExactCopyBeforeSubpiece.md) shows one physical
   eight-byte LOAD whose low and high lanes are only consumed after a same-width COPY. The semantic report keeps the
   physical word separate from its two logical four-byte ranges; the paired raw value-flow report is under

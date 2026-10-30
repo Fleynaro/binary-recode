@@ -7,8 +7,8 @@ S3.1 stage T6_UnknownAgain: T6 retracts every candidate and reopens the residual
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-4814f757f731a02c4b2677606db5e7976c8d37a4e192f61e3f10b89b05e47c2b` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-263193fea43e71bcc0b3a086abf5f0793ef71d7f6122de9f1e6078d10f10bd01` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -58,6 +58,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O8"])
   STATIC_UNKNOWN_0(["residual unknown target"])
   STATIC_CALL_0 -.-> STATIC_UNKNOWN_0

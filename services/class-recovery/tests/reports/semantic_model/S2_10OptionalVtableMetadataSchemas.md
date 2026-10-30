@@ -7,8 +7,8 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v24-aaefe1576d83ccfcfe156d73245cc798c9fef97ab4f5f47a2a33da105d0648b3` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-1ce22e64f96481fcae7dbdb9c3abc000c440a2a4f5254ce778bb8f7bc6386d78` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -157,6 +157,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O5"])
   STATIC_FLOW_0_11["metadata_dispatch_B/O1 / LOAD"]
   STATIC_FLOW_0_12["metadata_dispatch_B/O2 / INT_ADD"]

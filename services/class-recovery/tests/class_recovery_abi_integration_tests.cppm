@@ -313,6 +313,25 @@ TEST(ClassRecoveryAbiIntegration, PartialEaxWritesAndTruncatedAddressesRemainQua
     const auto model_result = class_recovery->build(*global_dfg, "s1_14_partial_and_truncated_checked_v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    // LOAD and partial-register rows exercise memory-space interning and exact P-code/SSA output elision. The
+    // descriptor can be omitted only after the graph confirms that its output range is represented exactly.
+    const auto graph_handoff = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.compact_graph_handoff";
+    });
+    ASSERT_NE(graph_handoff, spans.spans().end());
+    const auto elided_output_rows = std::ranges::find(
+        graph_handoff->attributes, "class_recovery.graph_handoff.pcode_output_storage_rows_elided",
+        &telemetry::Field::key);
+    ASSERT_NE(elided_output_rows, graph_handoff->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(elided_output_rows->value));
+    const std::array source_graphs{al_graph, eax_graph, unspecified_graph, caller_graph, truncated_graph};
+    std::uint64_t source_pcode_output_count{};
+    for (const auto& graph : source_graphs)
+        for (const auto& operation : graph->operations)
+            source_pcode_output_count += static_cast<std::uint64_t>(operation.low_pcode.output.has_value());
+    EXPECT_EQ(static_cast<std::uint64_t>(std::get<std::int64_t>(elided_output_rows->value)),
+              source_pcode_output_count)
+        << "The fixture's P-code output ranges must be preserved by the exact SSA rows before projection elision.";
     const auto precise_observation = find_field_access(model, truncated_reader.function.key,
                                                        precise_load->id, 0x18, 4U);
     const auto truncated_observation = find_field_access(model, truncated_reader.function.key,

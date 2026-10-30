@@ -7,8 +7,8 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v24-a7ae22fb1e4eeb1a36207b702ddf2ddeb66423dc4d1867d749da6e21067bb03c` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-c2c6509314dced0055d765c0863d7d253b638f8b59e5fddf1a98472804193919` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -83,6 +83,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O5"])
   STATIC_FLOW_0_13["table_slot_offset_collision_dispatcher/O1 / LOAD"]
   STATIC_FLOW_0_14["table_slot_offset_collision_dispatcher/O2 / INT_ADD"]

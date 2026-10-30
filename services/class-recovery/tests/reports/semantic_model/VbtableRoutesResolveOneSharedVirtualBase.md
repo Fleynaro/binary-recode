@@ -7,8 +7,8 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v24-de87fe44d31518e194b63b4ce6b018d1c47502743e77b4d5d10e52a9bf011026` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-de603560b4074554278730c0feede6b84d902e8259e251b8358757e1fdcc3951` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -114,6 +114,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O26"])
   STATIC_FLOW_0_0["vbtable_diamond_shared_virtual_base/O1 / COPY"]
   STATIC_FLOW_0_2["vbtable_diamond_shared_virtual_base/O3 / INT_ADD"]

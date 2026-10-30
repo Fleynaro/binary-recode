@@ -75,7 +75,12 @@ not themselves the semantic evidence or the authority for a recovered type.
   because no memory-state read can consume their effects; this shortcut is disabled whenever a read candidate exists.
   Resolved current-memory call routes retain exact caller/callee base ranges and signed byte displacements; proven
   no-write calls also retain the exact caller-side CFG context before their memory-preservation shortcut. Unsupported
-  address expressions remain incomplete rather than being treated as object identity.
+  address expressions remain incomplete rather than being treated as object identity. After local memory facts are
+  built, invocation-route rebinding creates one compact sorted `(call occurrence, relation row)` index over bounded
+  call-argument facts and uses binary-searched per-callsite ranges. This avoids rescanning the whole semantic relation
+  table for every reaching-memory route. The dedicated span and structured log report indexed rows, route lookups,
+  candidate rows visited, retained index payload, and the lookup strategy; the temporary index is released when the
+  binding stage returns.
   `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` supplies versioned, exact-address provider facts for
   absent direct callees. The build composes them into its private Global DFG query environment, stores them in the
   immutable model identity and schema-v52 snapshot, and `create_memory_region_overlay` exports them to later queries.
@@ -103,7 +108,13 @@ not themselves the semantic evidence or the authority for a recovered type.
   bookkeeping release also reports the function/component dimensions, capacity estimate, and zero remaining SCC
   membership rows. Complete normalized affine-indexed
   receivers can additionally project field coordinates while preserving their index occurrence and stride; such
-  coordinates never imply value or object identity. Opaque, cyclic-address, and ambiguous receiver routes remain
+  coordinates never imply value or object identity. A callee-local affine scalar index is substituted only through
+  one exact full-width `call_argument` relation for the same callsite, invocation context, and guard. A missing,
+  ambiguous, weak, or differently guarded mapping withholds that caller field view and records a frontier instead of
+  leaking a function-local occurrence into the caller's coordinate equation. The sorted scratch index stores 16-byte
+  relation handles, is capped at 4,000,000 rows (64 MiB of row payload at the cap, excluding vector allocator slack),
+  and is released after the projection worklist finishes; its span and structured log report candidates, substitutions,
+  unresolved routes, capacity, and release. Opaque, cyclic-address, and ambiguous receiver routes remain
   unprojected and visible as local evidence. Projection work and row counts are bounded and reported through aggregate
   span attributes and explicit frontiers. The temporary exact-copy and address-expression predecessor indexes use
   sorted `(destination occurrence, relation row)` ranges; the original relation ordinal keeps each incoming bucket's
@@ -112,6 +123,25 @@ not themselves the semantic evidence or the authority for a recovered type.
   matching the former first-inserted map value even if later widths conflict. Eligible field and call-binding groups
   also use sorted formal/item row ranges; the seed-only eligible-field index is released after initial scheduling, and
   the call-binding index remains through transitive worklist expansion.
+  Rule set v43 also canonicalizes a computed scalar array index only when one source value, coefficient, and
+  nonnegative constant are representable at every P-code width without unsigned wrap. A widened `index + 1` becomes
+  the caller's exact scalar actual plus one array stride; same-width wrapping arithmetic, mixed sources, and
+  unsupported casts retain their computed local value or an explicit projection frontier.
+  Rule set v44 carries this affine equation through another direct-call field-projection hop. Equal-width COPY/CAST
+  wrappers can be reduced to their source, and a relay expression such as `zext(index) + 1` composes into the
+  caller's scalar formal, checked byte stride, and field displacement. Missing bindings or signed overflow remain
+  explicit frontiers; aggregate span/log counters report expansions and overflow cases.
+  Rule set v45 also lets scalar guard normalization recognize an existing exact-value group after exact call
+  substitutions reach a local value. The value width must be known and equal to the predicate operand width;
+  constants keep their canonical constant identity. Computed dependencies, slices, extensions, and unknown-width
+  values do not gain identity through this rule. Snapshots from v44 and older retain their historical compatibility
+  interpretation, while new models and reports identify the v45 guard semantics.
+  `find_node_views` uses the same separation when reconstructing a caller-to-callee invocation route: when the route
+  reaches an already indexed caller object root, incoming `address_expression` and `computed_dependency` relations
+  tagged as address calculations explain how the pointer was formed, but are not competing pointer aliases. The route
+  can therefore remain complete through the exact local COPY and call-argument binding while preserving the call's
+  MAY certainty. This stop is allowed only when every local value dependency at that occurrence is an address
+  calculation and the occurrence is a proven indexed object root; other ambiguous or cyclic inputs remain unresolved.
 - The build handoff keeps each CFG block's first instruction address, function-entry membership when distinct, and
   loop-header flag. It verifies canonical operation IDs, parent-block ownership, per-block order, and call-boundary
   coordinates before reducing each nonempty block's operation list to its final operation, which is needed to explain
@@ -203,7 +233,55 @@ not themselves the semantic evidence or the authority for a recovered type.
   fixture, the tracked per-function graph-header estimate fell from 1,544 to 464 bytes, and the pre-intern projection
   estimate fell from 1,171,466,253 to 955,466,253 bytes. These are fixture-specific payload estimates; the sampled
   semantic-build peak remains about 5.09 GB, and the fixture's two operations per function do not establish the
-  representative-density or whole-build residency gates.
+  representative-density or whole-build residency gates. Detached operation rows use compact spans into graph-owned
+  flat arenas for ordered SSA inputs and any retained nonredundant P-code input storage, eliminating per-operation
+  heap-owning input vectors while preserving their exact order and descriptors. Projection construction reserves both
+  arenas before binding spans, and the projection is noncopyable/nonmovable. Handoff telemetry and the 10,000-function
+  density fixture report flattened operand counts, removed per-operation allocations, fixed row bytes reduced, and
+  retained arena capacities; this reduces allocator fragmentation but does not alone close the 200,000-function dense
+  residency gate. Since Global DFG keeps only instructions in the function entry address space, each detached operation
+  stores its 64-bit instruction offset and reconstructs the full address from the owning function key. The handoff
+  rejects a graph that violates this invariant, and operation identity/fingerprint generation uses the reconstructed
+  address. Nonredundant P-code output descriptors live in a sparse graph-owned arena, and memory-space names share
+  the same build-local interner; the common operation row stores only nullable descriptor references. In the
+  10,000-function density sample this changes a 288-byte source operation row to a 112-byte projected row:
+  88,000,000 fixed row bytes across 500,000 operations, including 16,000,000 bytes from repeated address-space
+  objects embedded in those rows. The sample's COPY outputs are exactly represented by SSA rows, so they add no
+  sparse output-descriptor payload. These row figures do not establish a whole-build RSS reduction. Detached SSA values
+  use compact `FunctionWorkValue` rows: ordered source IDs and PHI-edge IDs borrow from two graph-owned contiguous
+  arenas, while reverse `uses` are omitted because Class Recovery derives consumers from operation inputs. Storage
+  ranges use a non-owning fixed-width view whose address-space descriptor is interned once in a build-local pool; the
+  pool outlives every projection and is released after graph-backed analysis finishes. Handoff telemetry reports
+  value-range counts, fixed descriptor bytes saved, interned-space count, and estimated pool payload, while the release
+  span records the pool's zero remainder. The same pool now backs value ranges, Low P-code memory spaces, and compact
+  local-entry reads. The graph-projection estimate charges one address-space descriptor per source range as a
+  conservative bound, although runtime storage shares repeated names. The 10,000-function density
+  fixture checks the exact storage-size savings equation, repeated-name interning, and pool release. In the same
+  density sample, value rows are 104 bytes versus 288-byte source rows, reducing fixed row payload by 97,520,000 bytes
+  across 530,000 values; nullable adjacency headers are one pointer for empty rows, with nonempty span descriptors
+  stored in sparse graph-owned directories. Provider sequence/operand annotations remain in the canonical Global DFG;
+  the class-recovery projection retains the ordinal and storage metadata used by analysis and stable identity only.
+  A separate PHI regression checks that nonempty input and incoming-edge spans survive projection. These are row-payload figures,
+  not a claim about whole-build RSS: arena payloads, allocator effects, and all other stages still contribute.
+  Successful and cancelled graph-handoff spans and structured logs report the tracked projection estimate by eight
+  families (graph manifest, CFG, operations, values, memory accesses, calls/local inputs, profiles/guards, and copied
+  strings). Cancellation totals cover completed graph projections only. The focused cancellation regression checks
+  that every family attribute is present and that the partial family totals reconcile exactly to the reported total;
+  these estimates still exclude allocator overhead and later semantic-model residency.
+  `GlobalDfgLocalInputRead` retains its operation and operand ordinal in the canonical Global DFG, while the detached
+  semantic projection keeps only the compact storage slice used for ABI-formal discovery. The row uses a checked
+  32-bit index into the build-local address-space interner and changes from 64 to 16 bytes in the density fixture,
+  saving 24,000,000 fixed bytes across 500,000 local reads; a call-only relay integration test checks that implicit
+  ABI-formal discovery still works. The row-size saving does not include source graph residency or allocator effects.
+  Detached memory-access rows replace each owning `may_reach_accesses` vector with a span into a graph-owned
+  predecessor-ID arena, and intern both the optional access-space identity and normalized base range. The direct
+  predecessor order and exact range semantics remain intact. The routine repeated-LOAD fixture checks the source
+  chain, captured handoff counters, row-size equation, and arena capacity; it measured 200-byte public rows versus
+  128-byte compact rows (72,000 fewer fixed row bytes across 1,000 accesses), plus a 7,200-byte arena for 900
+  predecessor IDs. Compared with the earlier 192-byte detached row, interning the two repeated owning descriptors
+  removes another 64,000 fixed bytes in this fixture. The build-local pool shares address-space names across values,
+  P-code, local-entry reads, and accesses. Global DFG still owns its original access rows during handoff, so these
+  row-payload measurements are not a whole-build RSS claim.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a
@@ -234,11 +312,24 @@ not themselves the semantic evidence or the authority for a recovered type.
   projection provenance ties the caller view to its actual and an exact full-width receiver call-argument relation
   binds that actual to the source owner. The actual can be a COPY alias rather than a literal caller-group root.
   For every guarded row in a projection ancestry, the solver rebases exact field operands through each call hop and
-  checks that every complete caller guard route implies a source route. Matching discriminator guards can therefore
-  constrain a field slot across multiple functions, while an unguarded or mismatched caller route cannot erase the
-  source guard and receives a partial frontier. Context identities remain function-local; composition compares
-  canonical predicate structure, owner-relative byte/bit coordinates, and stable constants instead. Field evidence
-  and call provenance remain available in either case. Same-direction
+  checks that every complete caller guard route implies a source route. Scalar guard operands also cross a call hop
+  only through one exact full-range `call_argument` relation for that callsite and formal. The call-binding index is
+  ordered by call/formal so scalar lookup examines only that boundary's rows; if the field projection and argument
+  relation carry different context IDs, they are joined only when their complete structured guard routes match in the
+  same function. Display text and subject hints do not define guard equality. A zero side-table width is treated as
+  unavailable only when the call relation itself supplies matching complete source and destination bit ranges; any
+  known conflicting width, non-unique actual, incomplete route, or computed relay value is rejected. After call
+  rebasing, a full-width `COPY` or same-width `CAST` alias may match through its existing exact-value group only when
+  its known width matches the guard operand. This does not admit computed dependencies or partial-width
+  transformations. This lets a
+  call-only relay forward a symbolic scalar ABI formal without claiming that a caller value changed after its guard is
+  still guarded. Matching discriminator and selector guards can therefore constrain a field slot across multiple
+  functions, while an unguarded, changed-actual, or mismatched caller route cannot erase the source guard and keeps a
+  partial frontier. Symbolic `implicit_entry_port` occurrences are accepted as semantic values in guard and affine
+  normalization and exact projection validation, so a relay can carry ABI inputs without fabricating local Global DFG
+  value nodes. Context identities remain function-local; composition compares canonical predicate structure,
+  owner-relative byte/bit coordinates, and stable constants instead. Field evidence and every scalar/receiver call
+  boundary remain available as compact occurrence provenance. Same-direction
   pairs produce `compatible_type` MAY constraints; STORE-to-LOAD pairs produce directed `type_assignability` MAY
   constraints. Distinct guard routes and packed lanes remain separate. The lower/upper value-use worklist keys states
   without certainty and retains the strongest known route for each otherwise identical interpretation, bound, capability,
@@ -247,27 +338,46 @@ not themselves the semantic evidence or the authority for a recovered type.
   candidate and deduplicated transitions, stale queued states, and depth frontiers. The shared-slot pass now admits
   affine element observations under a separate 1,000,000-term scan cap. It groups by owner-relative base, width, and
   sorted strides while retaining every source index as support; an exact-value or object-identity edge is never inferred
-  from array shape. Guarded affine field operands are still unsupported and remain outside slot-guard composition.
-  Constants, incomplete guards, unknown widths, and packed observations whose complete mapping is invalid or unsupported
-  remain excluded.
+  from array shape. Guarded affine field operands compose only when their canonical indexed selection matches exactly
+  after rebasing through every call hop; distinct dynamic index occurrences never match merely because their strides
+  agree. Ambiguous, incomplete, overflowing, or otherwise unsupported affine paths remain outside slot-guard
+  composition and keep an explicit frontier when they could affect a candidate.
+  Constants, incomplete guards, field candidates with unknown value widths, and packed observations whose complete
+  mapping is invalid or unsupported remain excluded. A missing side-table width for a scalar ABI binding is usable
+  only when its retained exact call relation spans the complete equal-width source and destination ranges.
   A guarded slot relation is accepted only when every DNF route compares a value observed in a field owned by that same
   view and function; unrelated local conditions cannot make a field-type constraint appear discriminant-specific.
   These constraints never create exact-bit or nominal-type identity. At most 2,000,000 field rows and 2,000,000
   bit-mapping rows are inspected,
-  250,000 fixed-size candidates (10,000,000 row-payload bytes) are retained, and 100,000 relations are emitted per
-  build. The candidate width is 48 bytes (12,000,000 bytes at the 250,000-row cap); affine shape indexing retains at
+  1,000,000 fixed-size candidates (56,000,000 row-payload bytes) are retained, and 100,000 relations are emitted per
+  build. The candidate width is 56 bytes at that one-million-row cap; affine shape indexing retains at
   most 1,000,000 64-bit strides (8 MiB payload). Caller work budgets further cap each scan; a frontier marks truncated
   analysis. These payload figures exclude
   vector and allocator overhead. The guarded call-projection lookup independently scans at most 2,000,000 relation
-  rows and retains at most 1,000,000 exact argument tuples (16 MiB of tuple payload). Guard canonicalization inspects
-  at most 1,000,000 64-bit tokens (8 MiB of token payload); map/vector and allocator overhead is additional and is not
-  an RSS bound. Exhausting either cap marks the model incomplete instead of proving a relation from a partial index.
-  The lower/upper propagation phase independently caps scanned relation rows at 2,000,000, copied transfer edges at
-  500,000, seed rows at 2,000,000, distinct certainty-independent states at 250,000, and adjacency visits at
-  1,000,000. Each exhausted cap records the first omitted occurrence and a distinct incomplete frontier while keeping
-  the already-derived prefix. The copied adjacency index contains at most 1,000,000 32-bit edge handles (4 MiB of
-  handle payload); ordered-map, vector, and allocator overhead for the adjacency and state worklists is implementation-
-  dependent and remains outside that payload bound.
+  rows and retains at most 1,000,000 fixed 20-byte exact argument rows plus a 4 MiB 32-bit formal-order handle index.
+  The shared guard-formula budget also charges context-alias comparisons and scalar-binding candidate rows, and caps
+  canonicalization at 1,000,000 64-bit work tokens. Map/vector and allocator overhead is additional and is not an RSS
+  bound. Span/log counters report scalar-binding lookup rows, equivalent-context matches, successful hops, missing or
+  ambiguous mappings, and compact provenance handles. Aggregate span attributes break unsupported-candidate counts down by affine shape, missing metadata,
+  value shape, packed-bit shape, and projection-chain validation. Exhausting either cap marks the model incomplete
+  instead of proving a relation from a partial index.
+  The call-projection binding scan runs only if at least one field row is call-projected; local-only models do not pay
+  for or truncate on an irrelevant full-relation scan. The lower/upper propagation phase independently caps scanned
+  relation rows at 2,000,000 for direct bounded-pass callers; whole-model builds size relation scanning and eligible
+  transfer adjacency to the current inventory, with 25,000,000-row hard caps. Each eligible relation contributes at
+  most two CSR adjacency handles; inventory-derived visits for direct-seed redundancy checks and actual propagation
+  are each bounded to twice the scanned-row allowance. Whole-model seed indexing scales to the current type-evidence
+  inventory under a 15,000,000-row hard cap. A compact CSR index keeps direct evidence outside the propagation map;
+  a state enters the worklist only when at least one eligible destination lacks equal-or-stronger direct support.
+  Canonical direct facts remain queryable even when their worklist seed is pruned. Seed pruning and propagation share
+  one transition-rule helper, and the worklist checks direct destination coverage again before adding derived evidence.
+  Whole-model builds scale distinct certainty-independent states by the larger of eight per function or 64 per field
+  observation, with a two-million-state hard ceiling. Inventory-derived limits are computed by
+  `semantic_type_transfer_work_budget_for_inventory` and unit-tested against the measured 10k density projection and
+  its 200k linear estimate. At the hard caps the relation-ID staging and two-endpoint CSR arrays use up to about
+  300 MB of 32-bit handle payload, while direct-seed handles use at most 60 MB plus occurrence offsets; hash-table,
+  vector, model, and allocator costs remain outside those fixed-payload estimates. Each exhausted cap records the
+  first omitted occurrence and a distinct incomplete frontier while keeping the already-derived prefix.
 - [semantic_regular_type_graph.cppm](semantic_regular_type_graph.cppm) projects the model's candidate object views,
   field observations, and points-to inclusion facts into a finite contextual graph. It uses rebuildable owner-group
   field postings to expand only relevant rows, interns repeated object-view/context states, marks recursive strongly
@@ -427,6 +537,10 @@ not themselves the semantic evidence or the authority for a recovered type.
 - Semantic use-role extraction polls the caller cancellation callback every 256 operation, field, and relation rows.
   The `class_recovery.derive_use_observations` span reports bounded scan counts and the cancellation stage; a cancelled
   pass returns a typed error and cannot publish the partial staging model.
+- The main build and cancellation-aware helper stages share a counted cancellation probe. Optional virtual-table
+  metadata discovery checks cancellation at each target, slot-read, and address-point boundary and returns the typed
+  `cancelled_during_virtual_table_metadata_probe` stage error; it never treats cancellation as a normal loop exit.
+  The child span records polls before scanning and at cancellation, and the build span carries the aggregate count.
 - Paged function-metadata reads poll cancellation after every 256 copied rows and between shorter pages. Their stage
   span reports rows and pages scanned; callbacks run only after each Global DFG page call returns, so callers may
   safely re-enter inventory without inheriting the source lock.
@@ -443,7 +557,13 @@ not themselves the semantic evidence or the authority for a recovered type.
   compatibility input catalog and handles remain outside the service body-cache budget.
   For operations, exact P-code operand storage already represented by the same SSA input/output rows is omitted from the
   detached copy. A per-operation equivalence flag drives identity and packed-operand reads; unmatched mappings retain
-  the original descriptors. The handoff records omitted operand rows and avoided input-vector capacity.
+  the original descriptors. The handoff records omitted operand rows and avoided input-vector capacity. Global DFG
+  currently assigns one immutable guard summary to every operation in the same basic block; the detached projection
+  verifies dense operation IDs, exact block membership, and equality of the expression, precision, completeness flags,
+  and typed-alternative pointer before storing that guard once per nonempty block. Class Recovery resolves an
+  operation's guard through its canonical parent-block coordinate. Malformed or nonuniform rows retain the exact
+  per-operation map fallback. Aggregate handoff spans and structured logs report source, retained, and omitted guard
+  rows plus compacted/fallback function counts.
 - Cross-function work resolution uses `FunctionWorkLookupIndex`, a sorted vector of ordinals into the already-owned,
   deterministically ordered `FunctionWork` rows. It compares borrowed `(address space, entry, entity)` identity views,
   validates graph revisions for exact function keys, and treats duplicate function identities or multiply-owned direct
@@ -504,8 +624,9 @@ not themselves the semantic evidence or the authority for a recovered type.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous
   temporary; masks, signed address deltas, callsite-qualified field projections, and use-role rows participate in the
-  versioned semantic model identity. ABI and machine-effect profile validation is persisted with the schema-v18
-  function-profile contract.
+  versioned semantic model identity. Local typed guard routes also retain demand-created ABI entry ports as exact
+  function-scoped scalar operands; cross-function scalar-guard rebasing still requires a separate exact call-binding
+  rule. ABI and machine-effect profile validation is persisted with the schema-v18 function-profile contract.
 - [Parent service documentation](../README.md) explains the public responsibilities and focused build.
 - [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
 - [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec
@@ -514,8 +635,11 @@ not themselves the semantic evidence or the authority for a recovered type.
 - [Service tests](../tests/README.md) define the fixtures that validate this implementation.
 - [semantic_query_index_spill.cppm](semantic_query_index_spill.cppm) provides the file-backed storage policy for
   rebuildable postings and canonical fact rows/payload arenas. It bounds ordinary row/arena vector capacity at 64 MiB per
-  model by default, caps a model's mapping at 2 GiB, and reserves at most 4 GiB across concurrent live mappings in
-  one process. Field bit mappings, affine address terms, guard/hypothesis text, relation support handles,
+  model by default, caps a model's mapping at 2 GiB unless its caller explicitly raises that limit, and reserves at
+  most 16 GiB across concurrent live spill files in one process. The disabled L7 million-LOAD scale gate measured a
+  4,805,801,128-byte query index; the dense L11 fixture uses a separately bounded 16 GiB per-model allowance after a
+  20 GiB temporary-volume free-space preflight. The page-frame payload remains capped at 64 MiB
+  process-wide. Field bit mappings, affine address terms, guard/hypothesis text, relation support handles,
   proof-bundle rows, proof occurrence handles, and relation guard/hypothesis/environment text now share the bounded
   fact-page cache with their fixed rows. JSON snapshots and owning query pages retain
   their existing shape. OS page residency is not
@@ -525,14 +649,21 @@ not themselves the semantic evidence or the authority for a recovered type.
   `page_back_relation_facts`, `page_back_node_identities`, `page_back_memory_state_facts`,
   `page_back_context_rows`, `page_back_machine_data_read_rows`, `page_back_source_body_ranges`,
   `page_back_abstract_regions`, `page_back_cfg_edge_identities`, `page_back_semantic_tag_assignments`,
-    `page_back_observed_layout_shape_rows`, `page_back_observed_layout_shape_payloads`, `page_back_object_group_rows`, and
-  `page_back_virtual_table_metadata`, and `page_back_program_data_manifest` policies place their
+  `page_back_global_storage_identities`, `page_back_observed_layout_shape_rows`,
+  `page_back_observed_layout_shape_payloads`, `page_back_object_group_rows`,
+  `page_back_object_group_memberships`, `page_back_object_group_origin_text`, `page_back_virtual_table_metadata`,
+  `page_back_virtual_table_metadata_text`, `page_back_implicit_entry_ports`, `page_back_function_manifests`, and
+  `page_back_program_data_manifest` policies place their
   selected rows and numeric packed/proof payloads in one temporary
   fact-page file once spill starts. CFG-edge identities page their stable-anchor and canonical-identity text with
   their rows; page-backed identity views copy only the selected strings so cache eviction cannot invalidate them.
+  The implicit-entry-port family also pages its deduplicated address-space range rows and UTF-8 arena with the port
+  facts, and snapshot reload reapplies the same policy without changing the serialized array shape.
   The program-data-manifest policy also pages its text arenas along with its rows; setting one family flag to false
   keeps that family in the primary mapping. The
   writer mapping is flushed and released before reads.
+  All family switches share one page-cache selection predicate, so enabling only a late-added family still uses the
+  requested page size and per-model frame limit instead of falling back to default values.
   `SemanticRowTable` then returns row copies from a pin-safe LRU: the default
   payload cap is 4 MiB per model and 64 MiB process-wide, with 64 KiB pages. Type-evidence, use-observation, and
   resumable pointer-transfer cursor rows and pointer-to-region membership rows can share one page file and one
@@ -575,10 +706,9 @@ not themselves the semantic evidence or the authority for a recovered type.
   Snapshot JSON remains unchanged.
   Indirect-call target bundles now use `SemanticIndirectCallTargetFactTable`: fixed CALLIND rows reference flat image-read,
   value-flow-edge, matched-function, and candidate-address segments, while repeated address-space names share one
-  dictionary. Fixed rows and all numeric provenance segments use the shared bounded fact-page cache by default;
-  interned address-space text stays in the primary mapping so copied views can safely resolve names. Page-backed views
-  own only their selected numeric ranges, and copied views share that owner without pinning cache frames. Snapshot
-  encoding keeps the prior portable fact shape.
+  dictionary. Fixed rows, numeric provenance segments, and interned address-space text use the shared bounded
+  fact-page cache by default. A page-backed view copies its selected candidate names and numeric ranges into an owning
+  buffer, so cache eviction cannot invalidate the view. Snapshot encoding keeps the prior portable fact shape.
   `SemanticSourceBodyRangeTable` pages its fixed function-membership rows, range-coordinate rows, and shared
   address-space/module/digest arena. Paged `source_body_range()` views own only the selected text bundle, so a held
   view remains valid when the common cache evicts its pages; contiguous reads remain zero-copy. The regression forces
@@ -648,3 +778,15 @@ not themselves the semantic evidence or the authority for a recovered type.
   vector or the full identity-text arena. Page-backed views copy only one selected digest/collision string pair.
   Snapshot schema v49 persists the unified rows; legacy schema decode joins separate membership rows before
   rebuilding the direct-handle permutation.
+
+Build-stage spans for machine-data manifest capture, compact graph handoff, durable identity indexing, CFG projection
+release, operation type requirements, and pointer access requirements close at their own stage boundaries. The
+implementation keeps optional RAII span owners and resets them after the completion result and summary log are
+recorded; otherwise a span could remain active until the whole model-build function returns and report an inflated
+duration. The representative-density regression sums selected sequential stage durations and checks that they remain
+below the enclosing model-build duration.
+
+During semantic-model construction, `SemanticNodeIndexTable` also interns byte-identical canonical node descriptors
+across function owners. The open-addressed builder index has a 4 MiB slot cap, verifies full text on hash matches, and
+is released as soon as all graph and symbolic-entry identities are finalized. The versioned stable anchors remain
+per-occurrence; this only removes duplicate exact collision-preimage bytes and preserves snapshot/public identity data.

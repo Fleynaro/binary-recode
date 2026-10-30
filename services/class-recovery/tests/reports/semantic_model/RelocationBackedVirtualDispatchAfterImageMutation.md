@@ -7,8 +7,8 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-0a404fd590a7d4e5132b085a01c19c0c79560a40618b3e3f455c0287661fb113` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-a200e68bf72d0d306fc5461a19fde8665b7b60f42e9232d407fd4ebc2916c8cd` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
@@ -91,6 +91,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O4"])
   STATIC_FLOW_0_18["relocation_virtual_dispatch_caller/O1 / LOAD"]
   STATIC_FLOW_0_19["relocation_virtual_dispatch_caller/O2 / INT_ADD"]

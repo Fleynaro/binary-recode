@@ -3898,6 +3898,136 @@ TEST(GlobalDfgLowPcodeReports, ClosingTargetOverlayBuildsGroundedRecursiveReturn
           "    return overlay_cycle_A(value);\n"
           "}"}},
         query_observations, false, {}, {}, {traversal_origin}, true, {}, {}, traversal_policy);
+
+    // A completed proof is valid only for the closed target epoch that produced it. Widening C's target set with an
+    // unresolved alternative must reopen that exact boundary without discarding the three grounded finite exits.
+    const auto widened_target_revision = service.replace_analysis_call_targets(
+        target_producer,
+        {{call_a_to_b->id, {member_b.first.function.key}, {}, false},
+         {call_b_to_c->id, {member_c.first.function.key}, {}, false},
+         {call_c_open->id, {member_a.first.function.key}, {}, true}});
+    ASSERT_TRUE(widened_target_revision);
+    EXPECT_GT(*widened_target_revision, *closed_target_revision);
+    const auto widened_targets = service.get_call_targets(call_c_open->id);
+    ASSERT_TRUE(widened_targets);
+    EXPECT_EQ(widened_targets->functions, (std::vector<FunctionKey>{member_a.first.function.key}));
+    EXPECT_TRUE(widened_targets->residual_unknown);
+
+    GlobalDfgResolutionResult widened;
+    {
+        telemetry::SpanCaptureScope widened_spans;
+        const auto result = service.resolve_call_output(caller_call->id, GlobalDfgLocation{rax, false, {}});
+        ASSERT_TRUE(result);
+        widened = *result;
+        EXPECT_TRUE(widened.has_unresolved_remainder) << widened.incomplete_reason;
+        EXPECT_GT(widened.target_snapshot_version, summarized.target_snapshot_version);
+        EXPECT_TRUE(std::ranges::any_of(widened.alternatives, [](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::unknown;
+        })) << "A residual target must not inherit the previous epoch's complete SCC certificate.";
+        for (const auto& finite_producer : summarized.alternatives) {
+            EXPECT_TRUE(std::ranges::any_of(widened.alternatives, [&](const auto& alternative) {
+                return alternative.value.kind == finite_producer.value.kind &&
+                       alternative.value.function == finite_producer.value.function &&
+                       alternative.value.graph_version == finite_producer.value.graph_version &&
+                       alternative.value.value_id == finite_producer.value.value_id &&
+                       alternative.value.storage == finite_producer.value.storage &&
+                       alternative.value.constant_value == finite_producer.value.constant_value;
+            })) << "Widening uncertainty must retain every finite producer proved in the prior epoch.";
+        }
+        const auto query_span = std::ranges::find_if(widened_spans.spans(), [](const auto& captured) {
+            return captured.name == "global_dfg.query.resolve_call_output";
+        });
+        ASSERT_NE(query_span, widened_spans.spans().end());
+        EXPECT_TRUE(std::ranges::any_of(query_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.global_dfg.target_snapshot_version" &&
+                   std::holds_alternative<std::int64_t>(attribute.value);
+        })) << "The new query span must expose its target-snapshot epoch.";
+    }
+
+    const auto widened_reference = service.resolve_call_output(
+        caller_call->id, GlobalDfgLocation{rax, false, {}}, reference_policy);
+    ASSERT_TRUE(widened_reference);
+    EXPECT_TRUE(widened_reference->has_unresolved_remainder) << widened_reference->incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(widened_reference->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+    std::vector<const GlobalDfgResolutionAlternative*> distinct_widened_producers;
+    for (const auto& alternative : widened.alternatives) {
+        if (alternative.value.kind == GlobalDfgValueKind::unknown)
+            continue;
+        const bool already_present = std::ranges::any_of(
+            distinct_widened_producers, [&](const auto* existing) {
+                return existing->value.kind == alternative.value.kind &&
+                       existing->value.function == alternative.value.function &&
+                       existing->value.graph_version == alternative.value.graph_version &&
+                       existing->value.value_id == alternative.value.value_id &&
+                       existing->value.storage == alternative.value.storage &&
+                       existing->value.constant_value == alternative.value.constant_value;
+            });
+        if (!already_present)
+            distinct_widened_producers.push_back(&alternative);
+    }
+    std::vector<const GlobalDfgResolutionAlternative*> distinct_widened_reference_producers;
+    for (const auto& alternative : widened_reference->alternatives) {
+        if (alternative.value.kind == GlobalDfgValueKind::unknown)
+            continue;
+        const bool already_present = std::ranges::any_of(
+            distinct_widened_reference_producers, [&](const auto* existing) {
+                return existing->value.kind == alternative.value.kind &&
+                       existing->value.function == alternative.value.function &&
+                       existing->value.graph_version == alternative.value.graph_version &&
+                       existing->value.value_id == alternative.value.value_id &&
+                       existing->value.storage == alternative.value.storage &&
+                       existing->value.constant_value == alternative.value.constant_value;
+            });
+        if (!already_present)
+            distinct_widened_reference_producers.push_back(&alternative);
+    }
+    EXPECT_EQ(distinct_widened_producers.size(), summarized.alternatives.size());
+    EXPECT_EQ(distinct_widened_reference_producers.size(), distinct_widened_producers.size())
+        << "The raw resolver and generated summary must retain the same concrete producers after widening.";
+    for (const auto* actual : distinct_widened_producers) {
+        EXPECT_TRUE(std::ranges::any_of(distinct_widened_reference_producers, [&](const auto* expected) {
+            return actual->value.kind == expected->value.kind && actual->value.function == expected->value.function &&
+                   actual->value.graph_version == expected->value.graph_version &&
+                   actual->value.value_id == expected->value.value_id && actual->value.storage == expected->value.storage &&
+                   actual->value.constant_value == expected->value.constant_value;
+        })) << "The raw resolver must keep every concrete producer visible after target-set widening.";
+    }
+
+    const std::vector<std::string> widened_observations{
+        "The closed target snapshot previously certified one grounded A -> B -> C -> A component with three finite base producers.",
+        "The next target snapshot keeps C -> A and adds a residual unknown target without changing any local graph body.",
+        "The new query advances to that target epoch, restores an explicit Unknown alternative, and preserves all three finite producers.",
+        "The raw recursive-reference resolver and generated SCC result agree on the concrete producer set under the widened target view."};
+    report::verify_function_report(
+        service, "WidenedTargetOverlayInvalidatesGroundedRecursiveReturnComponent",
+        "After a grounded A -> B -> C -> A return component has produced a complete summary, C's analysis-owned indirect target set is widened with a residual unknown alternative. The cached proof is specific to the earlier closed target epoch: a fresh query must expose Unknown again while retaining the three independently grounded base producers, and the raw recursive reference must agree on those concrete producers.",
+        {{caller_input, *caller_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_A(uint64_t value);\n"
+          "uint64_t overlay_cycle_caller(void) {\n"
+          "    uint64_t result = overlay_cycle_A(unknown_input);\n"
+          "    return result;\n"
+          "}"},
+         {member_a.first, *graph_a, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_B(uint64_t value);\n"
+          "uint64_t overlay_cycle_A(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xa1);\n"
+          "    return overlay_cycle_B(value);\n"
+          "}"},
+         {member_b.first, *graph_b, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_C(uint64_t value);\n"
+          "uint64_t overlay_cycle_B(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xb2);\n"
+          "    return overlay_cycle_C(value);\n"
+          "}"},
+         {member_c.first, *graph_c, {{"register:0x8:8", "RCX"}, {"register:0x0:8", "RAX"}},
+          "uint64_t overlay_cycle_A(uint64_t value);\n"
+          "uint64_t overlay_cycle_C(uint64_t value) {\n"
+          "    if (value == 0U) return UINT64_C(0xc3);\n"
+          "    return overlay_cycle_A(value);\n"
+          "}"}},
+        widened_observations, false, {}, {}, {traversal_origin}, true, {}, {}, traversal_policy);
 }
 
 /// Verifies exact indirect-call SCC edges still cannot support a return value without an independent producer.

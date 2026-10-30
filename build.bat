@@ -152,6 +152,16 @@ if /I "%MODE%"=="class_recovery" (
     set "TEST_FILTER=^(class_recovery_tests|class_recovery_loader_identity_tests|class_recovery_mermaid_validation)$"
     goto mode_selected
 )
+if /I "%MODE%"=="class_recovery_spill" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_query_index_spill_tests"
+    set "TEST_FILTER=^class_recovery_query_index_spill_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="class_recovery_source_node" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_source_node_tests"
+    set "TEST_FILTER=^class_recovery_source_node_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="class_recovery_loader_identity" (
     set "BUILD_TARGET=recode_class_recovery class_recovery_loader_identity_tests"
     set "TEST_FILTER=^class_recovery_loader_identity_tests$"
@@ -404,6 +414,8 @@ if defined GTEST_FILTER_SPECIFIED (
     if "%FULL_BUILD%"=="1" set "TEST_FILTER=^.*_tests$"
     if /I "%MODE%"=="decompiler" set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests)$"
     if /I "%MODE%"=="class_recovery" set "TEST_FILTER=^(class_recovery_tests|class_recovery_loader_identity_tests)$"
+    if /I "%MODE%"=="class_recovery_spill" set "TEST_FILTER=^class_recovery_query_index_spill_tests$"
+    if /I "%MODE%"=="class_recovery_source_node" set "TEST_FILTER=^class_recovery_source_node_tests$"
     if /I "%MODE%"=="class_recovery_loader_identity" set "TEST_FILTER=^class_recovery_loader_identity_tests$"
 )
 
@@ -448,6 +460,8 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="function_id" set "BUILD_TARGET=function_id function_id_cli"
     if /I "%MODE%"=="decompiler" set "BUILD_TARGET=recode_decompiler_frontend decompiler_cli"
     if /I "%MODE%"=="class_recovery" set "BUILD_TARGET=recode_class_recovery"
+    if /I "%MODE%"=="class_recovery_spill" set "BUILD_TARGET=recode_class_recovery"
+    if /I "%MODE%"=="class_recovery_source_node" set "BUILD_TARGET=recode_class_recovery"
     if /I "%MODE%"=="class_recovery_loader_identity" set "BUILD_TARGET=recode_class_recovery"
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
@@ -769,6 +783,8 @@ echo Tests are disabled by default; add --test to run the selected registered te
 echo Markdown report snapshots default to VERIFY; use --snapshot-mode=REWRITE only after reviewing generated reports.
 echo Use a module mode to build only that module.
 echo Use class_recovery_loader_identity to build the focused real-PE-loader identity integration test.
+echo Use class_recovery_spill to build focused semantic page-spill tests without the aggregate integration module.
+echo Use class_recovery_source_node to build the focused content-qualified source-provenance test.
 echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.

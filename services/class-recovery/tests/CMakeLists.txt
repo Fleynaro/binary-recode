@@ -1,4 +1,5 @@
 find_package(GTest CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 
 add_executable(class_recovery_tests)
 target_sources(class_recovery_tests
@@ -44,6 +45,7 @@ target_link_libraries(class_recovery_tests PRIVATE
     ReCode::RuntimeTelemetry
     ReCode::TestReportSnapshots
     GTest::gtest_main
+    ZLIB::ZLIB
 )
 target_link_libraries(class_recovery_tests PRIVATE Psapi)
 target_compile_features(class_recovery_tests PRIVATE cxx_std_23)
@@ -59,6 +61,52 @@ target_compile_definitions(class_recovery_tests PRIVATE
 )
 add_test(NAME class_recovery_tests COMMAND class_recovery_tests)
 set_tests_properties(class_recovery_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+)
+
+# Keep compact page-store tests isolated from the large integration-test module so adding storage-family coverage does
+# not increase MSVC's already high compiler-memory and internal-error pressure on that translation unit.
+add_executable(class_recovery_query_index_spill_tests)
+target_sources(class_recovery_query_index_spill_tests
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+        FILES class_recovery_query_index_spill_indirect_tests.cppm
+)
+target_link_libraries(class_recovery_query_index_spill_tests PRIVATE
+    ReCode::ClassRecovery
+    ReCode::Core
+    ReCode::RuntimeTelemetry
+    GTest::gtest_main
+)
+target_compile_features(class_recovery_query_index_spill_tests PRIVATE cxx_std_23)
+add_test(NAME class_recovery_query_index_spill_tests COMMAND class_recovery_query_index_spill_tests)
+set_tests_properties(class_recovery_query_index_spill_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+)
+
+# Keep content-qualified provenance validation independent of the large aggregate PSM translation unit.
+add_executable(class_recovery_source_node_tests)
+target_sources(class_recovery_source_node_tests
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests
+        FILES
+            class_recovery_source_node_tests.cppm
+            ../../global_dfg/tests/global_dfg_test_support.cppm
+)
+target_link_libraries(class_recovery_source_node_tests PRIVATE
+    ReCode::ClassRecovery
+    ReCode::GlobalDfg
+    ReCode::Core
+    ReCode::RuntimeTelemetry
+    GTest::gtest_main
+)
+target_compile_features(class_recovery_source_node_tests PRIVATE cxx_std_23)
+add_test(NAME class_recovery_source_node_tests COMMAND class_recovery_source_node_tests)
+set_tests_properties(class_recovery_source_node_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
 )
 

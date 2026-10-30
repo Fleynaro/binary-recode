@@ -1203,11 +1203,22 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     const auto memory_state_span = std::ranges::find(
         spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto invocation_binding_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_invocation_binding", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(invocation_binding_span, spans.spans().end());
     // The caller has two callsites to the same relay; the dense stamp must suppress the duplicate edge immediately.
     const auto read_memory_state_count = [&](std::string_view key) -> std::optional<std::int64_t> {
         const auto field = std::ranges::find_if(memory_state_span->attributes,
             [&](const telemetry::Field& attribute) { return attribute.key == key; });
         if (field == memory_state_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto read_invocation_binding_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find_if(invocation_binding_span->attributes,
+            [&](const telemetry::Field& attribute) { return attribute.key == key; });
+        if (field == invocation_binding_span->attributes.end())
             return std::nullopt;
         const auto* value = std::get_if<std::int64_t>(&field->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
@@ -1233,6 +1244,14 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         "class_recovery.memory_state.call_site_lookup.map_rows_avoided");
     const auto call_site_index_capacity = read_memory_state_count(
         "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
+    const auto indexed_call_argument_rows = read_invocation_binding_count(
+        "class_recovery.memory_state.invocation_binding.indexed_call_argument_rows");
+    const auto callsite_range_lookups = read_invocation_binding_count(
+        "class_recovery.memory_state.invocation_binding.callsite_range_lookups");
+    const auto candidate_rows_examined = read_invocation_binding_count(
+        "class_recovery.memory_state.invocation_binding.candidate_rows_examined");
+    const auto invocation_index_capacity = read_invocation_binding_count(
+        "class_recovery.memory_state.invocation_binding.index_payload_capacity_bytes");
     ASSERT_TRUE(candidate_rows);
     ASSERT_TRUE(unique_edges);
     ASSERT_TRUE(duplicate_rows);
@@ -1244,6 +1263,10 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_TRUE(call_site_duplicates);
     ASSERT_TRUE(call_site_map_rows_avoided);
     ASSERT_TRUE(call_site_index_capacity);
+    ASSERT_TRUE(indexed_call_argument_rows);
+    ASSERT_TRUE(callsite_range_lookups);
+    ASSERT_TRUE(candidate_rows_examined);
+    ASSERT_TRUE(invocation_index_capacity);
     EXPECT_GE(*candidate_rows, 3)
         << "Both caller callsites and the relay-to-writer call must resolve a target candidate.";
     EXPECT_GT(*duplicate_rows, 0)
@@ -1296,6 +1319,65 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_NE(call_site_released_value, nullptr);
     EXPECT_TRUE(*call_site_released_value)
         << "The borrowed callsite directory is released after all memory routes have been translated.";
+    std::uint64_t expected_indexed_call_argument_rows{};
+    for (const auto& relation : model.relations.views())
+        expected_indexed_call_argument_rows +=
+            relation.kind == SemanticRelationKind::call_argument && relation.boundary_occurrence &&
+                    *relation.boundary_occurrence < model.occurrences.size()
+                ? 1U : 0U;
+    std::uint64_t expected_callsite_range_lookups{};
+    std::uint64_t expected_candidate_rows_examined{};
+    for (const auto& fact : model.memory_state_facts)
+        for (const auto& alternative : fact.alternatives)
+            for (const auto& route : alternative.invocation_routes) {
+                if (!route.call_occurrence || *route.call_occurrence >= model.occurrences.size())
+                    continue;
+                ++expected_callsite_range_lookups;
+                const bool exact_memory_range = route.caller_memory_base && route.callee_memory_base &&
+                    route.caller_memory_base->size != 0U &&
+                    route.caller_memory_base->size == route.callee_memory_base->size &&
+                    route.caller_memory_offset && route.callee_memory_offset;
+                if (!exact_memory_range || !route.binding_complete)
+                    continue;
+                expected_candidate_rows_examined += static_cast<std::uint64_t>(std::ranges::count_if(
+                    model.relations.views(), [&](const auto& relation) {
+                        return relation.kind == SemanticRelationKind::call_argument &&
+                               relation.boundary_occurrence == route.call_occurrence;
+                    }));
+            }
+    EXPECT_EQ(*indexed_call_argument_rows,
+              static_cast<std::int64_t>(expected_indexed_call_argument_rows))
+        << "The route binder indexes every durable call-argument row with a valid CALL boundary exactly once.";
+    EXPECT_EQ(*callsite_range_lookups, static_cast<std::int64_t>(expected_callsite_range_lookups))
+        << "Every valid retained call route performs one bounded CALL-boundary lookup.";
+    EXPECT_EQ(*candidate_rows_examined, static_cast<std::int64_t>(expected_candidate_rows_examined))
+        << "Candidate work is proportional to matching callsite arguments, not the whole relation table per route.";
+    EXPECT_GE(*invocation_index_capacity,
+              *indexed_call_argument_rows * static_cast<std::int64_t>(sizeof(std::uint32_t) * 2U));
+    const auto invocation_lookup_strategy = std::ranges::find(
+        invocation_binding_span->attributes,
+        "class_recovery.memory_state.invocation_binding.lookup_strategy", &telemetry::Field::key);
+    ASSERT_NE(invocation_lookup_strategy, invocation_binding_span->attributes.end());
+    const auto* invocation_lookup_strategy_value = std::get_if<std::string>(&invocation_lookup_strategy->value);
+    ASSERT_NE(invocation_lookup_strategy_value, nullptr);
+    EXPECT_EQ(*invocation_lookup_strategy_value, "sorted_call_argument_boundary_range");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Bound memory-state callsite argument ranges")
+            return false;
+        const auto indexed_rows = std::ranges::find(
+            log.fields, "indexed_call_argument_rows", &telemetry::Field::key);
+        const auto lookups = std::ranges::find(
+            log.fields, "callsite_range_lookups", &telemetry::Field::key);
+        const auto candidates = std::ranges::find(
+            log.fields, "candidate_rows_examined", &telemetry::Field::key);
+        return indexed_rows != log.fields.end() && std::get_if<std::int64_t>(&indexed_rows->value) &&
+               *std::get_if<std::int64_t>(&indexed_rows->value) == *indexed_call_argument_rows &&
+               lookups != log.fields.end() && std::get_if<std::int64_t>(&lookups->value) &&
+               *std::get_if<std::int64_t>(&lookups->value) == *callsite_range_lookups &&
+               candidates != log.fields.end() && std::get_if<std::int64_t>(&candidates->value) &&
+               *std::get_if<std::int64_t>(&candidates->value) == *candidate_rows_examined;
+    })) << "The route-binding log mirrors the index build and bounded candidate-work counters.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Projected local and interprocedural field memory sources")

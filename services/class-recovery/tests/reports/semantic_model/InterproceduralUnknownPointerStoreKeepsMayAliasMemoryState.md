@@ -7,8 +7,8 @@ A direct writer stores 42 through its RCX pointer at +0x20. Its caller initializ
 | Item | Value |
 |---|---|
 | Program identity | `p4-interprocedural-may-alias-memory-state-v1` |
-| Model identity | `psm-model-sha256-v24-cf4250887069da8414311928c98dd12d08ef77af375406391161d5e81262892b` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-9986148546da2b953ac6435a1614405feea8eae3e7be6b1826a72bd32499ef4a` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

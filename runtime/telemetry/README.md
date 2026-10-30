@@ -43,9 +43,22 @@ diagnostic handler reports only the first warning/error's source basename and
 line, followed by bounded occurrence summaries; SDK message bodies and
 attributes remain discarded.
 
+Set `RECODE_DISABLE_TELEMETRY=1` (also `true`, `yes`, or `on`, case-insensitively)
+to skip trace, log, and metric provider creation before exporter startup. Process
+environment overrides the executable-adjacent `.env`, which overrides the
+working-directory `.env`; changes take effect after process restart. With this
+switch, ordinary production spans and structured telemetry logs are suppressed.
+An explicit `SpanCaptureScope` still uses a no-op tracer to retain its bounded
+in-memory test records, and `DiagnosticCaptureScope` still observes required
+diagnostics without forwarding them to an exporter. This keeps large stress
+tests inspectable without generating OTLP retry traffic.
+
 ## Build and tests
 
 Use `build.bat runtime --test` from the repository root to compile the runtime
 module graph and run operation identity, context extraction, nested span, and
-worker context-restoration tests. Formatting and static analysis use
+worker context-restoration tests. The
+`RuntimeTelemetryTest.TelemetryDisableSwitchKeepsOnlyExplicitCapture` case can
+be run with `RECODE_DISABLE_TELEMETRY=1` to verify exporter-free capture behavior.
+Formatting and static analysis use
 `format.bat runtime` and `tidy.bat runtime --check` from the repository root.

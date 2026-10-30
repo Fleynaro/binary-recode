@@ -1306,6 +1306,9 @@ TEST(ClassRecoveryInterproceduralInputs, SymbolicUntouchedRegisterGetsStableSema
     const auto port = *port_result;
     EXPECT_TRUE(model.implicit_entry_ports.is_paged_backed())
         << "Published symbolic inputs must use the bounded fact-page cache.";
+    EXPECT_TRUE(model.implicit_entry_port_address_spaces.is_paged_backed())
+        << "The address-space dictionary bytes must share the port family's bounded page policy.";
+    EXPECT_EQ(model.implicit_entry_port_address_spaces.resident_capacity_bytes(), 0U);
     ASSERT_LT(port.occurrence_index, model.occurrences.size());
     const auto port_occurrence = model.occurrences[port.occurrence_index];
     EXPECT_EQ(port_occurrence.kind, SemanticNodeKind::implicit_entry_port);
@@ -1350,6 +1353,8 @@ TEST(ClassRecoveryInterproceduralInputs, SymbolicUntouchedRegisterGetsStableSema
     EXPECT_EQ(*decoded_port, port);
     EXPECT_TRUE((*decoded)->implicit_entry_ports.is_paged_backed())
         << "Snapshot reload must reapply the current bounded storage policy.";
+    EXPECT_TRUE((*decoded)->implicit_entry_port_address_spaces.is_paged_backed())
+        << "Snapshot reload must page the implicit-port address-space dictionary as well.";
     EXPECT_EQ((*decoded)->implicit_entry_port_address_spaces, model.implicit_entry_port_address_spaces);
     EXPECT_EQ((*decoded)->model_id, model.model_id);
     EXPECT_EQ(semantic_implicit_entry_port_storage(**decoded, port.occurrence_index),

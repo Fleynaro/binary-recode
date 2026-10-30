@@ -2325,6 +2325,10 @@ private:
         using TypedAlternatives = std::vector<GlobalDfgGuardAlternative>;
         using TypedSummary = std::tuple<std::shared_ptr<const TypedAlternatives>, bool, bool>;
         constexpr std::size_t maximum_typed_guard_paths = 64U;
+        std::size_t typed_guard_budget_hit_block_count{};
+        std::size_t typed_guard_incomplete_block_count{};
+        std::size_t typed_guard_maximum_alternative_count{};
+        std::size_t typed_guard_maximum_predicate_count{};
         std::vector<TypedSummary> typed_guards_by_block(graph_.blocks.size());
         std::vector<GlobalDfgId> typed_guard_order;
         typed_guard_order.reserve(graph_.blocks.size());
@@ -2438,6 +2442,15 @@ private:
             }
             const bool complete = !path_budget_hit && std::ranges::all_of(
                 alternatives, [](const auto& alternative) { return alternative.complete; });
+            typed_guard_maximum_alternative_count = std::max(
+                typed_guard_maximum_alternative_count, alternatives.size());
+            for (const auto& alternative : alternatives)
+                typed_guard_maximum_predicate_count = std::max(
+                    typed_guard_maximum_predicate_count, alternative.atoms.size());
+            if (path_budget_hit)
+                ++typed_guard_budget_hit_block_count;
+            if (!complete || !route_coverage_complete)
+                ++typed_guard_incomplete_block_count;
             typed_guards_by_block[static_cast<std::size_t>(block.id - 1U)] = TypedSummary{
                 std::make_shared<const TypedAlternatives>(std::move(alternatives)), complete,
                 route_coverage_complete};
@@ -2462,6 +2475,20 @@ private:
         }
         span.attribute("recode.global_dfg.guarded_operation_count",
                        static_cast<std::int64_t>(graph_.operation_guards.size()));
+        const auto bounded_telemetry_count = [](std::size_t count) {
+            return static_cast<std::int64_t>(std::min<std::size_t>(
+                count, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        span.attribute("recode.global_dfg.typed_guard_path_budget",
+                       bounded_telemetry_count(maximum_typed_guard_paths));
+        span.attribute("recode.global_dfg.typed_guard_budget_hit_block_count",
+                       bounded_telemetry_count(typed_guard_budget_hit_block_count));
+        span.attribute("recode.global_dfg.typed_guard_incomplete_block_count",
+                       bounded_telemetry_count(typed_guard_incomplete_block_count));
+        span.attribute("recode.global_dfg.typed_guard_maximum_alternative_count",
+                       bounded_telemetry_count(typed_guard_maximum_alternative_count));
+        span.attribute("recode.global_dfg.typed_guard_maximum_predicate_count",
+                       bounded_telemetry_count(typed_guard_maximum_predicate_count));
         span.result("ok");
     }
 

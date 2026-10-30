@@ -7,8 +7,8 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v24-97c8af9e3b73cc08836dbd30ebca7241b2d667bce456b8729b64b92542d8ff54` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-d75034fb8cde83487ca709871319536d108c02b46accbcfcc463cfecd518b4ff` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -86,6 +86,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O5"])
   STATIC_FLOW_0_11["callback_registry_consumer/O1 / LOAD"]
   STATIC_FLOW_0_12["callback_registry_consumer/O2 / INT_ADD"]

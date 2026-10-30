@@ -7,6 +7,15 @@ documentation-only oracles and are never passed to the analyzer.
 ## Contents
 
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
+- [class_recovery_query_index_spill_indirect_tests.cppm](class_recovery_query_index_spill_indirect_tests.cppm) builds as a
+  small standalone CTest executable to keep spill-policy coverage out of the aggregate integration translation unit.
+  Run it with `build.bat class_recovery_spill --test`; pass `--gtest_filter=ClassRecoveryQueryIndexSpillTest.*` to select
+  spill cases.
+- [class_recovery_source_node_tests.cppm](class_recovery_source_node_tests.cppm) is a standalone CTest target for durable
+  PSM provenance. It serializes a semantic generation, loads its Global DFG snapshot with a zero-byte resident-body
+  budget, queries fields/type evidence and a tag overlay without source bodies, resolves an exact operation and value
+  through scoped leases, then replaces the body and checks that stale content is rejected. Run it with
+  `build.bat class_recovery_source_node --test`.
 - [class_recovery_service_call_test_helpers.cppm](class_recovery_service_call_test_helpers.cppm) keeps common public
   service-build calls in a small test module. The snapshot-codec and opaque-callback integration tests use these
   wrappers to keep MSVC translation-unit compiler pressure bounded without changing test behavior.
@@ -23,6 +32,14 @@ documentation-only oracles and are never passed to the analyzer.
   generation, retry, and failure-stage telemetry. The suite also checks bounded lock, migration, and recovery telemetry
   without rebuilding DFGs. Its filtered
   child-process worker is launched by the parent integration test and is skipped during ordinary standalone discovery.
+- [class_recovery_query_index_spill_indirect_tests.cppm](class_recovery_query_index_spill_indirect_tests.cppm) verifies
+  bounded spill policies outside the aggregate test translation unit. It forces indirect-call target rows and interned
+  address-space names through a one-page cache, checks eviction-safe owning views and the mapped-storage opt-out, and
+  verifies that five live providers stay within the 64 MiB process cache by evicting and reloading an earlier provider's
+  authoritative fact. A sole-family case proves global-storage pages still honor a 16-byte page and one-frame budget
+  when every other spill family is disabled. The implicit-entry case pages the address-space descriptors and UTF-8
+  arena with symbolic port rows, verifies exact register/stack storage queries after eviction and snapshot reload,
+  and checks the mapped opt-out. All four cases check spill telemetry and temporary-file cleanup.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
   diagnostic JSON encoding, bounded table splitting, cancellation during large model validation and parser events,
   typed callback failures, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation
@@ -78,7 +95,9 @@ documentation-only oracles and are never passed to the analyzer.
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
   durable invocation routes survive model construction and snapshot round-trip. It also proves the may-write reverse
   adjacency stores the caller-to-relay edge only once despite two callsite candidates, and checks dense-marker memory
-  plus span/log counters. Direct-call cases also check ordinary
+  plus span/log counters. Route rebinding builds one sorted index over call-argument rows with valid CALL boundaries,
+  then examines only each retained route's callsite range; the test independently recomputes expected index, lookup,
+  and candidate counts and checks the dedicated OTel span and structured log. Direct-call cases also check ordinary
   full-width field reads: a known callee STORE becomes a byte-mapped source with a typed call route, and a residual
   target weakens that known source while preserving an explicit frontier. Their paired semantic and raw-DFG reports are
   [OrdinaryFieldStoreAcrossDirectCall](reports/semantic_model/OrdinaryFieldStoreAcrossDirectCall.md) and
@@ -410,7 +429,8 @@ documentation-only oracles and are never passed to the analyzer.
   and an unassigned R12 read is not promoted to a formal argument. Its paired reports are
   [PartialEaxAndTruncatedPointerKeepMachineRanges](reports/semantic_model/S1_14PartialEaxAndTruncatedPointerKeepMachineRanges.md)
   and [VectorArgumentFifthStackAndHiddenSretPorts](reports/semantic_model/S1_14VectorArgumentFifthStackAndHiddenSretPorts.md),
-  with raw Global DFG diagrams in [reports/global_dfg/abi/](reports/global_dfg/abi/).
+  with raw Global DFG diagrams in [reports/global_dfg/abi/](reports/global_dfg/abi/). The partial-write fixture also
+  asserts that every omitted P-code output range has an exact SSA output range backing it.
 - [class_recovery_lifetime_integration_tests.cppm](class_recovery_lifetime_integration_tests.cppm) closes the S1.15
   stack-origin cases: it reuses an RSP-relative slot after an unknown-effect boundary, publishes a local stack address
   through a global pointer slot and follows it into a second function, and keeps an RCX receiver spill separate from
@@ -545,6 +565,70 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   each vector is empty afterward, and that span/log counts agree. See its paired
   [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
+  `ClassRecoveryRegularTypeGraph.RebasesScalarIndexArgumentForAffineFieldProjectionPerCallsite` exercises a helper
+  that computes `base + index * 0x20 + 8` from separate pointer and scalar arguments. Two calls pass distinct index
+  values; the caller projections must substitute the exact callsite actuals independently, retain the 0x20 stride and
+  +0x08 field offset, and avoid `ExactBits` across the two indexes. The test also checks the bounded relation-handle
+  index's substitution counts and OTel/log release evidence. Its paired reports are
+  [semantic](reports/semantic_model/RegularTypeGraphScalarIndexCallArgumentProjection.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/RegularTypeGraphScalarIndexCallArgumentProjection.md).
+  `ClassRecoveryRegularTypeGraph.RebasesComputedScalarIndexArgumentForAffineFieldProjectionPerCallsite` exercises a
+  helper that zero-extends its 32-bit formal before computing `index + 1` in 64 bits and then applies `PTRADD` with
+  stride 0x20. The field view must rebase the formal to each exact caller actual, add one stride to the field offset,
+  and preserve the two callsite coordinates independently. The paired reports visualize both routes and the derived
+  +0x28 field offset:
+  [semantic](reports/semantic_model/RegularTypeGraphComputedScalarIndexCallArgumentProjection.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/RegularTypeGraphComputedScalarIndexCallArgumentProjection.md).
+  `ClassRecoveryRegularTypeGraph.ProjectsIndexedCallerGuardOntoExactSharedElement` extends the caller-side case to
+  `items[(uint64_t)index + 1]`: the 32-bit index is zero-extended before increment, then used by `PTRADD` with a
+  0x20-byte stride. Two callers guard the selected element's discriminator with different constants and pass that
+  same computed element to one shared helper. The invocation route must stop at the already indexed object root,
+  retain the exact caller COPY and call binding at MAY certainty, and avoid treating PTRADD base/index/stride as
+  competing pointer aliases. Assertions and reports check the matching `+0x28` caller guard and `+0x30` projected
+  helper field, distinct caller contexts/index identities, and computed-address provenance. See the paired
+  [semantic report](reports/semantic_model/IndexedCallerGuardsProjectToExactSharedElement.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/IndexedCallerGuardsProjectToExactSharedElement.md).
+  `ClassRecoveryRegularTypeGraph.ProjectsAffineArrayGuardOnlyToMatchingCallsiteIndex` guards and writes `base[i]`,
+  then calls one helper with `i` and again with a distinct `j`. The callee checks `base[index].tag` before reading its
+  payload. The test requires exact per-call affine-index substitution, allows the caller's guarded STORE-to-LOAD
+  MAY type relation only for the matching `i` call, and keeps the `j` route explicit as a guarded-projection
+  frontier without inventing value/object identity. OTel span attributes and the aggregate structured log verify
+  both the accepted guarded candidate and rejected route; paired reports include traversal diagrams from `i` and
+  `j`:
+  [semantic](reports/semantic_model/RegularTypeGraphGuardedAffineArrayCallProjection.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/RegularTypeGraphGuardedAffineArrayCallProjection.md).
+  `ClassRecoveryRegularTypeGraph.ComposesAffineArrayGuardAcrossTwoCallsiteHopsWithoutCrossIndexLeakage` adds a
+  call-only relay whose RDX index exists only as a symbolic implicit-entry port. It proves that the exact `i` guard
+  and affine selection compose through relay to reader, while the separate `j` route receives no STORE-to-LOAD type
+  relation. The shared relay projection remains an explicit frontier because the relay itself has no local guard.
+  Assertions check MAY certainty, both call-boundary provenance handles, no fabricated identity, rejection counters,
+  and forward traversals from both indexes. Paired reports are
+  [semantic](reports/semantic_model/RegularTypeGraphGuardedAffineArrayTwoHopCallProjection.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/RegularTypeGraphGuardedAffineArrayTwoHopCallProjection.md).
+  The focused `ClassRecoveryTypeCapabilityConstraints.KeepsGuardedFieldSlotTypeUseWithinTheExactContext` contract
+  regression also includes an implicit ABI entry port as a second conjunct beside the object discriminator. This
+  ensures a local guard route is not discarded merely because its scalar operand has no local DFG entry node.
+  `ClassRecoveryTypeCapabilityIntegration.RebasesScalarGuardAcrossCallOnlyRelayByExactActual` extends that case
+  across a call-only relay: the reader checks both `object->tag == 1` and `selector == 7`, the relay forwards its RDX
+  formal unchanged, the matching caller passes a full-width `COPY` alias of its guarded RDX input, and another caller
+  overwrites RDX after the guard. A third caller extracts byte one with `SUBPIECE` and zero-extends it with
+  `INT_ZEXT`; that computed actual stays outside the original exact-value group and does not borrow the guard under
+  the current exact-alias rule. The accepted caller gets a MAY STORE-to-LOAD type
+  constraint only after the scalar formal is rebased through both exact full-range call-argument relations and its
+  same-width local COPY is matched through the existing exact-value group; the changed and computed actuals receive
+  no relation, with the unsupported computed route retained as a frontier.
+  The fixture also exercises structurally equivalent guard contexts with
+  different IDs, deduplicated call/formal provenance, and OTel/log counters for lookup rows, context aliases, hops,
+  missing bindings, and ambiguity. Its paired reports are
+  [semantic](reports/semantic_model/ScalarGuardRebasesAcrossCallOnlyRelay.md) and
+  [raw Global DFG with traversal](reports/global_dfg/interprocedural/ScalarGuardRebasesAcrossCallOnlyRelay.md).
+  `ClassRecoveryRegularTypeGraph.RebasesComputedIndexAcrossTransitiveCallProjectionHops` composes a 16-bit caller
+  formal through a relay that zero-extends and increments it before calling the field-reading leaf. The report checks
+  that the final field equation is `base + 0x28 + index * 0x20`, retains both immediate projection-parent links, and
+  traverses from the caller and relay values through the CFG/DFG call path. OTel span and structured-log assertions
+  cover the affine expansion count and zero overflow/frontier count. Its paired reports are
+  [semantic](reports/semantic_model/RegularTypeGraphTransitiveComputedIndexCallProjection.md) and
+  [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveComputedIndexCallProjection.md).
   `ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` follows a call receiver
   backward through an exact register COPY and a contextual `+0x08` address adjustment, then checks the projected field
   at `+0x10`. It verifies that computed address arithmetic remains distinct from exact/same-object identity and that
@@ -907,7 +991,10 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   typed invocation context per callsite, a bounded tail query over the full fan-in posting, and that this fixture
   contributes no field observations. Separate smaller tests cover field-memory routes. The standard CTest suite runs
   this scale gate; its paired reports render one handler graph and sample the full semantic model without expanding
-  the 100,000-call fan-in into a giant diagram.
+  the 100,000-call fan-in into a giant diagram. The complete model has 1,001 functions, 202,005 operations, 301,007
+  relations, and zero frontiers; assertions require 100,000 distinct boundary identities and invocation contexts at
+  the single static callee entry, proving per-callsite context without cloning the handler graph. Its latest VERIFY
+  run passed in 41.18 seconds; the semantic/raw reports are 565,182 / 13,186 bytes.
 - `ClassRecoveryScale.TwoHundredThousandFunctionInventoryKeepsPerCallContexts` reaches the configured 200,000-function
   admission limit using bounded publication batches: 199,999 callers each perform an identity `COPY RCX, RCX` and pass
   the unchanged value to one shared handler. It checks exact operation and function coverage, every RCX call-argument
@@ -921,30 +1008,137 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   retention. Its generated performance report records process RSS, encoded body-store bytes, and the detached graph
   projection's tracked row/vector/string estimate (excluding allocator slack and shared guard payloads). The handoff
   also asserts and reports how many P-code input/output storage descriptors were omitted only after exact SSA-storage
-  equivalence, including avoided input-vector capacity. It records point-in-time memory samples after selected
-  aggregate stages (excluding per-batch spans) to help attribute retained working data.
+  equivalence, including avoided input-vector capacity. It also verifies that the single-input operation rows use the
+  projection's contiguous SSA-ID arena, reports removed per-operation heap vectors and row-size reduction, and records
+  the retained arena capacity. It records point-in-time memory samples after selected aggregate stages (excluding
+  per-batch spans) to help attribute retained working data.
 - `ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity` complements the sparse 200k
   inventory with 10,000 independent functions containing 50 ordered Low P-code operations each (500,000 total),
-  published in batches of 256. It asserts whole-model function/operation/occurrence counts and exact repeated-COPY
-  relations, while a 128-row report cap keeps the sampled semantic relation diagram under Mermaid's parser limit.
+  published in batches of 256. Each function now includes a four-byte LOAD from `p + 0x20` and a four-byte STORE to
+  `p + 0x28`, so the fixture has 20,000 memory accesses and exact field facts at four percent of its operation rows.
+  It asserts whole-model function/operation/occurrence counts, both field offsets/directions/widths, per-function
+  Global DFG address normalization, and exact repeated-COPY relations, while a 128-row report cap keeps the sampled
+  semantic relation diagram under Mermaid's parser limit. The telemetry capture uses an exact allowlist for aggregate
+  class-recovery spans; otherwise the report's many bounded query spans would exhaust the test capture before the
+  handoff and type-transfer summaries complete.
+  Its captured graph-handoff span also verifies every source operation guard is retained as one exact guard per
+  nonempty block (10,000 rows instead of 500,000 for this one-block-per-function fixture), with no fallback rows.
+  The fixture additionally checks all 550,000 ordered SSA inputs survive in flat graph-owned arenas, confirms the
+  per-operation input allocations are removed, and reports compact-row savings and arena capacity in the generated
+  performance artifact. It verifies the validated shared function address-space strategy used by compact operation
+  addresses, then records 288-byte source rows versus 112-byte compact rows and 88,000,000 fewer fixed row bytes;
+  sparse P-code output descriptors, interned memory-space identities, and omission of provider-only sequence/operand
+  annotations avoid retaining unused per-operation state in this analysis projection; the canonical Global DFG still
+  retains its original P-code records. Operation identity and query answers are checked across exact source reload. It also asserts
+  source and compact SSA value-row sizes (288 bytes versus 104 bytes in the density fixture), the exact
+  97,520,000-byte fixed-row savings equation, and the capacities of the flattened value-input and PHI-edge arenas.
+  It also checks the number of value rows with
+  storage, the exact per-range fixed-byte reduction from non-owning interned storage views, the bounded count and
+  payload of shared address-space descriptors, and that the descriptor pool is released after graph projections are
+  consumed. This workload contains no PHI input payload, so
+  [`PhiEdgeAlternativesDoNotMergeObjects`](class_recovery_stress_tests.cppm) separately validates preservation of
+  nonempty PHI value and incoming-edge spans. The performance artifact also records final semantic fixed-table,
+  occurrence-table, and query-index capacities from the build span; this lower-bound accounting excludes nested
+  payload allocations and allocator metadata, helping distinguish retained model facts from transient build staging.
+  The memory-state projection span records candidate/query/fact counts and temporary store-address, store-context,
+  and call-site index capacities before release, so the measured memory-access density also exposes its main build
+  scratch families. The performance artifact also samples process memory after selected aggregate semantic-build
+  spans and records active type-transfer worklist counts plus direct-evidence rows/states, pruned seeds, and pruning
+  relation checks. These point samples accompany the phase-wide peak sampler and distinguish retained table growth
+  from temporary propagation state; they are not per-span peak
+  measurements.
+  `ClassRecoveryGuardContextIntegration.PreservesDisjunctiveGuardRoutesAndTheirConjunctiveAtoms` separately exercises
+  compact lookup on guarded operations and verifies that the disjunctive route and conjunctive atom semantics survive.
   Its paired [semantic model report](reports/semantic_model/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
   and [raw Global DFG report](reports/global_dfg/control_flow/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
   show the first, middle, and last graph. The generated performance artifact measures publication and model-build
-  memory separately; this 10k-density sample complements but does not satisfy the 200k-function/10-million-operation
-  gate.
+  memory separately. It also captures every `global_dfg.service.build_functions` batch span and requires the call-free
+  density fixture to use the append-only function-entry path with zero no-return eligibility changes; the performance
+  artifact records batch count and accumulated span duration. This 10k-density sample complements but does not satisfy
+  the 200k-function/10-million-operation gate. The generated performance artifact also records the eight-family
+  detached projection breakdown; the latest
+  VERIFY measured 183,488,890 tracked bytes, including 72,080,000 value bytes, 61,540,000 operation bytes,
+  24,000,000 call/local-input bytes, and 2,640,000 memory-access bytes. `ClassRecoveryMutationTest.GraphHandoffCancellationReportsProjectionFamilyBytes`
+  verifies the same telemetry on a partial handoff and checks that family totals sum exactly to the cancellation total.
+  The density artifact separately reports operation-type and pointer-access seeding durations. Its test also checks
+  that selected sequential stage spans, including machine-data capture, graph handoff, identity indexing, CFG release,
+  and both seed passes, sum to less than the enclosing build span; this catches spans accidentally left open through
+  later model stages.
+  Detached local-input reads now retain only their storage slice because ABI-formal discovery is the sole consumer of
+  those rows; the canonical Global DFG keeps the operation and operand ordinal. The density fixture has 500,000 such
+  rows and checks the 64-byte source / 16-byte compact row widths and 24,000,000-byte fixed-row reduction; compact
+  rows use a checked 32-bit build-local space index.
+  `ClassRecoveryRegularTypeGraph.DiscoversImplicitAbiFormalForCallOnlyRelay` covers the behavior that consumes these
+  compact rows.
+- `ClassRecoveryScale.OneThousandRepeatedSameShapeLoadsKeepDistinctProvenance` is the routine L7 companion: 100
+  functions each read the same `+0x20` four-byte field from ten independent pointer inputs. It checks all 1,000 field
+  rows, LOAD identities, and object groups against one shared layout candidate. Its paired reports retain complete
+  machine tables, cap oversized per-function Mermaid DFGs, and show first/middle/last paths through backward and
+  forward traversal. The semantic shape row reports the full object-group and support-row counts while sampling 16 IDs.
+  `DISABLED_OneMillionRepeatedSameShapeLoadsKeepDistinctProvenance` scales this to 100,000 functions and ten accesses
+  per function (one million LOADs). Its complete model contains 1,000,000 field rows, 2,000,000 object groups,
+  8,300,000 relations, one shared shape, and no frontiers; full-model assertions verify unique owners and source
+  operation provenance, no cross-function relations, and indexed first/middle/last shape pages. The disabled test is
+  invoked directly because the normal aggregate CTest timeout is 1,500 seconds. The final run passed in 2,676.17
+  seconds: semantic build 2,010.29 seconds, full-inventory validation 310.29 seconds, and paired report/traversal
+  generation 25.12 seconds. Sampled peak memory during semantic build was 14.85 GB private and 12.25 GB working set.
+  Its semantic report is 43,066 bytes and the raw Global DFG report is 58,439 bytes; the performance artifact records
+  phase memory and timing in the build tree. A 4 MiB semantic-report ceiling and exact count/sample markers prevent
+  regression to unbounded nested shape rows. The measured L7 query-index mapping requirement is 4,805,801,128 bytes.
+  The process-wide temporary spill-file cap is 16 GiB so the separately guarded dense L11 tier can admit its projected
+  16 GiB per-model spill allowance; the 200k fixture preflights 20 GiB of free temporary-disk space and 24 GiB of
+  available system commit. Immutable
+  fact-page cache payload remains capped separately at 64 MiB across live providers. Whole-model type-use scans scale
+  to current relation/evidence inventories
+  under explicit caps of 25,000,000 relation rows and 15,000,000 seed rows; transfer adjacency is bounded by the same
+  25,000,000 eligible-relation cap and certainty-aware states by two million. At these hard caps, the relation-ID
+  staging vector and two-endpoint CSR adjacency use at most about 300 MB of 32-bit handle payload together, while
+  15,000,000 direct-seed handles use 60 MB plus their occurrence offsets. The L11 hard-cap regression checks that
+  these bounds exceed the 20x projection of the measured 10k inventory (20.8 million relation rows and 10.2 million
+  type-evidence rows). Evidence with no transfer edge is retained in the canonical model but excluded from
+  propagation worklists, and local-only inventories skip the call-projection binding
+  scan. The routine case also checks the ordered immediate memory-predecessor chain and verifies handoff telemetry for
+  the compact memory-access representation. Its 1,000 accesses carry 900 predecessor IDs; the detached projection
+  uses 200-byte public rows versus 128-byte compact rows, saves 72,000 fixed row bytes, records the shared intern-pool
+  estimate, and keeps the exact 7,200-byte predecessor arena while avoiding 900 per-access vector allocations. The
+  64-byte improvement over the prior detached row comes from interning the access-space and normalized-base
+  descriptors. These are bounded payload/allocation measurements, not a whole-build RSS claim. The routine and full L7
+  cases, paired reports, and Mermaid validation now pass.
+- `ClassRecoveryScale.PointerTransferDepthOneHundredHonorsPathBudget` builds a 100-hop exact-width pointer-value chain
+  ending at a four-byte `+0x20` LOAD. With a 128-hop budget, type evidence reaches the start without a pointer-depth
+  frontier; with a 16-hop budget, the model records `pointer_transfer_depth` at the cap and keeps the leaf access.
+  The test checks the budget/frontier OTel attributes and generates paired [semantic](reports/semantic_model/PointerTransferDepthOneHundredHonorsPathBudget.md)
+  and [raw Global DFG](reports/global_dfg/memory/PointerTransferDepthOneHundredHonorsPathBudget.md) reports. Its forward
+  traversal reaches the leaf LOAD in 203 states / 202 edges; backward traversal remains honestly partial at the
+  implicit entry. `PointerPropagationDepthLimitProducesFrontier` covers a one-hop budget, and
+  `LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates` covers loop-PHI cycle convergence and object separation.
+- `ClassRecoveryScale.OneThousandGuardedReadsInternTypedPathAlternativesAndWiden` builds one thousand independent
+  complete two-route guard contexts, then reads a shared field one thousand times under one complete 64-route
+  discriminator DNF. It verifies that each independent context remains distinct, all repeated observations reuse one
+  context identity, and each wide route carries a distinct equality-selected CFG edge. A 65-route companion must stop
+  at the 64-route cap and preserve an incomplete route plus a semantic frontier. The
+  Global DFG guard span reports the cap, maximum alternatives, and widening count. The legacy expression renderer may
+  still say `unknown(join_budget)` for a large OR; class recovery now trusts a fully mapped typed DNF and avoids false
+  `field_guard_unresolved` rows. Its paired [semantic report](reports/semantic_model/OneThousandGuardedReadsInternTypedPathAlternativesAndWiden.md)
+  and [raw CFG report](reports/global_dfg/control_flow/OneThousandGuardedReadsInternTypedPathAlternativesAndWiden.md)
+  show the exact and widened boundaries while capping the repeated local DFG diagram.
 - `ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity` is the
   explicitly invoked L11 dense tier: 200,000 independent functions × 50 ordered Low P-code operations, published in
   batches of 256, with paired reports sampling the first, middle, and last graph. It checks the full 10-million
   operation and semantic-index counts and records process memory at graph publication, model construction, and report
-  generation. Its test-only append-only body store flushes once per graph batch, avoiding a forced stream flush for
+  generation. It uses a test-specific 16 GiB semantic spill allowance and requires 24 GiB of available system commit
+  plus 20 GiB of free space on the temporary volume. Its test-only append-only body store flushes once per graph batch, avoiding a forced stream flush for
   every one of the 200,000 function records. The default CTest suite leaves this high-memory, long-running tier
   opt-in. It requires 24 GiB of available system commit at startup, rechecks every 4,096 functions and before the
-  semantic-model phase, and skips with an explicit reason if the headroom is insufficient. Run it with
+  semantic-model phase, rechecks the temporary-volume budget before model construction, and skips with an explicit
+  reason if either resource is insufficient. Run it with
   `build\services\class-recovery\tests\class_recovery_tests.exe --gtest_also_run_disabled_tests
   --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity`.
   Its measured linear estimate from the 10k sample is about 20 GiB, so the actual run records rather than assumes the
   resulting peak. The 10k and 200k cases share one fixture implementation, keeping their operation shape and report
-  assertions identical.
+  assertions identical. The test-only append-only body spool losslessly compresses each canonical graph record when
+  that reduces its size, stores incompressible records raw, and reports logical versus physical spool bytes; cold reads
+  restore the exact canonical record before graph reload.
 - The unaligned packed-bitfield fixture uses one 16-bit LOAD/STORE at byte offset `+3`, extracts adjacent 3-, 7-, and
   6-bit lanes with shifts and masks, increments two lanes, then rebuilds the value with INSERT. It checks backward and
   forward value-flow maps, composed field ranges, computed-versus-exact relations, and that read/write observations

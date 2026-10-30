@@ -3,6 +3,9 @@
 This directory contains contract tests for sparse local graphs, CFG edge identity, SSA values, conservative effects,
 late target links, profile-driven partial-register composition, stack-boundary conservatism, byte-addressed memory
 fragments, contextual tag filtering, persistence, scale, telemetry, and report output.
+Per-function raw DFG Mermaid rendering can be capped for dense stress fixtures while keeping the full Low P-code,
+operation, and SSA tables; selected traversal diagrams then show bounded, reviewable dependency paths. The cap is
+opt-in per report function, so existing reports retain their complete local DFG diagrams by default.
 `GlobalDfgLocalGraph.CapturesSourceBodyContentAndCoverage` additionally verifies relocation-stable, digest-only
 instruction-byte provenance, exact contiguous ranges, and explicit missing/partial encoding coverage.
 `GlobalDfgSnapshot.EncodesIndependentFunctionBodyRecords` verifies a deterministic, bounded, checksummed per-function

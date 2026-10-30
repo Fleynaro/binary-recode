@@ -7,8 +7,8 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v24-dffd07e25fb9ffc0df3961d92ea7da25e04fca3c4d316806b059635ffc77a149` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-ab1dd53b26fc1abbe54a917ef333972103e8b76cd8944ce528a39d87b8f8c04d` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -136,6 +136,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F7/O6"])
   STATIC_FLOW_0_65["construct_destroy_reuse_image/O1 / STORE"]
   STATIC_FLOW_0_66["construct_destroy_reuse_image/O2 / LOAD"]

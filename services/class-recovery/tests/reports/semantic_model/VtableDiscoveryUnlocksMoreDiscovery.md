@@ -7,8 +7,8 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v24-2740bdfac9911b0382040d8e1c6401bb97334374d180d52df069abb65645f791` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-fa4a85c37198fccf1426bbd26b0602fb52d08457f1566c4bb4b83029ba99f5a7` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -85,6 +85,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O3"])
   STATIC_FLOW_0_18["feedback_dispatch_driver/O2 / LOAD"]
   STATIC_FLOW_0_19["feedback_dispatch_driver/O3 / CALLIND"]

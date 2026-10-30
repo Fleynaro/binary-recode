@@ -7,8 +7,8 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v24-4345fecececa055b6722de13592492168d01291a9aef73b51043bde92946ed36` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-c77ebb0ba117d9125e31d517a1b100fdc87701539e4c591afb4ae130f8347eda` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -121,6 +121,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O22"])
   STATIC_FLOW_0_7["diamond_dispatch_from_left_right_and_vbase/O1 / COPY"]
   STATIC_FLOW_0_15["diamond_dispatch_from_left_right_and_vbase/O9 / INT_ADD"]

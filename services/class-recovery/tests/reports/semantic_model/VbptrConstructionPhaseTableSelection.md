@@ -7,8 +7,8 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v24-e423a4d244ef0b46f9229d289b648f2f6edbc7ef19a5afc42436e0a08f328e2c` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-0748708d2780fc0011b347f8b7e4f1fb3e888665f04e37c5755830da27bafc75` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -91,6 +91,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O15"])
   STATIC_FLOW_0_9["vbptr_construction_phase_dispatch/O1 / COPY"]
   STATIC_FLOW_0_10["vbptr_construction_phase_dispatch/O2 / COPY"]

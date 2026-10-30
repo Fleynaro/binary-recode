@@ -7,8 +7,8 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v24-de362e02a0c6d2a3bf4eaccb118e9dfadc6ff7e618f7be33b70ecf8c30763262` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-adadf4bb2ded8e038145a9dc6602d30b15ff3adfb2e07934278e6aeb415c8dfa` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -102,6 +102,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F0/O5"])
   STATIC_FLOW_0_0["image_callsite_A/O1 / LOAD"]
   STATIC_FLOW_0_1["image_callsite_A/O2 / INT_ADD"]

@@ -13,7 +13,6 @@ using recode::core::PcodeOpcode;
 using recode::core::contracts::GlobalDfgId;
 using recode::core::contracts::GlobalDfgLocalGraph;
 using recode::core::contracts::GlobalDfgOperation;
-using recode::core::contracts::GlobalDfgValue;
 using recode::core::contracts::GlobalDfgValueKind;
 
 /// Summarizes the value nodes demanded by any packed or range-sensitive consumer in one local graph.
@@ -47,7 +46,8 @@ export template <typename Graph>
         return result;
     }
 
-    std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values_by_id;
+    using Value = std::ranges::range_value_t<decltype(graph.values)>;
+    std::unordered_map<GlobalDfgId, const Value*> values_by_id;
     values_by_id.reserve(graph.values.size());
     for (const auto& value : graph.values)
         values_by_id.emplace(value.id, &value);
@@ -69,8 +69,7 @@ export template <typename Graph>
                 return false;
         }
     };
-    const auto is_value_preserving_transfer = [](const GlobalDfgOperation& operation,
-                                                 const auto& values) {
+    const auto is_value_preserving_transfer = [](const auto& operation, const auto& values) {
         const auto opcode = operation.low_pcode.opcode;
         if (!operation.output || operation.inputs.size() != 1U ||
             (opcode != PcodeOpcode::copy && opcode != PcodeOpcode::cast &&

@@ -2558,7 +2558,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Semantic node index is not strictly sorted"));
         }
     }
-    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v41" ||
+    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v45" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v44" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v43" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v42" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v41" ||
                                           model.rule_set_version == "program-semantic-model.rules.v40" ||
                                           model.rule_set_version == "program-semantic-model.rules.v39" ||
                                           model.rule_set_version == "program-semantic-model.rules.v38" ||
@@ -3433,7 +3437,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v41" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v45" ||
+                        model.rule_set_version == "program-semantic-model.rules.v44" ||
+                        model.rule_set_version == "program-semantic-model.rules.v43" ||
+                        model.rule_set_version == "program-semantic-model.rules.v42" ||
+                        model.rule_set_version == "program-semantic-model.rules.v41" ||
                         model.rule_set_version == "program-semantic-model.rules.v40" ||
                         model.rule_set_version == "program-semantic-model.rules.v39" ||
                         model.rule_set_version == "program-semantic-model.rules.v38" ||
@@ -4428,8 +4436,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         break;
     case 3U: break; // Legacy occurrence facts are staged as compact memberships beside the node-index batches.
     case 4U: destination.occurrences.append_from(source.occurrences); break;
-    case 5U: append(destination.implicit_entry_port_address_spaces,
-                     source.implicit_entry_port_address_spaces); break;
+    case 5U: destination.implicit_entry_port_address_spaces.append_from(
+                 source.implicit_entry_port_address_spaces); break;
     case 6U: destination.implicit_entry_ports.append_from(source.implicit_entry_ports); break;
     case 7U: destination.cfg_edge_identities.append_from(source.cfg_edge_identities); break;
     case 8U: destination.global_storage_identities.append_from(source.global_storage_identities); break;

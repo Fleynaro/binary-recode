@@ -1562,13 +1562,24 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
               "psm_shared_object_reader");
 
     const auto adjusted_transitive_view = std::ranges::find_if(*contextual_views, [&](const SemanticNodeViews& view) {
-        return view.invocation_route && !view.invocation_route->exact_complete &&
-               view.invocation_route->incomplete_reason == "unfollowed_local_value_dependency" &&
+        return view.invocation_route && view.invocation_route->exact_complete &&
                view.invocation_route->context_ids == std::vector<std::uint32_t>{*adjusted_reader_context} &&
                std::ranges::find(view.field_indexes, direct_field_index_value) != view.field_indexes.end();
     });
     ASSERT_NE(adjusted_transitive_view, contextual_views->end())
-        << "The adjusted child receiver must retain its local boundary without inheriting the parent's Ped guard.";
+        << "The adjusted child receiver must retain its exact local call boundary without inheriting the parent's Ped guard."
+        << contextual_view_diagnostic.str();
+    ASSERT_EQ(adjusted_transitive_view->invocation_route->call_binding_relation_indexes.size(), 1U);
+    const auto adjusted_local_binding_index =
+        adjusted_transitive_view->invocation_route->call_binding_relation_indexes.front();
+    ASSERT_LT(adjusted_local_binding_index, model.relations.size());
+    const auto& adjusted_local_binding = model.relations[adjusted_local_binding_index];
+    ASSERT_LT(adjusted_local_binding.source_occurrence, model.occurrences.size());
+    ASSERT_LT(adjusted_local_binding.destination_occurrence, model.occurrences.size());
+    EXPECT_EQ(semantic_function_name(model.occurrences[adjusted_local_binding.source_occurrence].function_index),
+              "psm_adjusted_object_relay");
+    EXPECT_EQ(semantic_function_name(model.occurrences[adjusted_local_binding.destination_occurrence].function_index),
+              "psm_shared_object_reader");
     EXPECT_EQ(std::ranges::find(adjusted_transitive_view->contexts, *adjusted_guard_context),
               adjusted_transitive_view->contexts.end())
         << "A parent discriminator cannot qualify an adjusted child pointer without an exact identity route.";
@@ -1576,7 +1587,8 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     std::string invocation_route_report{
         "\n## Transitive invocation-context routes\n\n"
         "Routes are shown outermost-caller first. Exact complete routes combine only their own typed contexts; "
-        "an adjusted value route is shown as incomplete provenance and does not inherit the parent's guard.\n\n"
+        "an adjusted pointer stops at its local object root, so its exact relay-to-reader route does not inherit "
+        "the parent's guard.\n\n"
         "| Queried field | Call route | Guard context chain | Route status |\n"
         "|---|---|---|---|\n"};
     const auto function_name_for_occurrence = [&](std::uint32_t occurrence_index) {

@@ -7,8 +7,8 @@ The caller stores `0x11223344`, then invokes a callee that writes `0x88` to byte
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-branch-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-40869ca3a3fde7e0ae2248e2ac0f3060aada71a959c61436f66518b6cd98ec7c` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-afb06ad66751c6980881c5b7a22edc485d68abb8e4fe027ce82996fc8dadd090` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

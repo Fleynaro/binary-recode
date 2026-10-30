@@ -33,6 +33,8 @@ struct GlobalDfgReportFunction final {
     std::vector<recode::core::contracts::GlobalDfgMachineDataRegion> machine_data_regions;
     /// Loader formulas that replace placeholder bytes at relocated image sites.
     std::vector<recode::core::contracts::GlobalDfgMachineDataRelocation> machine_data_relocations;
+    /// Upper bound for operations in a per-function Mermaid DFG; full operation/value tables remain available.
+    std::size_t maximum_local_dfg_diagram_operations{std::numeric_limits<std::size_t>::max()};
 };
 
 /// Couples a named integration query to the typed context-search envelope that the service actually returned.
@@ -950,139 +952,150 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     }
     output << "</details>\n";
     output << "\n### Local DFG\n\n";
-    output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
-    std::unordered_map<std::uint64_t, const GlobalDfgValue*> values_by_id;
-    values_by_id.reserve(graph.values.size());
-    for (const auto& value : graph.values) {
-        values_by_id.emplace(value.id, &value);
-    }
-    std::unordered_set<std::uint64_t> consumed_values;
-    for (const auto& operation : graph.operations)
-        consumed_values.insert(operation.inputs.begin(), operation.inputs.end());
-    for (const auto& value : graph.values)
-        consumed_values.insert(value.inputs.begin(), value.inputs.end());
-    // Only intermediate outputs with consumers can be replaced by edges; sink outputs remain visible as graph leaves.
-    const auto is_collapsed_storage_value = [&](const GlobalDfgValue& value) {
-        return value.kind == GlobalDfgValueKind::operation_output && value.storage && value.defining_operation &&
-               consumed_values.contains(value.id);
-    };
-    // Every dependency keeps the operation/value ID while attaching a collapsed result's machine destination.
-    const auto source_endpoint = [&](std::uint64_t value_id) {
-        const auto& value = *values_by_id.at(value_id);
-        if (is_collapsed_storage_value(value))
-            return std::pair{"F" + std::to_string(function_index) + "_O" +
-                                 std::to_string(*value.defining_operation),
-                             "writes " + storage_text(*value.storage, register_names)};
-        return std::pair{"F" + std::to_string(function_index) + "_V" + std::to_string(value.id), std::string{}};
-    };
-    std::set<std::string> local_dfg_node_styles;
-    for (const auto& value : graph.values) {
-        if (is_collapsed_storage_value(value))
-            continue;
-        std::string label = "V" + std::to_string(value.id) + " " + std::string{value_kind_text(value.kind)};
-        if (value.storage)
-            label += "\\n" + storage_text(*value.storage, register_names);
-        if (value.constant_value)
-            label += "\\n0x" + std::format("{:x}", *value.constant_value);
-        const auto value_id = "F" + std::to_string(function_index) + "_V" + std::to_string(value.id);
-        output << value_id << "[\"" << mermaid_label(label) << "\"]\n";
-        if (value.kind == GlobalDfgValueKind::constant) {
-            output << "class " << value_id << " constantValue;\n";
-            local_dfg_node_styles.insert("constantValue");
-        } else if (value.kind == GlobalDfgValueKind::local_entry) {
-            output << "class " << value_id << " entryPoint;\n";
-            local_dfg_node_styles.insert("entryPoint");
+    const auto write_local_dfg_diagram = [&] {
+        output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
+        std::unordered_map<std::uint64_t, const GlobalDfgValue*> values_by_id;
+        values_by_id.reserve(graph.values.size());
+        for (const auto& value : graph.values) {
+            values_by_id.emplace(value.id, &value);
         }
-    }
-    for (const auto& operation : graph.operations) {
-        const auto operation_label = "O" + std::to_string(operation.id) + " " +
-                                     std::string{recode::core::pcode_opcode_name(operation.low_pcode.opcode)} +
-                                     "\\nB" + std::to_string(operation.parent_block);
-        const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(operation.id);
-        output << operation_id << "[\"" << mermaid_label(operation_label) << "\"]\n";
-        if (operation.low_pcode.opcode == recode::core::PcodeOpcode::load ||
-            operation.low_pcode.opcode == recode::core::PcodeOpcode::store) {
-            output << "class " << operation_id << " loadStoreOperation;\n";
-            local_dfg_node_styles.insert("loadStoreOperation");
-        }
-    }
-    for (const auto& operation : graph.operations) {
-        for (std::size_t input_index = 0; input_index < operation.inputs.size(); ++input_index) {
-            const auto [source, result_label] = source_endpoint(operation.inputs[input_index]);
-            std::string edge_label = result_label;
-            if (!edge_label.empty())
-                edge_label += " / ";
-            edge_label += "input " + std::to_string(input_index);
-            output << source << " -->|" << edge_label << "| F" << function_index << "_O" << operation.id << "\n";
-        }
-        if (operation.output) {
-            const auto& result = *values_by_id.at(*operation.output);
-            if (!is_collapsed_storage_value(result)) {
-                const auto result_label = result.storage ? "writes " + storage_text(*result.storage, register_names)
-                                                         : "result";
-                output << "F" << function_index << "_O" << operation.id << " -->|" << result_label << "| F"
-                       << function_index << "_V" << result.id << "\n";
+        std::unordered_set<std::uint64_t> consumed_values;
+        for (const auto& operation : graph.operations)
+            consumed_values.insert(operation.inputs.begin(), operation.inputs.end());
+        for (const auto& value : graph.values)
+            consumed_values.insert(value.inputs.begin(), value.inputs.end());
+        // Only intermediate outputs with consumers can be replaced by edges; sink outputs remain visible as graph leaves.
+        const auto is_collapsed_storage_value = [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output && value.storage && value.defining_operation &&
+                   consumed_values.contains(value.id);
+        };
+        // Every dependency keeps the operation/value ID while attaching a collapsed result's machine destination.
+        const auto source_endpoint = [&](std::uint64_t value_id) {
+            const auto& value = *values_by_id.at(value_id);
+            if (is_collapsed_storage_value(value))
+                return std::pair{"F" + std::to_string(function_index) + "_O" +
+                                     std::to_string(*value.defining_operation),
+                                 "writes " + storage_text(*value.storage, register_names)};
+            return std::pair{"F" + std::to_string(function_index) + "_V" + std::to_string(value.id), std::string{}};
+        };
+        std::set<std::string> local_dfg_node_styles;
+        for (const auto& value : graph.values) {
+            if (is_collapsed_storage_value(value))
+                continue;
+            std::string label = "V" + std::to_string(value.id) + " " + std::string{value_kind_text(value.kind)};
+            if (value.storage)
+                label += "\\n" + storage_text(*value.storage, register_names);
+            if (value.constant_value)
+                label += "\\n0x" + std::format("{:x}", *value.constant_value);
+            const auto value_id = "F" + std::to_string(function_index) + "_V" + std::to_string(value.id);
+            output << value_id << "[\"" << mermaid_label(label) << "\"]\n";
+            if (value.kind == GlobalDfgValueKind::constant) {
+                output << "class " << value_id << " constantValue;\n";
+                local_dfg_node_styles.insert("constantValue");
+            } else if (value.kind == GlobalDfgValueKind::local_entry) {
+                output << "class " << value_id << " entryPoint;\n";
+                local_dfg_node_styles.insert("entryPoint");
             }
         }
-    }
-    for (const auto& value : graph.values) {
-        for (std::size_t slot = 0; slot < value.inputs.size(); ++slot) {
-            const auto [source, result_label] = source_endpoint(value.inputs[slot]);
-            std::string relation;
-            // A PHI edge is identified by its predecessor edge and slot, so keep both when bypassing storage values.
-            if (value.kind == GlobalDfgValueKind::phi) {
-                const auto incoming_edge = slot < value.phi_incoming_edges.size()
-                                               ? value.phi_incoming_edges[slot]
-                                               : 0U;
-                relation = "phi e" + std::to_string(incoming_edge) + " slot " + std::to_string(slot);
-            } else if (value.kind == GlobalDfgValueKind::register_composition && value.register_composition) {
-                // Preserve the old full-width bits separately from the operation that supplies the new slice.
-                if (slot == 0U && value.register_composition->mode ==
-                                      GlobalDfgRegisterWriteMode::preserve_unwritten_bits)
-                    relation = "preserved prior bits";
-                else
-                    relation = result_label.empty()
-                                   ? "written " + storage_text(value.register_composition->written_storage,
-                                                               register_names)
-                                   : "newly written bits";
-            } else {
-                relation = "input " + std::to_string(slot);
+        for (const auto& operation : graph.operations) {
+            const auto operation_label = "O" + std::to_string(operation.id) + " " +
+                                         std::string{recode::core::pcode_opcode_name(operation.low_pcode.opcode)} +
+                                         "\\nB" + std::to_string(operation.parent_block);
+            const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(operation.id);
+            output << operation_id << "[\"" << mermaid_label(operation_label) << "\"]\n";
+            if (operation.low_pcode.opcode == recode::core::PcodeOpcode::load ||
+                operation.low_pcode.opcode == recode::core::PcodeOpcode::store) {
+                output << "class " << operation_id << " loadStoreOperation;\n";
+                local_dfg_node_styles.insert("loadStoreOperation");
             }
-            std::string edge_label = result_label;
-            if (!edge_label.empty())
-                edge_label += " / ";
-            edge_label += relation;
-            output << source << " -->|" << edge_label << "| F" << function_index << "_V" << value.id << "\n";
         }
-    }
-    // Absolute-address memory vertices make the shared location visible beside each local LOAD or STORE operation.
-    std::set<std::string> emitted_global_memory_nodes;
-    for (const auto& access : graph.memory_accesses) {
-        const auto interval = absolute_global_memory_range(access);
-        if (!interval || !access.memory_space)
-            continue;
-        const auto& [start, end] = *interval;
-        const auto space_id = mermaid_identifier_component(access.memory_space->name());
-        const auto memory_id = "F" + std::to_string(function_index) + "_GM_" + space_id + "_" +
-                               std::to_string(start) + "_" + std::to_string(end - start);
-        if (emitted_global_memory_nodes.insert(memory_id).second) {
-            const auto memory_label = "GLOBAL " + access.memory_space->name() + " [0x" +
-                                      std::format("{:x}", start) + ", 0x" + std::format("{:x}", end) + ")";
-            output << memory_id << "{{\"" << mermaid_label(memory_label) << "\"}}\n";
-            output << "class " << memory_id << " globalMemory;\n";
-            local_dfg_node_styles.insert("globalMemory");
+        for (const auto& operation : graph.operations) {
+            for (std::size_t input_index = 0; input_index < operation.inputs.size(); ++input_index) {
+                const auto [source, result_label] = source_endpoint(operation.inputs[input_index]);
+                std::string edge_label = result_label;
+                if (!edge_label.empty())
+                    edge_label += " / ";
+                edge_label += "input " + std::to_string(input_index);
+                output << source << " -->|" << edge_label << "| F" << function_index << "_O" << operation.id << "\n";
+            }
+            if (operation.output) {
+                const auto& result = *values_by_id.at(*operation.output);
+                if (!is_collapsed_storage_value(result)) {
+                    const auto result_label = result.storage ? "writes " + storage_text(*result.storage, register_names)
+                                                             : "result";
+                    output << "F" << function_index << "_O" << operation.id << " -->|" << result_label << "| F"
+                           << function_index << "_V" << result.id << "\n";
+                }
+            }
         }
-        const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(access.operation);
-        const auto edge_label = (access.is_write ? "STORE writes " : "LOAD reads ") +
-                                access.memory_space->name() + ":0x" + std::format("{:x}", start) + " (" +
-                                std::to_string(end - start) + " bytes)";
-        if (access.is_write)
-            output << operation_id << " -->|" << mermaid_label(edge_label, true) << "| " << memory_id << "\n";
-        else
-            output << memory_id << " -->|" << mermaid_label(edge_label, true) << "| " << operation_id << "\n";
+        for (const auto& value : graph.values) {
+            for (std::size_t slot = 0; slot < value.inputs.size(); ++slot) {
+                const auto [source, result_label] = source_endpoint(value.inputs[slot]);
+                std::string relation;
+                // A PHI edge is identified by its predecessor edge and slot, so keep both when bypassing storage values.
+                if (value.kind == GlobalDfgValueKind::phi) {
+                    const auto incoming_edge = slot < value.phi_incoming_edges.size()
+                                                   ? value.phi_incoming_edges[slot]
+                                                   : 0U;
+                    relation = "phi e" + std::to_string(incoming_edge) + " slot " + std::to_string(slot);
+                } else if (value.kind == GlobalDfgValueKind::register_composition && value.register_composition) {
+                    // Preserve the old full-width bits separately from the operation that supplies the new slice.
+                    if (slot == 0U && value.register_composition->mode ==
+                                          GlobalDfgRegisterWriteMode::preserve_unwritten_bits)
+                        relation = "preserved prior bits";
+                    else
+                        relation = result_label.empty()
+                                       ? "written " + storage_text(value.register_composition->written_storage,
+                                                                   register_names)
+                                       : "newly written bits";
+                } else {
+                    relation = "input " + std::to_string(slot);
+                }
+                std::string edge_label = result_label;
+                if (!edge_label.empty())
+                    edge_label += " / ";
+                edge_label += relation;
+                output << source << " -->|" << edge_label << "| F" << function_index << "_V" << value.id << "\n";
+            }
+        }
+        // Absolute-address memory vertices make the shared location visible beside each local LOAD or STORE operation.
+        std::set<std::string> emitted_global_memory_nodes;
+        for (const auto& access : graph.memory_accesses) {
+            const auto interval = absolute_global_memory_range(access);
+            if (!interval || !access.memory_space)
+                continue;
+            const auto& [start, end] = *interval;
+            const auto space_id = mermaid_identifier_component(access.memory_space->name());
+            const auto memory_id = "F" + std::to_string(function_index) + "_GM_" + space_id + "_" +
+                                   std::to_string(start) + "_" + std::to_string(end - start);
+            if (emitted_global_memory_nodes.insert(memory_id).second) {
+                const auto memory_label = "GLOBAL " + access.memory_space->name() + " [0x" +
+                                          std::format("{:x}", start) + ", 0x" + std::format("{:x}", end) + ")";
+                output << memory_id << "{{\"" << mermaid_label(memory_label) << "\"}}\n";
+                output << "class " << memory_id << " globalMemory;\n";
+                local_dfg_node_styles.insert("globalMemory");
+            }
+            const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(access.operation);
+            const auto edge_label = (access.is_write ? "STORE writes " : "LOAD reads ") +
+                                    access.memory_space->name() + ":0x" + std::format("{:x}", start) + " (" +
+                                    std::to_string(end - start) + " bytes)";
+            if (access.is_write)
+                output << operation_id << " -->|" << mermaid_label(edge_label, true) << "| " << memory_id << "\n";
+            else
+                output << memory_id << " -->|" << mermaid_label(edge_label, true) << "| " << operation_id << "\n";
+        }
+        write_mermaid_dfg_node_styles(output, local_dfg_node_styles);
+        output << std::string(3, static_cast<char>(96)) << "\n\n";
+    };
+    if (graph.operations.size() > record.maximum_local_dfg_diagram_operations) {
+        output << "The local graph has " << graph.operations.size()
+               << " operations, above this report's Mermaid diagram limit of "
+               << record.maximum_local_dfg_diagram_operations
+               << ". The full P-code, operation, and SSA tables remain below; selected bounded traversal diagrams "
+                  "at the end show representative dependency paths.\n\n";
+    } else {
+        write_local_dfg_diagram();
     }
-    write_mermaid_dfg_node_styles(output, local_dfg_node_styles);
-    output << std::string(3, static_cast<char>(96)) << "\n\n";
     output << "<details>\n<summary>Local DFG operation table</summary>\n\n";
     output << "| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |\n"
               "|---:|---:|---|---|---|---|---|---|\n";
@@ -2828,8 +2841,12 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     }
     // Intermediate results must be edges, while unconsumed function outputs must remain terminal value vertices.
     using recode::core::contracts::GlobalDfgValueKind;
+    bool has_rendered_local_dfg_diagram{};
     for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {
         const auto& graph = *functions[function_index].graph;
+        const bool local_dfg_diagram_rendered =
+            graph.operations.size() <= functions[function_index].maximum_local_dfg_diagram_operations;
+        has_rendered_local_dfg_diagram = has_rendered_local_dfg_diagram || local_dfg_diagram_rendered;
         // Reports act as the human-readable boundary of the portable graph contract, so reject malformed adjacency
         // and PHI slot records before a byte-exact golden can make the same defect look stable.
         for (const auto& block : graph.blocks) {
@@ -2860,6 +2877,14 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
             EXPECT_TRUE(declared_aliases.insert(alias).second)
                 << "One report alias must name exactly one storage slice: " << alias;
         }
+        if (!local_dfg_diagram_rendered) {
+            const auto omission_note = "The local graph has " + std::to_string(graph.operations.size()) +
+                                       " operations, above this report's Mermaid diagram limit of " +
+                                       std::to_string(functions[function_index].maximum_local_dfg_diagram_operations);
+            EXPECT_NE(generated.find(omission_note), std::string::npos)
+                << "The report must make an intentionally omitted local DFG Mermaid diagram explicit.";
+            continue;
+        }
         std::unordered_set<std::uint64_t> consumed_values;
         for (const auto& operation : graph.operations)
             consumed_values.insert(operation.inputs.begin(), operation.inputs.end());
@@ -2878,8 +2903,13 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                     << "Terminal SSA storage must remain visible as a result vertex.";
         }
     }
-    ASSERT_NE(generated.find("-->|writes "), std::string::npos)
-        << "At least one operation result must expose its destination on a DFG edge.";
+    if (has_rendered_local_dfg_diagram) {
+        ASSERT_NE(generated.find("-->|writes "), std::string::npos)
+            << "At least one operation result must expose its destination on a DFG edge.";
+    } else {
+        EXPECT_NE(generated.find("selected bounded traversal diagrams"), std::string::npos)
+            << "When every local DFG Mermaid is capped, the report must point readers to traversal diagrams.";
+    }
     const auto category = std::filesystem::path{report_category_for_name(test_name)};
     const auto report_name = test_name + ".md";
     // Applied examples share this renderer while keeping their baselines beside the example-owned tests.

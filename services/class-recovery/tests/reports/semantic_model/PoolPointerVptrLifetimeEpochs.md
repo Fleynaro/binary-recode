@@ -7,8 +7,8 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-a4296bd5330c78bf56a461a2466693e6d28ab4d2281b2d1e70608bd46575d4bd` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-7830c7ab7622fd98a1a3725113947ad8fd25c03ba81f9ce6a2c6a84ad0f4513a` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -100,6 +100,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O7"])
   STATIC_FLOW_0_11["pool_slot_lifetime_dispatcher/O1 / PTRADD"]
   STATIC_FLOW_0_13["pool_slot_lifetime_dispatcher/O3 / LOAD"]

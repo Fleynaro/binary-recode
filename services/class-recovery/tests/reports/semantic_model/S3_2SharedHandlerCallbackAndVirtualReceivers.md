@@ -7,8 +7,8 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v24-a60075bcf8ac17ffc285ad1b8b8166f27e0fb8da16d5549ea46bab8236e9b0c8` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-4ac1c69ca97eb0c22242c586fcab0d3bdc245fd44fa31c5c8872df3814234aad` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -89,6 +89,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F1/O6"])
   STATIC_FLOW_0_9["virtual_slot_dispatch_machine/O1 / COPY"]
   STATIC_FLOW_0_10["virtual_slot_dispatch_machine/O2 / INT_ADD"]

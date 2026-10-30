@@ -1328,6 +1328,34 @@ struct SemanticImplicitEntryPortFact final {
 };
 static_assert(std::is_trivially_copyable_v<SemanticImplicitEntryPortFact>);
 
+/// Stores each symbolic input-port address-space name as a fixed range into a flat UTF-8 arena.
+/// The range and text segments can be attached to the same bounded page store as the owning port rows.
+export struct SemanticImplicitEntryPortAddressSpaceCodec final {
+    /// Fixed-width row used by the semantic table and immutable fact-page store.
+    using storage_row_type = SemanticProgramDataTextSpan;
+
+    /// Copies one canonical name into the shared text arena and returns its durable coordinates.
+    [[nodiscard]] static storage_row_type encode(const std::string& value,
+                                                  SemanticProgramDataStringArena& text) {
+        // The caller owns an already deduplicated address-space dictionary, so a second hash index would retain
+        // another copy of each name without improving any lookup.
+        return text.store(value, false);
+    }
+
+    /// Materializes one name as an owning value so no string view refers into an evictable page.
+    [[nodiscard]] static std::string decode(const storage_row_type& row,
+                                            const SemanticProgramDataStringArena& text) {
+        return text.read(row);
+    }
+
+    /// Releases the builder string after its exact bytes have been copied into the flat arena.
+    static void release_source_payload(std::string& value) noexcept { std::string{}.swap(value); }
+};
+
+/// Page-readable dictionary of address-space names referenced by symbolic function-entry port facts.
+export using SemanticImplicitEntryPortAddressSpaceTable =
+    SemanticProgramDataRecordTable<std::string, SemanticImplicitEntryPortAddressSpaceCodec>;
+
 /// Provides sorted source-node lookup without copying function digests into each occurrence row.
 struct SemanticNodeIndexEntry final {
     /// Index into the model's deduplicated function manifest.
@@ -1420,6 +1448,18 @@ struct SemanticNodeIndexEntryView final {
 ///             text arena; nonempty text backing shares the row generation owner. Mutation detaches backed segments
 ///             before changing rows, and previously returned views expire after mutation or destruction.
 class SemanticNodeIndexTable final {
+private:
+    /// Bounded build-time dictionary entry for exact canonical-node preimages.
+    /// A 32-bit text offset keeps the open-addressed slot compact; identities beyond that arena prefix are still
+    /// stored losslessly, but are not added as new dictionary entries.
+    struct CanonicalIdentityInternSlot final {
+        std::uint64_t hash{};
+        std::uint32_t offset{};
+        std::uint32_t size{};
+    };
+    static_assert(sizeof(CanonicalIdentityInternSlot) == 16U);
+
+public:
 public:
     /// Returns the number of dense occurrence facts and corresponding node identities.
     /// @return Directory row count.
@@ -1485,6 +1525,44 @@ public:
     /// @return Identity-text arena capacity in bytes, excluding allocator metadata.
     [[nodiscard]] std::uint64_t text_capacity_bytes() const noexcept {
         return static_cast<std::uint64_t>(text_bytes_.capacity());
+    }
+
+    /// Reports repeated canonical-preimage rows whose exact bytes reuse an earlier arena range.
+    /// @return Number of append attempts that reused a byte-identical canonical descriptor.
+    [[nodiscard]] std::uint64_t canonical_identity_intern_hit_count() const noexcept {
+        return canonical_identity_intern_hit_count_;
+    }
+
+    /// Reports canonical-preimage bytes omitted from the text arena through exact interning.
+    /// @return Cumulative number of canonical identity bytes not appended because an exact prior copy exists.
+    [[nodiscard]] std::uint64_t canonical_identity_text_bytes_saved() const noexcept {
+        return canonical_identity_text_bytes_saved_;
+    }
+
+    /// Reports the bounded temporary dictionary's current allocated payload.
+    /// @return Slot-vector capacity in bytes; zero after its explicit build-lifetime release.
+    [[nodiscard]] std::uint64_t canonical_identity_intern_table_capacity_bytes() const noexcept {
+        return static_cast<std::uint64_t>(canonical_identity_intern_slots_.capacity()) *
+               sizeof(CanonicalIdentityInternSlot);
+    }
+
+    /// Reports peak builder-dictionary capacity for this table generation.
+    /// @return Maximum allocated slot payload before explicit release, excluding vector allocator metadata.
+    [[nodiscard]] std::uint64_t canonical_identity_intern_peak_capacity_bytes() const noexcept {
+        return canonical_identity_intern_peak_capacity_bytes_;
+    }
+
+    /// Reports the number of unique canonical descriptors retained in the temporary dictionary.
+    /// @return Occupied slot count; it is zero after the dictionary is released.
+    [[nodiscard]] std::uint64_t canonical_identity_intern_entry_count() const noexcept {
+        return static_cast<std::uint64_t>(canonical_identity_intern_entry_count_);
+    }
+
+    /// Drops temporary hash slots after all identity rows are finalized while preserving build measurements.
+    /// @effects Releases the bounded lookup vector; persisted row offsets and text bytes remain unchanged.
+    void release_canonical_identity_interning() noexcept {
+        std::vector<CanonicalIdentityInternSlot>{}.swap(canonical_identity_intern_slots_);
+        canonical_identity_intern_entry_count_ = 0U;
     }
 
     /// Reports the compact ordinal-to-row permutation capacity used for direct occurrence handles.
@@ -1737,19 +1815,16 @@ public:
         if (entry.stable_anchor.size() > std::numeric_limits<std::uint32_t>::max() ||
             entry.canonical_identity.size() > std::numeric_limits<std::uint32_t>::max())
             throw std::length_error{"One semantic node identity string exceeds the 32-bit length range"};
-        const auto string_bytes = entry.stable_anchor.size() + entry.canonical_identity.size();
-        if (text_bytes_.size() > std::numeric_limits<std::uint64_t>::max() - string_bytes)
+        const auto maximum_text_growth = entry.stable_anchor.size() + entry.canonical_identity.size();
+        if (text_bytes_.size() > std::numeric_limits<std::uint64_t>::max() - maximum_text_growth)
             throw std::length_error{"Semantic node identity text exceeds the 64-bit arena range"};
         const auto previous_row_count = rows_.size();
         const bool can_extend_occurrence_map = !row_by_occurrence_.empty() &&
                                                row_by_occurrence_.size() == previous_row_count &&
                                                entry.occurrence_index == previous_row_count;
         rows_.reserve_for_append(1U);
-        text_bytes_.reserve_for_append(string_bytes);
-        const auto stable_offset = static_cast<std::uint64_t>(text_bytes_.size());
-        text_bytes_.append_range(entry.stable_anchor.begin(), entry.stable_anchor.end());
-        const auto canonical_offset = static_cast<std::uint64_t>(text_bytes_.size());
-        text_bytes_.append_range(entry.canonical_identity.begin(), entry.canonical_identity.end());
+        const auto [stable_offset, canonical_offset] =
+            append_identity_text(entry.stable_anchor, entry.canonical_identity);
         rows_.push_back(SemanticNodeIndexRow{
             entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
             stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
@@ -1868,6 +1943,11 @@ public:
             rows_ = std::move(source.rows_);
             text_bytes_ = std::move(source.text_bytes_);
             row_by_occurrence_ = std::move(source.row_by_occurrence_);
+            canonical_identity_intern_slots_ = std::move(source.canonical_identity_intern_slots_);
+            canonical_identity_intern_entry_count_ = source.canonical_identity_intern_entry_count_;
+            canonical_identity_intern_hit_count_ = source.canonical_identity_intern_hit_count_;
+            canonical_identity_text_bytes_saved_ = source.canonical_identity_text_bytes_saved_;
+            canonical_identity_intern_peak_capacity_bytes_ = source.canonical_identity_intern_peak_capacity_bytes_;
             occurrence_order_matches_rows_ = source.occurrence_order_matches_rows_;
             source.clear();
             return;
@@ -1885,23 +1965,12 @@ public:
     void append_from(const SemanticNodeIndexTable& source) {
         if (this == &source || source.empty())
             return;
-        std::size_t payload_bytes{};
-        for (std::size_t index = 0U; index < source.size(); ++index) {
-            const auto entry = source.view(index);
-            if (entry.stable_anchor.size() > std::numeric_limits<std::size_t>::max() - payload_bytes ||
-                entry.canonical_identity.size() >
-                    std::numeric_limits<std::size_t>::max() - payload_bytes - entry.stable_anchor.size())
-                throw std::length_error{"Decoded node identity payload exceeds the host address range"};
-            payload_bytes += entry.stable_anchor.size() + entry.canonical_identity.size();
-        }
         rows_.reserve_for_append(source.size());
-        text_bytes_.reserve_for_append(payload_bytes);
+        row_by_occurrence_.clear();
         for (std::size_t index = 0U; index < source.size(); ++index) {
             const auto entry = source.view(index);
-            const auto stable_offset = static_cast<std::uint64_t>(text_bytes_.size());
-            text_bytes_.append_range(entry.stable_anchor.begin(), entry.stable_anchor.end());
-            const auto canonical_offset = static_cast<std::uint64_t>(text_bytes_.size());
-            text_bytes_.append_range(entry.canonical_identity.begin(), entry.canonical_identity.end());
+            const auto [stable_offset, canonical_offset] =
+                append_identity_text(entry.stable_anchor, entry.canonical_identity);
             rows_.push_back(SemanticNodeIndexRow{
                 entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
                 stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
@@ -1927,20 +1996,17 @@ public:
             entry.stable_anchor.size() > std::numeric_limits<std::uint32_t>::max() ||
             entry.canonical_identity.size() > std::numeric_limits<std::uint32_t>::max())
             throw std::length_error{"Replacement semantic node identity payload exceeds its supported range"};
-        const auto string_bytes = entry.stable_anchor.size() + entry.canonical_identity.size();
-        if (text_bytes_.size() > std::numeric_limits<std::uint64_t>::max() - string_bytes)
+        const auto maximum_text_growth = entry.stable_anchor.size() + entry.canonical_identity.size();
+        if (text_bytes_.size() > std::numeric_limits<std::uint64_t>::max() - maximum_text_growth)
             throw std::length_error{"Replacement semantic node identity offset exceeds its 64-bit range"};
         rows_.reserve(rows_.capacity());
-        text_bytes_.reserve_for_append(string_bytes);
+        const auto [stable_offset, canonical_offset] =
+            append_identity_text(entry.stable_anchor, entry.canonical_identity);
         SemanticNodeIndexRow replacement{
             entry.function_index, entry.kind, entry.stability, entry.local_id, entry.occurrence_index,
-            static_cast<std::uint64_t>(text_bytes_.size()),
-            static_cast<std::uint32_t>(entry.stable_anchor.size()), 0U,
+            stable_offset, static_cast<std::uint32_t>(entry.stable_anchor.size()), canonical_offset,
             static_cast<std::uint32_t>(entry.canonical_identity.size()), entry.exact_value_group,
             entry.semantic_domain};
-        text_bytes_.append_range(entry.stable_anchor.begin(), entry.stable_anchor.end());
-        replacement.canonical_identity_offset = static_cast<std::uint64_t>(text_bytes_.size());
-        text_bytes_.append_range(entry.canonical_identity.begin(), entry.canonical_identity.end());
         rows_.replace(index, replacement);
     }
 
@@ -1950,6 +2016,11 @@ public:
         rows_.clear();
         text_bytes_.clear();
         row_by_occurrence_.clear();
+        std::vector<CanonicalIdentityInternSlot>{}.swap(canonical_identity_intern_slots_);
+        canonical_identity_intern_entry_count_ = 0U;
+        canonical_identity_intern_hit_count_ = 0U;
+        canonical_identity_text_bytes_saved_ = 0U;
+        canonical_identity_intern_peak_capacity_bytes_ = 0U;
         occurrence_order_matches_rows_ = true;
     }
 
@@ -1979,6 +2050,146 @@ public:
     }
 
 private:
+    /// Computes a deterministic noncryptographic dictionary key; exact byte comparison remains authoritative.
+    /// @param text Canonical node descriptor to index.
+    /// @return Nonzero 64-bit FNV-1a key used only by this temporary builder dictionary.
+    [[nodiscard]] static std::uint64_t canonical_identity_hash(std::string_view text) noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char byte : text) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        return hash == 0U ? 1U : hash;
+    }
+
+    /// Finds a previously stored canonical descriptor without retaining pointers into a reallocating text vector.
+    /// @param text Exact descriptor bytes being appended.
+    /// @param hash Precomputed dictionary hash for `text`.
+    /// @return Existing 32-bit arena offset only after a full byte comparison, or no value.
+    [[nodiscard]] std::optional<std::uint32_t> find_interned_canonical_identity(
+        std::string_view text, std::uint64_t hash) const {
+        if (text.empty() || canonical_identity_intern_slots_.empty())
+            return std::nullopt;
+        const auto mask = canonical_identity_intern_slots_.size() - 1U;
+        auto slot_index = static_cast<std::size_t>(hash) & mask;
+        for (std::size_t probe = 0U; probe < canonical_identity_intern_slots_.size(); ++probe) {
+            const auto& slot = canonical_identity_intern_slots_[slot_index];
+            if (slot.hash == 0U)
+                return std::nullopt;
+            if (slot.hash == hash && slot.size == text.size()) {
+                const auto arena_size = text_bytes_.size();
+                if (slot.offset > arena_size || slot.size > arena_size - slot.offset)
+                    throw std::logic_error{"Canonical identity interner points outside its text arena"};
+                const auto* arena = text_bytes_.data();
+                if (std::string_view{arena + slot.offset, slot.size} == text)
+                    return slot.offset;
+            }
+            slot_index = (slot_index + 1U) & mask;
+        }
+        return std::nullopt;
+    }
+
+    /// Grows and rehashes the bounded dictionary before an exact new descriptor is stored.
+    /// @return True when one more entry can be indexed, false after the configured cap is reached.
+    bool prepare_canonical_identity_intern_slot() {
+        constexpr std::size_t initial_capacity = 1024U;
+        constexpr std::size_t maximum_capacity = 1U << 18U;
+        if (canonical_identity_intern_slots_.empty()) {
+            canonical_identity_intern_slots_.resize(initial_capacity);
+            canonical_identity_intern_peak_capacity_bytes_ = std::max(
+                canonical_identity_intern_peak_capacity_bytes_, canonical_identity_intern_table_capacity_bytes());
+        }
+        const auto exceeds_load = [](std::size_t entries, std::size_t capacity) {
+            return entries * 10U > capacity * 7U;
+        };
+        if (exceeds_load(canonical_identity_intern_entry_count_ + 1U,
+                         canonical_identity_intern_slots_.size()) &&
+            canonical_identity_intern_slots_.size() < maximum_capacity) {
+            const auto new_capacity = std::min(maximum_capacity, canonical_identity_intern_slots_.size() * 2U);
+            std::vector<CanonicalIdentityInternSlot> replacement(new_capacity);
+            const auto mask = new_capacity - 1U;
+            for (const auto& existing : canonical_identity_intern_slots_) {
+                if (existing.hash == 0U)
+                    continue;
+                auto slot_index = static_cast<std::size_t>(existing.hash) & mask;
+                while (replacement[slot_index].hash != 0U)
+                    slot_index = (slot_index + 1U) & mask;
+                replacement[slot_index] = existing;
+            }
+            canonical_identity_intern_slots_.swap(replacement);
+            canonical_identity_intern_peak_capacity_bytes_ = std::max(
+                canonical_identity_intern_peak_capacity_bytes_, canonical_identity_intern_table_capacity_bytes());
+        }
+        return !exceeds_load(canonical_identity_intern_entry_count_ + 1U,
+                             canonical_identity_intern_slots_.size());
+    }
+
+    /// Adds one exact canonical descriptor to an empty open-addressed slot after its bytes are safely appended.
+    /// @param text Descriptor that now resides in the shared text arena.
+    /// @param offset Its exact 32-bit arena offset.
+    /// @param hash Nonzero FNV-1a key used for lookup.
+    void insert_interned_canonical_identity(std::string_view text, std::uint32_t offset, std::uint64_t hash) {
+        if (text.empty() || canonical_identity_intern_slots_.empty())
+            return;
+        const auto mask = canonical_identity_intern_slots_.size() - 1U;
+        auto slot_index = static_cast<std::size_t>(hash) & mask;
+        while (canonical_identity_intern_slots_[slot_index].hash != 0U)
+            slot_index = (slot_index + 1U) & mask;
+        canonical_identity_intern_slots_[slot_index] =
+            CanonicalIdentityInternSlot{hash, offset, static_cast<std::uint32_t>(text.size())};
+        ++canonical_identity_intern_entry_count_;
+    }
+
+    /// Appends digest bytes and either appends or exactly reuses canonical collision-verification bytes.
+    /// @param stable_anchor Versioned digest label owned by the new identity row.
+    /// @param canonical_identity Exact node-specific preimage retained for post-reload collision verification.
+    /// @return Stable digest offset and canonical descriptor offset in the shared text arena.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> append_identity_text(
+        std::string_view stable_anchor, std::string_view canonical_identity) {
+        if (canonical_identity.size() > std::numeric_limits<std::size_t>::max() - stable_anchor.size() ||
+            stable_anchor.size() > std::numeric_limits<std::uint32_t>::max() ||
+            canonical_identity.size() > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error{"Semantic node identity text exceeds its supported per-row range"};
+        // A caller may append to a copy-on-write table. Materialize before looking up offset-based entries so every
+        // subsequent exact comparison sees a stable contiguous resident view.
+        if (text_bytes_.is_backed())
+            text_bytes_.reserve(text_bytes_.size());
+        const auto hash = canonical_identity.empty() ? 0U : canonical_identity_hash(canonical_identity);
+        const auto existing_offset = hash == 0U
+            ? std::nullopt : find_interned_canonical_identity(canonical_identity, hash);
+        const auto current_text_size = static_cast<std::uint64_t>(text_bytes_.size());
+        if (stable_anchor.size() > std::numeric_limits<std::uint64_t>::max() - current_text_size)
+            throw std::length_error{"Semantic node identity text exceeds its 64-bit arena range"};
+        const auto new_canonical_offset = current_text_size + stable_anchor.size();
+        const bool can_index_new_identity = !existing_offset && hash != 0U &&
+            new_canonical_offset <= std::numeric_limits<std::uint32_t>::max() &&
+            prepare_canonical_identity_intern_slot();
+        const auto canonical_bytes_to_append = existing_offset ? 0U : canonical_identity.size();
+        const auto text_growth = stable_anchor.size() + canonical_bytes_to_append;
+        if (text_growth > std::numeric_limits<std::uint64_t>::max() - current_text_size)
+            throw std::length_error{"Semantic node identity text exceeds the 64-bit arena range"};
+        text_bytes_.reserve_for_append(text_growth);
+        const auto stable_offset = static_cast<std::uint64_t>(text_bytes_.size());
+        text_bytes_.append_range(stable_anchor.begin(), stable_anchor.end());
+        const auto canonical_offset = existing_offset
+            ? static_cast<std::uint64_t>(*existing_offset)
+            : static_cast<std::uint64_t>(text_bytes_.size());
+        if (!existing_offset) {
+            text_bytes_.append_range(canonical_identity.begin(), canonical_identity.end());
+            if (can_index_new_identity)
+                insert_interned_canonical_identity(
+                    canonical_identity, static_cast<std::uint32_t>(canonical_offset), hash);
+        } else {
+            ++canonical_identity_intern_hit_count_;
+            const auto saved = static_cast<std::uint64_t>(canonical_identity.size());
+            canonical_identity_text_bytes_saved_ = saved >
+                std::numeric_limits<std::uint64_t>::max() - canonical_identity_text_bytes_saved_
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : canonical_identity_text_bytes_saved_ + saved;
+        }
+        return {stable_offset, canonical_offset};
+    }
+
     /// Converts a dense occurrence handle into its sorted identity-row position.
     /// @param occurrence_index Dense occurrence handle stored in relations and fact rows.
     /// @return Identity row position corresponding to the requested occurrence.
@@ -2030,6 +2241,16 @@ private:
     SemanticRowTable<char> text_bytes_;
     /// Dense occurrence ordinal to sorted identity-row mapping, rebuilt from each row's stored ordinal.
     SemanticRowTable<std::uint32_t> row_by_occurrence_;
+    /// Bounded build-only exact-text dictionary; it is released before the identity directory is published.
+    std::vector<CanonicalIdentityInternSlot> canonical_identity_intern_slots_;
+    /// Number of canonical preimages indexed by the temporary dictionary.
+    std::size_t canonical_identity_intern_entry_count_{};
+    /// Number of identity rows that reused exact canonical preimage bytes.
+    std::uint64_t canonical_identity_intern_hit_count_{};
+    /// Number of canonical preimage bytes omitted by exact reuse.
+    std::uint64_t canonical_identity_text_bytes_saved_{};
+    /// Peak temporary open-addressed dictionary payload for this table generation.
+    std::uint64_t canonical_identity_intern_peak_capacity_bytes_{};
     /// True only while physical row order is known to match dense occurrence ordinals.
     bool occurrence_order_matches_rows_{true};
 };
@@ -10137,6 +10358,8 @@ struct SemanticIndirectCallTargetFactView final {
         std::vector<SemanticIndirectCallAddressRow> candidate_entries;
         /// Copied interned address-space descriptors used to reconstruct candidate addresses.
         std::vector<SemanticIndirectCallAddressSpaceRow> address_spaces;
+        /// Copied names referenced by this target row when the shared text arena is page-backed.
+        std::vector<char> address_space_text;
     };
 
     /// CALLIND operation occurrence that consumes the evaluated target expression.
@@ -10324,11 +10547,13 @@ public:
         validate_row_ranges(row);
         SemanticIndirectCallTargetFactView result{
             row.call_occurrence, {}, {}, {}, {}, {},
-            text_bytes_.empty() ? std::string_view{} : std::string_view{text_bytes_.data(), text_bytes_.size()},
+            (text_bytes_.empty() || text_bytes_.is_paged_backed())
+                ? std::string_view{} : std::string_view{text_bytes_.data(), text_bytes_.size()},
             row.residual_unknown != 0U, row.expression_resolution_complete != 0U, {}};
         const bool page_backed = rows_.is_paged_backed() || image_reads_.is_paged_backed() ||
             value_flow_edges_.is_paged_backed() || candidate_functions_.is_paged_backed() ||
-            candidate_entries_.is_paged_backed() || address_spaces_.is_paged_backed();
+            candidate_entries_.is_paged_backed() || address_spaces_.is_paged_backed() ||
+            text_bytes_.is_paged_backed();
         if (page_backed) {
             auto owned = std::make_shared<SemanticIndirectCallTargetFactView::PageOwnedRanges>();
             if (image_reads_.is_paged_backed())
@@ -10341,13 +10566,54 @@ public:
                 owned->candidate_function_indexes = read_range(
                     candidate_functions_, row.candidate_function_offset, row.candidate_function_count,
                     "indirect-call candidate functions");
-            if (candidate_entries_.is_paged_backed())
+            const bool candidate_dictionary_is_paged = address_spaces_.is_paged_backed() ||
+                text_bytes_.is_paged_backed();
+            if (candidate_entries_.is_paged_backed() || candidate_dictionary_is_paged)
                 owned->candidate_entries = read_range(candidate_entries_, row.candidate_entry_offset,
                                                       row.candidate_entry_count,
                                                       "indirect-call candidate addresses");
-            if (address_spaces_.is_paged_backed())
-                owned->address_spaces = read_range(address_spaces_, 0U, checked_count(address_spaces_.size()),
-                                                   "indirect-call address-space dictionary");
+            if (candidate_dictionary_is_paged) {
+                // Keep only dictionary entries referenced by this CALLIND fact. Copy and rebase their names into
+                // view-owned text so neither the dictionary nor an evictable text-page lease escapes this read.
+                std::vector<std::uint32_t> referenced_address_spaces;
+                referenced_address_spaces.reserve(owned->candidate_entries.size());
+                for (const auto& entry : owned->candidate_entries)
+                    referenced_address_spaces.push_back(entry.address_space_index);
+                std::sort(referenced_address_spaces.begin(), referenced_address_spaces.end());
+                referenced_address_spaces.erase(
+                    std::unique(referenced_address_spaces.begin(), referenced_address_spaces.end()),
+                    referenced_address_spaces.end());
+                owned->address_spaces.reserve(referenced_address_spaces.size());
+                for (const auto address_space_index : referenced_address_spaces) {
+                    if (address_space_index >= address_spaces_.size())
+                        throw std::logic_error{"Indirect-call candidate entry references a missing address space"};
+                    auto source_space = address_spaces_.read(address_space_index);
+                    if (!source_space)
+                        throw std::runtime_error{"Indirect-call address-space descriptor could not be read: " +
+                                                 source_space.error().message};
+                    if (source_space->text_offset > text_bytes_.size() ||
+                        source_space->text_size > text_bytes_.size() - source_space->text_offset)
+                        throw std::logic_error{"Indirect-call address-space name exceeds its text arena"};
+                    auto name = read_range(text_bytes_, source_space->text_offset, source_space->text_size,
+                                           "indirect-call address-space text");
+                    const auto local_text_offset = checked_count(owned->address_space_text.size());
+                    source_space->text_offset = local_text_offset;
+                    owned->address_spaces.push_back(*source_space);
+                    owned->address_space_text.insert(owned->address_space_text.end(), name.begin(), name.end());
+                }
+                for (auto& entry : owned->candidate_entries) {
+                    const auto found = std::lower_bound(referenced_address_spaces.begin(),
+                                                        referenced_address_spaces.end(),
+                                                        entry.address_space_index);
+                    if (found == referenced_address_spaces.end() || *found != entry.address_space_index)
+                        throw std::logic_error{"Indirect-call candidate dictionary rebasing lost a referenced space"};
+                    entry.address_space_index = checked_count(static_cast<std::size_t>(
+                        std::distance(referenced_address_spaces.begin(), found)));
+                }
+                result.address_space_text = owned->address_space_text.empty()
+                    ? std::string_view{}
+                    : std::string_view{owned->address_space_text.data(), owned->address_space_text.size()};
+            }
             result.page_owned_ranges = owned;
             result.image_read_indexes = image_reads_.is_paged_backed()
                 ? std::span<const std::uint32_t>{owned->image_read_indexes}
@@ -10361,7 +10627,7 @@ public:
             result.candidate_entries = candidate_entries_.is_paged_backed()
                 ? std::span<const SemanticIndirectCallAddressRow>{owned->candidate_entries}
                 : arena_range(candidate_entries_, row.candidate_entry_offset, row.candidate_entry_count);
-            result.address_spaces = address_spaces_.is_paged_backed()
+            result.address_spaces = candidate_dictionary_is_paged
                 ? std::span<const SemanticIndirectCallAddressSpaceRow>{owned->address_spaces}
                 : resident_address_spaces();
         } else {
@@ -10517,6 +10783,12 @@ public:
         return candidate_entries_;
     }
 
+    /// Exposes candidate address rows for immutable backing and resource inspection.
+    /// @return Const candidate-entry segment.
+    [[nodiscard]] const SemanticRowTable<SemanticIndirectCallAddressRow>& candidate_entry_segment() const noexcept {
+        return candidate_entries_;
+    }
+
     /// Exposes the interned address-space dictionary for one atomic shared spill mapping.
     /// @return Mutable address-space row segment.
     [[nodiscard]] SemanticRowTable<SemanticIndirectCallAddressSpaceRow>& address_space_segment() noexcept {
@@ -10634,7 +10906,7 @@ private:
     /// @param index Dictionary index assigned when the space was first observed.
     /// @return Non-owning name view valid while this table remains unchanged.
     /// @errors Throws std::out_of_range or std::logic_error for corrupt dictionary coordinates.
-    [[nodiscard]] std::string_view address_space_name(std::size_t index) const {
+    [[nodiscard]] std::string address_space_name(std::size_t index) const {
         if (index >= address_spaces_.size())
             throw std::out_of_range{"Indirect-call address-space index is out of range"};
         auto row_result = address_spaces_.read(index);
@@ -10644,8 +10916,16 @@ private:
         const auto row = std::move(*row_result);
         if (row.text_offset > text_bytes_.size() || row.text_size > text_bytes_.size() - row.text_offset)
             throw std::logic_error{"Indirect-call address-space name exceeds its text arena"};
-        return row.text_size == 0U ? std::string_view{}
-            : std::string_view{text_bytes_.data() + row.text_offset, row.text_size};
+        if (row.text_size == 0U)
+            return {};
+        if (text_bytes_.is_paged_backed()) {
+            auto text = text_bytes_.read_range(row.text_offset, row.text_size);
+            if (!text)
+                throw std::runtime_error{"Indirect-call address-space text could not be read: " +
+                                         text.error().message};
+            return std::string{text->begin(), text->end()};
+        }
+        return std::string{text_bytes_.data() + row.text_offset, row.text_size};
     }
 
     /// Interns one address-space name to avoid repeating it for every target entry.
@@ -11002,7 +11282,8 @@ struct ProgramSemanticModel final {
     /// These rows preserve call-input sources that Global DFG intentionally leaves implicit in the caller graph.
     SemanticRowTable<SemanticImplicitEntryPortFact> implicit_entry_ports;
     /// Deduplicated storage-space names referenced by implicit_entry_ports rows.
-    std::vector<std::string> implicit_entry_port_address_spaces;
+    /// Fixed range rows and UTF-8 bytes spill with the port facts under the same page-cache policy.
+    SemanticImplicitEntryPortAddressSpaceTable implicit_entry_port_address_spaces;
     /// Durable CFG edge directory; function-local edge IDs resolve only with their function content generation.
     SemanticCfgEdgeIdentityTable cfg_edge_identities;
     /// Stable static ranges use fixed rows, interned labels, shared text, and flat access provenance.
@@ -11078,7 +11359,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v41"};
+    std::string rule_set_version{"program-semantic-model.rules.v45"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.
@@ -11962,6 +12243,12 @@ inline constexpr std::uint32_t semantic_static_dispatch_feedback_round_limit{64U
 struct SemanticInvocationContextRoute final {
     /// Call-argument relation rows ordered from the outermost represented caller toward the queried function.
     std::vector<std::uint32_t> call_binding_relation_indexes;
+    /// Exact caller-local COPY and recognized constant address-adjustment relations followed between call
+    /// boundaries, ordered from caller-local roots toward the corresponding call actual. A route may terminate at an
+    /// indexed caller object root whose producer is a computed address; its arithmetic dependencies remain in the
+    /// canonical relation graph but are not treated as additional call-argument aliases. Address calculations
+    /// preserve coordinate provenance and never assert ExactBits or SameObject.
+    std::vector<std::uint32_t> local_value_relation_indexes;
     /// Guard contexts aligned with the binding rows; UINT32_MAX denotes a binding with no known guard context.
     std::vector<std::uint32_t> context_ids;
     /// Weakest evidence among the represented argument bindings.
@@ -12398,6 +12685,19 @@ public:
     [[nodiscard]] virtual Result<std::vector<SemanticNodeViews>> find_node_views(
         const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
         SemanticQueryPage page = {}) const = 0;
+
+    /// Resolves a persisted function-local node reference back to the exact current Global DFG graph revision.
+    /// The implementation acquires one scoped graph lease, verifies the complete content digest against the model,
+    /// and returns only a graph-qualified reference; no graph-body handle escapes this call.
+    /// @param model Immutable semantic generation that issued the content-qualified node identity.
+    /// @param node Durable function-local operation or value reference previously returned for this generation.
+    /// @param global_dfg Source service from which the exact function body is reloaded.
+    /// @return Current graph-version-qualified reference suitable for a subsequent bounded Global DFG query.
+    /// @errors Returns invalid_argument when the reference is malformed or absent from the model, conflict when the
+    ///         reloaded body no longer matches the model's content identity, and forwards lease/storage failures.
+    [[nodiscard]] virtual Result<GlobalDfgNodeRef> resolve_source_node(
+        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+        const IGlobalDataFlowService& global_dfg) const = 0;
 
     /// Resolves one object-group identity to its fields, type-use constraints, relations, and frontiers.
     /// @param model Immutable model generation owning the requested group and all provenance handles.

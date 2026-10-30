@@ -7,8 +7,8 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-5a875217fbd6ea69d6ada4e1468777a86d38f0ff8e3ba83827c0d63e6e29c2bf` |
-| Rule set | `program-semantic-model.rules.v41` |
+| Model identity | `psm-model-sha256-v24-97dd334d439bde082547ce565263d0e314f1eab8d96eec29ece487f70ff3e227` |
+| Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -86,6 +86,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 ```mermaid
 flowchart LR
+  %% CALLIND sites and their alternatives are evenly sampled to the report row limit; full counts remain in the model.
   STATIC_CALL_0(["CALLIND F2/O6"])
   STATIC_FLOW_0_18["constructor_dispatch_caller/O1 / INT_ADD"]
   STATIC_FLOW_0_20["constructor_dispatch_caller/O3 / LOAD"]
