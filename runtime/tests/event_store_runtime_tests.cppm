@@ -217,6 +217,178 @@ TEST(RuntimeInfrastructureTest, EventLogRecoversIncompleteTail) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies a current SQLite projection skips full event decoding while indexed event reads and idempotent retries
+/// still verify the selected authoritative frame before returning or reusing its identity.
+TEST(RuntimeInfrastructureTest, EventLogReopensFromSqliteCheckpointWithoutBuildingEventMaps) {
+    const auto directory = temporary_project_path("sqlite-indexed-event-open");
+    const auto log_path = directory / "events.log";
+    const auto projection_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-indexed-event-project"};
+    const core::CorrelationId correlation{"sqlite-indexed-event-correlation"};
+    auto projection = std::make_shared<storage::SqliteProjectionStore>(projection_path);
+    ASSERT_TRUE(projection->open(project));
+
+    event_store::AppendOnlyLogOptions options;
+    options.verify_retained_payloads_on_open = false;
+    options.projection_index = projection;
+    options.indexed_project = project;
+    auto log = event_store::AppendOnlyLog::open(log_path, std::move(options));
+    ASSERT_TRUE(log);
+    ASSERT_TRUE(projection->attach_event_store(*log));
+
+    auto first_draft = core::events::project_created(project, correlation);
+    first_draft.idempotency_key = "sqlite-open-first-event";
+    auto second_draft = core::events::project_created(project, correlation);
+    second_draft.idempotency_key = "sqlite-open-second-event";
+    const std::array initial_events{first_draft, second_draft};
+    const auto initial_append = (*log)->append(project, initial_events);
+    ASSERT_TRUE(initial_append) << (initial_append ? "" : initial_append.error().message);
+    ASSERT_EQ(initial_append->batch.events.size(), initial_events.size());
+    const auto first_id = initial_append->batch.events[0U].event_id;
+    const auto second_id = initial_append->batch.events[1U].event_id;
+    const auto initial_position = (*log)->history_position(project, initial_append->committed_revision);
+    ASSERT_TRUE(initial_position);
+    ASSERT_TRUE(*initial_position);
+    ASSERT_TRUE(projection->persist_batch(
+        initial_append->batch.events, std::optional<core::contracts::EventHistoryPosition>{**initial_position}));
+    const auto committed_log_size = std::filesystem::file_size(log_path);
+
+    // Releasing both owners closes the original SQLite connection and proves the next open uses persisted state.
+    (*log)->close();
+    (*log).reset();
+    projection.reset();
+    auto reopened_projection = std::make_shared<storage::SqliteProjectionStore>(projection_path);
+    ASSERT_TRUE(reopened_projection->open(project));
+    event_store::AppendOnlyLogOptions reopen_options;
+    reopen_options.verify_retained_payloads_on_open = false;
+    reopen_options.projection_index = reopened_projection;
+    reopen_options.indexed_project = project;
+    std::vector<telemetry::CapturedSpanRecord> recovery_spans;
+    std::shared_ptr<event_store::AppendOnlyLog> reopened_log;
+    {
+        telemetry::SpanCaptureScope capture{"event_store.recover"};
+        const auto reopened = event_store::AppendOnlyLog::open(log_path, std::move(reopen_options));
+        ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+        reopened_log = *reopened;
+        recovery_spans = capture.spans();
+    }
+    ASSERT_TRUE(reopened_projection->attach_event_store(reopened_log));
+    const auto recovery_span = std::ranges::find(recovery_spans, "event_store.recover",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(recovery_span, recovery_spans.end());
+    const auto recovery_mode = std::ranges::find_if(recovery_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.event_store.recovery.mode";
+    });
+    ASSERT_NE(recovery_mode, recovery_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(recovery_mode->value));
+    EXPECT_EQ(std::get<std::string>(recovery_mode->value), "sqlite_checkpoint_header_index");
+    const auto bytes_scanned = std::ranges::find_if(recovery_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.event_store.recovery.bytes_scanned";
+    });
+    ASSERT_NE(bytes_scanned, recovery_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(bytes_scanned->value));
+    EXPECT_LT(static_cast<std::uint64_t>(std::get<std::int64_t>(bytes_scanned->value)), committed_log_size);
+    const auto idempotency_entries = std::ranges::find_if(recovery_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.event_store.recovery.idempotency_index_entry_count";
+    });
+    ASSERT_NE(idempotency_entries, recovery_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(idempotency_entries->value));
+    EXPECT_EQ(std::get<std::int64_t>(idempotency_entries->value), 0);
+
+    const std::array requested_ids{second_id, first_id};
+    const auto selected = reopened_log->read_events(project, requested_ids);
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->size(), requested_ids.size());
+    EXPECT_EQ((*selected)[0U].event_id, second_id);
+    EXPECT_EQ((*selected)[1U].event_id, first_id);
+
+    const auto duplicate = reopened_log->append(project, std::span{&second_draft, 1U});
+    ASSERT_TRUE(duplicate);
+    ASSERT_EQ(duplicate->batch.events.size(), 1U);
+    EXPECT_EQ(duplicate->batch.events.front().event_id, second_id);
+    EXPECT_EQ(std::filesystem::file_size(log_path), committed_log_size);
+
+    // A torn tail invalidates the checkpoint shortcut; the full scanner must validate the committed frame and trim
+    // only the incomplete suffix before publishing a usable history head again.
+    reopened_log->close();
+    reopened_log.reset();
+    {
+        std::ofstream tail(log_path, std::ios::binary | std::ios::app);
+        ASSERT_TRUE(tail);
+        tail.write("bad", 3);
+        ASSERT_TRUE(tail);
+    }
+    event_store::AppendOnlyLogOptions fallback_options;
+    fallback_options.verify_retained_payloads_on_open = false;
+    fallback_options.projection_index = reopened_projection;
+    fallback_options.indexed_project = project;
+    std::vector<telemetry::CapturedSpanRecord> fallback_spans;
+    {
+        telemetry::SpanCaptureScope capture{"event_store.recover"};
+        const auto recovered = event_store::AppendOnlyLog::open(log_path, std::move(fallback_options));
+        ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
+        reopened_log = *recovered;
+        fallback_spans = capture.spans();
+    }
+    ASSERT_TRUE(reopened_projection->attach_event_store(reopened_log));
+    EXPECT_EQ(std::filesystem::file_size(log_path), committed_log_size);
+    const auto fallback_span = std::ranges::find(fallback_spans, "event_store.recover",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(fallback_span, fallback_spans.end());
+    const auto fallback_mode = std::ranges::find_if(fallback_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.event_store.recovery.mode";
+    });
+    ASSERT_NE(fallback_mode, fallback_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(fallback_mode->value));
+    EXPECT_EQ(std::get<std::string>(fallback_mode->value), "full_event_log_scan");
+
+    // The fast open skips event bodies, but the selected record still verifies its containing frame on demand.
+    {
+        std::fstream bytes(log_path, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(bytes);
+        bytes.seekg(-1, std::ios::end);
+        char last_byte{};
+        bytes.get(last_byte);
+        ASSERT_TRUE(bytes);
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last_byte ^ 0x01));
+        bytes.close();
+        ASSERT_TRUE(bytes);
+    }
+    std::error_code timestamp_error;
+    const auto modified_at = std::filesystem::last_write_time(log_path, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    std::filesystem::last_write_time(log_path, modified_at + std::chrono::seconds{2}, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    const auto corrupted = reopened_log->read_event(project, second_id);
+    ASSERT_FALSE(corrupted);
+    EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
+
+    // The SQL plan must use the partial key index instead of scanning all durable history for a retry.
+    auto index_connection = storage::SqliteConnection::open(projection_path);
+    ASSERT_TRUE(index_connection);
+    const std::array idempotency_parameters{project.value(), second_draft.idempotency_key};
+    const auto plan = (*index_connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT event.idempotency_key,event.event_id,event.sequence_key "
+        "FROM event_history AS event WHERE event.project_id=? AND event.idempotency_key<>'' "
+        "AND event.idempotency_key IN (?) AND event.sequence_key=(SELECT MIN(previous.sequence_key) "
+        "FROM event_history AS previous WHERE previous.project_id=event.project_id "
+        "AND previous.idempotency_key=event.idempotency_key);",
+        idempotency_parameters);
+    ASSERT_TRUE(plan);
+    std::string plan_text;
+    for (const auto& row : *plan)
+        for (const auto& cell : row)
+            plan_text.append(cell).push_back(' ');
+    EXPECT_NE(plan_text.find("event_history_idempotency"), std::string::npos);
+
+    (*index_connection).reset();
+    reopened_log.reset();
+    reopened_projection.reset();
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies selected history lookup follows stable event identity after a rewritten log changes physical offsets.
 TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentityIndex) {
     const auto directory = temporary_project_path("event-id-index");

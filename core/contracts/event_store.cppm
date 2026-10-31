@@ -37,7 +37,10 @@ struct EventStream {
     std::vector<events::EventEnvelope> events;
 };
 
-/// Identifies one verified committed event-history prefix without materializing its envelopes.
+/// Identifies one committed event-history prefix without materializing its envelopes.
+///
+/// Full recovery derives this identity from validated event frames. A matching SQLite checkpoint may reuse the
+/// previously committed identity on ordinary open; unused frame bodies are then checksum-verified when selected.
 struct EventHistoryPosition final {
     /// Project whose committed history prefix is described.
     ProjectId project;
@@ -45,8 +48,48 @@ struct EventHistoryPosition final {
     Revision revision;
     /// Event at the end of a non-empty prefix; the empty history has no event identity.
     std::optional<EventId> last_event_id;
-    /// SHA-256 chain over every canonical committed event through the selected revision.
+    /// Persisted SHA-256 chain over canonical committed events through the selected revision.
     std::string prefix_identity;
+};
+
+/// Identifies an event-history entry found through a durable SQLite idempotency index.
+struct EventIdempotencyMatch final {
+    /// Exact idempotency key selected from the indexed history row.
+    std::string idempotency_key;
+    /// Stable identity of the authoritative event-log envelope.
+    EventId event_id;
+    /// Global sequence of the event used to recover its physical log frame.
+    Revision revision;
+};
+
+/// Supplies bounded event-history lookups from the already-open SQLite projection.
+///
+/// A project session uses this interface to avoid rebuilding project-sized event-ID and idempotency maps in RAM.
+/// The authoritative log remains responsible for frame checksums, event decoding, and corruption recovery.
+class IEventLogIndex {
+public:
+    /// Releases the shared event-index boundary without owning its SQLite connection.
+    virtual ~IEventLogIndex() = default;
+
+    /// Reads the most recent durable history identity for one project.
+    /// @param project Project identity whose checkpoint is selected.
+    /// @return The persisted history head, an empty optional when no checkpoint exists, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::optional<EventHistoryPosition>> event_history_head(
+        const ProjectId& project) const = 0;
+
+    /// Resolves a bounded set of stable event IDs to their global log sequence.
+    /// @param project Project identity that scopes every requested event.
+    /// @param event_ids Stable event IDs; the returned optionals preserve this exact input order.
+    /// @return One optional sequence per input ID, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<std::optional<Revision>>> event_sequences(
+        const ProjectId& project, std::span<const EventId> event_ids) const = 0;
+
+    /// Resolves a bounded set of idempotency keys using the projection's persistent B-tree index.
+    /// @param project Project identity that scopes the producer keys.
+    /// @param idempotency_keys Non-empty candidate keys; duplicates are permitted and results are deduplicated.
+    /// @return At most the earliest history match for each requested key, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<EventIdempotencyMatch>> event_idempotency_matches(
+        const ProjectId& project, std::span<const std::string_view> idempotency_keys) const = 0;
 };
 
 /// Maximum number of envelopes allowed in one atomic physical event-log frame.
@@ -165,11 +208,12 @@ public:
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> last_revision(const ProjectId& project) const = 0;
 
-    /// Returns the immutable identity of one exact committed prefix for checkpoint validation.
+    /// Returns the durable identity of one exact committed prefix for checkpoint validation.
     /// @param project Project identity that scopes this history position.
     /// @param revision Exact global sequence at the end of the requested prefix; zero selects the empty prefix.
     /// @return The matching project prefix, empty when the sequence is not a committed project boundary, or an
-    /// integrity/I/O diagnostic.
+    /// integrity/I/O diagnostic. A current SQLite checkpoint may supply its previously committed prefix identity
+    /// without rereading every frame; selected frames and all full-recovery frames still require checksum validation.
     [[nodiscard]] virtual Result<std::optional<EventHistoryPosition>>
     history_position(const ProjectId& project, Revision revision) const = 0;
 

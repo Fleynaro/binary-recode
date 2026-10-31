@@ -192,7 +192,8 @@ struct ListingRankBackfillProgress final {
 };
 
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
-class SqliteProjectionStore final : public core::contracts::IProjectionStore {
+class SqliteProjectionStore final : public core::contracts::IProjectionStore,
+                                    public core::contracts::IEventLogIndex {
 public:
     /// Creates a store over the project projection path.
     /// @param path Filesystem path of the selected artifact or resource.
@@ -204,9 +205,22 @@ public:
                                    std::shared_ptr<storage_objects::ObjectStore> object_store = {},
                                    std::shared_ptr<core::contracts::IEventStore> event_store = {})
         : path_(std::move(path)), connection_options_(std::move(connection_options)),
-          database_location_(connection_options_.memory_database ? make_sqlite_memory_location()
-                                                                 : sqlite_file_location(path_)),
-          object_store_(std::move(object_store)), event_store_(std::move(event_store)) {}
+           database_location_(connection_options_.memory_database ? make_sqlite_memory_location()
+                                                                  : sqlite_file_location(path_)),
+           object_store_(std::move(object_store)), event_store_(std::move(event_store)) {}
+
+    /// Attaches the authoritative log after SQLite is open so the log can use this projection's bounded lookup index.
+    /// @param event_store Event-log reader used for selected details and sequence-bounded historical facts.
+    /// @return Success when a non-null event store is attached, or an argument diagnostic.
+    [[nodiscard]] core::Result<void>
+    attach_event_store(std::shared_ptr<core::contracts::IEventStore> event_store) {
+        if (!event_store)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "An open SQLite projection requires an event store"));
+        std::scoped_lock writer_lock{writer_mutex_};
+        event_store_ = std::move(event_store);
+        return {};
+    }
 
     /// Begins temporary SQLite cache and synchronous settings for one canonical bulk projection build.
     /// The event log remains authoritative; the disposable projection's normal settings are restored before use.
@@ -753,6 +767,42 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "commit_schema_transaction");
             span.fail(committed.error(), "commit_schema_transaction");
             return std::unexpected(committed.error());
+        }
+        {
+            // Build this retry B-tree as a separately timed additive migration, then keep it online across bulk chunks.
+            telemetry::Span index_span{"storage.sqlite_projection.event_idempotency_index",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            const auto started = std::chrono::steady_clock::now();
+            const auto exists = connection_->scalar_u64(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' "
+                "AND name='event_history_idempotency');",
+                {});
+            if (!exists) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_idempotency_index");
+                index_span.fail(exists.error(), "inspect_index");
+                return std::unexpected(exists.error());
+            }
+            const bool created = *exists == 0U;
+            if (created) {
+                const auto built = connection_->execute(
+                    "CREATE INDEX IF NOT EXISTS event_history_idempotency ON "
+                    "event_history(project_id,idempotency_key,sequence_key) WHERE idempotency_key<>'';");
+                if (!built) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "build_idempotency_index");
+                    index_span.fail(built.error(), "build_index");
+                    return std::unexpected(built.error());
+                }
+            }
+            const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            index_span.attribute("recode.storage.sqlite.index.created", created);
+            index_span.attribute("recode.storage.sqlite.index.elapsed_ms", elapsed_ms);
+            index_span.result(created ? "created" : "reused");
+            if (created)
+                telemetry::log_required(
+                    telemetry::Severity::info, "storage", "Built the SQLite event-idempotency lookup index",
+                    std::array{telemetry::Field{"recode.storage.sqlite.index.created", true},
+                               telemetry::Field{"recode.storage.sqlite.index.elapsed_ms", elapsed_ms}});
         }
         if (const auto page_search = ensure_type_search_page_projection(project); !page_search) {
             span.attribute("recode.storage.sqlite.failure_stage", "ensure_type_search_page_projection");
@@ -3031,6 +3081,8 @@ private:
             }
             auto restored_indexes = std::string{
                 "CREATE INDEX IF NOT EXISTS event_history_recent ON event_history(project_id,sequence_key DESC);"
+                "CREATE INDEX IF NOT EXISTS event_history_idempotency ON event_history(project_id,idempotency_key,sequence_key) "
+                "WHERE idempotency_key<>'';"
                 "CREATE INDEX IF NOT EXISTS event_history_kind_recent ON event_history(project_id,event_type,sequence_key DESC);"
                 "CREATE INDEX IF NOT EXISTS event_history_source_recent ON event_history(project_id,source_service,sequence_key DESC);"
                 "CREATE INDEX IF NOT EXISTS event_history_target_recent ON event_history(project_id,aggregate_kind,aggregate_id,sequence_key DESC);"
@@ -8257,6 +8309,216 @@ public:
         checkpoint_revision_ = checkpoint.revision;
         object_manifest_identity_ = checkpoint.object_manifest_identity;
         return std::optional<core::contracts::ProjectionCheckpoint>{std::move(checkpoint)};
+    }
+
+    /// Reads the projection's durable event-log head after confirming its event-history row agrees with the checkpoint.
+    /// @param project Project identity whose current checkpoint and newest event-history row are compared.
+    /// @return The exact durable history head, an empty optional for a project with no checkpoint, or a corruption error.
+    [[nodiscard]] core::Result<std::optional<core::contracts::EventHistoryPosition>>
+    event_history_head(const core::ProjectId& project) const override {
+        telemetry::Span span{"storage.sqlite_event_log_index.history_head", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
+        if (!connection_ || !project_ || *project_ != project) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite event-log index requires the matching project database to be open");
+            span.fail(error, "validate_open_store");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> values{project.value()};
+        const auto checkpoint_rows = connection_->query_text_rows(
+            "SELECT sequence,last_event_id,log_prefix_identity FROM projection_checkpoint "
+            "WHERE project_id=? LIMIT 1;",
+            values);
+        if (!checkpoint_rows) {
+            span.fail(checkpoint_rows.error(), "read_checkpoint_head");
+            return std::unexpected(checkpoint_rows.error());
+        }
+        if (checkpoint_rows->empty()) {
+            span.result("no_checkpoint");
+            return std::optional<core::contracts::EventHistoryPosition>{};
+        }
+        if (checkpoint_rows->size() != 1U || checkpoint_rows->front().size() != 3U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite projection checkpoint has an invalid history-head row");
+            span.fail(error, "validate_checkpoint_head_shape");
+            return std::unexpected(error);
+        }
+        const auto revision = parse_decimal(checkpoint_rows->front()[0]);
+        if (!revision) {
+            span.fail(revision.error(), "parse_checkpoint_revision");
+            return std::unexpected(revision.error());
+        }
+        const auto& last_event_value = checkpoint_rows->front()[1];
+        const auto& prefix_identity = checkpoint_rows->front()[2];
+        const bool empty_checkpoint = *revision == 0U;
+        if (prefix_identity.empty() || (empty_checkpoint && !last_event_value.empty()) ||
+            (!empty_checkpoint && last_event_value.empty())) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite projection checkpoint has an invalid event-history head");
+            span.fail(error, "validate_checkpoint_head");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,sequence_key FROM event_history WHERE project_id=? "
+            "ORDER BY sequence_key DESC LIMIT 1;",
+            values);
+        if (!rows) {
+            span.fail(rows.error(), "read_history_head");
+            return std::unexpected(rows.error());
+        }
+        bool history_head_matches = empty_checkpoint ? rows->empty() : false;
+        if (!empty_checkpoint && rows->size() == 1U && rows->front().size() == 2U) {
+            const auto history_revision = parse_decimal(rows->front()[1]);
+            history_head_matches = history_revision && rows->front()[0] == last_event_value &&
+                                   *history_revision == *revision;
+        }
+        if (!history_head_matches) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "SQLite event history head disagrees with its durable projection checkpoint");
+            span.fail(error, "validate_history_head");
+            return std::unexpected(error);
+        }
+        core::contracts::EventHistoryPosition position{
+            project, core::Revision{*revision},
+            empty_checkpoint ? std::optional<core::EventId>{}
+                             : std::optional<core::EventId>{core::EventId{last_event_value}},
+            prefix_identity};
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(position.revision.value));
+        span.result("loaded");
+        return std::optional<core::contracts::EventHistoryPosition>{std::move(position)};
+    }
+
+    /// Resolves event identities through the event-history primary key without loading unrelated log records.
+    /// @param project Project identity that scopes the requested IDs.
+    /// @param event_ids Stable IDs in caller order; repeated IDs remain repeated in the returned vector.
+    /// @return One optional sequence per input ID in the same order, or a bounded SQLite query diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::optional<core::Revision>>>
+    event_sequences(const core::ProjectId& project, std::span<const core::EventId> event_ids) const override {
+        telemetry::Span span{"storage.sqlite_event_log_index.event_sequences", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.index.requested_count", static_cast<std::int64_t>(event_ids.size()));
+        if (!connection_ || !project_ || *project_ != project) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite event-log index requires the matching project database to be open");
+            span.fail(error, "validate_open_store");
+            return std::unexpected(error);
+        }
+        std::vector<std::optional<core::Revision>> result(event_ids.size());
+        constexpr std::size_t maximum_ids_per_query{900U};
+        for (std::size_t first{}; first < event_ids.size(); first += maximum_ids_per_query) {
+            const auto count = std::min(maximum_ids_per_query, event_ids.size() - first);
+            std::string sql{"SELECT event_id,sequence_key FROM event_history WHERE project_id=? AND event_id IN ("};
+            std::vector<std::string> values;
+            values.reserve(count + 1U);
+            values.push_back(project.value());
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+                values.push_back(event_ids[first + index].value());
+            }
+            sql.append(");");
+            const auto rows = connection_->query_text_rows(sql, values);
+            if (!rows) {
+                span.fail(rows.error(), "lookup_event_ids");
+                return std::unexpected(rows.error());
+            }
+            std::unordered_map<std::string, core::Revision> found;
+            found.reserve(rows->size());
+            for (const auto& row : *rows) {
+                if (row.size() != 2U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite event identity index returned an unexpected row shape"));
+                const auto revision = parse_decimal(row[1]);
+                if (!revision)
+                    return std::unexpected(revision.error());
+                found.emplace(row[0], core::Revision{*revision});
+            }
+            for (std::size_t index{}; index < count; ++index) {
+                const auto match = found.find(event_ids[first + index].value());
+                if (match != found.end())
+                    result[first + index] = match->second;
+            }
+        }
+        const auto found_count = static_cast<std::size_t>(std::ranges::count_if(result, [](const auto& value) {
+            return value.has_value();
+        }));
+        span.attribute("recode.event_store.index.found_count", static_cast<std::int64_t>(found_count));
+        span.result("resolved");
+        return result;
+    }
+
+    /// Looks up existing producer keys in bounded chunks of the persistent partial B-tree index.
+    /// @param project Project identity that scopes all candidate keys.
+    /// @param idempotency_keys Non-empty idempotency keys; duplicates are removed before querying.
+    /// @return The earliest matching event for each requested key, or an SQLite/index diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::EventIdempotencyMatch>> event_idempotency_matches(
+        const core::ProjectId& project, std::span<const std::string_view> idempotency_keys) const override {
+        telemetry::Span span{"storage.sqlite_event_log_index.idempotency", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.index.requested_count",
+                       static_cast<std::int64_t>(idempotency_keys.size()));
+        if (!connection_ || !project_ || *project_ != project) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite event-log index requires the matching project database to be open");
+            span.fail(error, "validate_open_store");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> unique_keys;
+        unique_keys.reserve(idempotency_keys.size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(idempotency_keys.size());
+        for (const auto key : idempotency_keys)
+            if (!key.empty() && seen.emplace(key).second)
+                unique_keys.emplace_back(key);
+        std::vector<core::contracts::EventIdempotencyMatch> result;
+        constexpr std::size_t maximum_keys_per_query{900U};
+        for (std::size_t first{}; first < unique_keys.size(); first += maximum_keys_per_query) {
+            const auto count = std::min(maximum_keys_per_query, unique_keys.size() - first);
+            std::string sql{
+                "SELECT event.idempotency_key,event.event_id,event.sequence_key FROM event_history AS event "
+                "WHERE event.project_id=? AND event.idempotency_key<>'' "
+                "AND event.idempotency_key IN ("};
+            std::vector<std::string> values;
+            values.reserve(count + 1U);
+            values.push_back(project.value());
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+                values.push_back(unique_keys[first + index]);
+            }
+            sql.append(") AND event.sequence_key=(SELECT MIN(previous.sequence_key) FROM event_history AS previous "
+                       "WHERE previous.project_id=event.project_id AND "
+                       "previous.idempotency_key=event.idempotency_key); ");
+            const auto rows = connection_->query_text_rows(sql, values);
+            if (!rows) {
+                span.fail(rows.error(), "lookup_idempotency_keys");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 3U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "SQLite idempotency index returned an unexpected row shape"));
+                const auto revision = parse_decimal(row[2]);
+                if (!revision)
+                    return std::unexpected(revision.error());
+                result.push_back(core::contracts::EventIdempotencyMatch{
+                    row[0], core::EventId{row[1]}, core::Revision{*revision}});
+            }
+        }
+        span.attribute("recode.event_store.index.found_count", static_cast<std::int64_t>(result.size()));
+        span.result("resolved");
+        return result;
     }
 
     /// Confirms this checkpoint uses active reducers and matches the current listing-object manifest metadata.

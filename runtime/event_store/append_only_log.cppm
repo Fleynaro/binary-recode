@@ -49,6 +49,10 @@ struct AppendOnlyLogOptions final {
     std::size_t inline_payload_limit_bytes{1024U * 1024U};
     /// Verify every referenced blob before returning from open; later event reads always verify their selected blob.
     bool verify_retained_payloads_on_open{true};
+    /// Optional non-owning SQLite history lookup that avoids rebuilding event-ID and idempotency maps in project RAM.
+    std::weak_ptr<core::contracts::IEventLogIndex> projection_index;
+    /// Project identity scoped by the optional projection index and this event-log file.
+    std::optional<core::ProjectId> indexed_project;
 };
 
 /// Owns one append-only framed binary project history file.
@@ -105,8 +109,10 @@ public:
         auto result =
             std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path), std::move(options.append_fault_injector),
                                                              std::move(*blobs), options.inline_payload_limit_bytes,
-                                                             std::move(options.idempotency_hash_override_for_testing),
-                                                             options.verify_retained_payloads_on_open));
+                                                              std::move(options.idempotency_hash_override_for_testing),
+                                                              options.verify_retained_payloads_on_open,
+                                                              std::move(options.projection_index),
+                                                              std::move(options.indexed_project)));
         if (const auto recovered = result->recover(); !recovered) {
             span.attribute("recode.event_store.open.failure_stage", "recovery");
             span.fail("Event log recovery did not complete");
@@ -224,6 +230,33 @@ public:
                                                      "Use the bounded project commit path or reduce individual event metadata."));
             estimated_staging_bytes += estimated_draft_bytes + sizeof(std::uint64_t);
         }
+        std::unordered_map<std::string, core::contracts::EventIdempotencyMatch> projection_candidates;
+        const auto projection_index = projection_index_.lock();
+        if (projection_index && indexed_project_ && *indexed_project_ == project) {
+            const auto durable_head = projection_index->event_history_head(project);
+            if (!durable_head)
+                return fail_append("read_projection_history_head", durable_head.error());
+            // Once SQLite has committed the current event-log head, its B-tree is authoritative for old keys; only
+            // retain the small unprojected tail so a lost acknowledgement can still be retried in this process.
+            if ((*durable_head && (**durable_head).revision.value == last_global_sequence_) ||
+                (!*durable_head && last_global_sequence_ == 0U)) {
+                event_id_index_.clear();
+                idempotency_index_.clear();
+            }
+            std::vector<std::string_view> requested_keys;
+            requested_keys.reserve(drafts.size());
+            for (const auto& draft : drafts)
+                if (draft.project == project && !draft.idempotency_key.empty())
+                    requested_keys.push_back(draft.idempotency_key);
+            if (!requested_keys.empty()) {
+                const auto indexed_matches = projection_index->event_idempotency_matches(project, requested_keys);
+                if (!indexed_matches)
+                    return fail_append("lookup_projection_idempotency_keys", indexed_matches.error());
+                projection_candidates.reserve(indexed_matches->size());
+                for (auto& match : *indexed_matches)
+                    projection_candidates.try_emplace(match.idempotency_key, std::move(match));
+            }
+        }
         const auto previous = last_global_sequence_;
         span.attribute("recode.project.revision.before", static_cast<std::int64_t>(previous));
         core::contracts::AppendResult result{core::Revision{previous}, core::Revision{previous}, {}};
@@ -250,7 +283,8 @@ public:
                                    core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Event draft belongs to a different project"));
             auto duplicate_match = find_committed_idempotency_candidate(
-                project, draft.idempotency_key, idempotency_index_candidates_examined, idempotency_hash_collisions);
+                project, draft.idempotency_key, idempotency_index_candidates_examined, idempotency_hash_collisions,
+                &projection_candidates);
             if (!duplicate_match)
                 return fail_append("idempotency_index_lookup", duplicate_match.error());
             if (*duplicate_match) {
@@ -545,6 +579,9 @@ public:
                 last_revision_by_project_.insert_or_assign(event.project.value(), event.global_sequence);
             }
             last_global_sequence_ = result.batch.events[new_event_result_indices.back()].global_sequence;
+            projection_history_head_ = core::contracts::EventHistoryPosition{
+                project, core::Revision{last_global_sequence_},
+                result.batch.events[new_event_result_indices.back()].event_id, history_prefix_identity_};
             event_count_ += new_event_result_indices.size();
             next_sequence_ = staged_next_sequence;
             sequence_exhausted_ = staged_sequence_exhausted;
@@ -690,10 +727,46 @@ public:
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - lock_wait_started)
                            .count());
+        const auto projection_index = projection_index_.lock();
         const auto location = event_id_index_.find(event_id.value());
         if (location == event_id_index_.end()) {
-            span.result("not_found");
-            return std::optional<core::events::EventEnvelope>{};
+            if (!projection_index || !indexed_project_ || *indexed_project_ != project) {
+                span.result("not_found");
+                return std::optional<core::events::EventEnvelope>{};
+            }
+            const std::array requested_ids{event_id};
+            const auto sequences = projection_index->event_sequences(project, requested_ids);
+            if (!sequences) {
+                span.fail(sequences.error(), "resolve_sqlite_event_id");
+                return std::unexpected(sequences.error());
+            }
+            if (sequences->empty() || !sequences->front()) {
+                span.result("not_found");
+                return std::optional<core::events::EventEnvelope>{};
+            }
+            const auto frame = find_frame_for_sequence(sequences->front()->value);
+            if (frame == frames_.end()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A SQLite event identity points outside the indexed event-log frame ranges",
+                    "Rebuild the disposable SQLite projection from the verified event log.");
+                span.fail(error, "resolve_sqlite_event_frame");
+                return std::unexpected(error);
+            }
+            const auto fingerprint = current_file_fingerprint();
+            const bool checksum_cache_hit = fingerprint && is_frame_checksum_cached(frame->frame_offset, *fingerprint);
+            auto event = read_event_for_sequence(*frame, project, event_id, *sequences->front(), !checksum_cache_hit);
+            if (!event) {
+                span.fail(event.error(), "decode_sqlite_indexed_event");
+                return std::unexpected(event.error());
+            }
+            span.attribute("recode.event.sequence", static_cast<std::int64_t>(event->global_sequence));
+            span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event->payload_length));
+            span.attribute("recode.event_store.read.frame_checksum_cache_hit", checksum_cache_hit);
+            span.attribute("recode.event_store.read.frame_checksum_bytes",
+                           checksum_cache_hit ? 0 : static_cast<std::int64_t>(frame->payload_size));
+            span.result("loaded_from_sqlite_index");
+            return std::optional<core::events::EventEnvelope>{std::move(*event)};
         }
         const auto frame = find_frame(location->second.frame_offset);
         if (frame == frames_.end()) {
@@ -779,6 +852,152 @@ public:
         std::vector<core::events::EventEnvelope> result;
         result.reserve(event_ids.size());
         std::uint64_t hydrated_payload_bytes{};
+        const auto projection_index = projection_index_.lock();
+        if (projection_index && indexed_project_ && *indexed_project_ == project) {
+            struct SequenceFrameGroup final {
+                /// Physical frame selected for this bounded request group.
+                FrameLocation frame;
+                /// Requested result positions grouped by the sequence decoded from that frame.
+                std::map<std::uint64_t, std::vector<std::size_t>> result_indices_by_sequence;
+            };
+            std::vector<std::optional<core::events::EventEnvelope>> loaded(event_ids.size());
+            std::vector<core::EventId> indexed_event_ids;
+            std::vector<std::size_t> indexed_result_indices;
+            indexed_event_ids.reserve(event_ids.size());
+            indexed_result_indices.reserve(event_ids.size());
+            for (std::size_t index{}; index < event_ids.size(); ++index) {
+                const auto location = event_id_index_.find(event_ids[index].value());
+                if (location == event_id_index_.end()) {
+                    indexed_event_ids.push_back(event_ids[index]);
+                    indexed_result_indices.push_back(index);
+                    continue;
+                }
+                const auto frame = find_frame(location->second.frame_offset);
+                if (frame == frames_.end()) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "An in-process event identity points to a missing event-log frame");
+                    span.fail(error, "resolve_pending_event_frame");
+                    return std::unexpected(error);
+                }
+                if (verified_frames.insert(frame->frame_offset).second) {
+                    const bool cache_hit = fingerprint && is_frame_checksum_cached(frame->frame_offset, *fingerprint);
+                    if (cache_hit) {
+                        ++checksum_cache_hit_count;
+                    } else {
+                        if (const auto checked = verify_frame_checksum(input, *frame); !checked) {
+                            span.fail(checked.error(), "verify_pending_event_frame");
+                            return std::unexpected(checked.error());
+                        }
+                        checksum_bytes += frame->payload_size;
+                        if (fingerprint)
+                            cache_verified_frame(frame->frame_offset, *fingerprint);
+                    }
+                }
+                auto event = read_indexed_event(input, location->second, false);
+                if (!event) {
+                    span.fail(event.error(), "decode_pending_event");
+                    return std::unexpected(event.error());
+                }
+                if (event->event_id != event_ids[index] || event->project != project) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "An in-process event identity resolved outside its authoritative scope");
+                    span.fail(error, "validate_pending_event");
+                    return std::unexpected(error);
+                }
+                hydrated_payload_bytes += static_cast<std::uint64_t>(event->payload_length);
+                loaded[index] = std::move(*event);
+            }
+            if (!indexed_event_ids.empty()) {
+                const auto sequences = projection_index->event_sequences(project, indexed_event_ids);
+                if (!sequences) {
+                    span.fail(sequences.error(), "resolve_sqlite_event_ids");
+                    return std::unexpected(sequences.error());
+                }
+                std::map<std::uint64_t, SequenceFrameGroup> frame_groups;
+                for (std::size_t index{}; index < indexed_event_ids.size(); ++index) {
+                    if (index >= sequences->size() || !(*sequences)[index]) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "A selected projection event is missing from authoritative event history",
+                            "Rebuild the disposable SQLite projection from the verified event log.");
+                        span.fail(error, "resolve_sqlite_event_sequence");
+                        return std::unexpected(error);
+                    }
+                    const auto sequence = (*sequences)[index]->value;
+                    const auto frame = find_frame_for_sequence(sequence);
+                    if (frame == frames_.end()) {
+                        const auto error = core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "A SQLite event identity points outside indexed event-log frame ranges",
+                            "Rebuild the disposable SQLite projection from the verified event log.");
+                        span.fail(error, "resolve_sqlite_event_frame");
+                        return std::unexpected(error);
+                    }
+                    auto [group, inserted] = frame_groups.try_emplace(frame->frame_offset);
+                    if (inserted)
+                        group->second.frame = *frame;
+                    group->second.result_indices_by_sequence[sequence].push_back(indexed_result_indices[index]);
+                }
+                for (const auto& [frame_offset, group] : frame_groups) {
+                    const auto& frame = group.frame;
+                    if (verified_frames.insert(frame_offset).second) {
+                        const bool cache_hit = fingerprint && is_frame_checksum_cached(frame_offset, *fingerprint);
+                        if (cache_hit) {
+                            ++checksum_cache_hit_count;
+                        } else {
+                            if (const auto checked = verify_frame_checksum(input, frame); !checked) {
+                                span.fail(checked.error(), "verify_sqlite_event_frame");
+                                return std::unexpected(checked.error());
+                            }
+                            checksum_bytes += frame.payload_size;
+                            if (fingerprint)
+                                cache_verified_frame(frame_offset, *fingerprint);
+                        }
+                    }
+                    std::vector<SequenceIndexedEventRequest> requests;
+                    requests.reserve(group.result_indices_by_sequence.size());
+                    for (const auto& [sequence, targets] : group.result_indices_by_sequence)
+                        requests.push_back(
+                            SequenceIndexedEventRequest{event_ids[targets.front()], core::Revision{sequence}});
+                    const auto decoded = read_sequence_events_for_frame(input, frame, project, requests, false);
+                    if (!decoded) {
+                        span.fail(decoded.error(), "decode_sqlite_indexed_frame");
+                        return std::unexpected(decoded.error());
+                    }
+                    if (decoded->size() != requests.size())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The indexed frame reader did not return every selected event"));
+                    std::size_t request_index{};
+                    for (const auto& [sequence, targets] : group.result_indices_by_sequence) {
+                        static_cast<void>(sequence);
+                        const auto& event = (*decoded)[request_index++];
+                        hydrated_payload_bytes += static_cast<std::uint64_t>(event.payload_length);
+                        for (const auto target : targets)
+                            loaded[target] = event;
+                    }
+                }
+            }
+            for (auto& event : loaded) {
+                if (!event) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "A selected projection event could not be resolved from authoritative history");
+                    span.fail(error, "validate_indexed_event_batch");
+                    return std::unexpected(error);
+                }
+                result.push_back(std::move(*event));
+            }
+            span.attribute("recode.event_store.read.unique_frame_count", static_cast<std::int64_t>(verified_frames.size()));
+            span.attribute("recode.event_store.read.frame_checksum_cache_hit_count",
+                           static_cast<std::int64_t>(checksum_cache_hit_count));
+            span.attribute("recode.event_store.read.frame_checksum_bytes", static_cast<std::int64_t>(checksum_bytes));
+            span.attribute("recode.event_store.read.payload_bytes", static_cast<std::int64_t>(hydrated_payload_bytes));
+            span.result("loaded_from_sqlite_index");
+            return result;
+        }
         for (const auto& event_id : event_ids) {
             const auto location = event_id_index_.find(event_id.value());
             if (location == event_id_index_.end()) {
@@ -876,6 +1095,13 @@ public:
             return std::unexpected(error);
         }
         std::scoped_lock lock(mutex_);
+        if (projection_header_indexed_) {
+            const auto head = last_revision_by_project_.find(project.value());
+            if (head == last_revision_by_project_.end() || from.value > head->second) {
+                span.result("empty_suffix");
+                return {};
+            }
+        }
         std::ifstream input(path_, std::ios::binary);
         if (!input) {
             const auto error = core::Error::make(core::DiagnosticCode::io_failure,
@@ -892,8 +1118,12 @@ public:
         const auto first_frame = std::lower_bound(
             frames_.begin(), frames_.end(), from.value,
             [](const FrameLocation& frame, std::uint64_t sequence) { return frame.last_sequence < sequence; });
-        auto rolling_prefix_identity =
-            first_frame == frames_.begin() ? empty_prefix_identity() : std::prev(first_frame)->history_prefix_identity;
+        const auto traversal_start = projection_header_indexed_ ? frames_.begin() : first_frame;
+        auto rolling_prefix_identity = projection_header_indexed_
+                                          ? empty_prefix_identity()
+                                          : (first_frame == frames_.begin()
+                                                 ? empty_prefix_identity()
+                                                 : std::prev(first_frame)->history_prefix_identity);
         std::optional<core::contracts::EventHistoryPosition> batch_position;
         const auto flush_batch = [&]() -> core::Result<void> {
             if (batch.empty())
@@ -909,7 +1139,7 @@ public:
             batch_memory_bytes = 0U;
             return {};
         };
-        for (auto frame = first_frame; frame != frames_.end(); ++frame) {
+        for (auto frame = traversal_start; frame != frames_.end(); ++frame) {
             ++frames_inspected;
             if (const auto checksum = verify_frame_checksum(input, *frame); !checksum) {
                 span.fail(checksum.error(), "verify_frame_checksum");
@@ -978,11 +1208,44 @@ public:
         std::shared_lock lock(mutex_);
         if (revision.value == 0U)
             return core::contracts::EventHistoryPosition{project, revision, std::nullopt, empty_prefix_identity()};
+        if (projection_history_head_ && projection_history_head_->project == project &&
+            projection_history_head_->revision == revision)
+            return projection_history_head_;
         const auto frame = std::ranges::lower_bound(frames_, revision.value, std::ranges::less{},
                                                     &FrameLocation::last_sequence);
         if (frame == frames_.end() || frame->first_sequence > revision.value)
             return std::optional<core::contracts::EventHistoryPosition>{};
-        if (frame->last_sequence == revision.value && frame->last_project_id == project.value())
+        if (projection_header_indexed_) {
+            std::ifstream indexed_input(path_, std::ios::binary);
+            if (!indexed_input)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to open events.log to verify a historical prefix"));
+            auto prefix_identity = empty_prefix_identity();
+            std::optional<core::contracts::EventHistoryPosition> position;
+            for (const auto& candidate : frames_) {
+                if (candidate.first_sequence > revision.value)
+                    break;
+                if (const auto verified = verify_frame_checksum(indexed_input, candidate); !verified)
+                    return std::unexpected(verified.error());
+                const auto consume = [&](core::events::EventEnvelope event,
+                                         const EventLocation&) -> core::Result<void> {
+                    if (event.global_sequence > revision.value)
+                        return {};
+                    prefix_identity = extend_prefix_identity(prefix_identity, event);
+                    if (event.global_sequence == revision.value && event.project == project)
+                        position = core::contracts::EventHistoryPosition{
+                            project, revision, event.event_id, prefix_identity};
+                    return {};
+                };
+                if (const auto decoded = decode_frame_events(indexed_input, candidate, consume); !decoded)
+                    return std::unexpected(decoded.error());
+                if (candidate.last_sequence >= revision.value)
+                    break;
+            }
+            return position;
+        }
+        if (frame->last_sequence == revision.value && frame->last_project_id == project.value() &&
+            !frame->last_event_id.empty() && !frame->history_prefix_identity.empty())
             return core::contracts::EventHistoryPosition{
                 project, revision, core::EventId{frame->last_event_id}, frame->history_prefix_identity};
 
@@ -993,14 +1256,14 @@ public:
         if (const auto verified = verify_frame_checksum(input, *frame); !verified)
             return std::unexpected(verified.error());
         const auto frame_index = static_cast<std::size_t>(std::distance(frames_.begin(), frame));
-        auto prefix_identity =
-            frame_index == 0U ? empty_prefix_identity() : frames_[frame_index - 1U].history_prefix_identity;
+        auto prefix_identity = projection_header_indexed_
+                                   ? empty_prefix_identity()
+                                   : (frame_index == 0U ? empty_prefix_identity()
+                                                        : frames_[frame_index - 1U].history_prefix_identity);
         std::optional<core::contracts::EventHistoryPosition> position;
         const auto consume = [&](core::events::EventEnvelope event, const EventLocation&) -> core::Result<void> {
             if (event.global_sequence > revision.value)
                 return {};
-            if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
-                return std::unexpected(hydrated.error());
             prefix_identity = extend_prefix_identity(prefix_identity, event);
             if (event.global_sequence == revision.value && event.project == project) {
                 position = core::contracts::EventHistoryPosition{
@@ -1103,6 +1366,9 @@ private:
     using EventIdIndex = std::unordered_map<std::string, EventLocation>;
     /// Tracks event ordinals while one bounded caller batch is being classified.
     using StagedIdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+    /// Holds only the indexed key matches requested by the current bounded append batch.
+    using ProjectionIdempotencyCandidates =
+        std::unordered_map<std::string, core::contracts::EventIdempotencyMatch>;
 
     /// Returns the indexed frame that contains one selected event offset.
     /// @param frame_offset Exact byte offset stored in the identity index.
@@ -1111,6 +1377,15 @@ private:
         const auto frame = std::ranges::lower_bound(frames_, frame_offset, std::ranges::less{},
                                                     &FrameLocation::frame_offset);
         return frame != frames_.end() && frame->frame_offset == frame_offset ? frame : frames_.end();
+    }
+
+    /// Locates the physical frame containing a global event sequence in the compact ordered frame index.
+    /// @param sequence Global event sequence selected by SQLite's event-history index.
+    /// @return Matching frame iterator, or frames_.end() when the sequence is outside indexed history.
+    [[nodiscard]] std::vector<FrameLocation>::const_iterator find_frame_for_sequence(std::uint64_t sequence) const {
+        const auto frame = std::ranges::lower_bound(frames_, sequence, std::ranges::less{},
+                                                    &FrameLocation::last_sequence);
+        return frame != frames_.end() && frame->first_sequence <= sequence ? frame : frames_.end();
     }
 
     /// Reads the small file metadata tuple needed to scope cached frame checksums to the current log contents.
@@ -1241,6 +1516,14 @@ private:
         core::events::EventEnvelope event;
     };
 
+    /// Describes one bounded event selection using its durable SQLite identity and sequence.
+    struct SequenceIndexedEventRequest final {
+        /// Stable event ID that must agree with the decoded envelope.
+        core::EventId event_id;
+        /// Global event sequence used to skip unrelated members inside the selected physical frame.
+        core::Revision revision;
+    };
+
     /// Estimates retained envelope memory conservatively without allocating another serialized copy.
     /// @param event Hydrated envelope about to be retained in a history callback batch.
     /// @param location Encoded event length before an optional retained payload was hydrated.
@@ -1263,13 +1546,18 @@ private:
     /// @param inline_payload_limit_bytes Maximum payload size stored directly in event frames.
     /// @param hash_override Optional deterministic collision injection used only by storage tests.
     /// @param verify_retained_payloads_on_open Whether recovery validates every referenced blob eagerly.
+    /// @param projection_index Optional bounded lookup provider backed by the existing SQLite projection.
+    /// @param indexed_project Project identity used by that provider for checkpoint and event-ID queries.
     AppendOnlyLog(std::filesystem::path path, EventLogAppendFaultInjector fault_injector,
                   std::shared_ptr<storage::RetainedBlobStore> blob_store, std::size_t inline_payload_limit_bytes,
-                  EventLogIdempotencyHashOverrideForTesting hash_override, bool verify_retained_payloads_on_open)
+                  EventLogIdempotencyHashOverrideForTesting hash_override, bool verify_retained_payloads_on_open,
+                  std::weak_ptr<core::contracts::IEventLogIndex> projection_index,
+                  std::optional<core::ProjectId> indexed_project)
         : path_(std::move(path)), fault_injector_(std::move(fault_injector)), blob_store_(std::move(blob_store)),
           inline_payload_limit_bytes_(inline_payload_limit_bytes),
           idempotency_hash_override_for_testing_(std::move(hash_override)),
-          verify_retained_payloads_on_open_(verify_retained_payloads_on_open) {}
+          verify_retained_payloads_on_open_(verify_retained_payloads_on_open),
+          projection_index_(std::move(projection_index)), indexed_project_(std::move(indexed_project)) {}
 
     /// Computes a process-local hash for project-scoped idempotency lookup without copying either string.
     /// @param project Project identity used to preserve the store's current key scope.
@@ -1371,6 +1659,138 @@ private:
         return decoded;
     }
 
+    /// Reads an event selected by its SQLite sequence after verifying only its containing physical frame.
+    /// @param frame Verified frame bounds found by the compact sequence index.
+    /// @param project Project identity required for the resolved event.
+    /// @param event_id Stable ID that must agree with the event-history index.
+    /// @param revision Exact global sequence returned by SQLite.
+    /// @param verify_frame Whether the frame checksum must be checked before decoding its members.
+    /// @return The matching hydrated event or an integrity/I/O diagnostic if SQLite and the log disagree.
+    [[nodiscard]] core::Result<core::events::EventEnvelope> read_event_for_sequence(
+        const FrameLocation& frame, const core::ProjectId& project, const core::EventId& event_id,
+        core::Revision revision, bool verify_frame) const {
+        std::ifstream input(path_, std::ios::binary);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open events.log for sequence-indexed event lookup"));
+        return read_event_for_sequence(input, frame, project, event_id, revision, verify_frame);
+    }
+
+    /// Reads one sequence-indexed event through an existing stream while validating its enclosing frame once.
+    /// @param input Open binary stream reused by the bounded selected-event reader.
+    /// @param frame Verified frame bounds found by the compact sequence index.
+    /// @param project Project identity required for the resolved event.
+    /// @param event_id Stable ID that must agree with the event-history index.
+    /// @param revision Exact global sequence returned by SQLite.
+    /// @param verify_frame Whether the frame checksum must be checked before decoding its members.
+    /// @return The matching hydrated event or an integrity/I/O diagnostic if SQLite and the log disagree.
+    [[nodiscard]] core::Result<core::events::EventEnvelope> read_event_for_sequence(
+        std::ifstream& input, const FrameLocation& frame, const core::ProjectId& project,
+        const core::EventId& event_id, core::Revision revision, bool verify_frame) const {
+        const std::array request{SequenceIndexedEventRequest{event_id, revision}};
+        auto events = read_sequence_events_for_frame(input, frame, project, request, verify_frame);
+        if (!events)
+            return std::unexpected(events.error());
+        if (events->size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The SQLite event-history sequence is absent from its authoritative event-log frame",
+                "Rebuild the disposable SQLite projection from the verified event log."));
+        return std::move(events->front());
+    }
+
+    /// Selects ordered members from a checksum-verified frame without decoding unrelated envelope bodies.
+    /// @param input Open log stream reused by the bounded frame reader.
+    /// @param frame Physical frame selected by the compact sequence index.
+    /// @param project Project identity required for every selected event.
+    /// @param requests Strictly sequence-ordered, unique event identities requested from this frame.
+    /// @param verify_frame Whether this call must verify the frame checksum before seeking selected members.
+    /// @return Hydrated requested events in request order, or an integrity/I/O diagnostic on any mismatch.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>> read_sequence_events_for_frame(
+        std::ifstream& input, const FrameLocation& frame, const core::ProjectId& project,
+        std::span<const SequenceIndexedEventRequest> requests, bool verify_frame) const {
+        if (requests.empty())
+            return std::vector<core::events::EventEnvelope>{};
+        if (verify_frame) {
+            const auto fingerprint = current_file_fingerprint();
+            const bool cache_hit = fingerprint && is_frame_checksum_cached(frame.frame_offset, *fingerprint);
+            if (!cache_hit) {
+                if (const auto verified = verify_frame_checksum(input, frame); !verified)
+                    return std::unexpected(verified.error());
+                if (fingerprint)
+                    cache_verified_frame(frame.frame_offset, *fingerprint);
+            }
+        }
+        if (frame.version != format_version_ || frame.payload_size < sizeof(std::uint64_t) ||
+            frame.payload_size > maximum_event_frame_payload_bytes_ ||
+            frame.event_count == 0U || frame.first_sequence > frame.last_sequence ||
+            frame.last_sequence - frame.first_sequence != frame.event_count - 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The indexed event-log frame has inconsistent sequence bounds"));
+        input.clear();
+        if (frame.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The indexed event-log frame exceeds the supported stream range"));
+        input.seekg(static_cast<std::streamoff>(frame.payload_offset), std::ios::beg);
+        const auto encoded_count = read_u64(input);
+        if (!encoded_count || *encoded_count != frame.event_count ||
+            *encoded_count > core::contracts::maximum_event_batch_event_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The indexed event-log frame count disagrees with its bounded sequence range"));
+
+        std::vector<core::events::EventEnvelope> result;
+        result.reserve(requests.size());
+        auto remaining = frame.payload_size - sizeof(std::uint64_t);
+        std::uint64_t member_index{};
+        std::optional<std::uint64_t> previous_revision;
+        for (const auto& request : requests) {
+            if (request.revision.value < frame.first_sequence || request.revision.value > frame.last_sequence ||
+                (previous_revision && request.revision.value <= *previous_revision))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Selected SQLite event sequences are outside or unordered within their indexed frame"));
+            const auto target_member = request.revision.value - frame.first_sequence;
+            while (member_index <= target_member) {
+                if (remaining < sizeof(std::uint64_t))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
+                const auto encoded_size = read_u64(input);
+                if (!encoded_size)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
+                remaining -= sizeof(std::uint64_t);
+                if (*encoded_size > remaining || *encoded_size > maximum_encoded_event_bytes_ ||
+                    *encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "The indexed event frame has an invalid member size"));
+                if (member_index == target_member) {
+                    const auto event_offset = frame.payload_offset + frame.payload_size - remaining;
+                    auto event = read_indexed_event(
+                        input, EventLocation{frame.frame_offset, event_offset, *encoded_size}, false);
+                    if (!event)
+                        return std::unexpected(event.error());
+                    if (event->project != project || event->event_id != request.event_id ||
+                        event->global_sequence != request.revision.value)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The SQLite event-history index resolved outside its authoritative event-log identity",
+                            "Rebuild the disposable SQLite projection from the verified event log."));
+                    result.push_back(std::move(*event));
+                    previous_revision = request.revision.value;
+                } else {
+                    input.seekg(static_cast<std::streamoff>(*encoded_size), std::ios::cur);
+                    if (!input)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "The indexed event frame cannot skip a prior member"));
+                }
+                remaining -= *encoded_size;
+                ++member_index;
+            }
+        }
+        return result;
+    }
+
     /// Finds a committed event by hash bucket and verifies its full project and idempotency strings.
     /// @param project Project scope included in the hash and exact equality check.
     /// @param idempotency_key Full producer key whose original event may be reused.
@@ -1379,7 +1799,7 @@ private:
     /// @return Exact decoded event and its location, or no match when the bucket has no exact identity.
     [[nodiscard]] core::Result<std::optional<IndexedEventMatch>> find_committed_idempotency_candidate(
         const core::ProjectId& project, std::string_view idempotency_key, std::size_t& candidates_examined,
-        std::size_t& hash_collisions) const {
+        std::size_t& hash_collisions, const ProjectionIdempotencyCandidates* projection_candidates = nullptr) const {
         if (idempotency_key.empty())
             return std::optional<IndexedEventMatch>{};
         const auto [first, last] = idempotency_index_.equal_range(idempotency_hash(project, idempotency_key));
@@ -1391,6 +1811,31 @@ private:
             if (event->project == project && event->idempotency_key == idempotency_key)
                 return std::optional<IndexedEventMatch>{IndexedEventMatch{candidate->second, std::move(*event)}};
             ++hash_collisions;
+        }
+        if (projection_candidates) {
+            const auto indexed = projection_candidates->find(std::string{idempotency_key});
+            if (indexed != projection_candidates->end()) {
+                ++candidates_examined;
+                const auto frame = find_frame_for_sequence(indexed->second.revision.value);
+                if (frame == frames_.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "A SQLite idempotency index points outside the event-log frame index",
+                        "Rebuild the disposable SQLite projection from the verified event log."));
+                auto event = read_event_for_sequence(*frame, project, indexed->second.event_id,
+                                                     indexed->second.revision, true);
+                if (!event)
+                    return std::unexpected(event.error());
+                if (event->project != project || event->idempotency_key != idempotency_key)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "The SQLite idempotency index resolved outside its authoritative event-log identity",
+                        "Rebuild the disposable SQLite projection from the verified event log."));
+                const auto location = event_id_index_.find(event->event_id.value());
+                return std::optional<IndexedEventMatch>{IndexedEventMatch{
+                    location == event_id_index_.end() ? EventLocation{} : location->second,
+                    std::move(*event)}};
+            }
         }
         return std::optional<IndexedEventMatch>{};
     }
@@ -1522,7 +1967,7 @@ private:
     /// @return Logical event count or the first frame-size, member-length, codec, or consumer diagnostic.
     template <typename Consumer>
     [[nodiscard]] core::Result<std::size_t> decode_frame_events(std::ifstream& input, const FrameLocation& frame,
-                                                                Consumer&& consumer) const {
+                                                                 Consumer&& consumer) const {
         if (frame.payload_size > maximum_event_frame_payload_bytes_ ||
             frame.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -1571,6 +2016,121 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "events.log contains trailing event-batch bytes"));
         return decoded_count;
+    }
+
+    /// Summarizes a checkpoint-based open that read frame headers but skipped all event payload bodies.
+    struct FastRecoverySummary final {
+        /// Number of physical frames indexed from their fixed headers and event counts.
+        std::size_t frame_count{};
+        /// Number of logical event sequences represented by those bounded frame counts.
+        std::size_t event_count{};
+        /// Bytes actually read from fixed frame headers and count words.
+        std::uint64_t bytes_read{};
+        /// Payload bytes skipped without decoding or checksumming because SQLite already has the current projection.
+        std::uint64_t payload_bytes_skipped{};
+    };
+
+    /// Restores only the log head and sparse physical-frame ranges when SQLite proves it already has the current view.
+    /// @param log_size Exact byte length measured from events.log before this operation.
+    /// @return A bounded header-scan summary when the checkpoint matches a complete project log, no value when a full
+    /// event scan is required, or a SQLite diagnostic.
+    [[nodiscard]] core::Result<std::optional<FastRecoverySummary>>
+    try_recover_from_projection_head(std::uint64_t log_size) {
+        const auto projection_index = projection_index_.lock();
+        if (!projection_index || !indexed_project_ || verify_retained_payloads_on_open_ || log_size == 0U)
+            return std::optional<FastRecoverySummary>{};
+        const auto indexed_head = projection_index->event_history_head(*indexed_project_);
+        if (!indexed_head && indexed_head.error().code != core::DiagnosticCode::event_corrupt)
+            return std::unexpected(indexed_head.error());
+        if (!indexed_head)
+            return std::optional<FastRecoverySummary>{};
+        if (!*indexed_head || (**indexed_head).revision.value == 0U || !(**indexed_head).last_event_id ||
+            (**indexed_head).prefix_identity.empty())
+            return std::optional<FastRecoverySummary>{};
+
+        std::ifstream input(path_, std::ios::binary);
+        if (!input)
+            return std::optional<FastRecoverySummary>{};
+        std::vector<FrameLocation> candidate_frames;
+        FastRecoverySummary summary;
+        std::uint64_t offset{};
+        std::uint64_t expected_sequence{1U};
+        constexpr std::size_t maximum_fast_frame_count{65'536U};
+        while (offset < log_size) {
+            // The retained index is intentionally bounded by physical commits, not event count. The standard bulk
+            // writer emits at most 1,024 events per frame, so a 10-million-event history needs about 10,000 rows.
+            if (candidate_frames.size() >= maximum_fast_frame_count ||
+                log_size - offset < frame_header_size_ ||
+                offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                return std::optional<FastRecoverySummary>{};
+            input.clear();
+            input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            std::array<char, magic_.size()> magic{};
+            input.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+            if (!input || std::string_view{magic.data(), magic.size()} != magic_)
+                return std::optional<FastRecoverySummary>{};
+            const auto version = read_u32(input);
+            const auto payload_size = read_u64(input);
+            const auto checksum = read_u32(input);
+            if (!version || *version != format_version_ || !payload_size || !checksum ||
+                *payload_size < sizeof(std::uint64_t) || *payload_size > maximum_event_frame_payload_bytes_)
+                return std::optional<FastRecoverySummary>{};
+            const auto payload_offset = offset + frame_header_size_;
+            if (payload_offset > log_size || *payload_size > log_size - payload_offset ||
+                payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                return std::optional<FastRecoverySummary>{};
+            input.clear();
+            input.seekg(static_cast<std::streamoff>(payload_offset), std::ios::beg);
+            const auto event_count = read_u64(input);
+            if (!event_count || *event_count == 0U ||
+                *event_count > core::contracts::maximum_event_batch_event_count ||
+                *event_count > (*payload_size - sizeof(std::uint64_t)) / sizeof(std::uint64_t) ||
+                *event_count - 1U > std::numeric_limits<std::uint64_t>::max() - expected_sequence)
+                return std::optional<FastRecoverySummary>{};
+            const auto last_sequence = expected_sequence + *event_count - 1U;
+            candidate_frames.push_back(FrameLocation{offset, payload_offset, *payload_size, *version, *checksum,
+                                                     expected_sequence, last_sequence,
+                                                     static_cast<std::size_t>(*event_count), {}, {}, {}});
+            if (summary.event_count > std::numeric_limits<std::size_t>::max() -
+                                          static_cast<std::size_t>(*event_count))
+                return std::optional<FastRecoverySummary>{};
+            summary.event_count += static_cast<std::size_t>(*event_count);
+            summary.bytes_read += frame_header_size_ + sizeof(std::uint64_t);
+            summary.payload_bytes_skipped += *payload_size - sizeof(std::uint64_t);
+            if (last_sequence == std::numeric_limits<std::uint64_t>::max()) {
+                expected_sequence = last_sequence;
+                offset = payload_offset + *payload_size;
+                if (offset != log_size)
+                    return std::optional<FastRecoverySummary>{};
+                break;
+            }
+            expected_sequence = last_sequence + 1U;
+            offset = payload_offset + *payload_size;
+        }
+        if (offset != log_size || candidate_frames.empty() ||
+            candidate_frames.back().last_sequence != (**indexed_head).revision.value)
+            return std::optional<FastRecoverySummary>{};
+
+        // Projection and event-history metadata are committed together. The checkpoint head therefore anchors the
+        // final sequence and prefix while each event frame remains checksum-verified on its first selected read.
+        candidate_frames.back().last_project_id = indexed_project_->value();
+        candidate_frames.back().last_event_id = (**indexed_head).last_event_id->value();
+        candidate_frames.back().history_prefix_identity = (**indexed_head).prefix_identity;
+        frames_ = std::move(candidate_frames);
+        projection_history_head_ = **indexed_head;
+        projection_header_indexed_ = true;
+        history_prefix_identity_ = projection_history_head_->prefix_identity;
+        last_global_sequence_ = projection_history_head_->revision.value;
+        last_revision_by_project_.insert_or_assign(indexed_project_->value(), last_global_sequence_);
+        event_count_ = summary.event_count;
+        if (last_global_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+            sequence_exhausted_ = true;
+            next_sequence_ = last_global_sequence_;
+        } else {
+            next_sequence_ = last_global_sequence_ + 1U;
+        }
+        summary.frame_count = frames_.size();
+        return std::optional<FastRecoverySummary>{summary};
     }
 
     /// Reads complete frames and truncates only an incomplete final frame.
@@ -1649,6 +2209,38 @@ private:
                                                    "Unable to measure the project event log"));
         const auto log_size = static_cast<std::uint64_t>(file_size);
         span.attribute("recode.event_store.recovery.existing_log", true);
+        const auto fast_recovery = try_recover_from_projection_head(log_size);
+        if (!fast_recovery)
+            return fail_recovery("sqlite_checkpoint", 0U, fast_recovery.error());
+        if (*fast_recovery) {
+            span.attribute("recode.event_store.recovery.mode", "sqlite_checkpoint_header_index");
+            span.attribute("recode.event_store.recovery.bytes_scanned",
+                           static_cast<std::int64_t>((**fast_recovery).bytes_read));
+            span.attribute("recode.event_store.recovery.payload_bytes_skipped",
+                           static_cast<std::int64_t>((**fast_recovery).payload_bytes_skipped));
+            span.attribute("recode.event_store.recovery.frame_count",
+                           static_cast<std::int64_t>((**fast_recovery).frame_count));
+            span.attribute("recode.event_store.recovery.event_count",
+                           static_cast<std::int64_t>((**fast_recovery).event_count));
+            span.attribute("recode.event_store.recovery.idempotency_index_entry_count",
+                           static_cast<std::int64_t>(idempotency_index_.size()));
+            span.result("opened_from_sqlite_checkpoint");
+            telemetry::log(telemetry::Severity::info, "event_store",
+                           "Opened event history from the current SQLite checkpoint without decoding its full log",
+                           std::array{telemetry::Field{"recode.project.id", indexed_project_->value()},
+                                      telemetry::Field{"recode.event_store.recovery.mode",
+                                                       std::string{"sqlite_checkpoint_header_index"}},
+                                      telemetry::Field{"recode.event_store.recovery.frame_count",
+                                                       static_cast<std::int64_t>((**fast_recovery).frame_count)},
+                                      telemetry::Field{"recode.event_store.recovery.event_count",
+                                                       static_cast<std::int64_t>((**fast_recovery).event_count)},
+                                      telemetry::Field{"recode.event_store.recovery.bytes_scanned",
+                                                       static_cast<std::int64_t>((**fast_recovery).bytes_read)},
+                                      telemetry::Field{"recode.event_store.recovery.payload_bytes_skipped",
+                                                       static_cast<std::int64_t>((**fast_recovery).payload_bytes_skipped)}});
+            return {};
+        }
+        span.attribute("recode.event_store.recovery.mode", "full_event_log_scan");
         span.attribute("recode.event_store.recovery.bytes_scanned", static_cast<std::int64_t>(log_size));
         const auto repair_incomplete_tail = [&](std::uint64_t frame_start) -> core::Result<void> {
             const auto truncated_bytes = log_size - frame_start;
@@ -2125,6 +2717,10 @@ private:
     EventLogAppendFaultInjector fault_injector_;
     /// Content-addressed store used to resolve all referenced payloads before history is exposed.
     std::shared_ptr<storage::RetainedBlobStore> blob_store_;
+    /// Persistent event-ID and idempotency lookups supplied by the already-open SQLite projection.
+    std::weak_ptr<core::contracts::IEventLogIndex> projection_index_;
+    /// Project identity that scopes the optional SQLite event-history index.
+    std::optional<core::ProjectId> indexed_project_;
     /// Maximum event payload size retained inline in each physical event envelope.
     std::size_t inline_payload_limit_bytes_{};
     /// Optional deterministic collision hook used only by storage correctness tests.
@@ -2144,6 +2740,10 @@ private:
     std::string history_prefix_identity_{empty_prefix_identity()};
     /// Compact physical-frame metadata used to seek history without retaining decoded envelopes.
     std::vector<FrameLocation> frames_;
+    /// Durable head copied from SQLite when the full event log is skipped on an indexed existing-project open.
+    std::optional<core::contracts::EventHistoryPosition> projection_history_head_;
+    /// Indicates frames_ was populated from bounded frame headers rather than full event decoding/checksum recovery.
+    bool projection_header_indexed_{};
     /// Last global event sequence observed for each project identity.
     std::unordered_map<std::string, std::uint64_t> last_revision_by_project_;
     /// Last globally committed sequence used to enforce append order.

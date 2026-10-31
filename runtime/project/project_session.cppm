@@ -1682,19 +1682,6 @@ public:
             config.directory / "objects", object_store_options);
         if (!object_store)
             return fail_open("object_store", object_store.error());
-        telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
-                                       telemetry::SpanKind::internal, "project"};
-        event_store::AppendOnlyLogOptions event_log_options;
-        // A current SQLite checkpoint already provides the queryable state. Retained payloads are content-addressed
-        // and are verified when read; if projection recovery needs history replay, that path hydrates and verifies
-        // every payload before applying it. Avoid rereading gigabytes of cold payloads on the ordinary fast path.
-        event_log_options.verify_retained_payloads_on_open = false;
-        auto log = event_store::AppendOnlyLog::open(config.directory / "events.log", std::move(event_log_options));
-        if (!log) {
-            event_log_span.fail(log.error().message);
-            return fail_open("event_log", log.error());
-        }
-        event_log_span.result("opened");
         // The backend resolves storage policy once so every project has the same query behavior for its lifetime.
         storage::SqliteConnectionOptions sqlite_options;
         sqlite_options.memory_database = sqlite_configuration.ram_mode;
@@ -1717,7 +1704,7 @@ public:
                 sqlite_options.page_size_bytes = config.sqlite_page_size_bytes;
         }
         auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-            config.directory / "projection.sqlite", std::move(sqlite_options), *object_store, *log);
+            config.directory / "projection.sqlite", std::move(sqlite_options), *object_store);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
         if (config.sqlite_page_size_bytes)
@@ -1730,6 +1717,24 @@ public:
             return fail_open("sqlite_open", opened.error());
         }
         sqlite_span.result("opened");
+        telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "project"};
+        event_store::AppendOnlyLogOptions event_log_options;
+        // Existing projections provide bounded event-ID/idempotency lookups and the history head. Keep retained blob
+        // checks on demand; a stale projection falls back to full history replay and verifies referenced payloads.
+        event_log_options.verify_retained_payloads_on_open = false;
+        event_log_options.projection_index = projection_store;
+        event_log_options.indexed_project = config.id;
+        auto log = event_store::AppendOnlyLog::open(config.directory / "events.log", std::move(event_log_options));
+        if (!log) {
+            event_log_span.fail(log.error().message);
+            return fail_open("event_log", log.error());
+        }
+        if (const auto attached = projection_store->attach_event_store(*log); !attached) {
+            event_log_span.fail(attached.error().message);
+            return fail_open("event_store_attach", attached.error());
+        }
+        event_log_span.result("opened_with_sqlite_index");
         const auto runtime_sidecar_path = config.directory / "runtime.sqlite";
         telemetry::Span sidecar_span{"project.open.runtime_sidecar", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "task_queue"};
