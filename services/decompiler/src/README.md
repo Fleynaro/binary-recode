@@ -39,6 +39,8 @@ The native materializer validates integer storage, range bounds, and overlap bef
 
 Provider `TypeKind::unknown` descriptions materialize as native `TYPE_UNKNOWN` base types, preserving width-only names such as `undefined8` instead of treating them as signed integers. The editable-prototype regression is in [`../tests/metadata_provider_tests.cppm`](../tests/metadata_provider_tests.cppm).
 
+When a root provider prototype has no return storage and declares a non-void `TYPE_UNKNOWN` result (such as GZF `undefined8`), [`decompiler_impl.cppm`](decompiler_impl.cppm) leaves native return-location recovery open so `ActionOutputPrototype` can use the analyzed `RETURN` data-flow. Typed scalar results, structures/unions, explicit return storage, hidden returns, void results, and bodyless callee prototypes keep their existing ABI locking behavior. [`../tests/decompiler_integration_tests.cppm`](../tests/decompiler_integration_tests.cppm) covers an `undefined8` GTA5-style result carried in XMM0 despite the default integer-return location being RAX, while existing aggregate tests guard the distinct struct/union ABI rules.
+
 `AnalysisOptions` maps provider-owned flow and C-printer settings through the native option dispatcher. It can cap function instruction traversal, opt into recoverable truncation when the limit is reached, and suppress C casts; the last option deliberately exercises the printer's visible warning-comment contract. Default values preserve the native engine's existing behavior.
 
 When `decompiler=TRACE` is enabled, successful p-code rule rewrites are stored as

@@ -1093,6 +1093,24 @@ TEST(DecompilerDatatests, PortedStructuresArraysAndPointers) {
     expect_function_body_excludes(result, "record_access", "ZEXT");
 }
 
+/// Verifies an ephemeral pointer-to-array prototype spelling is rebuilt as a native pointer to an array.
+TEST(DecompilerDatatests, ResolvesTransientPointerToArrayPrototypeType) {
+    const std::uint64_t entry = 0x408800;
+    const std::vector<std::uint8_t> bytes{0xc3};
+    const PrototypeDescription prototype = make_prototype(
+        "__cdecl", "void", std::nullopt,
+        {PrototypeParameterDescription{"matrix", "undefined1(*)[16]", Storage{"register", 8U, 8U}},
+         PrototypeParameterDescription{"vector", "float4", Storage{"register", 0x1200U, 16U}}});
+    const auto metadata = make_metadata({{entry, "pointer_to_array_parameter", ""}},
+                                        {integer_type("undefined1", 1U, false)}, {{entry, prototype}});
+    const DecompilationResult result = decompile_embedded(entry, bytes, bytes.size(), "pointer_to_array_parameter",
+                                                           metadata, make_x86_64_extended_architecture());
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "undefined1 (*matrix) [16]");
+    expect_contains(result.c_source, "float4 vector");
+}
+
 /// Exercises overlapping provider union fields through a typed load.
 /// Original source: `Ghidra/Features/Decompiler/src/decompile/datatests/union_datatype.xml`.
 TEST(DecompilerDatatests, PortedUnionDatatype) {

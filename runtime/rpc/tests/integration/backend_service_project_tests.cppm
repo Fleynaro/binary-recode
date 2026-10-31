@@ -69,6 +69,51 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryProjectInitializationDoesNotSeedFi
     }
 }
 
+/// Reopens an analyzed project and verifies its durable ready state does not trigger a project-wide history replay.
+/// PE load notifications may still schedule bounded automatic deltas; explicit analysis/start owns full profiles.
+TEST_F(BackendServiceIntegrationTest, ReopeningReadyProjectDoesNotReplayFullAnalysisHistory) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-ready-reopen-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    const JsonValue initial_descriptor = object({{"id", "rpc-ready-reopen-project"},
+                                                 {"name", "Ready project reopen integration"},
+                                                 {"rootPath", project_root.string()},
+                                                 {"binaryPath", fixture_path_for_general_tests_.string()},
+                                                 {"architecture", "x86-64"},
+                                                 {"compiler", "windows-msvc"},
+                                                 {"analysisComplete", false}});
+    BackendService initial_service{DebuggerSessionHosting::managed_workers,
+                                   runtime_rpc_test_sqlite_configuration()};
+    const auto created = initial_service.handle("project/create", object({{"project", initial_descriptor}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+    const auto analyzed = initial_service.handle(
+        "analysis/start", object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}}}));
+    ASSERT_EQ(analyzed.at("status").string(), "completed") << analyzed.stringify();
+    ASSERT_EQ(initial_service.handle("project/status", object({})).at("project").at("analysisComplete").boolean(),
+              true);
+    ASSERT_EQ(initial_service.handle("project/close", object({})).at("state").string(), "closed");
+
+    std::ifstream descriptor_input(project_root / ".recode" / "project.json", std::ios::binary);
+    ASSERT_TRUE(descriptor_input.good());
+    const std::string descriptor_text{std::istreambuf_iterator<char>{descriptor_input},
+                                      std::istreambuf_iterator<char>{}};
+    JsonValue persisted_descriptor;
+    ASSERT_NO_THROW(persisted_descriptor = JsonValue::parse(descriptor_text));
+    ASSERT_TRUE(persisted_descriptor.at("analysisComplete").boolean());
+
+    BackendService reopened_service{DebuggerSessionHosting::managed_workers,
+                                    runtime_rpc_test_sqlite_configuration()};
+    telemetry::SpanCaptureScope full_history_reads{"event_store.read"};
+    const auto reopened = reopened_service.handle("project/create", object({{"project", persisted_descriptor}}));
+    ASSERT_EQ(reopened.at("state").string(), "open") << reopened.stringify();
+    EXPECT_TRUE(reopened_service.handle("project/status", object({})).at("project").at("analysisComplete").boolean());
+    EXPECT_TRUE(full_history_reads.spans().empty())
+        << "Reopening an analyzed project must use the recovered SQLite projection and bounded load deltas";
+    EXPECT_EQ(reopened_service.handle("project/close", object({})).at("state").string(), "closed");
+}
+
 /// Supplies an unknown fixture profile to a temporary project and verifies validation rejects it before opening state.
 /// The invalid-parameter assertion prevents typoed profile values from silently selecting fixture behavior.
 TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile) {
@@ -1921,7 +1966,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectCloseReturnsClosedSnapshot) {
     EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
     EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
     EXPECT_TRUE(service().handle("source/tree", object({})).at("files").array().empty());
-    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode"));
+    // Close releases process-local project state while its generated artifacts stay durable for reopen.
+    EXPECT_TRUE(std::filesystem::exists(project_root_ / "recode"));
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

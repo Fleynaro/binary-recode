@@ -7,6 +7,7 @@ import recode.core.architecture;
 import recode.core.decompilation;
 import recode.core.diagnostics;
 import recode.core.function;
+import recode.core.function_signature;
 import recode.core.identifiers;
 import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
@@ -24,6 +25,11 @@ struct ProviderContext {
     std::shared_ptr<const IProjectQuery> project;
     /// Supplies the same immutable architecture snapshot captured by analysis.
     std::shared_ptr<const ArchitectureDescription> architecture;
+    /// Recovers a function signature only from already available metadata/artifacts; implementations must not start
+    /// source generation or decompilation from this callback. The decompiler uses it for bounded exact-target ABI reads.
+    std::function<std::optional<FunctionSignature>(const FunctionSnapshot&,
+                                                   std::shared_ptr<const IProjectQuery>)>
+        recover_existing_function_signature;
 };
 
 /// Requests decompilation of one revision-stamped function snapshot.

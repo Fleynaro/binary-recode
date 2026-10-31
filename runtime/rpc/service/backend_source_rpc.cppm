@@ -4867,6 +4867,31 @@ public:
                 if (descriptor && *descriptor)
                     resolved = core::DataTypeId{(**descriptor).id};
             }
+            // These compiler-spec scalars are native built-ins but are not rows in GTA's imported type catalog.
+            // Keep them as transient provider names; the native TypeFactory resolves them by its existing name.
+            if (!resolved && (normalized == "float4" || normalized == "float8"))
+                resolved = core::DataTypeId{normalized};
+            // Pointer-to-array parameter spellings are also transient provider types. Validate their bounded,
+            // exact shape here; the native provider resolves the element type and constructs the ABI pointer.
+            if (!resolved) {
+                constexpr std::string_view pointer_array_marker{"(*)["};
+                const auto marker = normalized.find(pointer_array_marker);
+                if (marker != std::string::npos && marker > 0U && normalized.back() == ']') {
+                    const auto extent = std::string_view{normalized}.substr(
+                        marker + pointer_array_marker.size(), normalized.size() - marker - pointer_array_marker.size() - 1U);
+                    std::size_t element_count{};
+                    bool valid_extent = !extent.empty();
+                    for (const auto digit : extent) {
+                        if (digit < '0' || digit > '9' || element_count > (1'048'576U - 9U) / 10U) {
+                            valid_extent = false;
+                            break;
+                        }
+                        element_count = element_count * 10U + static_cast<std::size_t>(digit - '0');
+                    }
+                    if (valid_extent && element_count > 0U && element_count <= 1'048'576U)
+                        resolved = core::DataTypeId{normalized};
+                }
+            }
             resolved_type_cache.emplace(std::move(normalized), resolved);
             return resolved;
         };
@@ -4889,46 +4914,37 @@ public:
             return std::nullopt;
         core::FunctionSignature signature;
         signature.return_type = *return_type_id;
-        auto cursor = open + 1U;
-        std::uint32_t ordinal = 0;
-        while (cursor < close) {
-            const auto comma = source.find(',', cursor);
-            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
-            std::string parameter(source.substr(cursor, segment_end - cursor));
-            trim(parameter);
-            if (!parameter.empty() && parameter != "void") {
-                const auto separator = parameter.find_last_of(" \t");
-                const auto parameter_name = separator == std::string::npos ? "param_" + std::to_string(ordinal + 1U)
-                                                                           : parameter.substr(separator + 1U);
-                auto parameter_type = separator == std::string::npos ? parameter : parameter.substr(0, separator);
-                trim(parameter_type);
-                const auto parameter_type_id = resolve_type(parameter_type);
-                if (!parameter_type_id)
-                    return std::nullopt;
-                signature.parameters.push_back(
-                    core::FunctionParameter{parameter_name, *parameter_type_id, {}, ordinal, false});
-                ++ordinal;
-            }
-            if (segment_end == close)
-                break;
-            cursor = segment_end + 1U;
+        const auto parsed_parameters = TypeRendering::parse_source_parameters(source.substr(open + 1U, close - open - 1U));
+        if (!parsed_parameters)
+            return std::nullopt;
+        for (std::uint32_t ordinal = 0; ordinal < parsed_parameters->size(); ++ordinal) {
+            const auto& parameter = (*parsed_parameters)[ordinal];
+            const auto parameter_type_id = resolve_type(parameter.type_spelling);
+            if (!parameter_type_id)
+                return std::nullopt;
+            signature.parameters.push_back(
+                core::FunctionParameter{parameter.name, *parameter_type_id, {}, ordinal, false});
         }
         return signature;
     }
 
-    /// Resolves a missing canonical ABI from durable metadata or generated C and retains the lightweight parsed result.
+    /// Resolves a missing canonical ABI from durable metadata or generated C and optionally retains the parsed result.
     /// @param function Canonical function snapshot whose editable prototype is requested.
     /// @param project_query Optional caller query reused by source generation and type recovery.
+    /// @param allow_source_reconstruction Whether an absent durable artifact may queue source reconstruction.
+    /// @param retain_recovered_signature Whether a newly parsed signature may enter the session cache.
     /// @return Stored or recovered signature, or no value when native source has no complete prototype.
     /// @throws RpcError when native source generation cannot be queued or completed.
-    /// @post A completed recovery, including an unparseable or absent prototype, is cached until function invalidation
-    /// or source revision change; thrown failures remain retryable. The generated artifact is available to the next
-    /// source request without repeating its native decompilation while the bounded artifact entry remains resident.
+    /// @post When retention is enabled, a completed recovery, including an unparseable or absent prototype, is cached
+    /// until function invalidation or source revision change. With retention disabled, no new cache entry is kept.
+    /// Thrown failures remain retryable. The generated artifact is available to the next source request without
+    /// repeating its native decompilation while the bounded artifact entry remains resident.
     [[nodiscard]] std::optional<core::FunctionSignature>
     recoverable_function_signature(
         const core::FunctionSnapshot& function,
         std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
-        bool allow_source_reconstruction = true) const {
+        bool allow_source_reconstruction = true,
+        bool retain_recovered_signature = true) const {
         if (function.signature)
             return function.signature;
         const auto function_id = function.key.entity.value();
@@ -4957,9 +4973,11 @@ public:
                 }
                 auto signature = signature_from_durable_artifact(durable->value(), envelope);
                 if (signature) {
-                    const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
-                    context_.source_state.recovered_function_signatures.insert_or_assign(
-                        function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                    if (retain_recovered_signature) {
+                        const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
+                        context_.source_state.recovered_function_signatures.insert_or_assign(
+                            function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                    }
                     return signature;
                 }
                 // A completed durable presentation can contain the exact native prototype even when older artifact
@@ -4973,10 +4991,12 @@ public:
                         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
                         signature = function_signature_for_source(function, source->string(), query);
                         if (signature) {
-                            const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
-                            context_.source_state.recovered_function_signatures.insert_or_assign(
-                                function_id,
-                                BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                            if (retain_recovered_signature) {
+                                const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
+                                context_.source_state.recovered_function_signatures.insert_or_assign(
+                                    function_id,
+                                    BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                            }
                             return signature;
                         }
                     }
@@ -5003,7 +5023,7 @@ public:
             signature = artifact->signature ? artifact->signature
                                             : function_signature_for_source(function, artifact->source, query);
         }
-        {
+        if (retain_recovered_signature) {
             const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
             context_.source_state.recovered_function_signatures.insert_or_assign(
                 function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});

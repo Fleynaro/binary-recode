@@ -2905,6 +2905,7 @@ ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const Param
     bool ishidden = (pieces.flags & ParameterPieces::hiddenretparm) != 0;
     bool istypelock = (pieces.flags & ParameterPieces::typelock) != 0;
     bool isnamelock = (pieces.flags & ParameterPieces::namelock) != 0;
+    bool isthis = (pieces.flags & ParameterPieces::isthis) != 0;
     if (res->sym != (Symbol*)0) {
         SymbolEntry* entry = res->sym->getFirstWholeMap();
         if (((MapEntry*)entry)->getAddr() != pieces.addr || entry->getSize() != pieces.type->getSize()) {
@@ -2929,6 +2930,7 @@ ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const Param
                 mirror |= Varnode::namelock;
             scope->setAttribute(res->sym, mirror);
         }
+        scope->setThisPointer(res->sym, isthis);
         return res;
     }
     if (res->sym->isIndirectStorage() != isindirect) {
@@ -2959,6 +2961,7 @@ ProtoParameter* ProtoStoreSymbol::setInput(int4 i, const string& nm, const Param
         scope->renameSymbol(res->sym, nm);
     if (pieces.type != res->sym->getType())
         scope->retypeSymbol(res->sym, pieces.type);
+    scope->setThisPointer(res->sym, isthis);
     return res;
 }
 

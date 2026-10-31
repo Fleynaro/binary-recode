@@ -577,6 +577,40 @@ TEST(DecompilerLowPcode, AppliesArrayElementTypeToIndexedStackStoreWithoutFirstU
     EXPECT_EQ(*recommendation_count_value, 0);
 }
 
+/// Keeps a selected signed byte-array element type on a pointer-valued indexed STORE.
+/// This is the native decompiler contract behind source edits that replace an unsigned stack-byte array with int8.
+TEST(DecompilerLowPcode, AppliesSignedByteArrayElementTypeToPointerStore) {
+    constexpr std::uint64_t entry = 0x4058;
+    constexpr std::uint64_t array_stack_offset = static_cast<std::uint64_t>(-0x40);
+    AdvancedLowPcodeProgram program{entry};
+    const auto array_address = advanced_unique(0x1a0, 8);
+    const auto element_address = advanced_unique(0x1a8, 8);
+    const auto byte_value = advanced_unique(0x1b0, 1);
+    const auto loaded_value = advanced_unique(0x1b8, 1);
+    program.add(low_pcode::INT_ADD(array_address, advanced_reg(8), advanced_const(array_stack_offset)));
+    program.add(low_pcode::INT_ADD(element_address, array_address, advanced_reg(0x18)));
+    program.add(low_pcode::SUBPIECE(byte_value, advanced_reg(0x10), advanced_const(0)));
+    program.add(low_pcode::STORE(element_address, byte_value, "data"));
+    program.add(low_pcode::LOAD(loaded_value, element_address, "data"));
+    program.add(low_pcode::COPY(advanced_reg(0, 1), loaded_value));
+    program.add(low_pcode::RETURN(advanced_const(0)));
+
+    auto signed_byte_array = array_type("SignedByteArray2", "int8_t", 2, 1);
+    auto types = advanced_common_types();
+    types.push_back(std::move(signed_byte_array));
+    auto items = variable("items", "SignedByteArray2", Storage{"stack", array_stack_offset, 2});
+    items.isolated = true;
+    auto providers = advanced_metadata(
+        entry, "int8_t", Storage{"registers", 0, 1},
+        advanced_parameters({{"source", "uint8_t *", 0x10, 8}, {"index", "uint64_t", 0x18, 8}}),
+        std::move(types), {}, {}, {{entry, {std::move(items)}}});
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_signed_byte_array_store",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    EXPECT_NE(run->result.c_source.find("items[index] = (int8_t)source;"), std::string::npos)
+        << run->result.c_source;
+}
+
 /// Checks that a first-use scoped unique-space local receives its selected scalar type before C expressions render.
 /// The local is initially inferred as a pointer, then locked as an integer; the final source must cast that integer
 /// back to the pointer required by LOAD, while the mapped provider span proves the exact unique storage was rebound.
@@ -3106,6 +3140,63 @@ TEST(DecompilerExamples, X64DefaultPrototypeReportsFastcallAndFloatingStorage) {
     EXPECT_EQ(result.parameter_id_inputs[1].storage->offset, 0x1240U);
 }
 
+/// Verifies a provider prototype without an explicit return register does not lock the x64 default RAX location when
+/// the function's return data-flow is carried by XMM0. This matches GZF's saved function metadata, which retains the
+/// return type but omits an ABI return-storage field.
+TEST(DecompilerExamples, X64ProviderPrototypeRecoversImplicitXmmReturnStorage) {
+    constexpr std::uint64_t entry = 0x140374108;
+    std::vector<std::uint8_t> function_bytes{
+        0x48, 0x8b, 0x81, 0xa0, 0x05, 0x00, 0x00, // MOV RAX, [RCX + 0x5a0].
+        0x0f, 0x28, 0x48, 0x70,                   // MOVAPS XMM1, [RAX + 0x70].
+        0x0f, 0x28, 0xc1,                         // MOVAPS XMM0, XMM1.
+        0x0f, 0x28, 0xd1,                         // MOVAPS XMM2, XMM1.
+        0xf3, 0x0f, 0x59, 0x81, 0x40, 0x01, 0x00, 0x00, // MULSS XMM0, [RCX + 0x140].
+        0x0f, 0xc6, 0xd1, 0x55,                   // SHUFPS XMM2, XMM1, 0x55.
+        0xf3, 0x0f, 0x10, 0x48, 0x78,             // MOVSS XMM1, [RAX + 0x78].
+        0xf3, 0x0f, 0x59, 0x91, 0x44, 0x01, 0x00, 0x00, // MULSS XMM2, [RCX + 0x144].
+        0xf3, 0x0f, 0x59, 0x89, 0x48, 0x01, 0x00, 0x00, // MULSS XMM1, [RCX + 0x148].
+        0xf3, 0x0f, 0x58, 0xd0,                   // ADDSS XMM2, XMM0.
+        0xf3, 0x0f, 0x10, 0x05, 0x86, 0x8b, 0x58, 0x01, // MOVSS XMM0, [0x1418fcccc].
+        0xf3, 0x0f, 0x58, 0xd1,                   // ADDSS XMM2, XMM1.
+        0xf3, 0x0f, 0x59, 0x15, 0x9a, 0xee, 0x4c, 0x01, // MULSS XMM2, [0x141842fec].
+        0x0f, 0x2f, 0xd0,                         // COMISS XMM2, XMM0.
+        0x77, 0x03,                               // JA RET.
+        0x0f, 0x28, 0xc2,                         // MOVAPS XMM0, XMM2.
+        0xc3,                                     // RET.
+    };
+    const std::size_t function_size = function_bytes.size();
+    function_bytes.insert(function_bytes.end(), 16U, 0x90U); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(function_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory, x86_64_context());
+    ArchitectureDescription architecture = make_x86_64_architecture();
+    architecture.calling_convention = "default";
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata = MetadataBuilder{}
+                                   .type(legacy_type("undefined8", 8, TypeKind::unknown))
+                                   .type(pointer_type("undefined8 *", "undefined8"))
+                                   .prototype(entry,
+                                              make_prototype("__thiscall", "undefined8", std::nullopt,
+                                                             {PrototypeParameterDescription{
+                                                                 .name = "this",
+                                                                 .type_name = "undefined8 *",
+                                                                 .this_pointer = true,
+                                                             }}))
+                                   .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(std::move(architecture), std::move(providers));
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"implicit_xmm_return", entry, entry + function_size});
+
+    ASSERT_FALSE(result.c_source.empty());
+    ASSERT_TRUE(result.recovered_prototype.return_storage.has_value());
+    EXPECT_EQ(result.recovered_prototype.return_storage->space.name(), "register");
+    EXPECT_EQ(result.recovered_prototype.return_storage->offset, 0x1200U); // XMM0.
+    EXPECT_EQ(result.c_source.find("return this->"), std::string::npos);
+}
+
 /// Verifies Microsoft's four position-based GP/XMM slots and the first stack argument beyond the 32-byte home area.
 TEST(DecompilerExamples, X64FastcallAssignsMixedPositionedArgumentsAndFifthStackSlot) {
     constexpr std::uint64_t entry = 0x140001130;
@@ -3562,6 +3653,113 @@ TEST(DecompilerExamples, Example2BsearchEndToEnd) {
     report::verify_function_report("Example2BsearchEndToEnd", "Example 2: the complete x64 bsearch implementation.",
                                    "addrsize=2, opsize=1, rexprefix=0, longMode=1", 0x14170ca74, function_bytes,
                                    metadata, result);
+}
+
+/// Keeps byte-lane indices alive when an x64 function spills and reloads a parameter through a stack pointer.
+TEST(DecompilerExamples, Gta5StackSpilledIndexedLoadsKeepParameterByteIndices) {
+    constexpr std::uint64_t entry = 0x1417623e0U;
+    const std::vector<std::uint8_t> function_bytes{
+        0x48U, 0x89U, 0x54U, 0x24U, 0x10U, 0x89U, 0x4cU, 0x24U, 0x08U, 0x48U, 0x83U, 0xecU,
+        0x18U, 0x48U, 0x8dU, 0x44U, 0x24U, 0x20U, 0x48U, 0x89U, 0x04U, 0x24U, 0xb8U, 0x01U,
+        0x00U, 0x00U, 0x00U, 0x48U, 0x6bU, 0xc0U, 0x00U, 0x48U, 0x8bU, 0x0cU, 0x24U, 0x0fU,
+        0xb6U, 0x04U, 0x01U, 0xb9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6bU, 0xc9U, 0x00U,
+        0x48U, 0x8bU, 0x14U, 0x24U, 0x4cU, 0x8bU, 0x44U, 0x24U, 0x28U, 0x41U, 0x0fU, 0xb6U,
+        0x04U, 0x00U, 0x88U, 0x04U, 0x0aU, 0xb8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6bU,
+        0xc0U, 0x01U, 0x48U, 0x8bU, 0x0cU, 0x24U, 0x0fU, 0xb6U, 0x04U, 0x01U, 0xb9U, 0x01U,
+        0x00U, 0x00U, 0x00U, 0x48U, 0x6bU, 0xc9U, 0x01U, 0x48U, 0x8bU, 0x14U, 0x24U, 0x4cU,
+        0x8bU, 0x44U, 0x24U, 0x28U, 0x41U, 0x0fU, 0xb6U, 0x04U, 0x00U, 0x88U, 0x04U, 0x0aU,
+        0xb8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6bU, 0xc0U, 0x02U, 0x48U, 0x8bU, 0x0cU,
+        0x24U, 0x0fU, 0xb6U, 0x04U, 0x01U, 0xb9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6bU,
+        0xc9U, 0x02U, 0x48U, 0x8bU, 0x14U, 0x24U, 0x4cU, 0x8bU, 0x44U, 0x24U, 0x28U, 0x41U,
+        0x0fU, 0xb6U, 0x04U, 0x00U, 0x88U, 0x04U, 0x0aU, 0xb8U, 0x01U, 0x00U, 0x00U, 0x00U,
+        0x48U, 0x6bU, 0xc0U, 0x03U, 0x48U, 0x8bU, 0x0cU, 0x24U, 0x0fU, 0xb6U, 0x04U, 0x01U,
+        0xb9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6bU, 0xc9U, 0x03U, 0x48U, 0x8bU, 0x14U,
+        0x24U, 0x4cU, 0x8bU, 0x44U, 0x24U, 0x28U, 0x41U, 0x0fU, 0xb6U, 0x04U, 0x00U, 0x88U,
+        0x04U, 0x0aU, 0x8bU, 0x44U, 0x24U, 0x20U, 0x48U, 0x83U, 0xc4U, 0x18U, 0xc3U,
+    };
+    ASSERT_EQ(function_bytes.size(), 203U);
+
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16U, 0x90U); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory,
+                                 {{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}});
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata = MetadataBuilder{}
+                                  .type(legacy_type("void", 1, TypeKind::void_type))
+                                  .type(legacy_type("undefined4", 4, TypeKind::unknown))
+                                  .type(legacy_type("longlong", 8, TypeKind::signed_integer))
+                                  .prototype(entry,
+                                             make_prototype("__cdecl", "undefined4", storage("register", 0, 4),
+                                                            {parameter("param_1", "undefined4", storage("register", 8, 4)),
+                                                             parameter("param_2", "longlong",
+                                                                       storage("register", 0x10, 8))}))
+                                  .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(make_x86_64_architecture(), std::move(providers));
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"FUN_1417623e0", entry,
+                                                                                entry + function_bytes.size(), true});
+
+    ASSERT_EQ(result.raw_instructions.size(), 48U);
+    EXPECT_EQ(result.c_source.find("halt_missing()"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("return *param_2;"), std::string::npos) << result.c_source;
+    std::size_t second_parameter_uses{};
+    for (std::size_t cursor = 0U;
+         (cursor = result.c_source.find("param_2", cursor)) != std::string::npos; ++cursor)
+        ++second_parameter_uses;
+    EXPECT_GE(second_parameter_uses, 5U) << result.c_source;
+}
+
+/// Retains byte writes whose ranges overlap a spilled four-byte parameter.
+TEST(DecompilerExamples, Gta5OverlappingStackByteStoresReconstructReturn) {
+    constexpr std::uint64_t entry = 0x1417624c0U;
+    const std::vector<std::uint8_t> function_bytes{
+        0x89U, 0x4CU, 0x24U, 0x08U, 0x48U, 0x83U, 0xECU, 0x18U, 0x48U, 0x8DU, 0x44U, 0x24U, 0x20U, 0x48U, 0x89U, 0x44U,
+        0x24U, 0x08U, 0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC0U, 0x00U, 0x48U, 0x8BU, 0x4CU, 0x24U, 0x08U,
+        0x0FU, 0xB6U, 0x04U, 0x01U, 0x88U, 0x04U, 0x24U, 0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC0U, 0x01U,
+        0xB9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC9U, 0x00U, 0x48U, 0x8BU, 0x54U, 0x24U, 0x08U, 0x4CU, 0x8BU,
+        0x44U, 0x24U, 0x08U, 0x41U, 0x0FU, 0xB6U, 0x04U, 0x00U, 0x88U, 0x04U, 0x0AU, 0xB8U, 0x01U, 0x00U, 0x00U, 0x00U,
+        0x48U, 0x6BU, 0xC0U, 0x02U, 0xB9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC9U, 0x01U, 0x48U, 0x8BU, 0x54U,
+        0x24U, 0x08U, 0x4CU, 0x8BU, 0x44U, 0x24U, 0x08U, 0x41U, 0x0FU, 0xB6U, 0x04U, 0x00U, 0x88U, 0x04U, 0x0AU, 0xB8U,
+        0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC0U, 0x03U, 0xB9U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC9U,
+        0x02U, 0x48U, 0x8BU, 0x54U, 0x24U, 0x08U, 0x4CU, 0x8BU, 0x44U, 0x24U, 0x08U, 0x41U, 0x0FU, 0xB6U, 0x04U, 0x00U,
+        0x88U, 0x04U, 0x0AU, 0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x48U, 0x6BU, 0xC0U, 0x03U, 0x48U, 0x8BU, 0x4CU, 0x24U,
+        0x08U, 0x0FU, 0xB6U, 0x14U, 0x24U, 0x88U, 0x14U, 0x01U, 0x8BU, 0x44U, 0x24U, 0x20U, 0x48U, 0x83U, 0xC4U, 0x18U,
+        0xC3U,
+    };
+    ASSERT_EQ(function_bytes.size(), 177U);
+
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16U, 0x90U); // Sleigh read-ahead padding.
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    SleighPcodeProvider provider("x86-64.sla", memory,
+                                 {{"addrsize", 2}, {"opsize", 1}, {"rexprefix", 0}, {"longMode", 1}});
+    ProviderContext providers;
+    providers.pcode = std::make_shared<SleighPcodeProvider>(std::move(provider));
+    providers.memory = memory;
+    ProviderContext metadata = MetadataBuilder{}
+                                  .type(legacy_type("undefined4", 4, TypeKind::unknown))
+                                  .prototype(entry,
+                                             make_prototype("__cdecl", "undefined4", storage("register", 0, 4),
+                                                            {parameter("param_1", "undefined4", storage("register", 8, 4))}))
+                                  .build();
+    install_metadata(providers, metadata);
+
+    Decompiler decompiler(make_x86_64_architecture(), std::move(providers));
+    const DecompilationResult result = decompiler.decompile(FunctionDescription{"FUN_1417624c0", entry,
+                                                                                entry + function_bytes.size(), true});
+
+    ASSERT_EQ(result.raw_instructions.size(), 41U);
+    EXPECT_EQ(result.c_source.find("halt_missing()"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("return param_1;"), std::string::npos) << result.c_source;
+    // Ghidra spells this byte rotation as four field assignments; the C printer
+    // combines the low byte and upper 24 bits into the equivalent CONCAT13.
+    EXPECT_NE(result.c_source.find("CONCAT13("), std::string::npos) << result.c_source;
+    EXPECT_NE(result.c_source.find("._1_3_"), std::string::npos) << result.c_source;
+    EXPECT_EQ(result.c_source.find("return param_1;"), std::string::npos) << result.c_source;
 }
 
 /// Runs Example 3 through the complete native pipeline, including typed child

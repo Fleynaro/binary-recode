@@ -193,7 +193,9 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
 
 `TypeRendering` is stateless. Its recursive operations borrow a resolver callback
 for the duration of a call, retain no descriptors, and break cycles by stable
-type identity. `GeneratedSourceRepository` stores immutable artifact values and the
+type identity. It also parses bounded generated-C prototype parameter lists,
+respecting nested commas and preserving pointer-to-array declarators for transient
+callee-signature recovery. `GeneratedSourceRepository` stores immutable artifact values and the
 derived global-symbol map under the shared cache budget, defines address-stable function file paths, owns
 temporary-file publication and permission transitions, and validates a
 source-versioned manifest before reusing files from a prior editor session. It

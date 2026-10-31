@@ -37,6 +37,10 @@ struct ProjectConfig {
     bool defer_task_dispatch_until_callbacks_registered{};
     /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
     bool publish_decompilation_source_files{};
+    /// Reads a signature already stored in project metadata/artifacts without triggering source generation.
+    std::function<std::optional<core::FunctionSignature>(
+        const core::FunctionSnapshot&, std::shared_ptr<const core::contracts::IProjectQuery>)>
+        recover_existing_function_signature;
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};

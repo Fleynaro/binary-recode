@@ -11,6 +11,9 @@ import std;
 
 export namespace recode::tests::report_snapshots {
 
+/// Optional canonicalization applied to both generated Markdown and its snapshot before comparison.
+using SnapshotTextNormalizer = std::string (*)(std::string_view);
+
 /// Describes whether a generated report matched its snapshot or a baseline was written.
 struct SnapshotResult {
     /// True when comparison succeeded, the initial baseline was created, or rewrite mode updated the baseline.
@@ -25,11 +28,13 @@ struct SnapshotResult {
 /// @param generated_path Build-tree location for the report produced by the current test run.
 /// @param snapshot_path Source-tree location of the reviewed Markdown baseline.
 /// @param generated_text Complete UTF-8 Markdown artifact to persist and compare.
+/// @param normalizer Optional canonicalizer for known output spellings that do not affect the compared behavior.
 /// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode replaces it.
 /// @errors Reports directory creation, file I/O, and snapshot comparison failures through the returned message.
 [[nodiscard]] SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
                                                const std::filesystem::path& snapshot_path,
-                                               std::string_view generated_text);
+                                               std::string_view generated_text,
+                                               SnapshotTextNormalizer normalizer = nullptr);
 
 } // namespace recode::tests::report_snapshots
 
@@ -93,15 +98,19 @@ namespace {
 /// @param generated_path Build-tree location for the report produced by the current test run.
 /// @param snapshot_path Source-tree location of the reviewed Markdown baseline.
 /// @param generated_text Complete UTF-8 Markdown artifact to persist and compare.
+/// @param normalizer Optional canonicalizer for known output spellings that do not affect the compared behavior.
 /// @return Success and an optional diagnostic; verify mode initializes a missing snapshot, while rewrite mode replaces it.
 /// @errors Reports directory creation, file I/O, and snapshot comparison failures through the returned message.
 SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
-                                const std::filesystem::path& snapshot_path, std::string_view generated_text) {
+                                const std::filesystem::path& snapshot_path, std::string_view generated_text,
+                                SnapshotTextNormalizer normalizer) {
     if (const auto write_error = write_text_file(generated_path, generated_text); write_error.has_value())
         return SnapshotResult{false, false, *write_error};
+    const std::string canonical_generated = normalizer == nullptr ? std::string{generated_text}
+                                                                  : normalizer(generated_text);
 
 #if RECODE_TEST_SNAPSHOT_MODE_REWRITE
-    if (const auto write_error = write_text_file(snapshot_path, generated_text); write_error.has_value())
+    if (const auto write_error = write_text_file(snapshot_path, canonical_generated); write_error.has_value())
         return SnapshotResult{false, false, *write_error};
     return SnapshotResult{true, true, "Rewrote snapshot: " + snapshot_path.string()};
 #else
@@ -119,16 +128,17 @@ SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
     const auto expected = read_normalized_text(snapshot_path);
     if (!expected)
         return SnapshotResult{false, false, expected.error()};
-    std::string normalized_generated{generated_text};
+    std::string normalized_expected = normalizer == nullptr ? *expected : normalizer(*expected);
+    std::string normalized_generated = canonical_generated;
     if (normalized_generated.starts_with("\xef\xbb\xbf"))
         normalized_generated.erase(0U, 3U);
     std::erase(normalized_generated, '\r');
-    if (*expected == normalized_generated)
+    if (normalized_expected == normalized_generated)
         return SnapshotResult{true, false, {}};
 
     return SnapshotResult{false, false,
                           "Generated report differs from snapshot at line " +
-                              std::to_string(first_different_line(*expected, normalized_generated)) +
+                              std::to_string(first_different_line(normalized_expected, normalized_generated)) +
                               ". Generated: " + generated_path.string() + "; snapshot: " + snapshot_path.string()};
 #endif
 }

@@ -3927,6 +3927,39 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
         return types->getTypeVoid();
     }
 
+    // Prototype recovery can represent a C pointer-to-array declarator as a transient provider name such as
+    // `undefined1(*)[16]`. Preserve the ABI shape when no persistent project datatype exists for that declarator.
+    // The provider has already bounded the extent; validate it again at this boundary before constructing native
+    // array and pointer types.
+    constexpr std::string_view pointer_array_marker{"(*)["};
+    const auto pointer_array = name.find(pointer_array_marker);
+    if (pointer_array != std::string::npos && pointer_array > 0U && name.back() == ']') {
+        const auto extent = std::string_view{name}.substr(
+            pointer_array + pointer_array_marker.size(), name.size() - pointer_array - pointer_array_marker.size() - 1U);
+        std::uint64_t element_count{};
+        bool valid_extent = !extent.empty();
+        for (const auto digit : extent) {
+            if (digit < '0' || digit > '9' || element_count > (1'048'576U - 9U) / 10U) {
+                valid_extent = false;
+                break;
+            }
+            element_count = element_count * 10U + static_cast<std::uint64_t>(digit - '0');
+        }
+        if (valid_extent && element_count > 0U && element_count <= 1'048'576U) {
+            const auto element_name = name.substr(0U, pointer_array);
+            ghidra::Datatype* element =
+                resolve_provider_type(context, types, element_name, cache, pointer_size, declarations);
+            ghidra::TypeArray* array = types->getTypeArray(static_cast<ghidra::int4>(element_count), element);
+            if (pointer_size == 0U || pointer_size > static_cast<std::uint32_t>(std::numeric_limits<ghidra::int4>::max()))
+                throw std::invalid_argument("Provider pointer-to-array has an invalid pointer size: " + name);
+            const ghidra::uint4 word_size = types->getArch()->getDefaultDataSpace()->getWordSize();
+            ghidra::TypePointer* pointer =
+                types->getTypePointer(static_cast<ghidra::int4>(pointer_size), array, word_size);
+            cache.emplace(name, pointer);
+            return pointer;
+        }
+    }
+
     TypeDescription description;
     description.name = name;
     description.size = pointer_size;
@@ -4588,7 +4621,8 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
                                      const std::string& function_name, const PrototypeDescription& prototype,
                                      const ProviderContext& context, std::uint32_t pointer_size,
                                      std::map<std::string, ghidra::Datatype*>& type_cache,
-                                     std::vector<std::string>* declarations) {
+                                     std::vector<std::string>* declarations,
+                                     bool infer_missing_root_return_storage = false) {
     telemetry::Span prototype_span{"decompiler.prototype.install", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "decompiler"};
     prototype_span.attribute("recode.function.name", function_name.substr(0, 256));
@@ -4784,6 +4818,20 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     // variadic state explicitly for both model-assigned and custom ABIs.
     function_prototype.setDotdotdot(prototype.variadic);
     function_prototype.setInline(prototype.inline_function);
+    const bool has_explicit_return_storage =
+        prototype.return_storage.has_value() || !prototype.return_storage_pieces.empty();
+    const bool infer_root_return_storage =
+        infer_missing_root_return_storage && !has_explicit_return_storage && !prototype.hidden_return_storage &&
+        !prototype.return_type.empty() && prototype.return_type != "void" &&
+        pieces.outtype->getMetatype() == ghidra::TYPE_UNKNOWN;
+    if (infer_root_return_storage) {
+        // GZF function records retain the return datatype but do not include an ABI register location. Keep the
+        // provider's type as a hint while allowing the native output-prototype action to select the register proven
+        // by the function's RETURN data-flow (for example XMM0 for an undefined8 value returned as packed floats).
+        function_prototype.setOutputLock(false);
+    }
+    prototype_span.attribute("recode.decompiler.prototype.root_return_storage_inference_enabled",
+                             infer_root_return_storage);
     if (prototype.call_fixup) {
         const ghidra::int4 injection_id =
             architecture->pcodeinjectlib->getPayloadId(ghidra::InjectPayload::CALLFIXUP_TYPE, *prototype.call_fixup);
@@ -6032,7 +6080,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                     root_provider_prototype = *prototype;
                 detail::apply_provider_prototype(state_->architecture.get(), native_data, native_name, *prototype,
                                                  state_->context, state_->description.pointer_size, state_->type_cache,
-                                                 &state_->type_declarations);
+                                                 &state_->type_declarations, address == function.entry);
                 ++applied_prototype_count;
             }
         }
@@ -6593,6 +6641,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         std::uint64_t unique_rebind_count{};
         std::uint64_t unique_type_lock_match_count{};
         std::uint64_t unique_high_type_match_count{};
+        std::uint64_t stack_type_sync_count{};
         for (const VariableDescription& variable : state_->context.variables->variables_at(function.entry)) {
             ++described_variable_count;
             ghidra::AddrSpace* variable_space = state_->architecture->getSpaceByName(variable.storage.space.name());
@@ -6639,6 +6688,21 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                     unique_type_lock_match_count += selected_value->getType() == variable_type ? 1U : 0U;
                     unique_high_type_match_count +=
                         selected_value->getHigh()->getType() == variable_type ? 1U : 0U;
+                } else if (variable_space->getType() == ghidra::IPTR_SPACEBASE && variable.isolated) {
+                    // A source-selected stack aggregate may cover several address-tied Varnodes. Reapply its locked
+                    // map type to every matching storage instance after analysis so STORE inputs and the rendered
+                    // HighVariable use the edited element type, not only the declaration's edited spelling.
+                    std::vector<ghidra::Varnode*> linked_values;
+                    data->findLinkedVarnodes(map, linked_values);
+                    for (ghidra::Varnode* linked_value : linked_values) {
+                        if (linked_value == nullptr)
+                            continue;
+                        static_cast<void>(map->updateType(linked_value));
+                        if (ghidra::HighVariable* high = linked_value->getHigh()) {
+                            high->finalizeDatatype(state_->architecture->types);
+                            ++stack_type_sync_count;
+                        }
+                    }
                 }
             } else {
                 ++missing_mapping_count;
@@ -6658,6 +6722,8 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                                     static_cast<std::int64_t>(unique_type_lock_match_count));
         local_symbol_span.attribute("recode.decompiler.local_variable.unique_high_type_match_count",
                                     static_cast<std::int64_t>(unique_high_type_match_count));
+        local_symbol_span.attribute("recode.decompiler.local_variable.stack_type_sync_count",
+                                    static_cast<std::int64_t>(stack_type_sync_count));
         local_symbol_span.result("applied");
     }
     if (state_->context.prototypes) {
@@ -7319,7 +7385,7 @@ std::shared_ptr<const HighPcodeCache> Decompiler::deserialize_high_pcode_cache(s
                 detail::apply_provider_prototype(architecture, function_data, payload.function.name,
                                                  payload.root_prototype, state_->context,
                                                  state_->description.pointer_size, state_->type_cache,
-                                                 &state_->type_declarations);
+                                                 &state_->type_declarations, true);
             } else if (state_->context.prototypes != nullptr) {
                 const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
                 if (prototype)

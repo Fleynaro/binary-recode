@@ -583,10 +583,25 @@ public:
                                                : options.journal_mode == SqliteJournalMode::delete_ ? "delete" : "wal";
         const auto journal_mode =
             connection->query_text_rows("PRAGMA journal_mode=" + std::string{journal_name} + ";");
-        if (!journal_mode)
+        std::string effective_journal_mode;
+        if (journal_mode && journal_mode->size() == 1U && journal_mode->front().size() == 1U) {
+            effective_journal_mode = journal_mode->front().front();
+        } else if (!journal_mode && !location.in_memory && options.journal_mode == SqliteJournalMode::delete_) {
+            // Switching a legacy WAL projection to DELETE requires an exclusive journal transition. A concurrent
+            // snapshot reader can make that PRAGMA fail with SQLITE_LOCKED even though ordinary WAL access is safe;
+            // preserve the existing mode so opening the project does not fail. A later idle open may retry DELETE.
+            const auto existing_journal_mode = connection->query_text_rows("PRAGMA journal_mode;");
+            if (!existing_journal_mode || existing_journal_mode->size() != 1U ||
+                existing_journal_mode->front().size() != 1U || existing_journal_mode->front().front() != "wal")
+                return std::unexpected(journal_mode.error());
+            effective_journal_mode = existing_journal_mode->front().front();
+        } else if (!journal_mode) {
             return std::unexpected(journal_mode.error());
-        if (journal_mode->size() != 1U || journal_mode->front().size() != 1U ||
-            journal_mode->front().front() != expected_journal_mode)
+        }
+        const bool retained_existing_wal = !location.in_memory &&
+                                           options.journal_mode == SqliteJournalMode::delete_ &&
+                                           effective_journal_mode == "wal";
+        if (effective_journal_mode != expected_journal_mode && !retained_existing_wal)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, "SQLite could not enable the requested journal mode",
                 location.in_memory

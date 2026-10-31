@@ -191,6 +191,12 @@ public:
         }
         connection_ = std::move(*connection);
         project_ = project;
+        if (const auto settings = connection_->pragma_settings(); settings) {
+            span.attribute("recode.storage.sqlite.effective_journal_mode", settings->journal_mode);
+            span.attribute("recode.storage.sqlite.retained_wal_after_delete_request",
+                           connection_options_.journal_mode == SqliteJournalMode::delete_ &&
+                               settings->journal_mode == "wal");
+        }
         checkpoint_revision_ = core::Revision{0U};
         object_manifest_identity_ = empty_object_manifest_identity();
         const auto stored_schema_version = connection_->scalar_u64("PRAGMA user_version;");

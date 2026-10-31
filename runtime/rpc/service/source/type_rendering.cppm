@@ -9,10 +9,152 @@ export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 
+/// One parameter recovered from a generated C function declarator.
+struct ParsedSourceParameter final {
+    std::string name;
+    std::string type_spelling;
+};
+
 /// Provides stateless type-name and C++ declarator algorithms over caller-owned canonical descriptors.
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    /// Splits and parses a bounded parameter list while respecting nested declarators and array brackets.
+    ///
+    /// Generated decompiler source includes declarations such as `float4 value` and
+    /// `undefined1 (*matrix)[16]`. Splitting on every comma or taking the final whitespace token loses the
+    /// latter's parameter name and changes its type. This parser only extracts the name and preserves the
+    /// remaining type spelling; semantic type lookup remains the caller's responsibility.
+    /// @param parameters Text between a function declaration's outer parentheses.
+    /// @return Ordered named parameters, an empty vector for `void`, or no value for malformed declarations.
+    [[nodiscard]] static std::optional<std::vector<ParsedSourceParameter>> parse_source_parameters(
+        std::string_view parameters) {
+        const auto trim_view = [](std::string_view value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return std::string_view{};
+            return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1U);
+        };
+        const auto parse_parameter = [&](std::string_view declaration, std::size_t ordinal)
+            -> std::optional<ParsedSourceParameter> {
+            declaration = trim_view(declaration);
+            if (declaration.empty())
+                return std::nullopt;
+            if (declaration == "void")
+                return ParsedSourceParameter{};
+
+            // A pointer-to-array declarator puts its identifier inside `(*)`; remove only that identifier so
+            // `T (*name)[N]` remains `T (*)[N]` for the native type resolver.
+            for (std::size_t open = declaration.find('('); open != std::string_view::npos;
+                 open = declaration.find('(', open + 1U)) {
+                const auto close = declaration.find(')', open + 1U);
+                if (close == std::string_view::npos)
+                    return std::nullopt;
+                auto inner = trim_view(declaration.substr(open + 1U, close - open - 1U));
+                if (inner.empty() || inner.front() != '*')
+                    continue;
+                auto name_start = std::size_t{1};
+                while (name_start < inner.size() && std::isspace(static_cast<unsigned char>(inner[name_start])))
+                    ++name_start;
+                auto name_end = name_start;
+                if (name_end == inner.size() ||
+                    !(std::isalpha(static_cast<unsigned char>(inner[name_end])) || inner[name_end] == '_'))
+                    continue;
+                while (name_end < inner.size() &&
+                       (std::isalnum(static_cast<unsigned char>(inner[name_end])) || inner[name_end] == '_'))
+                    ++name_end;
+                if (!trim_view(inner.substr(name_end)).empty())
+                    continue;
+                std::string type_spelling;
+                type_spelling.reserve(declaration.size() - (name_end - name_start));
+                type_spelling.append(declaration.substr(0U, open + 1U));
+                type_spelling.append(inner.substr(0U, name_start));
+                type_spelling.append(inner.substr(name_end));
+                type_spelling.append(declaration.substr(close));
+                return ParsedSourceParameter{std::string{inner.substr(name_start, name_end - name_start)},
+                                             std::move(type_spelling)};
+            }
+
+            // Ordinary source declarations put the parameter identifier last. Accept only a whitespace-delimited
+            // trailing identifier, so an unnamed scalar type such as `uint32_t` remains a type spelling.
+            auto end = declaration.size();
+            while (end > 0U && std::isspace(static_cast<unsigned char>(declaration[end - 1U])))
+                --end;
+            auto begin = end;
+            while (begin > 0U &&
+                   (std::isalnum(static_cast<unsigned char>(declaration[begin - 1U])) || declaration[begin - 1U] == '_'))
+                --begin;
+            if (begin > 0U && end > begin && std::isspace(static_cast<unsigned char>(declaration[begin - 1U]))) {
+                const auto type = trim_view(declaration.substr(0U, begin));
+                if (!type.empty())
+                    return ParsedSourceParameter{std::string{declaration.substr(begin, end - begin)},
+                                                 std::string{type}};
+            }
+            return ParsedSourceParameter{"param_" + std::to_string(ordinal + 1U), std::string{declaration}};
+        };
+
+        std::vector<ParsedSourceParameter> result;
+        std::size_t segment_start{};
+        std::size_t parentheses{};
+        std::size_t brackets{};
+        std::size_t braces{};
+        const auto append_segment = [&](std::size_t end) -> bool {
+            const auto segment = trim_view(parameters.substr(segment_start, end - segment_start));
+            if (segment.empty())
+                return false;
+            auto parsed = parse_parameter(segment, result.size());
+            if (!parsed)
+                return false;
+            if (parsed->type_spelling.empty())
+                return true; // The sole `void` parameter means no parameters.
+            result.push_back(std::move(*parsed));
+            return true;
+        };
+
+        if (trim_view(parameters).empty())
+            return result;
+        for (std::size_t index = 0; index < parameters.size(); ++index) {
+            switch (parameters[index]) {
+                case '(':
+                    ++parentheses;
+                    break;
+                case ')':
+                    if (parentheses == 0U)
+                        return std::nullopt;
+                    --parentheses;
+                    break;
+                case '[':
+                    ++brackets;
+                    break;
+                case ']':
+                    if (brackets == 0U)
+                        return std::nullopt;
+                    --brackets;
+                    break;
+                case '{':
+                    ++braces;
+                    break;
+                case '}':
+                    if (braces == 0U)
+                        return std::nullopt;
+                    --braces;
+                    break;
+                case ',':
+                    if (parentheses == 0U && brackets == 0U && braces == 0U) {
+                        if (!append_segment(index))
+                            return std::nullopt;
+                        segment_start = index + 1U;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (parentheses != 0U || brackets != 0U || braces != 0U || !append_segment(parameters.size()))
+            return std::nullopt;
+        return result;
+    }
+
     /// Recognizes Ghidra's reserved NULL_DATATYPE_ID after it leaked into an older persisted GZF reference.
     /// @param id Canonical identity requested by a generated-source renderer.
     /// @return True only for the unsigned spelling of Ghidra's signed -1 null datatype sentinel.

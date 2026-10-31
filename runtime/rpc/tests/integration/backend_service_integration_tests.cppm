@@ -289,10 +289,14 @@ protected:
             });
             if (run != runs.at("runs").array().end()) {
                 const auto run_status = run->at("status").string();
-                if (run_status == "completed")
+                const auto task_status = status.at("status").string();
+                if (run_status == "completed" && task_status == "completed")
                     break;
                 if (run_status == "failed" || run_status == "cancelled" || run_status == "superseded")
                     throw std::runtime_error("Project-wide decompilation run failed: " + run->stringify());
+                if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")
+                    throw std::runtime_error("Project-wide decompilation task ended as " + task_status + ": " +
+                                             status.stringify());
             }
         }
         if (status.at("status").string() != "completed")
@@ -409,15 +413,21 @@ protected:
             if (latest != nullptr) {
                 const auto runs = service().handle(
                     "taskQueue/runs", object({{"taskId", latest->at("taskId")}, {"limit", std::int64_t{20}}}));
-                const auto run = std::ranges::find_if(runs.at("runs").array(), [&](const auto& candidate) {
+                // taskQueue/list intentionally omits currentRunId; taskQueue/runs is already ordered newest first.
+                const auto& run_history = runs.at("runs").array();
+                const auto run = std::ranges::find_if(run_history, [&](const auto& candidate) {
                     return candidate.at("runId").integer() > previous_run_id;
                 });
-                if (run != runs.at("runs").array().end()) {
+                if (run != run_history.end()) {
                     const auto status = run->at("status").string();
-                    if (status == "completed")
+                    const auto task_status = latest->at("status").string();
+                    if (status == "completed" && task_status == "completed")
                         return *latest;
                     if (status == "failed" || status == "cancelled" || status == "superseded")
                         throw std::runtime_error("Dependent source run ended as " + status + ": " + run->stringify());
+                    if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")
+                        throw std::runtime_error("Dependent source task ended as " + task_status + ": " +
+                                                 latest->stringify());
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{25});

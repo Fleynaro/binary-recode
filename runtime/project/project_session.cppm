@@ -3588,11 +3588,11 @@ private:
                                static_cast<std::int64_t>(work->pending_functions));
                 if (work->pending_functions != 0U) {
                     span.result("scan_complete_with_incomplete_functions");
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Project-wide scan finished with " + std::to_string(work->pending_functions) +
-                            " functions still missing current generated source; inspect their function task history and "
-                            "restart to retry only incomplete functions."));
+                    // Child decompilations have already reached terminal queue states. Keep their individual failures
+                    // visible in task history, but complete the coordinator so the all-functions run does not become
+                    // a failure just because one function needs another attempt. The existing start operation scans
+                    // only pending functions on its next run and restarts their terminal child tasks.
+                    return task_queue::TaskHandlerResult{"scan_complete_with_incomplete_functions", false};
                 }
                 span.result("complete");
                 return task_queue::TaskHandlerResult{"all_internal_functions_materialized", false};
@@ -3831,9 +3831,11 @@ private:
                                             selected_ranges.size() == 1U &&
                                             selected_ranges.front().start == selected_function.key.entry &&
                                             selected_ranges.front().end == selected_function.key.entry;
+        std::optional<std::uint64_t> overlapping_migrated_body_end_exclusive;
         if (migrated_one_byte_body && !query_snapshot->instruction_at(selected_function.key.entry)) {
-            // GZF keeps executable bytes even when Ghidra saved no listing row; admit a one-byte instruction such as
-            // RET, and classify only opcodes whose decoded length cannot fit the authoritative imported body.
+            // GZF can preserve a one-byte formal range for an entry whose x86 instruction overlaps the next exact
+            // function entry. Keep ordinary one-byte instructions eligible and only consider a bounded adjacent
+            // body when the entry decode proves that the imported range truncates an instruction.
             bool decoded_instruction_exceeds_body{};
             if (image_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
                 const auto region = image_->region_at(selected_function.key.entry);
@@ -3853,10 +3855,29 @@ private:
                                                                      std::move(context)};
                         const auto decoded = decoder_->decode(request);
                         decoded_instruction_exceeds_body = decoded && decoded->length > 1U;
+                        if (decoded_instruction_exceeds_body &&
+                            selected_function.key.entry.offset < std::numeric_limits<std::uint64_t>::max()) {
+                            const std::uint64_t adjacent_entry_offset = selected_function.key.entry.offset + 1U;
+                            const auto adjacent = query_snapshot->function_at(
+                                core::Address{selected_function.key.entry.space, adjacent_entry_offset});
+                            if (adjacent)
+                                overlapping_migrated_body_end_exclusive =
+                                    decompiler_service::migrated_overlapping_entry_body_end(
+                                        selected_function, *adjacent, decoded->length, region->range.end.offset);
+                        }
                     }
                 }
             }
-            if (decoded_instruction_exceeds_body) {
+            span.attribute("recode.task.migrated_entry_instruction_overrun",
+                           decoded_instruction_exceeds_body);
+            span.attribute("recode.task.migrated_entry_overlap_recovered",
+                           overlapping_migrated_body_end_exclusive.has_value());
+            if (overlapping_migrated_body_end_exclusive) {
+                span.attribute("recode.task.migrated_entry_overlap_body_bytes",
+                               static_cast<std::int64_t>(*overlapping_migrated_body_end_exclusive -
+                                                         selected_function.key.entry.offset));
+            }
+            if (decoded_instruction_exceeds_body && !overlapping_migrated_body_end_exclusive) {
                 constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
                 const auto completed = dependency_index_->complete_no_code_task(
                     static_cast<std::uint64_t>(task.task_id), static_cast<std::uint64_t>(task.active_run_id),
@@ -3953,10 +3974,23 @@ private:
 
         core::contracts::DecompileRequest request;
         request.function = selected->value();
+        if (overlapping_migrated_body_end_exclusive) {
+            // Preserve the imported fingerprint and publication identity, but let the native decoder follow the
+            // exact adjacent function body that Ghidra uses to complete this overlapping entry instruction.
+            request.function.body = core::AddressRangeSet{};
+            request.function.body.add(core::AddressRange{
+                request.function.key.entry,
+                core::Address{request.function.key.entry.space, *overlapping_migrated_body_end_exclusive - 1U}});
+            request.function.instruction_starts.clear();
+            request.function.blocks.clear();
+            span.attribute("recode.task.migrated_entry_overlap_native_range_end_exclusive",
+                           static_cast<std::int64_t>(*overlapping_migrated_body_end_exclusive));
+        }
         request.read_revision = query_snapshot->current_revision();
         request.providers = core::contracts::ProviderContext{
             std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
             image_, query_snapshot, architecture_};
+        request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
         span.attribute("recode.task.input_prepare_elapsed_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - handler_started_at)
@@ -4481,6 +4515,7 @@ public:
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
                                              image_, query_snapshot, architecture_};
+        request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", core::format_address(current->key.entry));

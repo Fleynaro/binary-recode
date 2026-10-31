@@ -2236,6 +2236,15 @@ private:
         // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
         config.defer_task_dispatch_until_callbacks_registered = true;
         config.publish_decompilation_source_files = true;
+        // Signature recovery is a single exact artifact read used only by direct-tail ABI forwarding. Disallowing
+        // source reconstruction keeps queue preparation bounded and prevents nested decompilation work.
+        config.recover_existing_function_signature =
+            [this](const core::FunctionSnapshot& function,
+                   std::shared_ptr<const core::contracts::IProjectQuery> project_query) {
+                // Decompiler call-site recovery runs across many functions in large projects. Reuse any existing
+                // metadata cache entry, but do not retain every newly touched callee ABI in a project-sized map.
+                return source_rpc_.recoverable_function_signature(function, std::move(project_query), false, false);
+            };
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
@@ -2257,7 +2266,9 @@ private:
                 project_state_.analyzed = project_state_.descriptor.analysisComplete;
             } else {
                 query_state_.preferred_image_base = loaded->preferred_image_base;
-                project_state_.analyzed = migrated_project && project_state_.descriptor.analysisComplete;
+                // A persisted descriptor records completion for both imported and ordinary PE projects. Preserve that
+                // durable state so reopening does not need a project-wide analysis pass merely to restore readiness.
+                project_state_.analyzed = project_state_.descriptor.analysisComplete;
                 if (!migrated_project)
                     ensure_builtin_type_projection();
             }
@@ -2304,9 +2315,10 @@ private:
         project_state_.facade->set_generated_project_headers_publisher(
             [this] { return source_rpc_.publish_project_headers(); });
         write_descriptor();
-        if (project_state_.descriptor.analysisComplete && !migrated_project)
-            run_native_analysis();
-        else if (!project_state_.descriptor.fixtureProfile.empty()) {
+        // A persisted analysisComplete flag restores project readiness; it is not a request to re-run every analyzer
+        // over the entire event history on each open. The PE load events above are delivered through the bounded
+        // automatic-analysis delta queue when enabled, and users can request a new full profile through analysis/start.
+        if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
             project_state_.facade->enable_automatic_analysis();
         }

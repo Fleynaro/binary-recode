@@ -60,34 +60,41 @@ The input must exist and have the `.exe` extension. `--report-name` accepts one
 valid Windows folder name, without a path. If neither destination option is
 provided, the script uses `data/report/analyzers_integration`.
 
-## Compare GTA V generated source with the Ghidra reports
+## Compare generated source with Ghidra reports
 
-[`data/compare_gta5_decompilation.py`](data/compare_gta5_decompilation.py)
-streams matching `FUN_<address>.md` and `recode/functions/FUN_<address>/` pairs.
-It normalizes sized type aliases, parameter and compiler-temporary names,
-stack-slot names, ABI qualifiers, comments, and preprocessor boilerplate, then
-reports a graded structural and control-flow/operator similarity score. It also
-reports a separate local-name identity score so hiding compiler-generated names
-does not conceal variable-renaming differences. It can write one JSONL result per
-report without retaining the project-wide source set in memory. Start with a
-single function to inspect a mismatch:
+[`data/compare_decompilation.py`](data/compare_decompilation.py) is a
+binary-agnostic comparator for generated C++ functions and Ghidra's
+`FUN_<address>.md` reports. It extracts the fenced C body, strips comments and
+preprocessor boilerplate, and normalizes common type aliases such as `uint1`,
+`int4`, and Ghidra's sized types. Parameter and compiler-temporary names are
+normalized for structural scoring; a separate name-identity score preserves
+visibility into renaming differences. Additional field-layout, vector-lane,
+aggregate-copy, and thunk normalizations are conservative and run only when
+their evidence is present in both sources.
+
+The primary percentage combines normalized token-order similarity (80%) and
+control-flow/operator similarity (20%). A fast shingle-based full scan finds
+large mismatches; `--precise` runs full token alignment for a single function
+or bounded address list. Missing sources and oracle failures are statuses,
+not ordinary scores. Similarity is a source-shape signal rather than proof of
+equivalent behavior, so use the token diff and secondary scores to triage low
+results before changing the decompiler.
+
+The report root is explicitly supplied and may contain report files in nested
+directories. The generated-source root follows ReCode's publication layout:
+`functions/FUN_<address>/FUN_<address>.cpp`. The scanner indexes generated
+basenames and reads one report/source pair at a time, rather than retaining all
+function bodies in memory. Full documentation and commands are in
+[`data/README.md`](data/README.md).
+
+Compare one function:
 
 ```bat
-python tests\ghidra_analysis_oracle\data\compare_gta5_decompilation.py --reports-root tests\ghidra_analysis_oracle\data\report\gta5 --source-root C:\gta5-project\recode --address 0x140001938
+python tests\ghidra_analysis_oracle\data\compare_decompilation.py --reports-root C:\analysis\sample\reports --source-root C:\analysis\sample\generated --address 0x140001938
 ```
 
-Run the full score pass after GTA V source generation completes:
-
-```bat
-python tests\ghidra_analysis_oracle\data\compare_gta5_decompilation.py --reports-root tests\ghidra_analysis_oracle\data\report\gta5 --source-root C:\gta5-project\recode --output-jsonl C:\Temp\gta5-decompilation-ghidra-scores.jsonl
-```
-
-Low scores identify candidates for behavioral review; the score is not a proof
-of semantic equivalence. `--top` controls the number of lowest-scoring matches
-retained, and `--show-diff` limits the short diffs printed for that group.
-Project-wide scans print a bounded progress line to stderr every 2,500 reports;
-use `--progress-every 0` to disable it. The final summary includes elapsed time
-and scan throughput.
+For a bounded candidate list, use `--addresses-file` and optionally `--precise`;
+for a full scan, add `--output-jsonl` to stream per-function scores to a file.
 
 ## Export from an already-open Ghidra MCP program
 

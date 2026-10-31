@@ -651,7 +651,10 @@ public:
                     "input_fingerprint=CASE WHEN requested_revision<=CAST(? AS INTEGER) THEN ? ELSE input_fingerprint END, "
                     "requested_revision=MAX(requested_revision,CAST(? AS INTEGER)),priority=MIN(priority,CAST(? AS INTEGER)), "
                     "gate_batch_id=CASE WHEN ?<>'' AND requested_revision<=CAST(? AS INTEGER) THEN ? ELSE gate_batch_id END, "
-                    "current_run_id=?,paused=?,parent_task_id=COALESCE(NULLIF(?,''),parent_task_id),"
+                    "current_run_id=?,paused=?,parent_task_id=COALESCE(NULLIF(?,''),CASE WHEN "
+                    "runtime_tasks.parent_task_id IS NOT NULL AND EXISTS(SELECT 1 FROM runtime_tasks parent "
+                    "WHERE parent.task_id=runtime_tasks.parent_task_id AND parent.status IN "
+                    "('cancelled','failed','superseded')) THEN NULL ELSE runtime_tasks.parent_task_id END),"
                     "persistent=MAX(persistent,?), "
                     "operation_id=CASE WHEN ?<>'' THEN ? ELSE operation_id END, "
                     "traceparent=CASE WHEN ?<>'' THEN ? ELSE traceparent END,updated_at_ms=?,status=? WHERE task_id=?;",
@@ -1722,7 +1725,10 @@ public:
                 "active_run_id=CASE WHEN ?='1' THEN active_run_id ELSE 0 END,attempt_count=0,"
                 "retry_at_ms=NULL,completed_at_ms=NULL,result_key='',last_error='',progress_completed=0,"
                 "progress_total=0,updated_at_ms=?,"
-                "operation_id=?,traceparent=? WHERE task_id=?;",
+                "operation_id=?,traceparent=?,parent_task_id=CASE WHEN runtime_tasks.parent_task_id IS NOT NULL AND "
+                "EXISTS(SELECT 1 FROM runtime_tasks parent WHERE parent.task_id=runtime_tasks.parent_task_id AND "
+                "parent.status IN ('cancelled','failed','superseded')) THEN NULL ELSE runtime_tasks.parent_task_id END "
+                "WHERE task_id=?;",
                 std::array<std::string, 8>{request.payload_json, has_active_worker ? "running" : "pending",
                                            std::to_string(run->run_id), has_active_worker ? "1" : "0", now,
                                            run->operation_id, run->traceparent, std::to_string(task_id)});
@@ -2237,6 +2243,9 @@ private:
                 "cancelled_count INTEGER NOT NULL DEFAULT 0 CHECK(cancelled_count>=0),"
                 "superseded_count INTEGER NOT NULL DEFAULT 0 CHECK(superseded_count>=0),"
                 "paused_count INTEGER NOT NULL DEFAULT 0 CHECK(paused_count>=0));"
+                // A lower schema marker can be restored while an earlier version-7 table survives. Rebuild these
+                // derived counters transactionally so the migration remains safe to replay.
+                "DELETE FROM runtime_task_queue_counts;"
                 "INSERT INTO runtime_task_queue_counts(queue_name,pending_count,running_count,retry_wait_count,"
                 "completed_count,failed_count,cancelled_count,superseded_count,paused_count) "
                 "SELECT queue_name,"

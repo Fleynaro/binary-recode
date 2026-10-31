@@ -669,6 +669,91 @@ TEST(RuntimeTaskQueue, RestartCompletedTaskCreatesRunWithoutCreatingTaskRow) {
     EXPECT_EQ(tasks->size(), 1U);
 }
 
+/// Verifies a targeted requeue can recover a child whose owning coordinator has already reached a terminal error.
+TEST(RuntimeTaskQueue, TargetedRequeueDetachesFromTerminalParent) {
+    ScopedTaskQueueDirectory directory{"terminal-parent-requeue"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const task_queue::TaskRequest parent_request{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_all_functions",
+        .deduplication_key = "all-internal-functions",
+        .payload_json = "{}",
+        .requested_revision = 1U,
+        .priority = 10,
+        .parameters_json = R"({"scope":"all"})",
+        .persistent = true,
+    };
+    const auto parent = (*store)->enqueue_page(std::span{&parent_request, 1U});
+    ASSERT_TRUE(parent) << (parent ? "" : parent.error().message);
+    const auto claimed_parent = (*store)->claim_next("decompilation", "parent-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed_parent) << (claimed_parent ? "" : claimed_parent.error().message);
+    ASSERT_TRUE(claimed_parent->has_value());
+    ASSERT_TRUE((*store)->fail(parent->front().task_id, claimed_parent->value().active_run_id, "parent-worker",
+                               "bounded parent failure", false, 1U, std::chrono::milliseconds::zero()));
+
+    task_queue::TaskRequest standalone_refresh{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-targeted-a",
+        .function_identity = "function-targeted-a",
+        .payload_json = R"({"functionId":"function-targeted-a","republishGeneratedSource":true})",
+        .input_fingerprint = "same-input",
+        .requested_revision = 1U,
+        .priority = 0,
+        .parameters_json = R"({"functionId":"function-targeted-a"})",
+        .parent_task_id = parent->front().task_id,
+        .restart_if_terminal = true,
+    };
+    const auto child = (*store)->enqueue_page(std::span{&standalone_refresh, 1U});
+    ASSERT_TRUE(child) << (child ? "" : child.error().message);
+    ASSERT_EQ(child->size(), 1U);
+    const auto blocked_child = (*store)->claim_next("decompilation", "targeted-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(blocked_child) << (blocked_child ? "" : blocked_child.error().message);
+    EXPECT_FALSE(blocked_child->has_value());
+
+    standalone_refresh.parent_task_id.reset();
+    const auto requeued = (*store)->enqueue_page(std::span{&standalone_refresh, 1U});
+    ASSERT_TRUE(requeued) << (requeued ? "" : requeued.error().message);
+    ASSERT_EQ(requeued->size(), 1U);
+    EXPECT_EQ(requeued->front().task_id, child->front().task_id);
+    const auto detached_child = (*store)->read_task(child->front().task_id);
+    ASSERT_TRUE(detached_child) << (detached_child ? "" : detached_child.error().message);
+    EXPECT_FALSE(detached_child->parent_task_id.has_value());
+    const auto claimable_child = (*store)->claim_next("decompilation", "targeted-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimable_child) << (claimable_child ? "" : claimable_child.error().message);
+    ASSERT_TRUE(claimable_child->has_value());
+    EXPECT_EQ(claimable_child->value().task_id, child->front().task_id);
+    ASSERT_TRUE((*store)->complete(child->front().task_id, claimable_child->value().active_run_id,
+                                   "targeted-worker", "source:targeted-a"));
+
+    const task_queue::TaskRequest child_to_restart{
+        .queue_name = "decompilation",
+        .task_kind = "decompile_function",
+        .deduplication_key = "function-targeted-b",
+        .function_identity = "function-targeted-b",
+        .payload_json = R"({"functionId":"function-targeted-b"})",
+        .input_fingerprint = "same-input",
+        .requested_revision = 1U,
+        .priority = 10,
+        .parameters_json = R"({"functionId":"function-targeted-b"})",
+        .parent_task_id = parent->front().task_id,
+    };
+    const auto second_child = (*store)->enqueue_page(std::span{&child_to_restart, 1U});
+    ASSERT_TRUE(second_child) << (second_child ? "" : second_child.error().message);
+    ASSERT_EQ(second_child->size(), 1U);
+    const auto restarted = (*store)->control_task(second_child->front().task_id,
+                                                   task_queue::TaskControlAction::restart);
+    ASSERT_TRUE(restarted) << (restarted ? "" : restarted.error().message);
+    EXPECT_FALSE(restarted->parent_task_id.has_value());
+    const auto restarted_claim = (*store)->claim_next("decompilation", "targeted-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(restarted_claim) << (restarted_claim ? "" : restarted_claim.error().message);
+    ASSERT_TRUE(restarted_claim->has_value());
+    EXPECT_EQ(restarted_claim->value().task_id, second_child->front().task_id);
+}
+
 /// Verifies v1 sidecars migrate in place and the queue revision advances for each durable task lifecycle change.
 TEST(RuntimeTaskQueue, QueueRevisionMigratesAndTracksTaskTransitions) {
     ScopedTaskQueueDirectory directory{"revision-migration"};
@@ -753,7 +838,7 @@ TEST(RuntimeTaskQueue, LegacyV4SidecarMigratesTaskHierarchyColumnsInPlace) {
         "SELECT version FROM runtime_schema_versions WHERE component='task_queue';");
     ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
     ASSERT_EQ(schema_version->size(), 1U);
-    EXPECT_EQ(schema_version->front().front(), "6");
+    EXPECT_EQ(schema_version->front().front(), "7");
 }
 
 /// Verifies an existing run-history table from before retry deadlines is upgraded in place.

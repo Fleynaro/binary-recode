@@ -575,13 +575,11 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     EXPECT_EQ(field_symbol.at("entityType").string(), "field");
     EXPECT_EQ(field_symbol.at("fieldId").string(), "field.rpc.damage.ped.18");
 
-    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                    .count();
+    const auto previous_function_source_run_id = latest_function_source_run_id(function_id);
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", "field.rpc.damage.ped.18"}, {"newName", "index"}}));
     EXPECT_EQ(renamed.at("entityId").string(), "field.rpc.damage.ped.18");
-    static_cast<void>(wait_for_function_source_task_after(function_id, rename_requested_after_unix_ms));
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_function_source_run_id));
     const auto renamed_source = read_source();
     EXPECT_NE(renamed_source.find("index"), std::string::npos) << renamed_source;
     EXPECT_EQ(renamed_source.find("field_0x18"), std::string::npos) << renamed_source;

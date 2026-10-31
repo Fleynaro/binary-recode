@@ -531,37 +531,84 @@ public:
                 const bool is_parameter_comment = id.starts_with(parameter_prefix);
                 if (!is_function_comment && !is_parameter_comment)
                     continue;
-                auto signature = function.signature;
-                if (!signature) {
-                    const auto artifact = context.generated_function_artifact(function);
-                    if (artifact && !artifact->source.empty())
-                        signature = context.function_signature_for_source(function, artifact->source);
-                }
-                if (!signature)
-                    throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
-                if (is_function_comment) {
-                    signature->comment = comment;
-                } else {
+                std::optional<std::size_t> parameter_ordinal;
+                if (is_parameter_comment) {
                     const auto ordinal_text = std::string_view{id}.substr(parameter_prefix.size());
                     std::size_t ordinal{};
                     const auto [end, error] =
                         std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
                     if (error != std::errc{} || end != ordinal_text.data() + ordinal_text.size())
                         throw RpcError{-32602, "Function parameter symbol ID has an invalid ordinal: " + id};
-                    if (ordinal >= signature->parameters.size())
-                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
-                    signature->parameters[ordinal].comment = comment;
+                    parameter_ordinal = ordinal;
                 }
-                const core::contracts::CommandRequest request{
+                const auto recover_signature = [&](const core::FunctionSnapshot& candidate) {
+                    auto signature = candidate.signature;
+                    if (!signature) {
+                        const auto artifact = context.generated_function_artifact(candidate);
+                        if (artifact && !artifact->source.empty())
+                            signature = context.function_signature_for_source(candidate, artifact->source);
+                    }
+                    return signature;
+                };
+                const auto apply_comment = [&](core::FunctionSignature& signature) {
+                    if (is_function_comment) {
+                        signature.comment = comment;
+                        return;
+                    }
+                    if (*parameter_ordinal >= signature.parameters.size())
+                        throw RpcError{-32602, "Function parameter ordinal is outside the recovered signature: " + id};
+                    signature.parameters[*parameter_ordinal].comment = comment;
+                };
+
+                auto signature = recover_signature(function);
+                if (!signature)
+                    throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
+                apply_comment(*signature);
+                const auto initial_query = context.facade->query();
+                if (!initial_query)
+                    throw RpcError{-32001, "No project is open"};
+                core::contracts::CommandRequest request{
                     core::CommandId{"rpc-set-function-comment-" + id + "-" + std::to_string(context.source_version())},
                     core::ProjectId{context.project_id},
                     core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
                     std::nullopt,
-                    context.facade->query()->current_revision(),
+                    initial_query->current_revision(),
                     core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
-                const auto committed = context.facade->execute(request);
+                auto committed = context.facade->execute(request);
+                constexpr std::size_t maximum_revision_conflict_retries = 40U;
+                std::size_t revision_conflict_retries{};
+                while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
+                       committed.error().message.find("Project revision changed before commit") != std::string::npos) {
+                    ++revision_conflict_retries;
+                    telemetry::log(
+                        telemetry::Severity::debug, "rpc",
+                        "Retrying function comment assignment after a concurrent project revision change",
+                        std::array{telemetry::Field{"recode.rpc.method", std::string{"source/setComment"}},
+                                   telemetry::Field{"recode.rpc.revision_conflict_retry",
+                                                    static_cast<std::int64_t>(revision_conflict_retries)}});
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    const auto live_query = context.facade->query();
+                    const auto pinned_query = live_query ? live_query->pinned_snapshot() : nullptr;
+                    if (!pinned_query)
+                        throw RpcError{-32001, "The project query is unavailable while retrying the function comment"};
+                    auto projected = pinned_query->function_by_identity(function_id);
+                    if (!projected)
+                        throw RpcError{-32001, "Function comment target could not be refreshed: " +
+                                                   projected.error().message};
+                    if (!projected->has_value())
+                        throw RpcError{-32001, "Function comment target disappeared during the update: " + function_id};
+                    auto current_function = std::move(projected->value());
+                    auto current_signature = recover_signature(current_function);
+                    if (!current_signature)
+                        throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
+                    apply_comment(*current_signature);
+                    request.expected_revision = pinned_query->current_revision();
+                    request.payload = core::contracts::AssignFunctionSignature{
+                        current_function.key, std::move(*current_signature)};
+                    committed = context.facade->execute(request);
+                }
                 if (!committed)
-                    throw RpcError{-32602, committed.error().message};
+                    throw RpcError{-32001, committed.error().message};
                 if (committed->status != core::contracts::CommandStatus::completed)
                     throw RpcError{-32001, "Function comment assignment did not complete"};
                 // Function and parameter comments change one prototype snapshot only.

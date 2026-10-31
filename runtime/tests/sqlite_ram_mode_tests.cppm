@@ -147,6 +147,47 @@ TEST(SqliteProjectionJournalModeTest, KeepsMigratedProjectionOutOfWalAcrossReope
     EXPECT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Keeps an existing WAL projection usable when a pinned reader blocks its requested DELETE-mode transition.
+/// The open falls back to the current WAL mode; the next idle open can retry the migration preference.
+TEST(SqliteProjectionJournalModeTest, KeepsWalWhenActiveReaderBlocksDeleteTransition) {
+    const auto directory = temporary_project_path("sqlite-delete-transition-reader");
+    const auto database_path = directory / "projection.sqlite";
+
+    auto writer = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    ASSERT_TRUE((*writer)->execute("CREATE TABLE transition_probe(value INTEGER NOT NULL);"));
+    ASSERT_TRUE((*writer)->execute("INSERT INTO transition_probe(value) VALUES(42);"));
+
+    auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader) << (reader ? "" : reader.error().message);
+    ASSERT_TRUE((*reader)->execute("BEGIN;"));
+    const auto pinned_value = (*reader)->scalar_u64("SELECT value FROM transition_probe;");
+    ASSERT_TRUE(pinned_value) << (pinned_value ? "" : pinned_value.error().message);
+    EXPECT_EQ(*pinned_value, 42U);
+    writer->reset();
+
+    storage::SqliteConnectionOptions delete_options;
+    delete_options.journal_mode = storage::SqliteJournalMode::delete_;
+    delete_options.busy_timeout = std::chrono::milliseconds{100};
+    auto reopened = storage::SqliteConnection::open(database_path, delete_options);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto settings = (*reopened)->pragma_settings();
+    ASSERT_TRUE(settings) << (settings ? "" : settings.error().message);
+    EXPECT_EQ(settings->journal_mode, "wal");
+    const auto reopened_value = (*reopened)->scalar_u64("SELECT value FROM transition_probe;");
+    ASSERT_TRUE(reopened_value) << (reopened_value ? "" : reopened_value.error().message);
+    EXPECT_EQ(*reopened_value, 42U);
+    const auto still_pinned_value = (*reader)->scalar_u64("SELECT value FROM transition_probe;");
+    ASSERT_TRUE(still_pinned_value) << (still_pinned_value ? "" : still_pinned_value.error().message);
+    EXPECT_EQ(*still_pinned_value, 42U);
+
+    reopened->reset();
+    reader->reset();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies named in-memory readers share projection rows and serialize writer transactions behind pinned snapshots.
 /// The gate avoids SQLite shared-cache table-lock errors while preserving immutable reader visibility.
 TEST(SqliteMemoryProjectionTest, SharesRowsAndWaitsForPinnedReaderBeforeWriting) {

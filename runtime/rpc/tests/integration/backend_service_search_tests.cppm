@@ -36,6 +36,8 @@ namespace telemetry = recode::observability::telemetry;
 TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEntityTimestamps) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
+    // Keep snapshots opened by prior background source work out of this per-request pin-count assertion.
+    wait_for_background_decompilation_to_drain();
     telemetry::SpanCaptureScope captured_spans;
     const auto response = service().handle(
         "search/global", object({{"query", ""}, {"filter", "functions"}, {"requestId", "rpc-pinned-search"}}));
@@ -44,16 +46,16 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
-    // SQLite ranks all matching functions by its current-event index, so the RPC hydrates only one bounded page.
+    // SQLite ranks matching functions on the request's one current-event index and hydrates one bounded page.
     EXPECT_EQ(snapshot_count, 1U);
     const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.function_text_search";
     });
     EXPECT_EQ(function_search_count, 1U);
+    // Imports and exports share the function result group, but SQLite still selects them without enumerating symbols.
     const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.symbol_text_search";
     });
-    // Imports and exports share the function result group, but SQLite still selects them without enumerating symbols.
     EXPECT_EQ(symbol_search_count, 1U);
     const auto function_search = std::ranges::find(captured_spans.spans(),
                                                    "storage.sqlite_entity_query.function_text_search",

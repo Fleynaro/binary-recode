@@ -20,6 +20,36 @@ namespace rpc_service = recode::runtime::rpc::service;
 
 namespace {
 
+/// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
+TEST(RuntimeRpcTypeRendering, ParsesNestedSourcePrototypeParameters) {
+    const auto parsed = source::TypeRendering::parse_source_parameters(
+        "int8 param_1, float4 param_2, undefined1 (*param_3) [16], uint64 param_4");
+
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), 4U);
+    EXPECT_EQ((*parsed)[0].name, "param_1");
+    EXPECT_EQ((*parsed)[0].type_spelling, "int8");
+    EXPECT_EQ((*parsed)[1].name, "param_2");
+    EXPECT_EQ((*parsed)[1].type_spelling, "float4");
+    EXPECT_EQ((*parsed)[2].name, "param_3");
+    EXPECT_EQ((*parsed)[2].type_spelling, "undefined1 (*) [16]");
+    EXPECT_EQ((*parsed)[3].name, "param_4");
+    EXPECT_EQ((*parsed)[3].type_spelling, "uint64");
+}
+
+/// Verifies empty and void declarations remain empty while malformed nesting is rejected.
+TEST(RuntimeRpcTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMalformedNesting) {
+    const auto empty = source::TypeRendering::parse_source_parameters("");
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_TRUE(empty->empty());
+
+    const auto void_parameter = source::TypeRendering::parse_source_parameters("void");
+    ASSERT_TRUE(void_parameter.has_value());
+    EXPECT_TRUE(void_parameter->empty());
+
+    EXPECT_FALSE(source::TypeRendering::parse_source_parameters("int8 param_1, float4 (*param_2 [16]"));
+}
+
 /// Verifies pure type rendering preserves pointer/array binding and frontend kind aliases with cyclic-safe lookup.
 TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
