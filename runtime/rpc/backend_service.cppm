@@ -4220,9 +4220,9 @@ private:
     void decorate_listing_data_entries(JsonValue& response,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) {
+        auto& entries = response.at("entries").array();
         if (!project_query || !type_query)
             return;
-        auto& entries = response.at("entries").array();
         std::vector<core::Address> requested_addresses;
         requested_addresses.reserve(entries.size());
         for (const auto& entry : entries) {
@@ -4380,6 +4380,15 @@ private:
                 fields["symbolName"] = symbol_name;
             if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
                 fields["eolComment"] = symbol_name;
+            // A persisted string object can begin as an unknown-byte row and become typed here. Preserve the
+            // DataEntry contract before zero-sized or otherwise unreadable types take an early exit below.
+            const auto* current_children = entry.find("children");
+            if (current_children == nullptr || !current_children->is_array())
+                fields["children"] = JsonValue{JsonValue::Array{}};
+            if (fields.find("childrenTruncated") == fields.end())
+                fields["childrenTruncated"] = JsonValue{false};
+            if (fields.find("expandable") == fields.end())
+                fields["expandable"] = JsonValue{false};
             if (type->size == 0U) {
                 // Imported GZF pointers can keep size zero when the archive says the length is dynamic. Preserve
                 // their semantic label even though this row cannot expand into a sized memory object.
@@ -4628,6 +4637,21 @@ private:
         // Keep row ordering and object selection pinned while resolving those type identities through the live catalog.
         const auto type_query = live_query ? live_query : project_query;
         auto response = listing_rpc_service(project_query).listing_range(params);
+        for (auto& entry : response.at("entries").array()) {
+            const auto* kind = entry.find("kind");
+            if (kind == nullptr || !kind->is_string() || kind->string() != "data")
+                continue;
+            // Keep every DataEntry within its wire contract even when type snapshots are not available yet or its
+            // type has no readable backing range. These rows still render, so child arrays must always be present.
+            auto& fields = entry.object();
+            const auto* children = entry.find("children");
+            if (children == nullptr || !children->is_array())
+                fields["children"] = JsonValue{JsonValue::Array{}};
+            if (fields.find("childrenTruncated") == fields.end())
+                fields["childrenTruncated"] = JsonValue{false};
+            if (fields.find("expandable") == fields.end())
+                fields["expandable"] = JsonValue{false};
+        }
         decorate_listing_data_entries(response, project_query, type_query);
         const auto* session_parameter = params.find("debugSessionId");
         if (session_parameter == nullptr)
