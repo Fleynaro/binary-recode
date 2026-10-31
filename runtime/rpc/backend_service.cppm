@@ -4085,7 +4085,7 @@ private:
         const auto element = type_query->data_type(type->element_type);
         if (!element || element->size == 0U)
             return fields;
-        const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 64U});
+        const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 128U});
         fields.reserve(count);
         for (std::size_t index{}; index < count; ++index) {
             --remaining_nodes;
@@ -4128,8 +4128,7 @@ private:
                                         : type->kind == core::DataTypeKind::array
                                               ? static_cast<std::size_t>(type->element_count)
                                               : 0U;
-        return expected_count > rendered_count || (depth >= 8U && expected_count > 0U) ||
-               (type->kind == core::DataTypeKind::array && rendered_count > 64U);
+        return expected_count > rendered_count || (depth >= 8U && expected_count > 0U);
     }
 
     /// Formats a static field value while recognizing character arrays and printable magic signatures.
@@ -4298,6 +4297,7 @@ private:
 
             std::string type_id;
             std::string symbol_name;
+            std::string declaration_global_id;
             const source::GeneratedGlobalSymbol* generated_global{};
             // The raw Listing row carries the symbol's display name in value; preserve it before typed-data
             // decoding replaces value with the concrete static value (for example, "false").
@@ -4332,8 +4332,14 @@ private:
                      candidate.source == core::SymbolSource::import) ||
                     candidate.kind == core::SymbolKind::function)
                     continue;
-                if (symbol_name.empty() && candidate.kind == core::SymbolKind::data)
+                if (candidate.kind == core::SymbolKind::data && symbol_name.empty())
                     symbol_name = candidate.name;
+                // GZF may import an untyped global as LABEL, while generated default.h still has its Symbols:<id>
+                // marker. Match both named data symbols and labels so Listing can route the click to that marker.
+                if (declaration_global_id.empty() && !symbol_name.empty() &&
+                    (candidate.kind == core::SymbolKind::data || candidate.kind == core::SymbolKind::label) &&
+                    candidate.name == symbol_name)
+                    declaration_global_id = candidate.id.value();
                 if (data_object == nullptr && type_id.empty() && candidate.data_type)
                     type_id = candidate.data_type->value();
             }
@@ -4343,6 +4349,22 @@ private:
                 type_id = generated_global->type_id;
             if (symbol_name.empty() && generated_global != nullptr)
                 symbol_name = generated_global->name;
+            if (declaration_global_id.empty() && generated_global != nullptr &&
+                (symbol_name.empty() || symbol_name == generated_global->name))
+                declaration_global_id = generated_global->id;
+            // Typed imported globals can have no symbol-index row or generated-source catalog entry. Their Listing
+            // row ID still preserves the source identity as "data.Symbols:<id>"; strip the row-kind prefix to get
+            // the canonical marker consumed by Global Search in globals/default.h.
+            if (declaration_global_id.empty() && !symbol_name.empty()) {
+                if (const auto* listing_id = entry.find("id"); listing_id != nullptr && listing_id->is_string()) {
+                    std::string_view global_id = listing_id->string();
+                    constexpr std::string_view data_prefix{"data."};
+                    if (global_id.starts_with(data_prefix))
+                        global_id.remove_prefix(data_prefix.size());
+                    if (global_id.starts_with("Symbols:"))
+                        declaration_global_id = global_id;
+                }
+            }
             // Some imported LABEL-backed DataObject records intentionally have no type, while Listing derives a
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
             if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
@@ -4363,6 +4385,18 @@ private:
             }
             if (!type)
                 continue;
+            std::size_t effective_type_size = type->size;
+            if (effective_type_size == 0U && type->kind == core::DataTypeKind::array &&
+                !type->element_type.empty() && type->element_count > 0U) {
+                const auto element_type = type_query->data_type(type->element_type);
+                if (element_type && element_type->size > 0U) {
+                    // Imported GZF arrays can retain their element count while their byte-size field is zero.
+                    // Infer only a bounded whole-element prefix so listing reads stay capped at 64 KiB.
+                    const auto bounded_element_count =
+                        std::min<std::size_t>(type->element_count, maximum_single_typed_read / element_type->size);
+                    effective_type_size = bounded_element_count * element_type->size;
+                }
+            }
             // Resolve and expose the complete type before checking whether Listing can read its backing bytes.
             // Imported rows remain semantically typed even when the cached memory-region model cannot decode them.
             auto& fields = entry.object();
@@ -4375,9 +4409,13 @@ private:
             fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
                                           ? "string"
                                           : listing_data_type_kind(type->kind);
-            fields["byteLength"] = static_cast<std::int64_t>(type->size);
+            fields["byteLength"] = static_cast<std::int64_t>(effective_type_size);
+            if (type->kind == core::DataTypeKind::array)
+                fields["dataTypeElementCount"] = static_cast<std::int64_t>(type->element_count);
             if (!symbol_name.empty())
                 fields["symbolName"] = symbol_name;
+            if (!declaration_global_id.empty())
+                fields["globalId"] = declaration_global_id;
             if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
                 fields["eolComment"] = symbol_name;
             // A persisted string object can begin as an unknown-byte row and become typed here. Preserve the
@@ -4389,19 +4427,19 @@ private:
                 fields["childrenTruncated"] = JsonValue{false};
             if (fields.find("expandable") == fields.end())
                 fields["expandable"] = JsonValue{false};
-            if (type->size == 0U) {
-                // Imported GZF pointers can keep size zero when the archive says the length is dynamic. Preserve
-                // their semantic label even though this row cannot expand into a sized memory object.
+            if (effective_type_size == 0U) {
+                // Imported pointers and arrays can keep size zero when the archive omits a fixed storage extent.
+                // Preserve their semantic label even though no bounded memory object can be decoded.
                 continue;
             }
             const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
                 return candidate.range.contains(address);
             });
             if (region == query_state_.memory_regions.end() || region->permissions.executable ||
-                type->size - 1U > region->range.end.offset - address.offset)
+                effective_type_size - 1U > region->range.end.offset - address.offset)
                 continue;
 
-            const auto read_size = std::min<std::size_t>({type->size, maximum_single_typed_read,
+            const auto read_size = std::min<std::size_t>({effective_type_size, maximum_single_typed_read,
                                                           remaining_image_read_bytes});
             core::Bytes image_bytes;
             if (read_size > 0U) {
@@ -4413,7 +4451,7 @@ private:
             const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
             const auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
             fields["bytes"] = bytes_string(bytes.first(displayed_size)) +
-                               (displayed_size < bytes.size() || bytes.size() < type->size ? " ..." : "");
+                               (displayed_size < bytes.size() || bytes.size() < effective_type_size ? " ..." : "");
             fields["value"] = listing_data_value(type_id, {}, bytes,
                                                   data_object != nullptr && data_object->string_value, type_query);
             const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
@@ -4425,7 +4463,8 @@ private:
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
             fields["children"] = JsonValue{std::move(children)};
-            typed_ranges.push_back(TypedRange{address, core::Address{address.space, address.offset + type->size - 1U}});
+            typed_ranges.push_back(
+                TypedRange{address, core::Address{address.space, address.offset + effective_type_size - 1U}});
         }
 
         for (auto& entry : entries) {
