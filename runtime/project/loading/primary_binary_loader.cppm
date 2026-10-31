@@ -390,8 +390,14 @@ public:
         constexpr std::string_view candidate_identity{"primary-binary"};
         const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{producer_id},
                                                      std::string{candidate_identity}};
-        const auto previous_scopes = projection->listing_chunk_scopes(owner);
+        // Preserve mode must also avoid replacing a scope that already contains a wider imported or analyzed chunk.
+        // The indexed scope read is capped at one million metadata rows and does not hydrate instruction payloads.
+        const auto previous_scopes_result = projection->listing_chunk_scopes_checked(owner);
+        if (!previous_scopes_result)
+            return std::unexpected(previous_scopes_result.error());
+        const auto& previous_scopes = *previous_scopes_result;
         std::set<std::uint64_t> published_scopes;
+        std::size_t preserved_existing_scope_count{};
         std::vector<core::Instruction> scope_instructions;
         std::optional<std::uint64_t> active_scope;
         std::optional<std::uint64_t> previous_address;
@@ -413,6 +419,12 @@ public:
             if (!active_scope || scope_instructions.empty())
                 return {};
             const auto scope_start = *active_scope;
+            if (config.preserve_existing_listing_scopes &&
+                std::ranges::binary_search(previous_scopes, scope_start)) {
+                ++preserved_existing_scope_count;
+                scope_instructions.clear();
+                return {};
+            }
             const auto scope_end = scope_start + listing::instruction_chunk_scope_size - 1U;
             listing::InstructionChunkHeader header{core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end,
                                                     std::string{producer_id}, std::string{candidate_identity},
@@ -492,21 +504,27 @@ public:
             span.fail(flushed.error(), "listing_publication");
             return std::unexpected(flushed.error());
         }
-        for (const auto old_scope : previous_scopes) {
-            if (published_scopes.contains(old_scope))
-                continue;
-            const auto invalidation = core::events::listing_chunk_unpublished(
-                config.id, "ram", module_id, old_scope,
-                old_scope + listing::instruction_chunk_scope_size - 1U, candidate_identity, producer_id,
-                config.primary_artifact.sha256, *decoder_fingerprint, correlation);
-            if (const auto committed = commit_one(invalidation); !committed) {
-                state.status = ProjectStatus::failed;
-                listing_commit_span.fail(committed.error(), "invalidate_missing_scope");
-                span.fail(committed.error(), "listing_publication");
-                return std::unexpected(committed.error());
+        if (!config.preserve_existing_listing_scopes) {
+            for (const auto old_scope : previous_scopes) {
+                if (published_scopes.contains(old_scope))
+                    continue;
+                const auto invalidation = core::events::listing_chunk_unpublished(
+                    config.id, "ram", module_id, old_scope,
+                    old_scope + listing::instruction_chunk_scope_size - 1U, candidate_identity, producer_id,
+                    config.primary_artifact.sha256, *decoder_fingerprint, correlation);
+                if (const auto committed = commit_one(invalidation); !committed) {
+                    state.status = ProjectStatus::failed;
+                    listing_commit_span.fail(committed.error(), "invalidate_missing_scope");
+                    span.fail(committed.error(), "listing_publication");
+                    return std::unexpected(committed.error());
+                }
+                ++chunk_event_count;
             }
-            ++chunk_event_count;
         }
+        listing_commit_span.attribute("recode.storage.listing.preserve_existing_scopes",
+                                      config.preserve_existing_listing_scopes);
+        listing_commit_span.attribute("recode.storage.listing.preserved_existing_scope_count",
+                                      static_cast<std::int64_t>(preserved_existing_scope_count));
 
         // Re-decode after listing commits so function snapshots stay ordered after their listing scopes without
         // retaining every function body or a binary-wide EventDraft vector in memory.

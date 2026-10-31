@@ -527,7 +527,8 @@ public:
         std::string_view address_space, std::uint64_t scope_start,
         const std::function<core::Result<void>(std::uint64_t, std::uint32_t)>& visitor,
         std::stop_token cancellation = {},
-        contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan) const {
+        contracts::QueryAccessPattern access = contracts::QueryAccessPattern::sequential_scan,
+        bool* has_publications = nullptr) const {
         if (!visitor)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Listing boundary visitor is required"));
@@ -536,7 +537,7 @@ public:
             [&visitor](auto& group, const auto& record) {
                 return visitor(record_address(group, record), record_length(group, record));
             },
-            cancellation, access);
+            cancellation, access, has_publications);
     }
 
     /// Returns one positional page in stable address order without retaining a project-wide instruction vector.
@@ -870,6 +871,55 @@ public:
                 core::DiagnosticCode::resource_unavailable,
                 "Listing candidate total exceeds the addressable page range"));
         return static_cast<std::size_t>(*count);
+    }
+
+    /// Returns the persisted aligned scopes owned by one exact chunk producer and candidate.
+    /// @param owner Listing owner whose old scopes must be considered during a later replacement.
+    /// @return Numerically ordered scope starts from this query's pinned SQLite revision.
+    [[nodiscard]] core::Result<std::vector<std::uint64_t>> listing_chunk_scopes(
+        const listing::ListingChunkScopeOwner& owner) const {
+        constexpr std::size_t page_size{4'096U};
+        constexpr std::size_t maximum_scope_count{1'000'000U};
+        std::scoped_lock lock(cache_mutex_);
+        std::vector<std::uint64_t> scopes;
+        scopes.reserve(256U);
+        std::string after_scope;
+        for (;;) {
+            std::vector<std::string> values{project_.value(), owner.address_space, owner.module_id,
+                                            owner.producer_id, owner.candidate_identity};
+            std::string query =
+                "SELECT scope_start FROM listing_chunk_scopes WHERE project_id=? AND space=? AND module_id=? AND "
+                "producer_id=? AND candidate_id=?";
+            if (!after_scope.empty()) {
+                query += " AND scope_start>?";
+                values.push_back(after_scope);
+            }
+            query += " ORDER BY scope_start COLLATE BINARY LIMIT 4096;";
+            const auto rows = connection_->query_text_rows(query, values);
+            if (!rows)
+                return std::unexpected(rows.error());
+            if (rows->empty())
+                break;
+            for (const auto& row : *rows) {
+                if (row.size() != 1U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "SQLite Listing chunk-scope query returned an invalid result shape"));
+                after_scope = row.front();
+                const auto scope = sqlite_listing_query_detail::parse_unsigned(after_scope, "chunk scope start");
+                if (!scope)
+                    return std::unexpected(scope.error());
+                scopes.push_back(*scope);
+                if (scopes.size() > maximum_scope_count)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Listing chunk-scope replacement exceeds the one-million-scope bound"));
+            }
+            if (rows->size() < page_size)
+                break;
+        }
+        std::ranges::sort(scopes);
+        return scopes;
     }
 
     /// Visits the complete active candidate stream while loading each scope group only once.
@@ -1636,13 +1686,16 @@ private:
     template <class Visitor>
     [[nodiscard]] core::Result<void> visit_scope_candidates(
         std::string_view address_space, std::uint64_t scope_start, Visitor&& visitor,
-        std::stop_token cancellation, contracts::QueryAccessPattern access) const {
+        std::stop_token cancellation, contracts::QueryAccessPattern access,
+        bool* has_publications = nullptr) const {
         std::scoped_lock lock{cache_mutex_};
         if (cancellation.stop_requested())
             return std::unexpected(sqlite_listing_query_detail::cancelled_error());
         auto manifest = load_scope_manifest(address_space, scope_start, cancellation);
         if (!manifest)
             return std::unexpected(manifest.error());
+        if (has_publications != nullptr)
+            *has_publications = !manifest->empty();
         if (manifest->empty())
             return {};
         const ScopeCacheKey cache_key{std::string{address_space}, scope_start};

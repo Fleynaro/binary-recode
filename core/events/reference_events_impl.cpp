@@ -19,6 +19,18 @@ static void append_component(std::string& output, std::string_view value) {
     output.append(value);
 }
 
+/// Checks canonical unsigned-decimal spelling without allocating a temporary std::string.
+[[nodiscard]] static bool canonical_unsigned_decimal(std::string_view value) noexcept {
+    return !value.empty() && (value.size() == 1U || value.front() != '0');
+}
+
+/// Checks canonical signed-decimal spelling without allocating a temporary std::string.
+[[nodiscard]] static bool canonical_signed_decimal(std::string_view value) noexcept {
+    return value == "0" || (!value.empty() &&
+                             (value.front() == '-' ? value.size() > 1U && value[1U] != '0'
+                                                   : value.front() != '0'));
+}
+
 /// Returns the stable spelling for a reference kind in durable event payloads.
 /// @param kind Typed reference relation being encoded.
 /// @return Versioned text-independent kind name.
@@ -193,7 +205,7 @@ static void append_reference_identity(std::string& output, const core::Reference
         return std::unexpected(text.error());
     std::uint64_t value{};
     const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), value);
-    if (error != std::errc{} || end != text->data() + text->size() || std::to_string(value) != *text)
+    if (error != std::errc{} || end != text->data() + text->size() || !canonical_unsigned_decimal(*text))
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set event contains a noncanonical number"));
     return value;
@@ -210,7 +222,7 @@ static void append_reference_identity(std::string& output, const core::Reference
         return std::unexpected(text.error());
     std::int64_t value{};
     const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), value);
-    if (error != std::errc{} || end != text->data() + text->size() || std::to_string(value) != *text)
+    if (error != std::errc{} || end != text->data() + text->size() || !canonical_signed_decimal(*text))
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set event contains a noncanonical integer"));
     return value;
@@ -227,6 +239,309 @@ static void append_reference_identity(std::string& output, const core::Reference
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set event contains an invalid boolean"));
     return *text == "1";
+}
+
+/// Appends one escaped canonical event field without allocating a key/value node pair.
+/// @param output Existing deterministic event payload receiving the field.
+/// @param key Stable field name emitted in map-compatible lexical order.
+/// @param value Field value before the compact event codec's three-character escaping.
+static void append_encoded_field(std::string& output, std::string_view key, std::string_view value) {
+    output.append(key);
+    output.push_back('=');
+    for (const char character : value) {
+        if (character == '\\' || character == ';' || character == '=')
+            output.push_back('\\');
+        output.push_back(character);
+    }
+    output.push_back(';');
+}
+
+/// Appends one reference row field while formatting the bounded row index into stack storage.
+/// @param output Event payload receiving one indexed reference field.
+/// @param row_index Zero-based position after stable reference-ID ordering.
+/// @param name Stable schema field name.
+/// @param value Field value before compact event escaping.
+static void append_reference_field(std::string& output, std::string_view row_index, std::string_view name,
+                                   std::string_view value) {
+    output.append("reference.");
+    output.append(row_index);
+    output.push_back('.');
+    output.append(name);
+    output.push_back('=');
+    for (const char character : value) {
+        if (character == '\\' || character == ';' || character == '=')
+            output.push_back('\\');
+        output.push_back(character);
+    }
+    output.push_back(';');
+}
+
+/// Appends one indexed unsigned number directly into a reference payload.
+/// @param output Event payload receiving one indexed numeric reference field.
+/// @param row_index Zero-based position after stable reference-ID ordering.
+/// @param name Stable schema field name.
+/// @param value Unsigned fact serialized in canonical decimal form.
+static void append_reference_unsigned(std::string& output, std::string_view row_index, std::string_view name,
+                                      std::uint64_t value) {
+    std::array<char, 32U> digits{};
+    const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+    if (error != std::errc{})
+        throw std::runtime_error("Unable to encode an analyzer reference address");
+    output.append("reference.");
+    output.append(row_index);
+    output.push_back('.');
+    output.append(name);
+    output.push_back('=');
+    output.append(digits.data(), end);
+    output.push_back(';');
+}
+
+/// Appends one indexed signed number directly into a reference payload.
+/// @param output Event payload receiving one indexed numeric reference field.
+/// @param row_index Zero-based position after stable reference-ID ordering.
+/// @param name Stable schema field name.
+/// @param value Signed fact serialized in canonical decimal form.
+static void append_reference_signed(std::string& output, std::string_view row_index, std::string_view name,
+                                    std::int64_t value) {
+    std::array<char, 32U> digits{};
+    const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+    if (error != std::errc{})
+        throw std::runtime_error("Unable to encode an analyzer reference offset");
+    output.append("reference.");
+    output.append(row_index);
+    output.push_back('.');
+    output.append(name);
+    output.push_back('=');
+    output.append(digits.data(), end);
+    output.push_back(';');
+}
+
+/// Appends one reference's 32 fields in the same lexical key order used by the map-based event writer.
+/// @param output Bounded payload being assembled without per-field map-node allocations.
+/// @param index Stable row position in the complete reference set.
+/// @param id Precomputed stable row identity, computed exactly once by the part writer.
+/// @param reference Typed source and target facts represented by this row.
+static void append_reference_row(std::string& output, std::size_t index, std::string_view id,
+                                 const core::Reference& reference) {
+    std::array<char, 32U> index_digits{};
+    const auto [index_end, index_error] = std::to_chars(index_digits.data(), index_digits.data() + index_digits.size(),
+                                                        index);
+    if (index_error != std::errc{})
+        throw std::runtime_error("Unable to encode a bounded analyzer reference row index");
+    const std::string_view row_index{index_digits.data(),
+                                     static_cast<std::size_t>(index_end - index_digits.data())};
+    append_reference_field(output, row_index, "access", access_name(reference.access));
+    append_reference_field(output, row_index, "entry_point", reference.entry_point ? "1" : "0");
+    append_reference_field(output, row_index, "external", reference.external ? "1" : "0");
+    if (reference.flow_override)
+        append_reference_unsigned(output, row_index, "flow_override_address", reference.flow_override->address.offset);
+    else
+        append_reference_field(output, row_index, "flow_override_address", "");
+    append_reference_field(output, row_index, "flow_override_kind",
+                           reference.flow_override ? std::string_view{reference.flow_override->kind} : "");
+    append_reference_field(output, row_index, "flow_override_present", reference.flow_override ? "1" : "0");
+    append_reference_field(output, row_index, "flow_override_space",
+                           reference.flow_override ? reference.flow_override->address.space.name() : "");
+    if (reference.flow_override && reference.flow_override->target)
+        append_reference_unsigned(output, row_index, "flow_override_target_address",
+                                  reference.flow_override->target->offset);
+    else
+        append_reference_field(output, row_index, "flow_override_target_address", "");
+    append_reference_field(output, row_index, "flow_override_target_present",
+                           reference.flow_override && reference.flow_override->target ? "1" : "0");
+    append_reference_field(output, row_index, "flow_override_target_space",
+                           reference.flow_override && reference.flow_override->target
+                               ? reference.flow_override->target->space.name()
+                               : "");
+    append_reference_field(output, row_index, "id", id);
+    append_reference_field(output, row_index, "kind", kind_name(reference.kind));
+    append_reference_field(output, row_index, "location_kind", core::reference_location_kind_name(reference.location_kind));
+    append_reference_field(output, row_index, "location_name", reference.location_name);
+    append_reference_field(output, row_index, "offset_present", reference.offset ? "1" : "0");
+    if (reference.operand_index)
+        append_reference_unsigned(output, row_index, "operand_index", *reference.operand_index);
+    else
+        append_reference_field(output, row_index, "operand_index", "");
+    append_reference_field(output, row_index, "operand_index_present", reference.operand_index ? "1" : "0");
+    append_reference_field(output, row_index, "origin", core::reference_origin_name(reference.origin));
+    append_reference_field(output, row_index, "primary", reference.primary ? "1" : "0");
+    append_reference_field(output, row_index, "provenance", reference.provenance);
+    if (reference.offset)
+        append_reference_signed(output, row_index, "reference_offset", *reference.offset);
+    else
+        append_reference_field(output, row_index, "reference_offset", "");
+    if (reference.shift)
+        append_reference_unsigned(output, row_index, "reference_shift", *reference.shift);
+    else
+        append_reference_field(output, row_index, "reference_shift", "");
+    append_reference_field(output, row_index, "shift_present", reference.shift ? "1" : "0");
+    append_reference_unsigned(output, row_index, "source_address", reference.source.offset);
+    append_reference_field(output, row_index, "source_reference", reference.source_reference ? "1" : "0");
+    append_reference_field(output, row_index, "source_space", reference.source.space.name());
+    if (reference.stack_offset)
+        append_reference_signed(output, row_index, "stack_offset", *reference.stack_offset);
+    else
+        append_reference_field(output, row_index, "stack_offset", "");
+    append_reference_field(output, row_index, "stack_offset_present", reference.stack_offset ? "1" : "0");
+    if (reference.target)
+        append_reference_unsigned(output, row_index, "target_address", reference.target->offset);
+    else
+        append_reference_field(output, row_index, "target_address", "");
+    append_reference_field(output, row_index, "target_entity",
+                           reference.target_entity ? reference.target_entity->value() : "");
+    append_reference_field(output, row_index, "target_present", reference.target ? "1" : "0");
+    append_reference_field(output, row_index, "target_space",
+                           reference.target ? reference.target->space.name() : "");
+}
+
+inline constexpr std::array<std::string_view, 9U> reference_part_header_names{
+    "payload_schema", "publication_id", "part_index", "part_count", "scope", "producer_id",
+    "producer_version", "read_set_fingerprint", "reference_count"};
+inline constexpr std::array<std::string_view, 32U> reference_row_field_names{
+    "access", "entry_point", "external", "flow_override_address", "flow_override_kind", "flow_override_present",
+    "flow_override_space", "flow_override_target_address", "flow_override_target_present",
+    "flow_override_target_space", "id", "kind", "location_kind", "location_name", "offset_present",
+    "operand_index", "operand_index_present", "origin", "primary", "provenance", "reference_offset",
+    "reference_shift", "shift_present", "source_address", "source_reference", "source_space", "stack_offset",
+    "stack_offset_present", "target_address", "target_entity", "target_present", "target_space"};
+static_assert(std::ranges::is_sorted(reference_row_field_names));
+using ReferencePartRowFields = std::array<std::string_view, reference_row_field_names.size()>;
+
+struct ParsedReferencePartFields final {
+    std::array<std::string_view, reference_part_header_names.size()> header{};
+    std::uint16_t header_mask{};
+    std::vector<ReferencePartRowFields> rows;
+    std::vector<std::uint32_t> row_field_masks;
+    std::string unescaped_values;
+    std::size_t field_count{};
+};
+
+/// Decodes a reference part into bounded views rather than allocating a red-black tree node and two strings per field.
+/// @param payload Escaped key/value bytes from one part, already limited to four MiB by the event boundary.
+/// @return Views into the payload and one bounded escape buffer, or a corruption diagnostic.
+[[nodiscard]] static core::Result<ParsedReferencePartFields> parse_reference_part_fields(std::string_view payload) {
+    ParsedReferencePartFields parsed;
+    parsed.unescaped_values.reserve(payload.size());
+    std::string key;
+    key.reserve(80U);
+    std::string last_row_index_text;
+    std::size_t last_row_index{};
+    std::size_t position{};
+    constexpr std::uint32_t complete_row_mask = std::numeric_limits<std::uint32_t>::max();
+    const auto corrupt = [] {
+        return core::Error::make(core::DiagnosticCode::event_corrupt,
+                                 "Analyzer reference-set part has malformed or duplicate field data");
+    };
+    while (position < payload.size()) {
+        key.clear();
+        bool found_separator{};
+        while (position < payload.size()) {
+            const auto character = payload[position++];
+            if (character == '\\') {
+                if (position >= payload.size())
+                    return std::unexpected(corrupt());
+                key.push_back(payload[position++]);
+            } else if (character == '=') {
+                found_separator = true;
+                break;
+            } else if (character == ';') {
+                return std::unexpected(corrupt());
+            } else {
+                key.push_back(character);
+            }
+        }
+        if (!found_separator)
+            return std::unexpected(corrupt());
+
+        const auto value_start = position;
+        bool escaped{};
+        while (position < payload.size() && payload[position] != ';') {
+            if (payload[position] == '\\') {
+                escaped = true;
+                if (position + 1U >= payload.size())
+                    return std::unexpected(corrupt());
+                position += 2U;
+            } else {
+                ++position;
+            }
+        }
+        if (position >= payload.size())
+            return std::unexpected(corrupt());
+        const auto value_end = position++;
+        std::string_view value = payload.substr(value_start, value_end - value_start);
+        if (escaped) {
+            const auto decoded_start = parsed.unescaped_values.size();
+            for (auto cursor = value_start; cursor < value_end; ++cursor) {
+                if (payload[cursor] == '\\')
+                    ++cursor;
+                parsed.unescaped_values.push_back(payload[cursor]);
+            }
+            value = std::string_view{parsed.unescaped_values.data() + decoded_start,
+                                     parsed.unescaped_values.size() - decoded_start};
+        }
+
+        if (key.starts_with("reference.")) {
+            const auto rest = std::string_view{key}.substr(std::string_view{"reference."}.size());
+            const auto separator = rest.find('.');
+            if (separator == std::string_view::npos || separator == 0U || separator + 1U >= rest.size())
+                return std::unexpected(corrupt());
+            const auto index_text = rest.substr(0U, separator);
+            if (index_text != last_row_index_text) {
+                const auto [index_end, index_error] =
+                    std::from_chars(index_text.data(), index_text.data() + index_text.size(), last_row_index);
+                if (index_error != std::errc{} || index_end != index_text.data() + index_text.size() ||
+                    !canonical_unsigned_decimal(index_text) ||
+                    last_row_index >= maximum_analyzer_reference_set_part_rows)
+                    return std::unexpected(corrupt());
+                last_row_index_text.assign(index_text);
+            }
+            const auto row_index = last_row_index;
+            const auto field_name = rest.substr(separator + 1U);
+            const auto row_field = std::lower_bound(
+                reference_row_field_names.begin(), reference_row_field_names.end(), field_name,
+                [](std::string_view left, std::string_view right) { return left < right; });
+            if (row_field == reference_row_field_names.end() || *row_field != field_name)
+                return std::unexpected(corrupt());
+            if (parsed.rows.size() <= row_index) {
+                parsed.rows.resize(row_index + 1U);
+                parsed.row_field_masks.resize(row_index + 1U);
+            }
+            const auto field_index = static_cast<std::size_t>(row_field - reference_row_field_names.begin());
+            const auto mask = std::uint32_t{1U} << field_index;
+            if ((parsed.row_field_masks[row_index] & mask) != 0U)
+                return std::unexpected(corrupt());
+            parsed.rows[row_index][field_index] = value;
+            parsed.row_field_masks[row_index] |= mask;
+        } else {
+            const auto header = std::ranges::find(reference_part_header_names, std::string_view{key});
+            if (header == reference_part_header_names.end())
+                return std::unexpected(corrupt());
+            const auto index = static_cast<std::size_t>(header - reference_part_header_names.begin());
+            const auto mask = std::uint16_t{1U} << index;
+            if ((parsed.header_mask & mask) != 0U)
+                return std::unexpected(corrupt());
+            parsed.header[index] = value;
+            parsed.header_mask |= mask;
+        }
+        ++parsed.field_count;
+        if (parsed.field_count > reference_part_header_names.size() +
+                                     maximum_analyzer_reference_set_part_rows * reference_row_field_names.size())
+            return std::unexpected(corrupt());
+    }
+    if (std::ranges::any_of(parsed.header, [](std::string_view value) { return value.empty(); }))
+        return std::unexpected(corrupt());
+    std::uint64_t reference_count{};
+    const auto count_text = parsed.header[8U];
+    const auto [count_end, count_error] =
+        std::from_chars(count_text.data(), count_text.data() + count_text.size(), reference_count);
+    if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() ||
+        !canonical_unsigned_decimal(count_text) || reference_count == 0U ||
+        reference_count > maximum_analyzer_reference_set_part_rows || parsed.rows.size() != reference_count ||
+        parsed.field_count != reference_part_header_names.size() +
+                                  static_cast<std::size_t>(reference_count) * reference_row_field_names.size() ||
+        std::ranges::any_of(parsed.row_field_masks, [](std::uint32_t mask) { return mask != complete_row_mask; }))
+        return std::unexpected(corrupt());
+    return parsed;
 }
 
 } // namespace recode::core::events::analyzer_reference_event_detail
@@ -649,15 +964,73 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
             core::DiagnosticCode::invalid_argument,
             "An analyzer reference part requires a nonempty bounded row slice and valid publication coordinates"));
 
-    auto fields = analyzer_reference_set_fields(scope, producer_id, producer_version, read_set_fingerprint,
-                                                references);
-    if (!fields)
-        return std::unexpected(fields.error());
-    (*fields)["payload_schema"] = "analyzer-reference-set-part.v1";
-    (*fields)["publication_id"] = set_id;
-    (*fields)["part_index"] = std::to_string(part_index);
-    (*fields)["part_count"] = std::to_string(part_count);
-    auto payload = encode_fields(*fields);
+    if (scope.empty() || producer_id.empty() || producer_version.empty() || read_set_fingerprint.empty())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "An analyzer reference part requires nonempty scope, producer, version, and input identity"));
+    struct EncodedReference final {
+        const core::Reference* reference{};
+        std::string id;
+    };
+    std::vector<EncodedReference> ordered;
+    ordered.reserve(references.size());
+    const auto expected_provenance = analyzer_reference_provenance(scope, producer_id);
+    for (const auto& reference : references) {
+        const auto expected_id = analyzer_reference_row_id(scope, producer_id, reference);
+        if (reference.source.space.name().empty() ||
+            (!reference.id.empty() && reference.id != expected_id) || reference.provenance != expected_provenance)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "An analyzer reference row has an invalid stable identity, scope, or producer provenance"));
+        ordered.push_back(EncodedReference{&reference, reference.id.empty() ? expected_id.value()
+                                                                            : reference.id.value()});
+    }
+    std::ranges::sort(ordered, {}, [](const EncodedReference& reference) { return reference.id; });
+    if (std::ranges::adjacent_find(ordered, [](const auto& left, const auto& right) {
+            return left.id == right.id;
+        }) != ordered.end())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "An analyzer reference part contains a duplicate row ID"));
+
+    std::string payload;
+    payload.reserve(std::min(maximum_analyzer_reference_set_part_payload_bytes,
+                             512U + references.size() * 512U));
+    // Emit top-level keys in the same lexical order as the former std::map encoder. Reference row keys sort between
+    // read_set_fingerprint and reference_count; only the tiny bounded row-index list is sorted for its decimal-key
+    // spelling (0, 1, 10, 100, 2, ...).
+    append_encoded_field(payload, "part_count", std::to_string(part_count));
+    append_encoded_field(payload, "part_index", std::to_string(part_index));
+    append_encoded_field(payload, "payload_schema", "analyzer-reference-set-part.v1");
+    append_encoded_field(payload, "producer_id", producer_id);
+    append_encoded_field(payload, "producer_version", producer_version);
+    append_encoded_field(payload, "publication_id", set_id);
+    append_encoded_field(payload, "read_set_fingerprint", read_set_fingerprint);
+    struct LexicalRowIndex final {
+        std::size_t ordinal{};
+        std::array<char, 32U> digits{};
+        std::size_t length{};
+    };
+    std::vector<LexicalRowIndex> lexical_row_order;
+    lexical_row_order.reserve(ordered.size());
+    for (std::size_t ordinal{}; ordinal < ordered.size(); ++ordinal) {
+        LexicalRowIndex row_index{.ordinal = ordinal};
+        const auto [end, error] = std::to_chars(row_index.digits.data(),
+                                                row_index.digits.data() + row_index.digits.size(), ordinal);
+        if (error != std::errc{})
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Unable to encode a bounded analyzer reference row index"));
+        row_index.length = static_cast<std::size_t>(end - row_index.digits.data());
+        lexical_row_order.push_back(row_index);
+    }
+    std::ranges::sort(lexical_row_order, {}, [](const LexicalRowIndex& row_index) {
+        return std::string_view{row_index.digits.data(), row_index.length};
+    });
+    for (const auto& row_index : lexical_row_order)
+        append_reference_row(payload, row_index.ordinal, ordered[row_index.ordinal].id,
+                             *ordered[row_index.ordinal].reference);
+    append_encoded_field(payload, "reference_count", std::to_string(ordered.size()));
+    append_encoded_field(payload, "scope", scope);
     if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::invalid_argument,
@@ -696,33 +1069,172 @@ decode_analyzer_reference_set_part(std::string_view event_type, std::uint32_t sc
     if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::event_corrupt, "Analyzer reference-set part exceeds its durable byte budget"));
+    auto parsed = analyzer_reference_event_detail::parse_reference_part_fields(payload);
+    if (!parsed)
+        return std::unexpected(parsed.error());
+    const auto& header = parsed->header;
+    const auto invalid = [] {
+        return core::Error::make(core::DiagnosticCode::event_corrupt,
+                                 "Analyzer reference-set part publication identity or row data is invalid");
+    };
+    const auto parse_unsigned = [&](std::string_view value) -> core::Result<std::uint64_t> {
+        std::uint64_t result{};
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+        if (error != std::errc{} || end != value.data() + value.size() || !canonical_unsigned_decimal(value))
+            return std::unexpected(invalid());
+        return result;
+    };
+    const auto parse_signed = [&](std::string_view value) -> core::Result<std::int64_t> {
+        std::int64_t result{};
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+        if (error != std::errc{} || end != value.data() + value.size() || !canonical_signed_decimal(value))
+            return std::unexpected(invalid());
+        return result;
+    };
+    const auto parse_boolean = [&](std::string_view value) -> core::Result<bool> {
+        if (value == "0")
+            return false;
+        if (value == "1")
+            return true;
+        return std::unexpected(invalid());
+    };
+    if (header[0U] != "analyzer-reference-set-part.v1" || header[1U].empty() || header[4U].empty() ||
+        header[5U].empty() || header[6U].empty() || header[7U].empty())
+        return std::unexpected(invalid());
+    const auto part_index = parse_unsigned(header[2U]);
+    const auto part_count = parse_unsigned(header[3U]);
+    if (!part_index || !part_count || *part_count == 0U || *part_count > maximum_analyzer_reference_set_parts ||
+        *part_index >= *part_count)
+        return std::unexpected(invalid());
 
-    auto fields = decode_fields(payload);
-    auto payload_schema = required_text(fields, "payload_schema");
-    auto set_id = required_text(fields, "publication_id");
-    auto part_index = required_unsigned(fields, "part_index");
-    auto part_count = required_unsigned(fields, "part_count");
-    if (!payload_schema || !set_id || !part_index || !part_count ||
-        *payload_schema != "analyzer-reference-set-part.v1" || set_id->empty() || *part_count == 0U ||
-        *part_count > maximum_analyzer_reference_set_parts || *part_index >= *part_count)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt,
-            "Analyzer reference-set part publication identity or coordinates are invalid"));
+    AnalyzerReferenceSet rows{std::string{header[4U]}, std::string{header[5U]}, std::string{header[6U]},
+                              std::string{header[7U]}, {}};
+    rows.references.reserve(parsed->rows.size());
+    for (const auto& fields : parsed->rows) {
+        const auto value = [&](std::size_t index) { return fields[index]; };
+        const auto source_space = value(25U);
+        const auto target_space = value(31U);
+        const auto flow_space = value(6U);
+        const auto flow_target_space = value(9U);
+        const auto location_name = value(13U);
+        const auto provenance = value(19U);
+        const auto id = value(10U);
+        if (id.empty() || source_space.empty() || source_space.size() > 256U || target_space.size() > 256U ||
+            flow_space.size() > 256U || flow_target_space.size() > 256U || location_name.size() > 256U ||
+            provenance.empty() || provenance.size() > 4096U)
+            return std::unexpected(invalid());
+        const auto source_address = parse_unsigned(value(23U));
+        const auto target_present = parse_boolean(value(30U));
+        const auto operand_present = parse_boolean(value(16U));
+        const auto offset_present = parse_boolean(value(14U));
+        const auto shift_present = parse_boolean(value(22U));
+        const auto flow_present = parse_boolean(value(5U));
+        const auto flow_target_present = parse_boolean(value(8U));
+        const auto stack_present = parse_boolean(value(27U));
+        const auto primary = parse_boolean(value(18U));
+        const auto source_reference = parse_boolean(value(24U));
+        const auto external = parse_boolean(value(2U));
+        const auto entry_point = parse_boolean(value(1U));
+        const auto kind = analyzer_reference_event_detail::parse_kind(value(11U));
+        const auto access = analyzer_reference_event_detail::parse_access(value(0U));
+        const auto origin = analyzer_reference_event_detail::parse_origin(value(17U));
+        const auto location = analyzer_reference_event_detail::parse_location_kind(value(12U));
+        if (!source_address || !target_present || !operand_present || !offset_present || !shift_present ||
+            !flow_present || !flow_target_present || !stack_present || !primary || !source_reference || !external ||
+            !entry_point || !kind || !access || !origin || !location)
+            return std::unexpected(invalid());
 
-    fields.erase("publication_id");
-    fields.erase("part_index");
-    fields.erase("part_count");
-    fields["payload_schema"] = "analyzer-reference-set.v2";
-    auto rows = decode_analyzer_reference_set_fields(fields);
-    if (!rows)
-        return std::unexpected(rows.error());
-    if (rows->references.empty() || rows->references.size() > maximum_analyzer_reference_set_part_rows ||
-        fields.size() != 6U + rows->references.size() * 32U)
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt,
-            "Analyzer reference-set part has an empty, oversized, or malformed row slice"));
-    return AnalyzerReferenceSetPart{std::move(*set_id), static_cast<std::size_t>(*part_index),
-                                    static_cast<std::size_t>(*part_count), std::move(*rows)};
+        core::Reference reference;
+        reference.id = core::EntityId{std::string{id}};
+        reference.source = core::Address{core::AddressSpaceId{std::string{source_space}}, *source_address};
+        reference.kind = *kind;
+        reference.access = *access;
+        reference.origin = *origin;
+        reference.location_kind = *location;
+        reference.location_name.assign(location_name);
+        reference.primary = *primary;
+        reference.source_reference = *source_reference;
+        reference.external = *external;
+        reference.entry_point = *entry_point;
+        reference.provenance.assign(provenance);
+
+        if (*target_present) {
+            if (target_space.empty())
+                return std::unexpected(invalid());
+            const auto address = parse_unsigned(value(28U));
+            if (!address)
+                return std::unexpected(invalid());
+            reference.target = core::Address{core::AddressSpaceId{std::string{target_space}}, *address};
+        } else if (!target_space.empty() || !value(28U).empty()) {
+            return std::unexpected(invalid());
+        }
+        if (!value(29U).empty())
+            reference.target_entity = core::EntityId{std::string{value(29U)}};
+        if (*operand_present) {
+            const auto operand = parse_unsigned(value(15U));
+            if (!operand || *operand > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(invalid());
+            reference.operand_index = static_cast<std::uint32_t>(*operand);
+        } else if (!value(15U).empty()) {
+            return std::unexpected(invalid());
+        }
+        if (*offset_present) {
+            const auto offset = parse_signed(value(20U));
+            if (!offset)
+                return std::unexpected(invalid());
+            reference.offset = *offset;
+        } else if (!value(20U).empty()) {
+            return std::unexpected(invalid());
+        }
+        if (*shift_present) {
+            const auto shift = parse_unsigned(value(21U));
+            if (!shift || *shift > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(invalid());
+            reference.shift = static_cast<std::uint32_t>(*shift);
+        } else if (!value(21U).empty()) {
+            return std::unexpected(invalid());
+        }
+        if (*flow_present) {
+            if (flow_space.empty() || value(4U).empty())
+                return std::unexpected(invalid());
+            const auto address = parse_unsigned(value(3U));
+            if (!address)
+                return std::unexpected(invalid());
+            core::FlowOverride override_value{
+                core::Address{core::AddressSpaceId{std::string{flow_space}}, *address}, std::string{value(4U)},
+                std::nullopt};
+            if (*flow_target_present) {
+                if (flow_target_space.empty())
+                    return std::unexpected(invalid());
+                const auto target = parse_unsigned(value(7U));
+                if (!target)
+                    return std::unexpected(invalid());
+                override_value.target = core::Address{core::AddressSpaceId{std::string{flow_target_space}}, *target};
+            } else if (!flow_target_space.empty() || !value(7U).empty()) {
+                return std::unexpected(invalid());
+            }
+            reference.flow_override = std::move(override_value);
+        } else if (!flow_space.empty() || !value(3U).empty() || !value(4U).empty() || *flow_target_present ||
+                   !flow_target_space.empty() || !value(7U).empty()) {
+            return std::unexpected(invalid());
+        }
+        if (*stack_present) {
+            const auto offset = parse_signed(value(26U));
+            if (!offset)
+                return std::unexpected(invalid());
+            reference.stack_offset = *offset;
+        } else if (!value(26U).empty()) {
+            return std::unexpected(invalid());
+        }
+        const auto expected_id = analyzer_reference_row_id(rows.scope, rows.producer_id, reference);
+        if (reference.id != expected_id ||
+            reference.provenance != analyzer_reference_provenance(rows.scope, rows.producer_id) ||
+            (!rows.references.empty() && rows.references.back().id.value() >= reference.id.value()))
+            return std::unexpected(invalid());
+        rows.references.push_back(std::move(reference));
+    }
+    return AnalyzerReferenceSetPart{std::string{header[1U]}, static_cast<std::size_t>(*part_index),
+                                    static_cast<std::size_t>(*part_count), std::move(rows)};
 }
 
 /// Encodes the final publication marker that activates a complete ordered set of staged reference parts.

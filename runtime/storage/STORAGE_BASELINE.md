@@ -43,7 +43,7 @@ performance based on the 10K default.
 
 ## Durable Event Registry and Ownership
 
-The source defines 17 named durable project event types. The detailed producer/reducer account remains in
+The source currently defines 19 named durable project event types. The detailed producer/reducer account remains in
 [`EVENTS_AND_SQLITE_PROJECTION.md`](EVENTS_AND_SQLITE_PROJECTION.md); the source cross-check is:
 
 | Event kind | Current schema | Payload builder | Current materialization |

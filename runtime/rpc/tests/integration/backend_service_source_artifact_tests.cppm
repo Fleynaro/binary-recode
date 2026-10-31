@@ -405,10 +405,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     const auto line_start = header.rfind('\n', parameter_name);
     const auto parameter_character =
         static_cast<std::int64_t>(parameter_name - (line_start == std::string::npos ? 0U : line_start + 1U));
-    auto parameter_symbol =
-        service().handle("source/resolveSymbol", object({{"documentPath", function_header_path_absolute.string()},
-                                                         {"line", parameter_line},
-                                                         {"character", parameter_character}}));
+    const auto first_symbol_request =
+        object({{"documentPath", function_header_path_absolute.string()},
+                {"line", parameter_line},
+                {"character", parameter_character}});
+    auto parameter_symbol = source_resolve_symbol_when_ready(service(), first_symbol_request, function_id);
     ASSERT_FALSE(parameter_symbol.is_null()) << "Header parameter name did not resolve";
     EXPECT_EQ(parameter_symbol.at("entityType").string(), "parameter");
     EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
@@ -432,10 +433,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     const auto renamed_line_start = renamed_header.rfind('\n', renamed_name);
     const auto renamed_character = static_cast<std::int64_t>(
         renamed_name - (renamed_line_start == std::string::npos ? 0U : renamed_line_start + 1U));
-    parameter_symbol =
-        service().handle("source/resolveSymbol", object({{"documentPath", function_header_path_absolute.string()},
-                                                         {"line", renamed_line},
-                                                         {"character", renamed_character}}));
+    const auto renamed_symbol_request =
+        object({{"documentPath", function_header_path_absolute.string()},
+                {"line", renamed_line},
+                {"character", renamed_character}});
+    parameter_symbol = source_resolve_symbol_when_ready(service(), renamed_symbol_request, function_id);
     ASSERT_FALSE(parameter_symbol.is_null()) << "Renamed header parameter name did not resolve";
     EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
     EXPECT_EQ(parameter_symbol.at("name").string(), "decodedValue");

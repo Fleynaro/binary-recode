@@ -83,6 +83,17 @@ public:
         return false;
     }
 
+    /// Advances a durable-backed read head after a bulk projection commit without hydrating every committed entity.
+    /// @param checkpoint Exact checkpoint just committed by the durable projection store.
+    /// @return True when this projection can use its durable reader for current rows, false when event reduction is
+    ///         still required to preserve its in-memory model semantics.
+    /// The default retains ordinary event-reducer behavior. Implementations may use this only when their durable
+    /// current-state tables are already queryable and no existing in-memory rows would be lost.
+    [[nodiscard]] virtual Result<bool> advance_from_durable_checkpoint(const ProjectionCheckpoint& checkpoint) {
+        static_cast<void>(checkpoint);
+        return false;
+    }
+
     /// Rebuilds the projection from an empty state and supplied history.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] virtual Result<void> rebuild(std::span<const events::EventEnvelope> events) = 0;

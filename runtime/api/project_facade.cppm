@@ -98,6 +98,43 @@ public:
         return session_->event_history_facets();
     }
 
+    /// Reads one bounded recent-first bookmark page from the durable SQLite projection.
+    [[nodiscard]] core::Result<core::ListingBookmarkPage>
+    listing_bookmarks_page(std::optional<std::uint64_t> cursor_last_modified, std::string_view cursor_id,
+                           std::size_t limit) const {
+        return session_->listing_bookmarks_page(cursor_last_modified, cursor_id, limit);
+    }
+
+    /// Resolves the newest bookmark for each address in a bounded listing page with one indexed batch query.
+    [[nodiscard]] core::Result<std::vector<core::ListingBookmark>>
+    listing_bookmarks_at_addresses(std::span<const core::Address> addresses) const {
+        return session_->listing_bookmarks_at_addresses(addresses);
+    }
+
+    /// Resolves one project bookmark through the SQLite primary-key index.
+    [[nodiscard]] core::Result<std::optional<core::ListingBookmark>>
+    listing_bookmark(std::string_view bookmark_id) const {
+        return session_->listing_bookmark(bookmark_id);
+    }
+
+    /// Searches bookmark state with a bounded SQLite page and exact category count.
+    [[nodiscard]] core::Result<core::ListingBookmarkSearchPage>
+    search_listing_bookmarks(std::string_view query, std::optional<std::uint64_t> cursor_last_modified,
+                             std::string_view cursor_id, std::size_t limit) const {
+        return session_->search_listing_bookmarks(query, cursor_last_modified, cursor_id, limit);
+    }
+
+    /// Appends a bookmark state event and waits for its SQLite reducer to commit.
+    [[nodiscard]] core::Result<core::Revision>
+    save_listing_bookmark(core::ListingBookmark bookmark, std::string source_service = "listing") {
+        return session_->save_listing_bookmark(std::move(bookmark), std::move(source_service));
+    }
+
+    /// Appends a bookmark deletion event after indexed existence validation.
+    [[nodiscard]] core::Result<core::Revision> remove_listing_bookmark(std::string_view bookmark_id) {
+        return session_->remove_listing_bookmark(bookmark_id);
+    }
+
     /// Returns the read-only current query view.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> query() const {
         return session_->query();

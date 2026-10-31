@@ -250,7 +250,7 @@ CacheBudgetLimits::CacheBudgetLimits()
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
-                       {16ULL * 1024ULL * 1024ULL, 0U, 0U},
+                       {64ULL * 1024ULL * 1024ULL, 0U, 0U}, // generated_global_symbols
                        {64ULL * 1024ULL * 1024ULL, 0U, 512ULL * 1024ULL * 1024ULL},
                        {32ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},

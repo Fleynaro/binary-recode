@@ -107,6 +107,18 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
         return span.name == "storage.sqlite_entity_query.type_text_search";
     });
     EXPECT_EQ(indexed_type_search_count, 2U);
+    const auto empty_type_search = std::ranges::find_if(
+        captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.type_text_search";
+        });
+    ASSERT_NE(empty_type_search, captured_spans.spans().end());
+    const auto empty_type_search_strategy = std::ranges::find_if(
+        empty_type_search->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.storage.sqlite.type_search.strategy";
+        });
+    ASSERT_NE(empty_type_search_strategy, empty_type_search->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(empty_type_search_strategy->value));
+    EXPECT_EQ(std::get<std::string>(empty_type_search_strategy->value), "ordered_page_and_category_counts");
     const auto type_file_dependency_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.type_file_paths_for_types";
     });
@@ -325,6 +337,17 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     const auto empty_search_span = std::ranges::find(
         captured_empty_search.spans(), "rpc.search.global", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(empty_search_span, captured_empty_search.spans().end());
+    const auto empty_type_search_span = std::ranges::find(
+        captured_empty_search.spans(), "storage.sqlite_entity_query.type_text_search",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(empty_type_search_span, captured_empty_search.spans().end());
+    const auto empty_type_search_strategy = std::ranges::find_if(
+        empty_type_search_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.storage.sqlite.type_search.strategy";
+        });
+    ASSERT_NE(empty_type_search_strategy, empty_type_search_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(empty_type_search_strategy->value));
+    EXPECT_EQ(std::get<std::string>(empty_type_search_strategy->value), "ordered_page_and_category_counts");
     const auto empty_search_cache_scans = std::ranges::find_if(
         empty_search_span->attributes, [](const auto& attribute) {
             return attribute.key == "recode.search.generated_global_cache.scan_count";

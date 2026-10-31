@@ -98,7 +98,70 @@ TEST(RuntimeRpcGeneratedSourceRepository, RecoversGlobalsFromBoundedArtifactCach
     repository.set_generated_global_symbols(merged);
     const auto repaired = repository.generated_global_symbols();
     ASSERT_TRUE(repaired);
-    EXPECT_TRUE(repaired->contains(stale_only_symbol.id));
+    EXPECT_TRUE(repaired->symbols.contains(stale_only_symbol.id));
+}
+
+/// Verifies trigram-only search covers the observed GTA5 global inventory inside the explicit shared-cache budget.
+TEST(RuntimeRpcGeneratedSourceRepository, BuildsBoundedTrigramIndexForMigrationScaleGlobals) {
+    constexpr std::size_t symbol_count{44'168U};
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 128U * 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
+    const auto global_category = static_cast<std::size_t>(storage::CacheCategory::generated_global_symbols);
+    limits.category_limits[global_category].resident_bytes = 64U * 1024U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    for (std::size_t index{}; index < symbol_count; ++index) {
+        const auto address = 0x140000000ULL + static_cast<std::uint64_t>(index * 16U);
+        auto id = "global.ram.0x" + std::format("{:X}", address);
+        auto name = "player_" + std::to_string(index) + "_entity_from_generated_source";
+        symbols.emplace(id, source::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", address, 4U});
+    }
+
+    repository.set_generated_global_symbols(std::move(symbols));
+    const auto snapshot = repository.generated_global_symbols();
+    ASSERT_TRUE(snapshot);
+    EXPECT_TRUE(snapshot->search_index_complete);
+    EXPECT_LE(snapshot->search_index_resident_bytes(), snapshot->maximum_search_index_bytes);
+    const auto text_candidates = snapshot->search_candidates("player");
+    ASSERT_TRUE(text_candidates);
+    EXPECT_EQ(text_candidates->size(), symbol_count);
+    const auto short_candidates = snapshot->search_candidates("p");
+    ASSERT_TRUE(short_candidates);
+    EXPECT_EQ(short_candidates->size(), symbol_count);
+    EXPECT_LE(manager->snapshot().by_category[global_category].resident_bytes, 64U * 1024U * 1024U);
+}
+
+/// Verifies cache pressure discards only the optional search index and keeps the canonical global inventory usable.
+TEST(RuntimeRpcGeneratedSourceRepository, RetainsGlobalSymbolsWhenSearchIndexCannotFitItsCacheCategory) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
+    const auto global_category = static_cast<std::size_t>(storage::CacheCategory::generated_global_symbols);
+    limits.category_limits[global_category].resident_bytes = 8U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    for (std::size_t index{}; index < 8U; ++index) {
+        std::string name;
+        name.reserve(96U);
+        for (std::size_t offset{}; offset < 96U; ++offset)
+            name.push_back(static_cast<char>('!' + ((offset * 37U + index * 11U) % 90U)));
+        const auto id = "global.ram." + std::to_string(index);
+        symbols.emplace(id, source::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", index * 16U,
+                                                           4U});
+    }
+
+    EXPECT_NO_THROW(repository.set_generated_global_symbols(std::move(symbols)));
+    const auto snapshot = repository.generated_global_symbols();
+    ASSERT_TRUE(snapshot);
+    EXPECT_FALSE(snapshot->search_index_complete);
+    EXPECT_EQ(snapshot->symbols.size(), 8U);
+    EXPECT_FALSE(snapshot->search_candidates("bounded"));
+    EXPECT_LE(manager->snapshot().by_category[global_category].resident_bytes, 8U * 1024U);
 }
 
 /// Verifies concurrent report readers can publish independent immutable artifacts through one bounded repository.
@@ -235,14 +298,14 @@ TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderRelea
     repository.set_generated_global_symbols(std::move(symbols));
     auto pinned = repository.generated_global_symbols();
     ASSERT_TRUE(pinned);
-    ASSERT_TRUE(pinned->contains("global-1"));
+    ASSERT_TRUE(pinned->symbols.contains("global-1"));
     const auto retained_bytes = manager->snapshot().total.resident_bytes;
     EXPECT_GT(retained_bytes, 0U);
 
     repository.clear_generated_global_symbols();
     EXPECT_FALSE(repository.generated_global_symbols());
     EXPECT_EQ(manager->snapshot().total.resident_bytes, retained_bytes);
-    EXPECT_EQ(pinned->at("global-1").name, "current_global");
+    EXPECT_EQ(pinned->symbols.at("global-1").name, "current_global");
 
     pinned.reset();
     EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);

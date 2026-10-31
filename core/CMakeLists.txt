@@ -10,6 +10,7 @@ set(RECODE_CORE_MODULES
     domain/address.cppm
     domain/address_range.cppm
     domain/address_factory.cppm
+    domain/listing_bookmark.cppm
     domain/binary.cppm
     domain/relocation.cppm
     domain/storage_location.cppm
@@ -84,6 +85,7 @@ set(RECODE_CORE_MODULES
     events/type_events.cppm
     events/analysis_events.cppm
     events/migration_events.cppm
+    events/bookmark_events.cppm
 )
 
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)

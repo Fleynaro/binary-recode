@@ -14,3 +14,4 @@ export import recode.core.events.symbol;
 export import recode.core.events.type;
 export import recode.core.events.analysis;
 export import recode.core.events.migration;
+export import recode.core.events.bookmark;

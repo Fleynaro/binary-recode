@@ -273,7 +273,9 @@ struct EventBatch {
             reading_value = true;
         } else if (character == ';') {
             if (!key.empty())
-                fields.emplace(std::move(key), std::move(value));
+                // Most producers emit canonical map order. Supplying an end hint keeps those payloads near O(1) per
+                // field while preserving std::map's original duplicate-key and out-of-order behavior.
+                fields.emplace_hint(fields.end(), std::move(key), std::move(value));
             key.clear();
             value.clear();
             reading_value = false;

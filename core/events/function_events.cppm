@@ -276,26 +276,36 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
     const auto stack_frame_piece_count = stack_frame_state == FactState::present && function.stack_frame
                                              ? function.stack_frame->pieces.size()
                                              : 0U;
-    std::map<std::string, std::string> fields{
-        {"id", function.key.entity.value()},
-        {"space", function.key.entry.space.name()},
-        {"entry", std::to_string(function.key.entry.offset)},
-        {"name", function.name},
-        {"namespace", function.namespace_name},
-        {"end", end},
-        {"status", function.analysis_status},
-        {"no_return", function.no_return ? "1" : "0"},
-        {"external", function.external ? "1" : "0"},
-        {"external_state", std::to_string(std::to_underlying(external_state))},
-        {"thunk_target_state", std::to_string(std::to_underlying(thunk_target_state))},
-        {"stack_frame_state", std::to_string(std::to_underlying(stack_frame_state))},
-        {"stack_frame_piece_count", std::to_string(stack_frame_piece_count)},
-        {"signature_state", std::to_string(std::to_underlying(signature_state))},
-        {"has_signature", function.signature ? "1" : "0"},
-        {"variables_state", std::to_string(std::to_underlying(variables_state))},
-        {"variable_count", std::to_string(committed_variables.size())},
-        {"body_range_count", std::to_string(function.body.ranges().size())},
-        {"block_count", std::to_string(function.blocks.size())}};
+    struct FunctionEventFieldCollector final {
+        std::vector<std::pair<std::string, std::string>> values;
+
+        void emplace(std::string key, std::string value) {
+            values.emplace_back(std::move(key), std::move(value));
+        }
+    };
+    FunctionEventFieldCollector fields;
+    // Most migrated functions have no parameters, locals, or multi-range CFG, so reserve the compact common case.
+    // Larger records grow with their actual fields while avoiding one red-black tree node per serialized key.
+    fields.values.reserve(32U);
+    fields.emplace("id", function.key.entity.value());
+    fields.emplace("space", function.key.entry.space.name());
+    fields.emplace("entry", std::to_string(function.key.entry.offset));
+    fields.emplace("name", function.name);
+    fields.emplace("namespace", function.namespace_name);
+    fields.emplace("end", end);
+    fields.emplace("status", function.analysis_status);
+    fields.emplace("no_return", function.no_return ? "1" : "0");
+    fields.emplace("external", function.external ? "1" : "0");
+    fields.emplace("external_state", std::to_string(std::to_underlying(external_state)));
+    fields.emplace("thunk_target_state", std::to_string(std::to_underlying(thunk_target_state)));
+    fields.emplace("stack_frame_state", std::to_string(std::to_underlying(stack_frame_state)));
+    fields.emplace("stack_frame_piece_count", std::to_string(stack_frame_piece_count));
+    fields.emplace("signature_state", std::to_string(std::to_underlying(signature_state)));
+    fields.emplace("has_signature", function.signature ? "1" : "0");
+    fields.emplace("variables_state", std::to_string(std::to_underlying(variables_state)));
+    fields.emplace("variable_count", std::to_string(committed_variables.size()));
+    fields.emplace("body_range_count", std::to_string(function.body.ranges().size()));
+    fields.emplace("block_count", std::to_string(function.blocks.size()));
     if (function.thunk_target && thunk_target_state == FactState::present) {
         fields.emplace("thunk_target_id", function.thunk_target->entity.value());
         fields.emplace("thunk_target_space", function.thunk_target->entry.space.name());
@@ -380,7 +390,6 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
             fields.emplace(prefix + "predecessor." + std::to_string(predecessor_index),
                            block.predecessors[predecessor_index].value());
     }
-    std::string signature_id;
     if (function.signature && signature_state == FactState::present) {
         fields.emplace("signature.comment", function.signature->comment);
         fields.emplace("signature.return_type", function.signature->return_type.value());
@@ -418,15 +427,47 @@ inline constexpr std::uint32_t function_event_schema_version{event_schema_versio
                 fields.emplace(storage_prefix + "size", std::to_string(storage.size));
             }
         }
-        // The compact projection keeps a stable prototype key while the authoritative event owns its full signature.
+    }
+    // Match the old std::map payload's byte order with one contiguous key sort. The signature hash includes the
+    // sorted `signature.*` fields only; its placeholder has an underscore and is deliberately outside that prefix.
+    fields.emplace("signature_id", {});
+    std::ranges::sort(fields.values, {}, &std::pair<std::string, std::string>::first);
+    const auto append_encoded_field = [](std::string& output, std::string_view key, std::string_view value) {
+        output.append(key);
+        output.push_back('=');
+        for (const char character : value) {
+            if (character == '\\' || character == ';' || character == '=')
+                output.push_back('\\');
+            output.push_back(character);
+        }
+        output.push_back(';');
+    };
+    std::string signature_id;
+    if (function.signature && signature_state == FactState::present) {
         std::string signature_payload;
-        for (auto current = fields.lower_bound("signature.");
-             current != fields.end() && current->first.starts_with("signature."); ++current)
-            signature_payload += encode_fields({{current->first, current->second}});
+        for (const auto& [key, value] : fields.values)
+            if (key.starts_with("signature."))
+                append_encoded_field(signature_payload, key, value);
         signature_id = sha256_digest_hex(signature_payload);
     }
-    fields.emplace("signature_id", std::move(signature_id));
-    auto payload = encode_fields(fields);
+    auto signature_field = std::ranges::lower_bound(
+        fields.values, std::string{"signature_id"}, std::ranges::less{},
+        &std::pair<std::string, std::string>::first);
+    if (signature_field == fields.values.end())
+        throw std::logic_error("Function event signature identity placeholder is missing");
+    signature_field->second = std::move(signature_id);
+
+    std::size_t payload_capacity{};
+    for (const auto& [key, value] : fields.values) {
+        const auto field_size = key.size() + value.size() + 2U;
+        payload_capacity = field_size > std::numeric_limits<std::size_t>::max() - payload_capacity
+                               ? std::numeric_limits<std::size_t>::max()
+                               : payload_capacity + field_size;
+    }
+    std::string payload;
+    payload.reserve(payload_capacity);
+    for (const auto& [key, value] : fields.values)
+        append_encoded_field(payload, key, value);
     if (idempotency_key.empty()) {
         // Changed termination or CFG facts must not be deduplicated against an older function snapshot.
         const bool no_return = function.no_return || (function.signature && function.signature->no_return);

@@ -1,0 +1,71 @@
+# Main Checkout Merge and GTA5 Validation
+
+## Task Statement
+
+Carefully resolve the in-progress merge conflicts in the main backend and frontend checkouts, preserving the intent of both sides: GTA5 migration/bookmark/search/listing work from the task branch and independent optimizations already on main. Do not overwrite unrelated staged or unstaged user changes. Run a real GTA5 GZF migration into a dedicated Temp directory, verify migration correctness and representative project RPCs, then run the complete backend test suite. Diagnose and fix failing backend tests and rerun the narrowest affected checks. Never use or modify the user's existing GTA5 project as the migration destination. Preserve disk space and remove only confirmed task-owned disposable outputs.
+
+Historical screenshot context from the user showed a GTA5 migration dialog at 60% after 00:21:27, with 47 progress types and a SQLite projection stage marked "Address segments" as working. This context motivated validating the actual migration run and its progress telemetry.
+
+## Execution Timeline
+
+- 2026-10-31 15:10:37 UTC — Started by checking main backend/frontend checkout state and unresolved paths. The paired task worktree from earlier turns is absent, so the staged merge index and both parents' content are the resolution sources.
+- 2026-10-31 — Reconciled and staged all 10 conflicted paths individually (8 backend, 2 frontend). Other pre-existing staged merge changes remain untouched.
+- 2026-10-31 — Read-only status check confirmed an older backend had the user's existing GTA5 project open. That directory was never used as a migration target. Supplied GZF source archive is present (226,845,847 bytes).
+- 2026-10-31 — Staged whitespace check and conflict-marker scan passed. Targeted frontend listing test passed all 70 tests in 83.36 seconds.
+- 2026-10-31 — Direct frontend typecheck failed on stale generated contracts in dist (2.78 seconds). Contracts build passed in 1.37 seconds. Root typecheck exposed two implicit-any mock parameters (10.73 seconds); after explicitly typing them, the repeat passed (9.97 seconds).
+- 2026-10-31 — Disk check found 43.8 GB free while the existing backend build occupied 43.9 GB, so a duplicate full build would not fit. Initial migration launch built frontend but failed before VS Code launch (12.60 seconds) because the open backend process locked its executable and DLLs.
+- 2026-10-31 — Confirmed the old project was idle and analysis-complete, closed it using project/close RPC, then stopped only the verified process holding the main build. Project files were left untouched.
+- 2026-10-31 — Retried launch. Native RPC build succeeded in about 139 seconds. VS Code migration host opened a new empty Temp workspace at C:/Users/Fleynaro/AppData/Local/Temp/re-real-migration-YpYlc7.
+- 2026-10-31 — Grafana startup telemetry confirmed global TRACE and component TRACE settings came from dotenv. Migration operation op_c8669a14-a725-4d16-b9da-b9b07bc2910e, trace 03e943882370867695b5eae34545afa9.
+- 2026-10-31 — Migration completed successfully in 538.73 seconds (8:58.7). It imported 11,314,024 work units, wrote a 616,879,789-byte event log, a 7,553,122,304-byte SQLite projection, and a 12,441,404,743-byte project. No error log was found for the operation.
+- 2026-10-31 — Verified project/status and workspace/load. The active project is ready in the new Temp workspace, with 169,884 functions and image ID image.migration-project-180395036435500. Checked global search, listing info/range, bookmark list/get/search, and bookmark markers in listing rows; all returned valid results.
+- 2026-10-31 — First full backend suite attempt stopped before tests in 0.37 seconds because migration backend PID 55604 held the shared executable/DLLs. Closed that Temp project's session over RPC, stopped only the verified backend process, and retried.
+- 2026-10-31 — Full backend build completed through 730 targets and CTest passed all 66 tests in 422.05 seconds. The long RPC integration test passed in 416.04 seconds; there were no failing tests to repair.
+- 2026-10-31 15:53 UTC — `pnpm run dev:extension:real:ready` succeeded. Frontend production assets built (Vite 4.39 seconds), backend build was reused, and an isolated ready workspace was created in Temp. RPC `project/status` reported `state=open` and `analysisStatus=ready`.
+- 2026-10-31 — Stopped only the old migration VS Code processes carrying the task-specific profile. Automatic command review rejected the recursive deletion of the validated task output, so the closed GTA5 migration project remains in Temp at about 11.66 GiB. The new ready-mode host remains live; 24.87 GiB was free on C: at final check.
+- 2026-10-31 15:56:05 UTC — Final review confirmed both merge indexes have no unresolved paths, both cached diffs pass `git diff --cached --check`, the user's existing `C:\RE\projects\gta5` path still exists and was never used as a migration destination, the ready RPC instance is live, and C: has 24.87 GiB free.
+
+## Implementation Details
+
+- Resolved backend API/service conflicts by retaining main's typed-data semantics and generated-global locking, while integrating bookmarks and using the current immutable snapshot for generated-global lookup ([bookmark events](../core/events/bookmark_events.cppm), [projection](../runtime/projections/software_model_projection.cppm)).
+- Combined integration tests without duplicate helpers/assertions: preserved main's queue-aware task checks and exact source-map assertions while adding bookmark lookup/uniqueness coverage.
+- Kept the incoming indexed candidate-CTE path for SQLite type search and main's category-specific count predicate with matching parameter order ([SQLite listing query](../runtime/storage/sqlite_listing_query.cppm)).
+- Reconciled storage docs with implementation: normal WAL/FULL durability, migration-only disposable projection settings, deferred index/FTS maintenance and restore-before-exposure behavior, cache bounds, and indexed query costs.
+- Combined frontend migration status behavior so active progress clicks reopen the dialog while existing completed/no-active status actions remain. Kept bookmark RPC fixture coverage ([extension status wiring](../../re-vscode/extension/src/extension.ts), [migration dialog](../../re-vscode/webview/src/components/MigrationProgressDialog.css)).
+- Added explicit generic mock parameter types to [renderErrorBoundary.test.tsx](../../re-vscode/webview/tests/renderErrorBoundary.test.tsx), required by merged contract/typecheck.
+- Only conflict paths were staged by resolution; the test typing fix remains an unstaged working-tree edit. No existing user project data was modified.
+
+## Problems and Resolutions
+
+- The previous paired migration worktree is absent. Resolved from merge index stages and surrounding source.
+- Generated contracts dist was stale against contracts/src; the standard contracts build fixed missing bookmark RPC and progress-dialog message types.
+- Root typecheck found an existing test mock's implicit-any parameters. Added explicit string and OperationHandle-to-Promise<T> parameter types; root typecheck now passes.
+- The first native launch failed because PID 66896 held the main backend executable and shared DLLs. Confirmed the project was idle, closed it normally, and stopped the exact verified process. This avoided a second roughly 44 GB build and preserved project files.
+- The first full backend build/test invocation was blocked by migration backend PID 55604 holding the shared build output. Closed the task migration project over RPC and stopped only the backend process confirmed to use that build; the retry compiled successfully and all 66 tests passed.
+- A few report/inspection invocations used a malformed search expression or a path from the other repository; they exited before changing files and took under one second. Corrected to the appropriate checkout. A combined PowerShell logging command was rejected by tool policy before execution; checks were rerun directly.
+- During migration, health discovery was temporarily unresponsive while the synchronous project/migrate RPC ran. Backend process stayed alive, OTel progress continued, disk/RAM remained within bounds, and discovery returned live after migration.
+- Cleanup of the task-owned 11.66 GiB migration directory was attempted only after resolving its full Temp path and stopping its dedicated migration VS Code profile. Automatic command review rejected `Remove-Item -Recurse -Force`; the verified migration output remains closed in Temp. No user project data was targeted.
+- The user explicitly paused migration-speed optimization earlier; this task is merge and correctness validation, so no migration optimization code was changed.
+
+## Validation
+
+- Backend/frontend merge index: git ls-files -u returned no unresolved entries in either checkout; conflict-marker scan returned no markers; git diff --cached --check passed. One earlier benign LF-to-CRLF warning occurred in runtime/storage/README.md.
+- Frontend: pnpm --filter @recode/webview test -- tests/codeDataListing.test.tsx — 70/70 passed, 83.36 seconds.
+- Frontend: pnpm build:contracts — passed, 1.37 seconds.
+- Frontend: pnpm typecheck — passed after mock typing fix, 9.97 seconds. First run failed on those two test typing errors, 10.73 seconds.
+- Frontend production build in migration launch: contracts, webview, and extension passed. Vite warned the main JS chunk exceeds 500 kB.
+- Backend native RPC build retry succeeded. First migration launch failed before VS Code started because the old backend held loaded binaries, 12.60 seconds.
+- Migration: reference pre-count scanned 2,950,980 rows and counted 2,975,777 logical references in about 15.1 seconds. Source indexing completed 1,281,567 rows. Entity extraction completed in 389.92 seconds; full project/migrate handler took 538.73 seconds. Deferred migration rebuilt 25 secondary indexes in 49.55 seconds and search indexes for 33,921 bookmarks, 988,604 history rows, and 673,931 symbols in 10.19 seconds. The largest final SQLite batch persisted 8,494 events in 4.29 seconds; one SQL statement reached 1.18 seconds. The cache budget stayed bounded: instruction memory window peak 64 KiB; memory-range cache peak about 27.2 MiB of 32 MiB.
+- RPC checks: project/status reported open/ready at Temp; workspace/load returned 169,884 functions; search/global query GTA5 returned 89 complete matches; bookmark search for DESTRUCTOR returned 3,770 matches; listing/info returned 56,823,869 entries across 12 PE segments; listing/range returned bounded 16-row and bookmarked one-row pages; listing/bookmarks returned an imported page with hasMore; listing/bookmark/get returned the selected imported bookmark; listing/resolvePosition found its exact listing position. All calls succeeded with client wall times between about 0.58 and 1.13 seconds.
+- Full backend command: `.\build.bat all --test`. The first invocation failed before compilation/tests in 0.37 seconds because the active Temp backend locked the shared binary. The retry built all targets (730 targets) and passed all 66/66 CTest tests; CTest reported 422.05 seconds total. Longest case was `recode_runtime_rpc_tests` at 416.04 seconds. There were no test failures and no test fixes were needed. Build duration was not separately emitted by the wrapper. CTest output is in [LastTest.log](../build/Testing/Temporary/LastTest.log).
+- Final frontend launch: `pnpm run dev:extension:real:ready` from `C:\RE\re-vscode` passed, including frontend production build and real-backend setup. The ready host was discovered live by `runtime\rpc\rpc-agent.bat discover`; `project/status` confirmed an open, ready fixture project under `C:\Users\Fleynaro\AppData\Local\Temp\re-real-ready-xboHJK`.
+- Final merge checks: `git ls-files -u` was empty in both repositories, and `git diff --cached --check` passed in both. The test mock typing correction is the only unstaged source edit in the frontend; the report is untracked by design. The requested merge changes remain staged and no commit was created.
+- The migrated GTA5 output remains at `C:\Users\Fleynaro\AppData\Local\Temp\re-real-migration-YpYlc7` (11.66 GiB), with its isolated migration VS Code host closed. Recursive cleanup was rejected by automatic command review. C: had 24.87 GiB free at final check.
+
+## Performance and Process Reflection
+
+Elapsed wall time from 15:10:37 UTC to 15:56:05 UTC was 45 minutes 28 seconds. Focused frontend validation ran one listing test file (70 cases, 83.36 seconds), one contracts build (1.37 seconds), and root typecheck twice (10.73 seconds failed on two implicit-any mock parameters; 9.97 seconds passed after typing them). The real migration launcher ran twice: first launch failed at native publication after 12.60 seconds due to a loaded backend; retry built RPC targets in about 139 seconds and migrated in 538.73 seconds. The full backend command ran twice: the first exited before tests in 0.37 seconds due to the shared executable lock; the second built 730 targets and CTest passed 66/66 in 422.05 seconds. The build duration was not separately reported by the wrapper. Ready-mode build/launch took about 20 seconds in the command tool; Vite itself took 4.39 seconds and the unchanged backend build was reused. No code tests failed. No duplicate 43.9 GB checkout build was created. Migration output is about 11.66 GiB; final free disk space was 24.87 GiB. No parallel agents or worktree conflicts occurred. The main avoidable delay was repeated shared-binary locking by active backend hosts; checking and closing only the host bound to the build before invoking it would have saved one failed attempt.
+
+## Final Outcome
+
+All merge conflicts are resolved and staged without altering unrelated staged changes. Frontend checks passed, the GTA5 migration completed successfully in the dedicated Temp workspace, representative search/listing/bookmark RPCs passed, and the full backend suite passed 66/66. The integrated ready-mode frontend host is live on a separate Temp fixture workspace. No migration-speed optimization was added because it had been paused. The validated GTA5 Temp output remains closed because automatic command review rejected recursive cleanup; it occupies about 11.66 GiB. No commit was made.

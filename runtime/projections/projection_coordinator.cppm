@@ -52,6 +52,15 @@ namespace {
     return pending;
 }
 
+/// Identifies one canonical migration frame whose current rows are already materialized by SQLite.
+[[nodiscard]] bool is_migration_batch(std::span<const recode::core::events::EventEnvelope> events) {
+    if (events.empty())
+        return false;
+    const auto& correlation = events.front().correlation.value();
+    return correlation.starts_with("migration-") &&
+           std::ranges::all_of(events, [&](const auto& event) { return event.correlation.value() == correlation; });
+}
+
 } // namespace
 
 } // namespace recode::runtime::projections
@@ -313,6 +322,7 @@ private:
             if (const auto prepared = hooks.before_append(*current, drafts); !prepared)
                 return std::unexpected(record_commit_failure(prepared.error(), "before_append_hook", false, span));
         }
+        const auto append_started = std::chrono::steady_clock::now();
         auto append = [&] {
             telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "projections"};
@@ -343,6 +353,10 @@ private:
             }
             return std::unexpected(record_commit_failure(append.error(), "append", false, span));
         }
+        const auto append_elapsed_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - append_started)
+                                           .count();
+        span.attribute("recode.projection.commit.append_elapsed_ms", append_elapsed_ms);
         const bool history_advanced = append->committed_revision.value > append->previous_revision.value;
         span.attribute("recode.projection.commit.returned_event_count",
                        static_cast<std::int64_t>(append->batch.events.size()));
@@ -354,6 +368,7 @@ private:
         // log is already flushed, and SQLite's FULL-synchronous WAL commit is durable without an extra checkpoint.
         // A passive checkpoint after each batch only rewrites database pages; SQLite's bounded auto-checkpoint keeps
         // the WAL managed while avoiding redundant checkpoint work on every project command.
+        const auto persist_started = std::chrono::steady_clock::now();
         const auto persisted = [&] {
             telemetry::Span persist_span{"projection.commit.sqlite_persist", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "storage"};
@@ -369,13 +384,40 @@ private:
         if (!persisted) {
             return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
         }
+        const auto persist_elapsed_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - persist_started)
+                                            .count();
+        span.attribute("recode.projection.commit.sqlite_persist_elapsed_ms", persist_elapsed_ms);
         // The event log and SQLite projection are already durable. Do not pass caller cancellation into this step:
         // the visible in-memory head must catch up to the same revision or report a recoverable projection failure.
+        const auto apply_started = std::chrono::steady_clock::now();
+        bool advanced_from_sqlite{};
         const auto applied = [&] {
             telemetry::Span apply_span{"projection.commit.apply", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "projections"};
             apply_span.attribute("recode.projection.commit.event_count",
                                  static_cast<std::int64_t>(append->batch.events.size()));
+            if (history_advanced && is_migration_batch(append->batch.events)) {
+                const auto durable_checkpoint = projection_store_->checkpoint_state(append->batch.events.front().project);
+                if (durable_checkpoint && *durable_checkpoint &&
+                    (**durable_checkpoint).revision == append->committed_revision &&
+                    (**durable_checkpoint).last_event_id ==
+                        std::optional<core::EventId>{append->batch.events.back().event_id}) {
+                    const auto advanced = projection_->advance_from_durable_checkpoint(**durable_checkpoint);
+                    if (!advanced) {
+                        apply_span.fail(advanced.error(), "advance_durable_checkpoint");
+                        return core::Result<void>{std::unexpected(advanced.error())};
+                    }
+                    advanced_from_sqlite = *advanced;
+                }
+            }
+            if (advanced_from_sqlite) {
+                apply_span.attribute("recode.projection.commit.read_head", "sqlite_checkpoint");
+                apply_span.attribute("recode.projection.commit.project_wide_rows_loaded", false);
+                apply_span.result("advanced_from_sqlite_checkpoint");
+                return core::Result<void>{};
+            }
+            apply_span.attribute("recode.projection.commit.read_head", "event_reducer");
             auto result = projection_->apply_batch(append->batch.events);
             if (!result)
                 apply_span.fail(result.error().message);
@@ -386,6 +428,11 @@ private:
         if (!applied) {
             return std::unexpected(record_commit_failure(applied.error(), "projection_apply", true, span));
         }
+        const auto apply_elapsed_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - apply_started)
+                                          .count();
+        span.attribute("recode.projection.commit.model_apply_elapsed_ms", apply_elapsed_ms);
+        span.attribute("recode.projection.commit.model_fast_forwarded_from_sqlite", advanced_from_sqlite);
         // A handler may now capture the committed query revision. Notification delivery is independent of project
         // state visibility, so the queue gate opens after durable and in-memory projection application.
         if (hooks.after_boundary) {
@@ -418,6 +465,11 @@ private:
         telemetry::log(telemetry::Severity::info, "projections", "Project event batch published to the live read head",
                        std::array{telemetry::Field{"recode.projection.commit.event_count",
                                                    static_cast<std::int64_t>(append->batch.events.size())},
+                                  telemetry::Field{"recode.projection.commit.append_elapsed_ms", append_elapsed_ms},
+                                  telemetry::Field{"recode.projection.commit.sqlite_persist_elapsed_ms", persist_elapsed_ms},
+                                  telemetry::Field{"recode.projection.commit.model_apply_elapsed_ms", apply_elapsed_ms},
+                                  telemetry::Field{"recode.projection.commit.model_fast_forwarded_from_sqlite",
+                                                   advanced_from_sqlite},
                                   telemetry::Field{"recode.projection.commit.outcome", std::string{"published"}}});
         return append;
     }

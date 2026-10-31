@@ -990,12 +990,18 @@ private:
         }
         if (should_inject(ObjectStoreFaultPoint::after_atomic_rename) && !reused_existing)
             return fail_write("after_atomic_rename", injected_failure("post-rename acknowledgement"));
-        const auto published = verify_file(destination, reference);
-        if (!published)
-            return fail_write("verify_published_object", published.error());
-        return ObjectWriteResult{published->metadata.reference, published->metadata.codec,
-                                 published->metadata.segment_count, published->metadata.stored_byte_length,
-                                 reused_existing};
+        if (reused_existing) {
+            // Existing content-addressed files must still be checked before a caller can publish a reference to them.
+            const auto published = verify_file(destination, reference);
+            if (!published)
+                return fail_write("verify_published_object", published.error());
+            return ObjectWriteResult{published->metadata.reference, published->metadata.codec,
+                                     published->metadata.segment_count, published->metadata.stored_byte_length, true};
+        }
+        // The staging pack has just passed full checksums and SHA-256 verification. Atomic rename preserves those
+        // exact bytes, so decompressing and hashing the newly published pack a second time is redundant.
+        return ObjectWriteResult{observed->metadata.reference, observed->metadata.codec,
+                                 observed->metadata.segment_count, observed->metadata.stored_byte_length, false};
     }
 
     /// Serializes a version-one pack header with an explicit byte order and CRC over all preceding header bytes.

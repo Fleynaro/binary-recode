@@ -4,7 +4,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 ## 1. The model in brief
 
-The core event modules define 17 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+The core event modules define 19 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
 The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
 
@@ -41,12 +41,19 @@ sequenceDiagram
     Coordinator->>SQLite: persist_batch(batch)
     Note over SQLite: One BEGIN IMMEDIATE / COMMIT transaction covers the batch
     SQLite->>SQLite: Event rows + history + reducer + one batch checkpoint
-    Coordinator->>Model: apply_batch(batch)
+    alt Fresh canonical migration frame and durable reader available
+        Coordinator->>Model: advance verified SQLite checkpoint
+        Note over Model: Keep the revision cursor; do not duplicate imported entity rows in RAM
+    else Ordinary commit or populated in-memory model
+        Coordinator->>Model: apply_batch(batch)
+    end
     Coordinator->>Bus: publish(batch)
     Bus-->>Caller: Subscribers receive committed envelopes (at-least-once)
 ~~~
 
 The order matters: the authoritative log is committed first, then SQLite, then the in-memory projection, then subscriber delivery. If SQLite fails after append, the event is already committed to history. The coordinator reports committed_projection_pending; recovery should retry with the same idempotency keys or rebuild from history. A SQLite batch transaction does not leave the checkpoint halfway through a failed batch.
+
+For a fresh canonical migration, SQLite remains the queryable current-state source after the batch commits. When `SoftwareModelProjection` has no materialized entity rows, or already uses a durable-only head, the coordinator may advance its read-head cursor from the exact newly committed SQLite checkpoint and leave the entity maps empty. A populated in-memory model and ordinary event batches use the regular reducer. Migration does not build a project-sized RAM copy beside the SQLite projection. Operations that need prior Listing chunk scopes read those owner-specific rows through the checkpoint-pinned SQLite manifest.
 
 ~~~mermaid
 flowchart LR
@@ -105,6 +112,8 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | ListingChunkUnpublished (1) | Listing chunk publisher when a scope is invalidated | Remove the active publication for a producer/candidate scope | Clear the active scope publication and its derived direct-flow rows |
 | FunctionStateChanged (3) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature/committed-variable commands | Compact function snapshot with exact body ranges, CFG topology, optional signature, thunk/external/stack-frame facts, and committed variables | Upsert compact functions row, exact body-range candidates, and prototype identity |
 | SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
+| BookmarkStateChanged (1) | GZF importer, legacy analyzer promotion, or `listing/bookmark/create` and `listing/bookmark/update` | Complete bookmark snapshot: ID, Listing entry, address space/address, color, comment, name, category, source, and modification time | Upsert `listing_bookmarks`; maintain bookmark trigram search index, deferred to one set-oriented rebuild during bulk migration |
+| BookmarkRemoved (1) | `listing/bookmark/delete` | Tombstone for one project bookmark ID | Delete its `listing_bookmarks` row and FTS posting |
 | AnalyzerReferenceSetStateChanged (2) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
 | AnalyzerReferenceSetPart (1) | AnalysisCoordinator while publishing a complete profile | Stage one bounded row slice under a run-specific set ID | Insert hidden rows and part digest metadata; queries keep using the prior active scope |
 | AnalyzerReferenceSetManifest (1) | AnalysisCoordinator after every part commits | Activate one exact ordered part collection | Verify part order, count, metadata, and payload digests; switch the owner/scope head and remove old rows in the same event transaction |
@@ -121,7 +130,7 @@ The active versions are centralized in [`format_versions.cppm`](format_versions.
 retained payload references use the `EVT2` descriptor. Immutable object packs use `REOBJPK1`, major version 1, minor
 version 0, and codec revision 1. The recognized namespace payload schemas are `instruction-chunk` version 1 and
 `binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=10` for
-the active table/index layout and checkpoint resolver version 10. An unversioned, unsupported, corrupt, or incomplete
+the active table/index layout (15) and checkpoint resolver version 13. An unversioned, unsupported, corrupt, or incomplete
 SQLite projection is disposable and rebuilt from the active event log. Unsupported event, object, or manifest formats
 fail clearly and require recreating the project from its primary inputs; no old storage-format decoder, upcaster, or SQL
 row migration is provided.
@@ -198,6 +207,10 @@ TypeRemoved and TypeFileRemoved are tombstone events: the history retains the de
 
 Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. GZF migration emits ordinary `TypeStateChanged` events, so migrated types use these same indexes and bounded query pages. The indexes live in the disposable SQLite projection and are rebuilt from `events.log`. FTS postings and searchable text grow in proportion to imported types and fields; query memory remains limited to one bounded result page and its unique parent descriptors.
 
+Empty type/field search uses `data_type_search_page_documents`, a compact current-row sidecar carrying result identity, category, owning type, and the stable event-time sort key, plus `data_type_search_category_counts`, which stores exact per-category counts. `TypeStateChanged` and `TypeRemoved` update these rows in the same SQLite reducer transaction; count triggers maintain the small summary during ordinary edits. Search reads at most 16 summary rows, then uses `data_type_search_page_by_recent(project_id, category, created_key DESC, result_id ASC)` to fetch at most the requested page size from each applicable category. The outer grouping ranks only this bounded candidate set, so empty type search costs O(C log N + C·L log(C·L)) with C ≤ 16 categories and page size L, and retains O(C·L) rows. It does not scan all search documents or hydrate all current type events. During migration the recent-order index and count triggers are deferred; finalization builds the index once and derives exact counts with a project-scoped GROUP BY. Existing projections receive a one-time set-based SQL backfill when opened, without materializing rows in RAM or replaying event history. The sidecar and ordering B-tree use persistent disk proportional to current type/field rows; at the observed 221,394-document GTA5 scale, budget roughly 45–100 MB. There is no process-wide RAM cache. The migration still avoids per-row maintenance of the deferred ordering B-tree.
+
+Migration finalization must also populate `data_type_search_page_documents` after type query-index updates were deferred during bulk import. It uses one set-based join from current type search documents to current event pointers, then creates the ordering B-tree, exact category counts, and insert/delete triggers. Sidecar schema version 1 identifies legacy or unfinished state and receives the same one-time SQL backfill on open; version 2 opens check only the state row and schema markers, without traversing project data. This keeps the import free of per-field sidecar writes while ensuring empty type/field pages remain complete.
+
 ### 5.11. AnalysisRunStateChanged
 
 AnalysisCoordinator records started before executing a run, superseded when discarding a stale snapshot, and completed after publishing results. AnalysisRunTerminalGuard attempts to record failed when a run exits incomplete, or cancelled during cooperative cancellation/project shutdown. Ordinary progress ticks are not written to event history.
@@ -240,6 +253,11 @@ applied_events records application, not payload. event_history stores searchable
 | current_type_file_members | project, file identity, ordinal, member type identity | Indexed current type-file membership, including type/file removal effects |
 | data_type_search_documents | project, parent type, result identity, current event, category, and bounded searchable text | Current type/field search counts, SQL substring filtering, result grouping, and page hydration |
 | data_type_search_fts | FTS row identity and bounded type/field searchable text | Trigram-accelerated substring filtering for Global Search type and field results |
+| data_type_search_page_documents | project, parent type, result identity, category, and current event-time sort key | Empty-query category-specific keyset pages; maintained incrementally by type reducers |
+| data_type_search_category_counts | project, exact search category, and current row count | Bounded exact empty-query totals; updated by sidecar triggers outside bulk import |
+| data_type_search_page_state | project and derived-page schema version | Makes additive backfill idempotent when opening older projections |
+
+Non-empty type/field searches of at least three supported ASCII characters materialize FTS5 trigram candidate row IDs before counting or paging. The SQL keeps candidate IDs outermost, uses the parent-type and field-type indexes to expand related fields, and joins current events by the complete identity key. Type-file-path matches walk the small current file catalog and use the reverse `(project_id,file_id,type_id)` membership index; they do not scan all type memberships. This query path retains no project-wide RAM cache. The reverse membership index is built with the deferred secondary indexes after bulk migration.
 | references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
 | listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; object references and scope versions are validated by the active listing format |
 | listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
@@ -301,6 +319,19 @@ table-plus-index estimate is 200-300 bytes per scope row (about 40-60 MiB for 20
 million), plus under 0.2% parent summaries. This is a schema-based estimate, not a measured GTA 5 result; the actual
 occupied-scope count and database-size delta must be measured on representative projects before claiming a disk
 budget.
+
+Canonical migration finalization computes one page of at most 128 scope counts in bounded RAM and writes the resulting
+rows with bind-limit-aware multi-row SQL. Empty rows are deleted in bounded groups, and affected 16 MiB rank blocks are
+deduplicated before they enter the next level of the rank tree. Five unique indexes on the dirty scope/block queues
+deduplicate repeated changes without an extra per-event existence query. Entity insert triggers use
+`INSERT OR IGNORE`; update triggers use an explicit `ON CONFLICT ... DO NOTHING` action because SQLite can inherit
+the enclosing entity UPSERT's conflict policy inside trigger statements. This keeps repeated function/symbol changes
+idempotent and avoids one rank upsert plus one rank-block enqueue for every dirty scope. The dirty queues are drained
+before the project becomes ready. Peak queue
+storage scales with distinct affected scopes, not event count; the additional unique scope B-tree is estimated at
+roughly 50-80 bytes per live scope (10-16 MiB for 200,000; 0.5-0.8 GiB for a pathological 10-million-scope queue),
+while the C++ rank-row buffer remains below about 32 KiB per page. The SQLite migration cache remains capped at
+256 MiB. The next full migration measures actual queue size, disk delta, and finalization time.
 
 The exact PE section catalog reads only each loader-owned region's start and end scope (at most 512 regions per
 request). These metadata reads use bounded-transient cache admission: they may use the shared interactive capacity for
@@ -380,8 +411,7 @@ When opening a project, ProjectSession opens the authoritative event log and the
 
 For a regular commit, SQLite persists the whole batch in `BEGIN IMMEDIATE`, writes event/history/entity rows, advances `projection_checkpoint` once to the exact batch-end history position, and commits one transaction. The authoritative event log was flushed first. The coordinator then applies the batch to the in-memory model and publishes it to EventBus; it does not issue a redundant PASSIVE WAL checkpoint after each batch. SQLite's default 1000-page PASSIVE auto-checkpoint remains enabled, and recovery requests one final PASSIVE checkpoint after replay or rebuild.
 
-Ordinary project projections keep `journal_mode=WAL` and `synchronous=FULL`, allowing readers to proceed while a writer applies an event batch. GZF migration projects request `journal_mode=DELETE` and `synchronous=FULL` so SQLite does not retain a multi-gigabyte WAL beside the growing canonical projection. If an existing WAL database has an active reader that blocks this journal transition, project open keeps the current WAL mode and proceeds; the `storage.sqlite_projection.open` span records the effective mode and whether WAL was retained after a DELETE request. A later idle open can retry the transition. Each bounded event batch or listing-chunk publication commits through the same coordinator used by ordinary project changes; SQLite removes its rollback journal after each commit, and a write transaction may briefly serialize a reader. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. FULL syncs the active rollback journal and database pages, preserving transaction durability when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. Tuning runs may select `EXTRA`, which is no weaker than FULL, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
-
+Ordinary project projections keep `journal_mode=WAL` and `synchronous=FULL`, allowing readers to proceed while a writer applies an event batch. A bounded GZF migration requests `journal_mode=DELETE` so SQLite does not retain a migration-sized WAL beside the growing canonical projection. During the explicitly disposable bulk projection build only, it temporarily uses `synchronous=OFF`; the append-only event log and immutable objects remain authoritative, and an interrupted or incomplete SQLite projection must be rebuilt before the project can open. The migration rebuilds deferred secondary indexes and search postings, restores the prior synchronous and cache settings, shrinks SQLite's page cache, and returns to the configured runtime journal mode (normally WAL) before exposing the project. If an existing WAL database cannot switch modes because a reader is active, open retains WAL, records the effective mode in `storage.sqlite_projection.open`, and can retry the conversion on a later idle open. Ordinary bounded event commits continue through the shared coordinator and use FULL-or-stronger durability; a failure after event-log append but before projection commit still returns `committed_projection_pending`. Tuning runs may use `EXTRA`, but normal commits may not use NORMAL or OFF. Page-size changes apply only when creating a database, and benchmarks record the effective settings. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
 Practical consequences:
 
 - The source guarantee is the event log, not SQLite.

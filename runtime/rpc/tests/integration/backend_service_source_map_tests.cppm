@@ -63,6 +63,12 @@ TEST_F(BackendServiceIntegrationTest, SelectedGlobalSourceMapUsesIndexedIdentity
                entry.at("editTarget").string() == "name";
     });
     ASSERT_NE(global_name, entries.end()) << mapped.stringify();
+    EXPECT_EQ(std::ranges::count_if(entries, [&](const auto& entry) {
+                  return entry.at("entityType").string() == "global" &&
+                         entry.at("entityId").string() == global_id &&
+                         entry.at("editTarget").string() == "name";
+              }),
+              1U);
     const auto global_type = std::ranges::find_if(entries, [&](const auto& entry) {
         return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
                entry.at("editTarget").string() == "type";
@@ -226,22 +232,48 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     const auto entry_id = entry.at("id").string();
     const auto address = entry.at("address").string();
     // The suite shares one project for speed, so assert this operation's count delta instead of a globally empty set.
-    const auto bookmark_count_before = service().handle("listing/bookmarks", object({})).array().size();
+    const auto bookmark_count_before =
+        service().handle("listing/bookmarks", object({{"limit", std::int64_t{512}}})).at("items").array().size();
     const auto bookmark = service().handle(
         "listing/bookmark/create",
         object({{"entryId", entry_id}, {"address", address}, {"color", "blue"}, {"comment", "Initial"}}));
     ASSERT_FALSE(bookmark.at("id").string().empty());
-    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), bookmark_count_before + 1U);
+    const auto bookmark_page = service().handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}));
+    EXPECT_EQ(bookmark_page.at("items").array().size(), bookmark_count_before + 1U);
+    EXPECT_FALSE(bookmark_page.at("hasMore").boolean());
+    const auto bookmark_get = service().handle("listing/bookmark/get", object({{"bookmarkId", bookmark.at("id")}}));
+    EXPECT_EQ(bookmark_get.at("comment").string(), "Initial");
     const auto updated =
         service().handle("listing/bookmark/update",
                          object({{"bookmarkId", bookmark.at("id")}, {"color", "purple"}, {"comment", "Updated"}}));
     EXPECT_EQ(updated.at("comment").string(), "Updated");
     EXPECT_EQ(service()
+                  .handle("listing/bookmark/get", object({{"bookmarkId", bookmark.at("id")}}))
+                  .at("color")
+                  .string(),
+              "purple");
+    const auto resolved_position = service().handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", address}}));
+    JsonValue::Object range_params;
+    range_params.emplace("imageId", JsonValue{image});
+    range_params.emplace("startPosition", resolved_position.at("position"));
+    range_params.emplace("count", JsonValue{std::int64_t{1}});
+    const auto annotated_page = service().handle("listing/range", JsonValue{std::move(range_params)});
+    ASSERT_EQ(annotated_page.at("entries").array().size(), 1U) << annotated_page.stringify();
+    const auto* bookmark_marker = annotated_page.at("entries").array().front().find("bookmark");
+    ASSERT_NE(bookmark_marker, nullptr) << annotated_page.stringify();
+    EXPECT_EQ(bookmark_marker->at("id").string(), bookmark.at("id").string());
+    EXPECT_EQ(service()
                   .handle("listing/bookmark/delete", object({{"bookmarkId", bookmark.at("id")}}))
                   .at("bookmarkId")
                   .string(),
               bookmark.at("id").string());
-    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), bookmark_count_before);
+    EXPECT_EQ(service()
+                  .handle("listing/bookmarks", object({{"limit", std::int64_t{512}}}))
+                  .at("items")
+                  .array()
+                  .size(),
+              bookmark_count_before);
     expect_rpc_error(
         [&] {
             return service().handle(

@@ -5,8 +5,19 @@ export module recode.core.contracts.migration;
 
 import std;
 import recode.core.diagnostics;
+import recode.core.instruction;
+import recode.core.operand;
+import recode.core.pcode;
+import recode.core.reference;
+import recode.core.storage_location;
 
 export namespace recode::core::contracts {
+
+/// Maximum source rows a provider may carry in one typed reference envelope.
+inline constexpr std::size_t maximum_migration_reference_batch_rows{2'048U};
+
+/// Maximum source instruction rows a provider may carry in one typed migration envelope.
+inline constexpr std::size_t maximum_migration_instruction_batch_rows{8'192U};
 
 /// Identifies whether a migration source resolves to one file or a directory tree.
 enum class MigrationSourceKind : std::uint8_t {
@@ -61,6 +72,99 @@ struct MigrationEntity final {
     std::string source_id;
     /// Versioned common entity record encoded by the provider as one valid UTF-8 JSON object.
     std::string payload_json;
+    /// Optional bounded typed batch for high-cardinality references, avoiding one JSON envelope per row.
+    /// Ordinary single-record providers leave this empty and continue to use `payload_json`.
+    std::vector<Reference> reference_batch;
+    /// Optional bounded typed instruction batch, avoiding per-instruction JSON encode/decode round trips.
+    /// Ordinary single-record providers leave this empty and continue to use `payload_json`.
+    std::vector<Instruction> instruction_batch;
+
+    /// Returns the logical source records represented by this envelope.
+    [[nodiscard]] std::size_t record_count() const noexcept {
+        if (!reference_batch.empty())
+            return reference_batch.size();
+        return instruction_batch.empty() ? 1U : instruction_batch.size();
+    }
+
+    /// Returns a conservative owned-memory estimate used by bounded producer/consumer queues.
+    [[nodiscard]] std::size_t accounted_bytes() const noexcept {
+        std::size_t total{sizeof(*this)};
+        const auto add = [&total](std::size_t bytes) {
+            total = bytes > std::numeric_limits<std::size_t>::max() - total
+                        ? std::numeric_limits<std::size_t>::max()
+                        : total + bytes;
+        };
+        add(kind.capacity());
+        add(source_id.capacity());
+        add(payload_json.capacity());
+        if (reference_batch.capacity() > std::numeric_limits<std::size_t>::max() / sizeof(Reference))
+            return std::numeric_limits<std::size_t>::max();
+        add(reference_batch.capacity() * sizeof(Reference));
+        for (const auto& reference : reference_batch) {
+            add(reference.id.value().capacity());
+            add(reference.source.space.name().capacity());
+            add(reference.provenance.capacity());
+            add(reference.location_name.capacity());
+            if (reference.target)
+                add(reference.target->space.name().capacity());
+            if (reference.target_entity)
+                add(reference.target_entity->value().capacity());
+        }
+        if (instruction_batch.capacity() > std::numeric_limits<std::size_t>::max() / sizeof(Instruction))
+            return std::numeric_limits<std::size_t>::max();
+        add(instruction_batch.capacity() * sizeof(Instruction));
+        const auto add_product = [&add](std::size_t count, std::size_t item_size) {
+            if (item_size != 0U && count > std::numeric_limits<std::size_t>::max() / item_size) {
+                add(std::numeric_limits<std::size_t>::max());
+                return;
+            }
+            add(count * item_size);
+        };
+        const auto add_location = [&add](const StorageLocation& location) {
+            add(location.space.name().capacity());
+        };
+        for (const auto& instruction : instruction_batch) {
+            add(instruction.key.entity.value().capacity());
+            add(instruction.key.address.space.name().capacity());
+            add(instruction.bytes.values().capacity());
+            add(instruction.mnemonic.capacity());
+            add(instruction.assembly.capacity());
+            add_product(instruction.operands.capacity(), sizeof(InstructionOperand));
+            add(instruction.instruction_mask.capacity());
+            add(instruction.architecture.capacity());
+            add(instruction.provenance.capacity());
+            add(instruction.pcode.instruction.space.name().capacity());
+            add_product(instruction.pcode.operations.capacity(), sizeof(PcodeOp));
+            for (const auto& operand : instruction.operands) {
+                add(operand.text.capacity());
+                add(operand.value_mask.capacity());
+                add_product(operand.objects.capacity(), sizeof(OperandObject));
+                if (operand.address)
+                    add(operand.address->space.name().capacity());
+                if (operand.register_value) {
+                    add(operand.register_value->name.capacity());
+                    add_location(operand.register_value->storage);
+                    add(operand.register_value->display_name.capacity());
+                    if (operand.register_value->parent)
+                        add(operand.register_value->parent->capacity());
+                }
+            }
+            for (const auto& operation : instruction.pcode.operations) {
+                if (operation.output)
+                    add_location(*operation.output);
+                add_product(operation.inputs.capacity(), sizeof(StorageLocation));
+                for (const auto& input : operation.inputs)
+                    add_location(input);
+                if (operation.memory_space)
+                    add(operation.memory_space->name().capacity());
+            }
+            if (instruction.flow.target)
+                add(instruction.flow.target->space.name().capacity());
+            if (instruction.flow.indirect_target)
+                add_location(*instruction.flow.indirect_target);
+        }
+        return total;
+    }
 };
 
 /// Describes one entity family and its source-side cardinality for a migration result or progress view.

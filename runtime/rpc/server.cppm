@@ -420,11 +420,14 @@ public:
                 return std::nullopt;
             }
             return error_response(id, error, response_metadata());
-        } catch (const std::exception&) {
-            span.exception("std.exception", "Backend request raised an exception");
+        } catch (const std::exception& error) {
+            // Keep native failure details queryable in correlated telemetry while bounding the diagnostic payload.
+            const auto exception_message = std::string_view{error.what()}.substr(0U, 512U);
+            span.exception("std.exception", exception_message);
             telemetry::log(telemetry::Severity::error, "rpc", "Backend request raised an exception",
                            std::array{telemetry::Field{"rpc.method", telemetry_method_name},
-                                      telemetry::Field{"recode.error.type", std::string{"exception"}}});
+                                      telemetry::Field{"recode.error.type", std::string{"exception"}},
+                                      telemetry::Field{"recode.error.message", std::string{exception_message}}});
             if (id == nullptr) {
                 transport_.log("Backend notification handler failed");
                 return std::nullopt;

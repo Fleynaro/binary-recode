@@ -441,6 +441,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     config.directory = test_directory();
     config.promote_legacy_analysis = true;
     config.automatic_analysis_enabled = false;
+    config.preserve_existing_listing_scopes = true;
     config.primary_artifact = core::BinaryArtifact{
         core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
     set_primary_test_artifact_identity(config);
@@ -494,6 +495,12 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto analyzer_bookmarks = facade->listing_bookmarks_page(std::nullopt, {}, 512U);
+    ASSERT_TRUE(analyzer_bookmarks) << (analyzer_bookmarks ? "" : analyzer_bookmarks.error().message);
+    ASSERT_TRUE(std::ranges::any_of(analyzer_bookmarks->items, [](const auto& bookmark) {
+        return bookmark.source == "analysis";
+    })) << "Legacy analyzer bookmarks must be promoted into the durable project projection";
+    const auto first_analysis_bookmark_count = analyzer_bookmarks->items.size();
     const auto promoted_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
     ASSERT_TRUE(promoted_entry_listing) << (promoted_entry_listing ? "" : promoted_entry_listing.error().message);
     ASSERT_EQ(promoted_entry_listing->candidates.size(), 1U)
@@ -529,6 +536,11 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto repeated_analyzer_bookmarks = facade->listing_bookmarks_page(std::nullopt, {}, 512U);
+    ASSERT_TRUE(repeated_analyzer_bookmarks)
+        << (repeated_analyzer_bookmarks ? "" : repeated_analyzer_bookmarks.error().message);
+    EXPECT_EQ(repeated_analyzer_bookmarks->items.size(), first_analysis_bookmark_count)
+        << "Stable analyzer bookmark identities must update existing rows instead of duplicating them";
     const auto repeated_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
     ASSERT_TRUE(repeated_entry_listing) << (repeated_entry_listing ? "" : repeated_entry_listing.error().message);
     ASSERT_EQ(repeated_entry_listing->candidates.size(), 1U)
@@ -546,6 +558,23 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     EXPECT_TRUE(std::ranges::all_of(instructions, [&](const auto& instruction) {
         return selected.body.contains(instruction.key.address);
     }));
+
+    // Reopening an imported project may seed a bounded native entry/export window, but it must not unpublish the
+    // other canonical listing scopes produced by the complete project analysis.
+    const auto before_reload = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(before_reload) << (before_reload ? "" : before_reload.error().message);
+    ASSERT_FALSE(before_reload->empty());
+    const auto retained_instruction = before_reload->back();
+    const auto reloaded = facade->load();
+    ASSERT_TRUE(reloaded) << (reloaded ? "" : reloaded.error().message);
+    const auto after_reload = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(after_reload) << (after_reload ? "" : after_reload.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*after_reload, [&](const auto& instruction) {
+        return instruction.key.address == retained_instruction.key.address &&
+               instruction.bytes == retained_instruction.bytes;
+    })) << "Reopening a migrated project must retain listing chunks outside the native seed windows; address="
+        << core::format_address(retained_instruction.key.address)
+        << ", before_count=" << before_reload->size() << ", after_count=" << after_reload->size();
 
     const core::contracts::CommandRequest rename{
         core::CommandId{"rename-command"}, config.id, core::CorrelationId{"rename-correlation"}, std::nullopt,

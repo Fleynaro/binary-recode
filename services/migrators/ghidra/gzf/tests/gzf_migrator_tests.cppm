@@ -930,7 +930,10 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool update_entity_tail_jump_bytes_found{};
     bool msize_tail_jump_bytes_found{};
     bool incoming_reference_to_engine_state_found{};
-    std::set<std::string> engine_state_reference_sources;
+    std::set<std::uint64_t> engine_state_reference_sources;
+    bool typed_reference_batch_seen{};
+    bool typed_instruction_batch_seen{};
+    std::optional<recode::core::Address> previous_migrated_instruction_address;
     std::size_t named_function_count{};
     std::size_t decoded_instruction_count{};
     std::size_t decoded_string_count{};
@@ -942,7 +945,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     nlohmann::json update_entity_pointer_model;
     nlohmann::json qsort_model;
     for (const auto& entity : entities) {
-        ++counts[entity.kind];
+        counts[entity.kind] += entity.record_count();
         if (entity.kind == "function") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             const auto name = payload.value("name", std::string{});
@@ -958,8 +961,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             const auto source_symbol_fields = source_symbol_fields_by_id.find(source_id);
             ASSERT_NE(source_function_fields, source_function_fields_by_id.end()) << entity.source_id;
             ASSERT_NE(source_symbol_fields, source_symbol_fields_by_id.end()) << entity.source_id;
-            EXPECT_EQ(payload.at("function_fields"), source_function_fields->second) << entity.source_id;
-            EXPECT_EQ(payload.at("symbol_fields"), source_symbol_fields->second) << entity.source_id;
+            EXPECT_FALSE(payload.contains("function_fields")) << entity.source_id;
+            EXPECT_FALSE(payload.contains("symbol_fields")) << entity.source_id;
             const auto saved_return_type =
                 field_value(source_function_fields->second.dump(), "Return DataType ID");
             if (saved_return_type.is_number_integer() && saved_return_type.get<std::int64_t>() == 0) {
@@ -1067,60 +1070,69 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             }
             imported_type_file_found = true;
         } else if (entity.kind == "reference") {
-            const auto payload = nlohmann::json::parse(entity.payload_json);
-            ASSERT_TRUE(payload.at("source_address").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("target_address").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("kind").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("origin").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("location_kind").is_string()) << entity.source_id;
-            EXPECT_TRUE(payload.at("access").is_string()) << entity.source_id;
-            EXPECT_TRUE(payload.at("primary").is_boolean()) << entity.source_id;
-            EXPECT_TRUE(payload.at("source_reference").is_boolean()) << entity.source_id;
-            EXPECT_TRUE(payload.at("external").is_boolean()) << entity.source_id;
-            EXPECT_TRUE(payload.at("entry_point").is_boolean()) << entity.source_id;
-            EXPECT_EQ(payload.at("schema_version"), 1) << entity.source_id;
-            incoming_reference_to_engine_state_found |= payload.at("target_address") == "0x140017ab4";
-            if (payload.at("target_address") == "0x140017ab4")
-                engine_state_reference_sources.insert(payload.at("source_address").get<std::string>());
+            ASSERT_FALSE(entity.reference_batch.empty()) << entity.source_id;
+            EXPECT_TRUE(entity.payload_json.empty()) << entity.source_id;
+            EXPECT_LE(entity.reference_batch.size(),
+                      recode::core::contracts::maximum_migration_reference_batch_rows) << entity.source_id;
+            typed_reference_batch_seen = true;
+            for (const auto& reference : entity.reference_batch) {
+                EXPECT_FALSE(reference.source.space.empty()) << entity.source_id;
+                EXPECT_TRUE(reference.target.has_value()) << entity.source_id;
+                EXPECT_FALSE(reference.source_reference) << entity.source_id;
+                EXPECT_FALSE(reference.entry_point) << entity.source_id;
+                EXPECT_EQ(reference.provenance, "ghidra_gzf") << entity.source_id;
+                incoming_reference_to_engine_state_found |=
+                    reference.target && reference.target->offset == 0x140017ab4ULL;
+                if (reference.target && reference.target->offset == 0x140017ab4ULL)
+                    engine_state_reference_sources.insert(reference.source.offset);
+            }
         } else if (entity.kind == "program") {
             program_payload = entity.payload_json;
         } else if (entity.kind == "instruction") {
-            const auto payload = nlohmann::json::parse(entity.payload_json);
-            ASSERT_TRUE(payload.at("address").is_string()) << entity.source_id;
-            ASSERT_TRUE(payload.at("length").is_number_unsigned() || payload.at("length").is_number_integer())
-                << entity.source_id;
-            EXPECT_GT(payload.at("length").get<std::size_t>(), 0U) << entity.source_id;
-            EXPECT_LE(payload.at("length").get<std::size_t>(), 16U) << entity.source_id;
-            ASSERT_TRUE(payload.at("bytes_hex").is_string()) << entity.source_id;
-            EXPECT_EQ(payload.at("bytes_hex").get<std::string>().size(),
-                      payload.at("length").get<std::size_t>() * 2U) << entity.source_id;
-            ASSERT_TRUE(payload.at("mnemonic").is_string()) << entity.source_id;
-            EXPECT_FALSE(payload.at("mnemonic").get<std::string>().empty()) << entity.source_id;
-            ASSERT_TRUE(payload.at("operands").is_array()) << entity.source_id;
-            ASSERT_TRUE(payload.at("flow_type").is_string()) << entity.source_id;
-            if (payload.at("address") == "0x14000130b" && payload.at("flow_type") == "UNCONDITIONAL_JUMP") {
-                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
-                EXPECT_EQ(payload.at("flow_target"), "0x1400012b0") << payload.dump();
-                direct_tail_target_found = true;
+            ASSERT_FALSE(entity.instruction_batch.empty()) << entity.source_id;
+            EXPECT_TRUE(entity.payload_json.empty()) << entity.source_id;
+            EXPECT_LE(entity.instruction_batch.size(),
+                      recode::core::contracts::maximum_migration_instruction_batch_rows) << entity.source_id;
+            EXPECT_EQ(entity.record_count(), entity.instruction_batch.size()) << entity.source_id;
+            typed_instruction_batch_seen = true;
+            for (const auto& instruction : entity.instruction_batch) {
+                EXPECT_FALSE(instruction.key.entity.empty()) << entity.source_id;
+                EXPECT_FALSE(instruction.key.address.space.empty()) << entity.source_id;
+                EXPECT_GT(instruction.length, 0U) << entity.source_id;
+                EXPECT_LE(instruction.length, instruction.bytes.size()) << entity.source_id;
+                EXPECT_LE(instruction.length, 16U) << entity.source_id;
+                EXPECT_FALSE(instruction.mnemonic.empty()) << entity.source_id;
+                if (previous_migrated_instruction_address)
+                    EXPECT_LT(*previous_migrated_instruction_address, instruction.key.address) << entity.source_id;
+                previous_migrated_instruction_address = instruction.key.address;
+                if (instruction.mnemonic != "UNKNOWN")
+                    ++decoded_instruction_count;
+                const auto address = instruction.key.address.offset;
+                const bool ram = instruction.key.address.space == "ram";
+                if (ram && address == 0x14000130bULL &&
+                    instruction.flow.kind == recode::core::FlowKind::branch) {
+                    ASSERT_TRUE(instruction.flow.target.has_value()) << entity.source_id;
+                    EXPECT_EQ(instruction.flow.target->offset, 0x1400012b0ULL) << entity.source_id;
+                    direct_tail_target_found = true;
+                }
+                // Two saved JMPs share a prototype but retain different address-specific bytes and flow targets.
+                if (ram && address == 0x140002001ULL) {
+                    EXPECT_EQ(instruction.bytes.values(),
+                              (std::vector<std::uint8_t>{0xe9U, 0xdaU, 0xffU, 0xffU, 0xffU})) << entity.source_id;
+                    EXPECT_EQ(instruction.flow.kind, recode::core::FlowKind::branch) << entity.source_id;
+                    ASSERT_TRUE(instruction.flow.target.has_value()) << entity.source_id;
+                    EXPECT_EQ(instruction.flow.target->offset, 0x140001fe0ULL) << entity.source_id;
+                    update_entity_tail_jump_bytes_found = true;
+                }
+                if (ram && address == 0x140005bc0ULL) {
+                    EXPECT_EQ(instruction.bytes.values(),
+                              (std::vector<std::uint8_t>{0xe9U, 0xbbU, 0xffU, 0xffU, 0xffU})) << entity.source_id;
+                    EXPECT_EQ(instruction.flow.kind, recode::core::FlowKind::branch) << entity.source_id;
+                    ASSERT_TRUE(instruction.flow.target.has_value()) << entity.source_id;
+                    EXPECT_EQ(instruction.flow.target->offset, 0x140005b80ULL) << entity.source_id;
+                    msize_tail_jump_bytes_found = true;
+                }
             }
-            // Instruction prototype bytes are templates: these two JMPs share the prototype but have distinct
-            // address-specific rel32 displacements in Program memory and must keep their own direct targets.
-            if (payload.at("address") == "0x140002001") {
-                EXPECT_EQ(payload.at("bytes_hex"), "e9daffffff") << payload.dump();
-                EXPECT_EQ(payload.at("flow_type"), "UNCONDITIONAL_JUMP") << payload.dump();
-                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
-                EXPECT_EQ(payload.at("flow_target"), "0x140001fe0") << payload.dump();
-                update_entity_tail_jump_bytes_found = true;
-            }
-            if (payload.at("address") == "0x140005bc0") {
-                EXPECT_EQ(payload.at("bytes_hex"), "e9bbffffff") << payload.dump();
-                EXPECT_EQ(payload.at("flow_type"), "UNCONDITIONAL_JUMP") << payload.dump();
-                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
-                EXPECT_EQ(payload.at("flow_target"), "0x140005b80") << payload.dump();
-                msize_tail_jump_bytes_found = true;
-            }
-            if (payload.at("decode_status") == "decoded")
-                ++decoded_instruction_count;
         } else if (entity.kind == "string") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             if (payload.value("address", std::string{}) == "0x14000c290")
@@ -1166,6 +1178,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(decoded_string_count, 0U);
     EXPECT_TRUE(known_fixture_string_found) << known_string_record;
     EXPECT_EQ(counts["instruction"], 11'178U);
+    EXPECT_TRUE(typed_instruction_batch_seen);
     EXPECT_GT(decoded_instruction_count, 0U);
     EXPECT_TRUE(update_entity_tail_jump_bytes_found);
     EXPECT_TRUE(msize_tail_jump_bytes_found);
@@ -1332,8 +1345,9 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(qsort_parameters_found);
     EXPECT_TRUE(direct_tail_target_found);
     EXPECT_TRUE(incoming_reference_to_engine_state_found);
-    EXPECT_TRUE(engine_state_reference_sources.contains("0x140001000"));
-    EXPECT_TRUE(engine_state_reference_sources.contains("0x140001009"));
+    EXPECT_TRUE(typed_reference_batch_seen);
+    EXPECT_TRUE(engine_state_reference_sources.contains(0x140001000ULL));
+    EXPECT_TRUE(engine_state_reference_sources.contains(0x140001009ULL));
     EXPECT_TRUE(image_header_bytes_found);
     EXPECT_TRUE(source_file_header_bytes_found);
     EXPECT_TRUE(function_names.contains("recursive_score"));
@@ -1355,7 +1369,12 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto manifest_total = std::accumulate(
         manifest->entities.begin(), manifest->entities.end(), std::uint64_t{},
         [](std::uint64_t total, const auto& family) { return total + family.completed; });
-    EXPECT_EQ(manifest_total, entities.size());
+    const auto emitted_record_total = std::accumulate(
+        entities.begin(), entities.end(), std::uint64_t{},
+        [](std::uint64_t total, const auto& entity) {
+            return total + static_cast<std::uint64_t>(entity.record_count());
+        });
+    EXPECT_EQ(manifest_total, emitted_record_total);
 }
 
 /// Verifies native unpacking rejects a corrupt streamed ZIP descriptor and removes its partial database output.
