@@ -131,22 +131,25 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
     EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
 }
 
-/// Confirms the Strings filter uses the SQLite string-search page and exposes only the selected result rows.
+/// Confirms ordinary analyzer output is committed to the SQLite string-search page and returned as a string result.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlitePage) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
     telemetry::SpanCaptureScope captured_spans;
     const auto response = service().handle(
-        "search/global", object({{"query", "rpc-string-probe-42"}, {"filter", "strings"},
+        "search/global", object({{"query", "GTA-like native analysis integration fixture"}, {"filter", "strings"},
                                   {"requestId", "rpc-string-search"}}));
 
     EXPECT_EQ(response.at("requestId").string(), "rpc-string-search");
     ASSERT_TRUE(response.at("categoryCounts").find("strings") != nullptr);
-    EXPECT_EQ(response.at("totalCount").integer(), response.at("categoryCounts").at("strings").integer());
+    ASSERT_EQ(response.at("totalCount").integer(), 1);
+    EXPECT_EQ(response.at("categoryCounts").at("strings").integer(), 1);
     EXPECT_LE(response.at("results").array().size(), 5U);
-    EXPECT_TRUE(std::ranges::all_of(response.at("results").array(), [](const auto& result) {
-        return result.at("kind").string() == "strings" && result.at("entityKind").string() == "strings";
-    }));
+    ASSERT_EQ(response.at("results").array().size(), 1U);
+    EXPECT_EQ(response.at("results").array().front().at("kind").string(), "strings");
+    EXPECT_EQ(response.at("results").array().front().at("entityKind").string(), "strings");
+    EXPECT_EQ(response.at("results").array().front().at("name").string(),
+              "GTA-like native analysis integration fixture");
     const auto indexed_string_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.string_text_search";
     });
@@ -157,9 +160,21 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlite
     EXPECT_EQ(snapshot_count, 1U);
 }
 
-/// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.
+/// Verifies analyzer bookmarks, bounded empty-query pages, category totals, keyset continuation, and immutable deletion
+/// errors.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    // Analyzer bookmark IDs are included in the indexed search text, distinguishing these results from user markers.
+    const auto analyzer_bookmark_search = service().handle(
+        "search/global", object({{"query", "bookmark.analysis."}, {"filter", "bookmarks"},
+                                  {"requestId", "rpc-analysis-bookmark-search"}, {"limit", std::int64_t{30}}}));
+    ASSERT_GT(analyzer_bookmark_search.at("totalCount").integer(), 0);
+    ASSERT_FALSE(analyzer_bookmark_search.at("results").array().empty());
+    EXPECT_TRUE(std::ranges::all_of(analyzer_bookmark_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "bookmarks" &&
+               result.at("id").string().starts_with("bookmark.analysis.");
+    }));
+
     const auto listing_entry = first_instruction_entry();
     const auto listing_entry_id = listing_entry.at("id").string();
     const auto listing_address = listing_entry.at("address").string();

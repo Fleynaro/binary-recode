@@ -527,6 +527,37 @@ public:
             }
             span.attribute("recode.analysis.bookmark_count",
                            static_cast<std::int64_t>(legacy_context.bookmarks().size()));
+            // Persist analyzer strings as selected typed-data snapshots so the indexed Global Search path can find
+            // them after the transient legacy analysis context is discarded. Address plus extent keeps overlapping
+            // interpretations distinct while allowing a rerun to update the same candidate.
+            for (const auto& legacy_string : legacy_context.strings()) {
+                const auto string_size = static_cast<std::uint64_t>(legacy_string.size);
+                if (string_size == 0U || string_size - 1U >
+                                             std::numeric_limits<std::uint64_t>::max() - legacy_string.address) {
+                    // AnalysisContext accepts 64-bit addresses; reject an unrepresentable inclusive range instead of
+                    // allowing the final offset to wrap into an unrelated part of the listing.
+                    const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Legacy analyzer produced a string with an invalid range");
+                    span.fail(error, "promote_legacy_string");
+                    return std::unexpected(error);
+                }
+                const core::Address start{core::AddressSpaceId{"ram"}, legacy_string.address};
+                core::DataObject data;
+                data.id = core::EntityId{std::format("data.analysis.string.0x{:X}.0x{:X}", legacy_string.address,
+                                                     legacy_string.size)};
+                data.range = {start, core::Address{start.space, start.offset + string_size - 1U}};
+                data.display = legacy_string.value;
+                data.value_state = core::FactState::present;
+                data.value = legacy_string.value;
+                data.selection = core::CandidateSelectionState::selected;
+                data.aligned = legacy_string.aligned;
+                data.string_value = true;
+                data.provenance = "legacy-analysis";
+                promoted_mutations.push_back(core::events::data_object_state_changed(
+                    config.id, data, correlation, "legacy-analysis"));
+            }
+            span.attribute("recode.analysis.string_count",
+                           static_cast<std::int64_t>(legacy_context.strings().size()));
             std::map<std::string, core::DataTypeDescriptor> signature_types;
             if (snapshot.query)
                 for (auto& type : snapshot.query->data_types())
