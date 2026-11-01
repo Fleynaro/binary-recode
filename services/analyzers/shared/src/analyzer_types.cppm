@@ -274,6 +274,8 @@ struct DataObject {
     std::uint32_t character_width{1};
     /// Resolved address carried by a pointer code unit, when the listing model has one.
     std::optional<Address> referenced_address;
+    /// Analyzer that most recently retained this address-backed value; empty inputs inherit the active analyzer.
+    std::string producer;
 };
 
 /// Represents one PE import without treating the external namespace as local code.
@@ -299,6 +301,8 @@ struct StringRecord {
     bool terminated{};
     bool aligned{};
     bool existing{};
+    /// Analyzer that accepted this string candidate, used to reconcile only the producer's current outputs.
+    std::string producer;
 };
 
 /// Stores one local or external symbol after demangling and namespace recovery.
@@ -312,6 +316,8 @@ struct SymbolRecord {
     bool primary{};
     /// Provenance controls whether this symbol is eligible for demangling and can replace a primary symbol.
     SymbolSource source{SymbolSource::analysis};
+    /// Analyzer that most recently retained this symbol, used to scope durable reconciliation.
+    std::string producer;
 };
 
 /// Describes one datatype archive selected by Apply Data Archives.

@@ -4211,11 +4211,11 @@ private:
         }
     }
 
-    /// Adds canonical and user-assigned type facts to one bounded static Listing page.
+    /// Adds selected address-backed data objects and canonical types to one bounded static Listing page.
     /// @param response Static Listing range response whose data and padding entries may be decorated in place.
     /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
     /// @param type_query Current type catalog query used for complete display names and nested field types.
-    /// @return Nothing; typed roots receive static values and covered continuation rows receive a hidden-row marker.
+    /// @return Nothing; data roots receive bounded values and covered continuation rows receive a hidden-row marker.
     void decorate_listing_data_entries(JsonValue& response,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) {
@@ -4240,11 +4240,11 @@ private:
         if (requested_addresses.empty())
             return;
 
-        // The page cap is 512 rows; exact start keys resolve only roots visible on this page in one SQL batch.
-        const auto root_objects = project_query->data_objects_starting_at(requested_addresses);
+        // The page cap is 512 rows; one indexed batch resolves typed and untyped roots visible on this page.
+        const auto root_objects = project_query->data_objects_starting_at(requested_addresses, true);
         if (!root_objects) {
             telemetry::log(telemetry::Severity::warning, "listing",
-                           "Typed-data root lookup was unavailable for a Listing page",
+                           "Data-object root lookup was unavailable for a Listing page",
                            std::array{telemetry::Field{"recode.error.code",
                                                        std::string{core::diagnostic_code_name(root_objects.error().code)}}});
         }
@@ -4369,9 +4369,8 @@ private:
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
             if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
                 type_id = listing_type_id->string();
-            if (type_id.empty())
-                continue;
-            auto type = type_query->data_type(type_id);
+            auto type = type_id.empty() ? std::optional<core::DataTypeDescriptor>{}
+                                        : type_query->data_type(type_id);
             // A migrated symbol can retain an unresolved archive identity while the generated-source catalog has
             // the same global's resolved canonical type. Use that exact-address artifact only as a fallback, so an
             // explicit imported data object's selected type remains authoritative.
@@ -4382,6 +4381,48 @@ private:
                     type_id = generated_global->type_id;
                     type = std::move(generated_type);
                 }
+            }
+            if (!type && data_object != nullptr) {
+                // An untyped string or opaque analyzer object is still a semantic Listing row; the address-backed
+                // object range provides its extent even when no catalog type can decode its bytes.
+                const auto& range = data_object->range;
+                if (range.start.space != range.end.space || range.end.offset < range.start.offset)
+                    continue;
+                const auto distance = range.end.offset - range.start.offset;
+                if (distance >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    continue;
+                const auto byte_count = distance + 1U;
+                if (byte_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                    continue;
+                auto& fields = entry.object();
+                fields["id"] = "data." + data_object->id.value();
+                fields["kind"] = "data";
+                fields.erase("dataTypeId");
+                fields["dataTypeName"] = data_object->string_value ? "string" : "undefined";
+                fields["dataTypeKind"] = data_object->string_value ? "string" : "unknown";
+                fields["byteLength"] = static_cast<std::int64_t>(byte_count);
+                fields["children"] = JsonValue{JsonValue::Array{}};
+                fields["childrenTruncated"] = false;
+                fields["expandable"] = false;
+                if (data_object->string_value) {
+                    fields.erase("symbolName");
+                    fields.erase("globalId");
+                }
+                const auto& stored_value = data_object->display.empty() ? data_object->value : data_object->display;
+                if (!stored_value.empty()) {
+                    constexpr std::size_t maximum_stored_value_bytes = 512U;
+                    auto visible_bytes = std::min(stored_value.size(), maximum_stored_value_bytes);
+                    if (visible_bytes < stored_value.size()) {
+                        // Back up over UTF-8 continuation bytes so the bounded JSON row remains valid text.
+                        while (visible_bytes > 0U &&
+                               (static_cast<unsigned char>(stored_value[visible_bytes]) & 0xC0U) == 0x80U)
+                            --visible_bytes;
+                        fields["value"] = stored_value.substr(0U, visible_bytes) + "...";
+                    } else {
+                        fields["value"] = stored_value;
+                    }
+                }
+                continue;
             }
             if (!type)
                 continue;
@@ -4396,6 +4437,15 @@ private:
                         std::min<std::size_t>(type->element_count, maximum_single_typed_read / element_type->size);
                     effective_type_size = bounded_element_count * element_type->size;
                 }
+            }
+            if (effective_type_size == 0U && data_object != nullptr &&
+                data_object->range.start.space == data_object->range.end.space &&
+                data_object->range.end.offset >= data_object->range.start.offset) {
+                // A type descriptor may omit its layout while the analyzer's inclusive DataObject range still
+                // provides an exact bounded extent for Listing.
+                const auto distance = data_object->range.end.offset - data_object->range.start.offset;
+                if (distance < static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                    effective_type_size = static_cast<std::size_t>(distance + 1U);
             }
             // Resolve and expose the complete type before checking whether Listing can read its backing bytes.
             // Imported rows remain semantically typed even when the cached memory-region model cannot decode them.

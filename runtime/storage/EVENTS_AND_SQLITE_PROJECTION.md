@@ -4,7 +4,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 ## 1. The model in brief
 
-The core event modules define 19 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+The core event modules define 24 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
 The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
 
@@ -119,7 +119,8 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | ListingChunkPublished (1) | Listing chunk publisher after the immutable object is staged | Publish one producer/candidate scope and its object identity | Replace the active scope publication and derive direct-flow rows |
 | ListingChunkUnpublished (1) | Listing chunk publisher when a scope is invalidated | Remove the active publication for a producer/candidate scope | Clear the active scope publication and its derived direct-flow rows |
 | FunctionStateChanged (3) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature/committed-variable commands | Compact function snapshot with exact body ranges, CFG topology, optional signature, thunk/external/stack-frame facts, and committed variables | Upsert compact functions row, exact body-range candidates, and prototype identity |
-| SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
+| SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB and general analyzer symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
+| SymbolRemoved (1) | LegacyAnalysisAdapter when a complete profile omits a prior analyzer symbol | Tombstone for one current symbol identity | Delete the symbols row, symbol-search posting, and current-entity event reference |
 | BookmarkStateChanged (1) | GZF importer, legacy analyzer promotion, or `listing/bookmark/create` and `listing/bookmark/update` | Complete bookmark snapshot: ID, Listing entry, address space/address, color, comment, name, category, source, and modification time | Upsert `listing_bookmarks`; maintain bookmark trigram search index, deferred to one set-oriented rebuild during bulk migration |
 | BookmarkRemoved (1) | `listing/bookmark/delete` | Tombstone for one project bookmark ID | Delete its `listing_bookmarks` row and FTS posting |
 | AnalyzerReferenceSetStateChanged (2) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
@@ -195,6 +196,8 @@ The core builder writes the active schema 3: symbol ID, optional address/space, 
 
 SQLite materializes entity_id, the actual address space, address, name, namespace, and priority. Its composite namespace/space/address index supports full-scope address lookup. Namespace ownership remains the complete durable namespace string carried by each event. kind, primary, external_identity, source, data_type, and supersedes remain in the authoritative event payload rather than separate symbols columns. For provenance/address-space questions, inspect the event detail, not only the SQL summary row.
 
+`SymbolRemoved` carries only the stable symbol ID. It removes that current row and its trigram posting while preserving prior symbol snapshots and the tombstone in history. Its history description states only that the symbol left current project state. Generic analyzer symbol IDs begin with `symbol.legacy-analysis.<producer-hash>.`; each run reconciles only prefixes for analyzers that executed, while a complete profile sweeps the legacy prefix for renamed or retired producers.
+
 ### 5.9. AnalyzerReferenceSetStateChanged
 
 `AnalyzerReferenceSetStateChanged` remains a complete one-event replacement for bounded sets and keeps its 100,000-row/32 MiB envelope limit. The scalable analysis path emits nonempty `AnalyzerReferenceSetPart` payloads with at most 4,096 references and at most 4 MiB each, then a manifest containing the exact ordered SHA-256 payload digests, total row count, owner, version, and read-set fingerprint. Empty complete output uses a zero-part manifest. The current active schemas are listed in [`schema_registry.cppm`](../../core/events/schema_registry.cppm).
@@ -247,7 +250,7 @@ applied_events records application, not payload. event_history stores searchable
 | memory_regions | entity_id, space, range, name, readable/writable/executable, initialized/header/file mapping facts, artifact range state/value, provenance | MemoryStateChanged upsert |
 | instructions | entity_id, address/space, length, text/bytes, mask, flow summary, p-code count, source | ListingStateChanged upsert; chunk publications do not add per-instruction rows |
 | functions | entity_id, space, entry/end, name/status/source | FunctionStateChanged upsert |
-| symbols | entity_id, address space/address, name, namespace, priority, kind/source, bounded global-search text | SymbolStateChanged upsert |
+| symbols | entity_id, address space/address, name, namespace, priority, kind/source, bounded global-search text | SymbolStateChanged upsert and SymbolRemoved tombstone |
 | symbol_search_fts | FTS row identity, symbol name, and global identity/address text | Trigram-accelerated import/export/global substring search; updated atomically with the current symbol row |
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, empty payload placeholder, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
@@ -275,7 +278,7 @@ Non-empty type/field searches of at least three supported ASCII characters mater
 | listing_scope_row_counts | One count-only row per occupied 16 KiB scope, including expanded/compact row totals and candidate count | Exact Listing positions, local scope boundaries, and dirty-scope rank maintenance; stores no instruction/function/reference payload |
 | listing_rank_blocks, listing_rank_superblocks, listing_rank_megablocks, listing_rank_gigablocks, listing_rank_totals | Count aggregates over bounded groups of 1,024 children, ending in one exact project total | Absolute Listing position selection and exact scrollbar size; every direct change updates only affected parent groups |
 | listing_rank_backfill_state, `listing_rank_backfill_scopes`, `listing_rank_schema_state` | Rank compatibility version, readiness/progress, and an indexed bounded work queue | Existing SQLite projections rebuild missing rank metadata in cancellable background batches without blocking project open |
-| data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
+| data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone; `(provenance,entity_id)` supports bounded producer reconciliation |
 | data_object_string_search_fts | External-content trigram postings for the display and value columns of current string-valued data objects | DataObjectStateChanged maintains postings atomically with the row; DataObjectRemoved removes them |
 
 When an interactive listing page needs function ownership for several instruction addresses, the query contract accepts
@@ -286,7 +289,7 @@ into batches of at most 300 addresses to remain below SQLite builds with the 999
 separate function lookup for every instruction in the visible page; the point-query API remains available for singular
 interactive lookups.
 
-Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
+Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event. Listing root lookup ranks explicit non-analyzer selections ahead of analyzer facts, then uses event order and identity for deterministic ties. Analyzer data provenance is length-delimited by producer name; each run reconciles exact executed-producer scopes through keyset pages of at most 512 rows using `data_objects_by_provenance_entity`. Complete profiles also retire rows written with the older unscoped `legacy-analysis` token.
 
 Chunk-backed listing publications use the schema-versioned `listing_scopes`, `listing_chunks`, and
 `listing_active_publications` manifest. `listing_chunk_scopes` indexes producer/candidate scope ownership and its

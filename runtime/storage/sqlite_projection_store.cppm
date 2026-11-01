@@ -649,6 +649,7 @@ public:
             "value TEXT NOT NULL, read_only INTEGER NOT NULL, aligned INTEGER NOT NULL, string_value INTEGER NOT NULL, "
             "selection INTEGER NOT NULL, provenance TEXT NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_objects_by_range ON data_objects(space,start_key,end_key,selection,entity_id);"
+            "CREATE INDEX IF NOT EXISTS data_objects_by_provenance_entity ON data_objects(provenance,entity_id);"
             "CREATE INDEX IF NOT EXISTS data_objects_by_string_identity ON data_objects(entity_id) WHERE string_value=1;"
             "CREATE VIRTUAL TABLE IF NOT EXISTS data_object_string_search_fts USING "
             "fts5(display,value,content='data_objects',content_rowid='rowid',tokenize='trigram');"
@@ -1842,7 +1843,11 @@ public:
         const bool function_projection_batch = pending_function_events.size() > 1U;
         const bool type_projection_batch = pending_type_events.size() > 1U;
         const bool type_file_membership_batch = pending_type_file_events.size() > 1U;
-        const bool symbol_projection_batch = pending_symbol_events.size() > 1U;
+        const bool contains_symbol_removal =
+            std::ranges::any_of(pending_events, [](const auto* event) { return event->event_type == "SymbolRemoved"; });
+        // A mixed update/removal batch for the same identity must retain event order; apply it through the
+        // single-event reducer instead of flushing all upserts after tombstones.
+        const bool symbol_projection_batch = pending_symbol_events.size() > 1U && !contains_symbol_removal;
         const bool data_object_projection_batch = pending_data_object_events.size() > 1U;
         if (symbol_projection_batch)
             pending_symbol_fts_ids.reserve(pending_symbol_events.size());
@@ -7471,6 +7476,20 @@ private:
             }
             if (entity_result && !defer_symbol_projection)
                 pending_symbol_fts_ids.push_back(entity_id);
+        } else if (event.event_type == "SymbolRemoved") {
+            // Remove both the indexed name and its current row in the same transaction so searches cannot return a
+            // symbol whose authoritative current-entity pointer is about to be deleted.
+            if (event.schema_version != core::events::symbol_removed_event_schema_version ||
+                event.aggregate_kind != "symbol" ||
+                !core::events::has_supported_symbol_removed_fields_v1(*event_fields) ||
+                field("id") != event.aggregate_id)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Symbol tombstone schema or identity is unsupported"));
+            const std::vector<SqliteParameter> values{field("id")};
+            entity_result = execute_entity(
+                "DELETE FROM symbol_search_fts WHERE rowid=(SELECT rowid FROM symbols WHERE entity_id=?);", values);
+            if (entity_result)
+                entity_result = execute_entity("DELETE FROM symbols WHERE entity_id=?;", values);
         } else if (event.event_type == "DataObjectStateChanged") {
             if (!defer_data_object_projection) {
                 const auto start = number("start");
@@ -7665,6 +7684,17 @@ private:
                                                          "Typed-data tombstone schema or identity is unsupported"));
             return execute(
                 "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind='data_object' AND entity_id=?;",
+                {project_->value(), event.aggregate_id});
+        }
+
+        if (event.event_type == "SymbolRemoved") {
+            if (event.schema_version != core::events::symbol_removed_event_schema_version ||
+                event.aggregate_kind != "symbol" || !core::events::has_supported_symbol_removed_fields_v1(fields) ||
+                fields.at("id") != event.aggregate_id)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Symbol tombstone schema or identity is unsupported"));
+            return execute(
+                "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind='symbol' AND entity_id=?;",
                 {project_->value(), event.aggregate_id});
         }
 
@@ -8864,7 +8894,7 @@ private:
             "InstructionOverrideChanged",
             "ListingChunkPublished", "ListingChunkUnpublished",
             "AnalyzerReferenceSetManifest",
-            "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
+            "FunctionStateChanged", "SymbolStateChanged", "SymbolRemoved", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
             "ProjectMigrationImported"};
         return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
@@ -9043,6 +9073,7 @@ private:
             {"AnalyzerReferenceSetManifest", "Publish analyzer references"},
             {"FunctionStateChanged", "Update function"},
             {"SymbolStateChanged", "Update symbol"},
+            {"SymbolRemoved", "Remove symbol"},
             {"TypeStateChanged", "Update data type"},
             {"TypeFileStateChanged", "Update type file"},
             {"TypeRemoved", "Remove data type"},
@@ -9651,6 +9682,8 @@ private:
             else
                 description += " the recorded symbol value";
             description += ".";
+        } else if (event.event_type == "SymbolRemoved") {
+            description = "Removed the symbol from current project state. Its tombstone remains in project history.";
         } else if (event.event_type == "TypeStateChanged") {
             description = describe_type_snapshot(fields, previous_type_fields, previous_type_was_removed);
         } else if (event.event_type == "TypeFileStateChanged") {

@@ -319,6 +319,8 @@ project returns `-32001`.
 | `listing/settings/get` | `{}` | `ListingSettings`: visibility flags (including `showUnknownBytes`, which defaults to `true`), `maxPCodeLines`, and address/bytes/code column widths. |
 | `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
 
+`listing/range` resolves selected `DataObject` roots for only the distinct addresses in its bounded page (maximum 512) through the SQLite `data_objects_by_range` index; it does not scan the project's complete data-object set. Listing requests include untyped roots so analyzer strings and opaque data remain visible. Untyped string rows use `dataTypeKind: "string"`, omit `dataTypeId`, and carry their stored value; unresolved non-string roots use `dataTypeKind: "unknown"`. Root ranges determine `byteLength`, and covered continuation rows carry `coveredByDataType`.
+
 ### Generated Source and Symbols
 
 | Method | Parameters | Result and behavior |

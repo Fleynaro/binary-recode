@@ -129,7 +129,7 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
                            recode::analyzer::FunctionParameter{"value", "void*", "RDX", 0, 8U, false},
                            recode::analyzer::FunctionParameter{"name", "const wchar_t* const", "R8", 0, 8U, false}};
 
-    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+    const auto converted = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
         imported, known_types, 8U, "windows-x64");
     ASSERT_TRUE(converted);
     ASSERT_EQ(converted->signature.parameters.size(), 3U);
@@ -160,7 +160,7 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     member.return_type = "Asset *";
     member.parameters = {recode::analyzer::FunctionParameter{"this", "Asset *", {}, 0U, 8U, false},
                          recode::analyzer::FunctionParameter{"param_1", "unsigned int", {}, 0U, 4U, false}};
-    const auto converted_member = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+    const auto converted_member = recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
         member, known_types, 8U, "windows-x64");
     ASSERT_TRUE(converted_member);
     EXPECT_TRUE(converted_member->signature.this_call);
@@ -170,15 +170,23 @@ TEST(ProjectRuntimeTest, ImportedPdbFunctionSignatureConvertsSupportedTypesAndFa
     EXPECT_EQ(converted_member->signature.parameters.front().type, converted_member->signature.return_type);
     EXPECT_EQ(converted_member->signature.parameters.back().type.value(), "type.uint4");
 
-    // An unsupported by-value spelling must reject the whole prototype rather than emit a misleading partial ABI.
+    // Imported PDB must reject an unsupported by-value spelling, while analyzer recovery retains it as an opaque type.
     imported.parameters.push_back(recode::analyzer::FunctionParameter{"opaque", "unmapped_value_type", "R8", 0,
                                                                        8U, false});
-    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
+    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
         imported, known_types, 8U, "windows-x64"));
     imported.signature_source = recode::analyzer::SymbolSource::analysis;
     imported.parameters.pop_back();
-    EXPECT_FALSE(recode::runtime::project::analysis::LegacyAnalysisAdapter::import_pdb_signature(
-        imported, known_types, 8U, "windows-x64"));
+    imported.parameters.push_back(recode::analyzer::FunctionParameter{"opaque", "unmapped_value_type", "R8", 0,
+                                                                       8U, false});
+    const auto converted_analyzer_signature =
+        recode::runtime::project::analysis::LegacyAnalysisAdapter::import_legacy_signature(
+            imported, known_types, 8U, "windows-x64");
+    ASSERT_TRUE(converted_analyzer_signature);
+    EXPECT_EQ(converted_analyzer_signature->signature.source, "analysis");
+    EXPECT_EQ(converted_analyzer_signature->signature.parameters.back().type.value(),
+              "type.analysis.signature.opaque." +
+                  core::sha256_digest_hex("unmapped_value_type"));
 }
 
 /// Verifies imported PDB signatures resolve primitive pointers and function-pointer returns from CodeView TPI indexes.
@@ -430,7 +438,209 @@ TEST(ProjectRuntimeTest, OptionalPdbBytesChangeDurableLegacyReadSetAndCleanupSta
 
 
 
-/// Exercises PE loading, direct function persistence, reanalysis stability, rename, and decompilation.
+/// Verifies that generic analyzer data objects, demangled symbols, and recovered stack variables survive analysis
+/// context teardown, SQLite projection, and a repeated full-profile run.
+TEST(ProjectRuntimeTest, LegacyAnalyzerEntitiesArePromotedAndStable) {
+    const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration.exe";
+    const auto specification =
+        std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"legacy-analyzer-entity-project"};
+    config.directory = test_directory();
+    config.promote_legacy_analysis = true;
+    config.automatic_analysis_enabled = false;
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+
+    auto runtime = std::make_shared<RuntimeCore>(RuntimeConfig{recode::runtime::workers::WorkerPoolConfig{2, 64}});
+    const auto opened = recode::runtime::api::ProjectFacade::open(runtime, config);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    const auto facade = *opened;
+    const auto loaded = facade->load();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto analyzed = facade->analyze();
+    ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+
+    const auto first_event_history = read_project_event_history(config);
+    ASSERT_TRUE(first_event_history) << (first_event_history ? "" : first_event_history.error().message);
+    const auto durable_data_event_count = static_cast<std::size_t>(std::ranges::count_if(
+        *first_event_history, [](const core::events::EventEnvelope& event) {
+            return event.event_type == "DataObjectStateChanged";
+        }));
+    ASSERT_GT(durable_data_event_count, 0U);
+    // The listing lookup is bounded by distinct event-derived addresses instead of materializing the project-wide map.
+    std::vector<core::Address> generic_data_addresses;
+    constexpr std::string_view generic_data_id_prefix{"data.analysis.object.0x"};
+    for (const auto& event : *first_event_history) {
+        if (event.event_type != "DataObjectStateChanged" || event.aggregate_kind != "data_object" ||
+            !event.aggregate_id.starts_with(generic_data_id_prefix))
+            continue;
+        const auto encoded_address = std::string_view{event.aggregate_id}.substr(generic_data_id_prefix.size());
+        std::uint64_t address_offset{};
+        const auto [end, error] =
+            std::from_chars(encoded_address.data(), encoded_address.data() + encoded_address.size(), address_offset, 16);
+        if (error == std::errc{} && end == encoded_address.data() + encoded_address.size())
+            generic_data_addresses.emplace_back(core::AddressSpaceId{"ram"}, address_offset);
+    }
+    std::ranges::sort(generic_data_addresses);
+    generic_data_addresses.erase(std::unique(generic_data_addresses.begin(), generic_data_addresses.end()),
+                                 generic_data_addresses.end());
+    ASSERT_GT(generic_data_addresses.size(), 0U);
+    if (generic_data_addresses.size() > core::contracts::maximum_listing_query_page_size)
+        generic_data_addresses.resize(core::contracts::maximum_listing_query_page_size);
+    const auto generic_data_roots = facade->query()->data_objects_starting_at(generic_data_addresses, true);
+    ASSERT_TRUE(generic_data_roots) << (generic_data_roots ? "" : generic_data_roots.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*generic_data_roots, [](const core::DataObject& data) {
+        return data.provenance.starts_with("legacy-analysis:") && !data.string_value &&
+               (!data.display.empty() || !data.value.empty());
+    })) << "Analyzer-created pointer/media data must be available through the bounded address query";
+
+    const core::Address string_address{core::AddressSpaceId{"ram"}, 0x14000C290U};
+    const std::array<core::Address, 2> repeated_string_addresses{string_address, string_address};
+    const auto typed_string_roots = facade->query()->data_objects_starting_at(repeated_string_addresses);
+    ASSERT_TRUE(typed_string_roots) << (typed_string_roots ? "" : typed_string_roots.error().message);
+    EXPECT_TRUE(typed_string_roots->empty())
+        << "The default lookup excludes untyped string roots for typed-only consumers";
+    const auto string_roots = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
+    ASSERT_TRUE(string_roots) << (string_roots ? "" : string_roots.error().message);
+    ASSERT_EQ(string_roots->size(), 1U) << "Repeated address inputs must deduplicate to one root";
+    EXPECT_TRUE(std::ranges::any_of(*string_roots, [](const core::DataObject& data) {
+        return data.provenance.starts_with("legacy-analysis:") && data.string_value &&
+               data.value == "GTA-like native analysis integration fixture";
+    })) << "Analyzer string objects must remain visible to Listing when they have no catalog type ID";
+
+    const auto user_selection_target = std::ranges::find_if(*generic_data_roots, [](const core::DataObject& data) {
+        return data.provenance.starts_with("legacy-analysis:") && !data.string_value;
+    });
+    ASSERT_NE(user_selection_target, generic_data_roots->end());
+    core::DataObject user_override = *user_selection_target;
+    user_override.id = core::EntityId{"user-selected-over-analyzer-test"};
+    user_override.display = "User-selected data interpretation";
+    user_override.value = "user-owned-value";
+    user_override.value_state = core::FactState::present;
+    user_override.provenance = "user-test";
+    const core::contracts::CommandRequest user_selection_request{
+        core::CommandId{"legacy-analysis-user-selection-command"}, config.id,
+        core::CorrelationId{"legacy-analysis-user-selection-correlation"}, std::nullopt, facade->state().revision,
+        core::contracts::DefineData{user_override}};
+    const auto user_selection = facade->execute(user_selection_request);
+    ASSERT_TRUE(user_selection) << (user_selection ? "" : user_selection.error().message);
+
+    // Seed an analyzer-owned row that is absent from the fixture's next complete profile. Reconciliation must retire
+    // it through a durable tombstone while leaving this user-selected interpretation intact.
+    core::DataObject stale_data;
+    stale_data.id = core::EntityId{"data.analysis.object.0x7FFF00000000"};
+    stale_data.range = {core::Address{core::AddressSpaceId{"ram"}, 0x7FFF00000000ULL},
+                        core::Address{core::AddressSpaceId{"ram"}, 0x7FFF00000000ULL}};
+    stale_data.display = "stale analyzer candidate";
+    stale_data.value = "stale analyzer value";
+    stale_data.value_state = core::FactState::present;
+    stale_data.selection = core::CandidateSelectionState::selected;
+    stale_data.provenance = "legacy-analysis";
+    const core::contracts::CommandRequest stale_data_request{
+        core::CommandId{"legacy-analysis-stale-data-command"}, config.id,
+        core::CorrelationId{"legacy-analysis-stale-data-correlation"}, std::nullopt, facade->state().revision,
+        core::contracts::DefineData{stale_data}};
+    const auto stale_data_commit = facade->execute(stale_data_request);
+    ASSERT_TRUE(stale_data_commit) << (stale_data_commit ? "" : stale_data_commit.error().message);
+
+    const auto first_symbols = facade->query()->symbols();
+    // Imported PE symbols are already loader-owned; this helper counts only identities emitted by the adapter.
+    const auto count_legacy_symbols = [](const std::vector<core::Symbol>& symbols) {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            symbols, [](const core::Symbol& symbol) { return symbol.id.value().starts_with("symbol.legacy-analysis."); }));
+    };
+    const auto first_legacy_symbol_count = count_legacy_symbols(first_symbols);
+    ASSERT_GT(first_legacy_symbol_count, 0U);
+    EXPECT_TRUE(std::ranges::any_of(first_symbols, [](const core::Symbol& symbol) {
+        return symbol.id.value().starts_with("symbol.legacy-analysis.") && symbol.name == "add" &&
+               symbol.source == core::SymbolSource::analysis && symbol.kind == core::SymbolKind::function;
+    })) << "Demangled analyzer symbols must survive independently of the temporary context";
+
+    const auto first_functions = facade->query()->functions();
+    EXPECT_TRUE(std::ranges::any_of(first_functions, [](const core::FunctionSnapshot& function) {
+        return function.signature && function.signature->source == "analysis" &&
+               !function.signature->parameters.empty();
+    })) << "Committed non-PDB analyzer prototypes must be retained in FunctionSnapshot";
+    const auto engine_tick = std::ranges::find_if(first_functions, [](const core::FunctionSnapshot& function) {
+        return function.name == "engine_tick";
+    });
+    ASSERT_NE(engine_tick, first_functions.end());
+    // Only committed legacy stack locations represent the adapter's durable variable facts.
+    const auto count_legacy_stack_variables = [](const std::vector<core::FunctionSnapshot>& functions) {
+        std::size_t count{};
+        for (const auto& function : functions)
+            count += static_cast<std::size_t>(std::ranges::count_if(
+                function.variables, [](const core::VariableDescription& variable) {
+                    return variable.source.starts_with("legacy-analysis-") && variable.committed &&
+                           variable.storage_state == core::FactState::present;
+                }));
+        return count;
+    };
+    const auto first_stack_variable_count = count_legacy_stack_variables(first_functions);
+    ASSERT_GT(first_stack_variable_count, 0U);
+
+    const auto repeated = facade->analyze();
+    ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+    const auto repeated_event_history = read_project_event_history(config);
+    ASSERT_TRUE(repeated_event_history) << (repeated_event_history ? "" : repeated_event_history.error().message);
+    EXPECT_GE(std::ranges::count_if(*repeated_event_history, [](const core::events::EventEnvelope& event) {
+                  return event.event_type == "DataObjectStateChanged";
+              }),
+              durable_data_event_count + 3U)
+        << "The two explicit definitions and at least one analyzer selection-state update append snapshots";
+    const std::array selected_root_address{user_selection_target->range.start};
+    const auto selected_root = facade->query()->data_objects_starting_at(selected_root_address, true);
+    ASSERT_TRUE(selected_root) << (selected_root ? "" : selected_root.error().message);
+    ASSERT_EQ(selected_root->size(), 1U);
+    EXPECT_EQ(selected_root->front().id.value(), "user-selected-over-analyzer-test");
+    EXPECT_EQ(selected_root->front().display, "User-selected data interpretation");
+    EXPECT_TRUE(std::ranges::any_of(*repeated_event_history, [](const core::events::EventEnvelope& event) {
+        return event.event_type == "DataObjectRemoved" &&
+               event.aggregate_id == "data.analysis.object.0x7FFF00000000";
+    })) << "A missing analyzer-owned data object must be removed from current state";
+    EXPECT_EQ(count_legacy_symbols(facade->query()->symbols()), first_legacy_symbol_count)
+        << "Stable symbol snapshot IDs must not duplicate analyzer symbols on repeated analysis";
+    EXPECT_EQ(count_legacy_stack_variables(facade->query()->functions()), first_stack_variable_count)
+        << "Analyzer-owned variables must be replaced by identity instead of accumulating";
+
+    const auto string_before_partial = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
+    ASSERT_TRUE(string_before_partial) << (string_before_partial ? "" : string_before_partial.error().message);
+    ASSERT_EQ(string_before_partial->size(), 1U);
+    EXPECT_EQ(string_before_partial->front().provenance, "legacy-analysis:13:ASCII Strings");
+    recode::analyzer::AnalysisOptions selected_profile;
+    selected_profile.ascii_minimum_length = 1024U;
+    const auto partial = facade->analyze(selected_profile);
+    ASSERT_TRUE(partial) << (partial ? "" : partial.error().message);
+    ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
+                                                     std::chrono::milliseconds{250}));
+    const auto string_after_partial = facade->query()->data_objects_starting_at(repeated_string_addresses, true);
+    ASSERT_TRUE(string_after_partial) << (string_after_partial ? "" : string_after_partial.error().message);
+    EXPECT_TRUE(string_after_partial->empty())
+        << "A selected partial run must retire the missing output of the ASCII Strings producer";
+    const auto partial_event_history = read_project_event_history(config);
+    ASSERT_TRUE(partial_event_history) << (partial_event_history ? "" : partial_event_history.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*partial_event_history, [](const core::events::EventEnvelope& event) {
+        return event.event_type == "DataObjectRemoved" &&
+               event.aggregate_id.starts_with("data.analysis.string.0x14000C290.");
+    })) << "Producer-scoped string reconciliation must append a durable removal tombstone";
+    const auto user_root_after_partial = facade->query()->data_objects_starting_at(selected_root_address, true);
+    ASSERT_TRUE(user_root_after_partial) << (user_root_after_partial ? "" : user_root_after_partial.error().message);
+    ASSERT_EQ(user_root_after_partial->size(), 1U);
+    EXPECT_EQ(user_root_after_partial->front().id.value(), "user-selected-over-analyzer-test");
+
+    facade->close();
+    runtime->shutdown();
+}
+
+/// Exercises PE loading, function/listing persistence, reanalysis stability, rename, and decompilation.
 TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     const auto fixture = std::filesystem::path(RECODE_PROJECT_FIXTURE_DIR) / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";

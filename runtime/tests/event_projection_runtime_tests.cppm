@@ -120,6 +120,150 @@ TEST(RuntimeInfrastructureTest, SqliteProjectFamilyRevisionsIgnoreUnrelatedChang
     ASSERT_FALSE(cleanup_error);
 }
 
+/// Verifies symbol tombstones remove current search rows, survive replay, and have a clear history description.
+TEST(RuntimeInfrastructureTest, SymbolRemovalTombstoneReplaysAndDescribesCurrentState) {
+    const auto directory = temporary_project_path("symbol-removal-tombstone");
+    {
+    const core::ProjectId project{"symbol-removal-tombstone-project"};
+    const core::CorrelationId correlation{"symbol-removal-tombstone-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::Symbol symbol;
+    symbol.id = core::EntityId{"symbol.legacy-analysis.removal-test"};
+    symbol.name = "stale_analyzer_symbol";
+    symbol.address = core::Address{core::AddressSpaceId{"ram"}, 0x12345000U};
+    symbol.kind = core::SymbolKind::function;
+    symbol.source = core::SymbolSource::analysis;
+    const auto upsert = core::events::symbol_state_changed(project, symbol, correlation);
+    core::DataObject data;
+    data.id = core::EntityId{"data.analysis.object.0x12346000"};
+    data.range = {core::Address{core::AddressSpaceId{"ram"}, 0x12346000U},
+                  core::Address{core::AddressSpaceId{"ram"}, 0x12346003U}};
+    data.display = "promoted analyzer data";
+    data.value = "value";
+    data.value_state = core::FactState::present;
+    data.selection = core::CandidateSelectionState::selected;
+    data.provenance = "legacy-analysis";
+    const auto data_upsert = core::events::data_object_state_changed(project, data, correlation, "legacy-analysis");
+    core::DataObject scoped_data;
+    scoped_data.id = core::EntityId{"data.analysis.object.0x12347000"};
+    scoped_data.range = {core::Address{core::AddressSpaceId{"ram"}, 0x12347000U},
+                         core::Address{core::AddressSpaceId{"ram"}, 0x12347003U}};
+    scoped_data.display = "producer-owned analyzer data";
+    scoped_data.value = "producer value";
+    scoped_data.value_state = core::FactState::present;
+    scoped_data.selection = core::CandidateSelectionState::candidate;
+    scoped_data.provenance = "legacy-analysis:5:Stack";
+    const auto scoped_data_upsert =
+        core::events::data_object_state_changed(project, scoped_data, correlation, "legacy-analysis");
+    const std::array initial_events{upsert, data_upsert, scoped_data_upsert};
+    ASSERT_TRUE(coordinator.commit(project, initial_events));
+    ASSERT_EQ(projection->symbols().size(), 1U);
+
+    {
+        auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+        ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+        storage::SqliteEntityQuery query{*connection, *log, project, projection->current_revision()};
+        const auto data_page = query.data_objects_by_provenance_page("legacy-analysis", "", 16U);
+        ASSERT_TRUE(data_page) << (data_page ? "" : data_page.error().message);
+        ASSERT_EQ(data_page->size(), 1U);
+        EXPECT_EQ(data_page->front().aggregate_id, data.id.value());
+        const auto scoped_data_page = query.data_objects_with_provenance_prefix_page(
+            "legacy-analysis:", "", "", 16U);
+        ASSERT_TRUE(scoped_data_page) << (scoped_data_page ? "" : scoped_data_page.error().message);
+        ASSERT_EQ(scoped_data_page->size(), 1U);
+        EXPECT_EQ(scoped_data_page->front().aggregate_id, scoped_data.id.value());
+        const auto symbol_ids = query.symbol_ids_with_prefix_page("symbol.legacy-analysis.", "", 16U);
+        ASSERT_TRUE(symbol_ids) << (symbol_ids ? "" : symbol_ids.error().message);
+        ASSERT_EQ(symbol_ids->size(), 1U);
+        EXPECT_EQ(symbol_ids->front(), symbol.id.value());
+
+        // The reconciliation pages must seek through their persistent producer and primary-key indexes, not scan
+        // unrelated current entities; keep the plan check alongside the query contract test.
+        const std::vector<std::string> data_plan_parameters{project.value(), "legacy-analysis", "", "16"};
+        const auto data_plan = (*connection)->query_text_rows(
+            "EXPLAIN QUERY PLAN SELECT current.event_id,d.entity_id FROM data_objects AS d "
+            "INDEXED BY data_objects_by_provenance_entity JOIN current_entity_events AS current "
+            "ON current.project_id=? AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+            "WHERE d.provenance=? AND d.entity_id>? ORDER BY d.entity_id LIMIT ?;",
+            data_plan_parameters);
+        ASSERT_TRUE(data_plan) << (data_plan ? "" : data_plan.error().message);
+        EXPECT_TRUE(std::ranges::any_of(*data_plan, [](const auto& row) {
+            return !row.empty() && row.back().find("data_objects_by_provenance_entity") != std::string::npos;
+        }));
+        std::string provenance_upper_bound{"legacy-analysis:"};
+        provenance_upper_bound.push_back(static_cast<char>(0x7f));
+        const std::vector<std::string> provenance_plan_parameters{
+            project.value(), "legacy-analysis:", provenance_upper_bound, "", "", "", "16"};
+        const auto provenance_plan = (*connection)->query_text_rows(
+            "EXPLAIN QUERY PLAN SELECT current.event_id,d.entity_id FROM data_objects AS d "
+            "INDEXED BY data_objects_by_provenance_entity JOIN current_entity_events AS current "
+            "ON current.project_id=? AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+            "WHERE d.provenance>=? AND d.provenance<? "
+            "AND (d.provenance>? OR (d.provenance=? AND d.entity_id>?)) "
+            "ORDER BY d.provenance,d.entity_id LIMIT ?;",
+            provenance_plan_parameters);
+        ASSERT_TRUE(provenance_plan) << (provenance_plan ? "" : provenance_plan.error().message);
+        EXPECT_TRUE(std::ranges::any_of(*provenance_plan, [](const auto& row) {
+            return !row.empty() && row.back().find("data_objects_by_provenance_entity") != std::string::npos;
+        }));
+        std::string symbol_upper_bound{"symbol.legacy-analysis."};
+        symbol_upper_bound.push_back(static_cast<char>(0x7f));
+        const std::vector<std::string> symbol_plan_parameters{
+            project.value(), "symbol.legacy-analysis.", symbol_upper_bound, "", "16"};
+        const auto symbol_plan = (*connection)->query_text_rows(
+            "EXPLAIN QUERY PLAN SELECT s.entity_id FROM symbols AS s JOIN current_entity_events AS current "
+            "ON current.project_id=? AND current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+            "WHERE s.entity_id>=? AND s.entity_id<? AND s.entity_id>? ORDER BY s.entity_id LIMIT ?;",
+            symbol_plan_parameters);
+        ASSERT_TRUE(symbol_plan) << (symbol_plan ? "" : symbol_plan.error().message);
+        EXPECT_TRUE(std::ranges::any_of(*symbol_plan, [](const auto& row) {
+            return !row.empty() && row.back().find("sqlite_autoindex_symbols_1") != std::string::npos;
+        }));
+    }
+
+    const auto removal = core::events::symbol_removed(
+        project, symbol.id, correlation, "symbol-removal-tombstone-operation", "legacy-analysis");
+    const auto removed = coordinator.commit(project, std::span{&removal, 1U});
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    EXPECT_TRUE(projection->symbols().empty());
+    const auto history = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"SymbolRemoved"}, .page_size = 8U});
+    ASSERT_TRUE(history) << (history ? "" : history.error().message);
+    ASSERT_EQ(history->items.size(), 1U);
+    EXPECT_NE(history->items.front().description.find("Removed the symbol"), std::string::npos);
+    EXPECT_NE(history->items.front().description.find("tombstone remains"), std::string::npos);
+
+    auto connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+    const auto current_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbols;");
+    const auto search_rows = (*connection)->scalar_u64("SELECT COUNT(*) FROM symbol_search_fts;");
+    ASSERT_TRUE(current_rows);
+    ASSERT_TRUE(search_rows);
+    EXPECT_EQ(*current_rows, 0U);
+    EXPECT_EQ(*search_rows, 0U);
+
+    const auto rebuilt = coordinator.rebuild(project);
+    ASSERT_TRUE(rebuilt) << (rebuilt ? "" : rebuilt.error().message);
+    EXPECT_TRUE(projection->symbols().empty());
+    const auto replayed_history = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"SymbolRemoved"}, .page_size = 8U});
+    ASSERT_TRUE(replayed_history) << (replayed_history ? "" : replayed_history.error().message);
+    ASSERT_EQ(replayed_history->items.size(), 1U);
+    EXPECT_NE(replayed_history->items.front().description.find("tombstone remains"), std::string::npos);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ASSERT_FALSE(cleanup_error);
+}
+
 /// Confirms the SQLite projection can order instructions, functions, and symbol annotations by address.
 TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityIndexes) {
     const auto directory = temporary_project_path("address-ordered-entity-indexes");

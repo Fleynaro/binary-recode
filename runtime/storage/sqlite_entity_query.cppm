@@ -2357,23 +2357,29 @@ public:
 
     /// Resolves selected data-object roots at exact Listing addresses through the range index.
     /// @param addresses Distinct canonical addresses from a single image and address-space page.
+    /// @param include_untyped Whether roots without a present type fact should also be returned.
     /// @return Unique verified current root events, or an argument, SQLite, or history diagnostic.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
-    data_objects_starting_at(std::span<const core::Address> addresses) const {
+    data_objects_starting_at(std::span<const core::Address> addresses, bool include_untyped) const {
         telemetry::Span span{"storage.sqlite_entity_query.data_objects_starting_at",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project_.value());
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
         span.attribute("recode.storage.sqlite.page.requested_addresses",
                        static_cast<std::int64_t>(addresses.size()));
+        span.attribute("recode.storage.sqlite.page.include_untyped", static_cast<std::int64_t>(include_untyped));
         if (!connection_ || !event_store_ || addresses.size() > contracts::maximum_listing_query_page_size) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "Typed-data root lookup requires a reader and no more than one bounded Listing page");
+                "Data-object root lookup requires a reader and no more than one bounded Listing page");
             span.fail(error, "validate_address_batch");
             return std::unexpected(error);
         }
-        if (addresses.empty()) {
+        std::vector<core::Address> requested_addresses(addresses.begin(), addresses.end());
+        std::ranges::sort(requested_addresses);
+        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
+                                  requested_addresses.end());
+        if (requested_addresses.empty()) {
             span.result("empty_address_batch");
             return std::vector<core::events::EventEnvelope>{};
         }
@@ -2382,23 +2388,31 @@ public:
         // from starting at current_entity_events, which otherwise scans every current data object per address.
         std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
         std::vector<std::string> parameters;
-        parameters.reserve(addresses.size() * 2U + 3U);
-        for (std::size_t index{}; index < addresses.size(); ++index) {
+        parameters.reserve(requested_addresses.size() * 2U + 3U);
+        for (std::size_t index{}; index < requested_addresses.size(); ++index) {
             if (index != 0U)
                 sql += ',';
             sql += '(' + std::to_string(index) + ",?,?)";
-            parameters.push_back(addresses[index].space.name());
-            parameters.push_back(padded_decimal(addresses[index].offset));
+            parameters.push_back(requested_addresses[index].space.name());
+            parameters.push_back(padded_decimal(requested_addresses[index].offset));
         }
         sql += "), matches AS (SELECT requested.ordinal,current.event_id,d.entity_id,"
-               "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY current.sequence_key DESC,d.entity_id) "
+               // Explicit project/user interpretations outrank analyzer defaults even when analysis committed later.
+               "ROW_NUMBER() OVER(PARTITION BY requested.ordinal "
+               "ORDER BY CASE WHEN d.provenance='legacy-analysis' OR d.provenance LIKE 'legacy-analysis:%' "
+               "THEN 1 ELSE 0 END ASC,"
+               "current.sequence_key DESC,d.entity_id) "
                "AS selected_row "
                "FROM requested CROSS JOIN data_objects d CROSS JOIN current_entity_events current "
-               "WHERE d.space=requested.space AND d.start_key=requested.start_key AND d.type_state=? "
-               "AND d.selection=? AND current.project_id=? AND current.aggregate_kind='data_object' "
+               "WHERE d.space=requested.space AND d.start_key=requested.start_key ";
+        if (!include_untyped) {
+            // Typed-only callers retain their prior scope; Listing opts in to imported strings and unknown data roots.
+            sql += "AND d.type_state=? ";
+            parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
+        }
+        sql += "AND d.selection=? AND current.project_id=? AND current.aggregate_kind='data_object' "
                "AND current.entity_id=d.entity_id) "
                "SELECT event_id,entity_id FROM matches WHERE selected_row=1 ORDER BY entity_id;";
-        parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
         parameters.push_back(std::to_string(std::to_underlying(core::CandidateSelectionState::selected)));
         parameters.push_back(project_.value());
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
@@ -2406,10 +2420,10 @@ public:
             span.fail(rows.error(), "select_root_rows");
             return std::unexpected(rows.error());
         }
-        if (rows->size() > addresses.size()) {
+        if (rows->size() > requested_addresses.size()) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::event_corrupt,
-                "Typed-data root lookup returned more objects than requested Listing addresses");
+                "Data-object root lookup returned more objects than requested Listing addresses");
             span.fail(error, "validate_address_result_count");
             return std::unexpected(error);
         }
@@ -2421,6 +2435,109 @@ public:
         span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
         span.result("root_rows_loaded");
         return events;
+    }
+
+    /// Reads one keyset page of current data objects for an exact producer provenance.
+    /// @param provenance Producer token stored in the projected snapshot.
+    /// @param after_entity_id Exclusive entity cursor; empty starts at the first row.
+    /// @param limit Maximum rows copied into the page.
+    /// @return Verified current snapshot events in entity-ID order, or an argument/storage/history error.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_objects_by_provenance_page(std::string_view provenance, std::string_view after_entity_id,
+                                    std::size_t limit) const {
+        if (!connection_ || !event_store_ || provenance.empty() || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-object provenance page is outside its supported bounds"));
+        const std::vector<std::string> parameters{
+            project_.value(), std::string{provenance}, std::string{after_entity_id}, std::to_string(limit)};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT current.event_id,d.entity_id FROM data_objects AS d "
+            "INDEXED BY data_objects_by_provenance_entity "
+            "JOIN current_entity_events AS current ON current.project_id=? "
+            "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+            "WHERE d.provenance=? AND d.entity_id>? ORDER BY d.entity_id LIMIT ?;",
+            parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        if (!events)
+            return std::unexpected(events.error());
+        return events;
+    }
+
+    /// Reads a bounded producer-provenance prefix through the persistent composite key.
+    /// @param provenance_prefix Prefix stored in the data-object projection.
+    /// @param after_provenance Exclusive first cursor component; empty starts at the prefix lower bound.
+    /// @param after_entity_id Exclusive entity cursor within the provenance component.
+    /// @param limit Maximum rows copied into the page.
+    /// @return Verified current snapshot events in `(provenance,entity_id)` order, or an argument/storage/history error.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_objects_with_provenance_prefix_page(std::string_view provenance_prefix,
+                                             std::string_view after_provenance,
+                                             std::string_view after_entity_id, std::size_t limit) const {
+        const bool empty_cursor = after_provenance.empty() && after_entity_id.empty();
+        const bool valid_cursor = empty_cursor ||
+                                  (!after_provenance.empty() && after_provenance.starts_with(provenance_prefix) &&
+                                   !after_entity_id.empty());
+        if (!connection_ || !event_store_ || provenance_prefix.empty() || provenance_prefix.size() > 4096U ||
+            !valid_cursor || limit == 0U || limit > contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-object provenance-prefix page is outside its supported bounds"));
+        std::string upper_bound{provenance_prefix};
+        upper_bound.push_back(static_cast<char>(0x7f));
+        const std::vector<std::string> parameters{
+            project_.value(), std::string{provenance_prefix}, upper_bound, std::string{after_provenance},
+            std::string{after_provenance}, std::string{after_entity_id}, std::to_string(limit)};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT current.event_id,d.entity_id FROM data_objects AS d "
+            "INDEXED BY data_objects_by_provenance_entity "
+            "JOIN current_entity_events AS current ON current.project_id=? "
+            "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+            "WHERE d.provenance>=? AND d.provenance<? "
+            "AND (d.provenance>? OR (d.provenance=? AND d.entity_id>?)) "
+            "ORDER BY d.provenance,d.entity_id LIMIT ?;",
+            parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        if (!events)
+            return std::unexpected(events.error());
+        return events;
+    }
+
+    /// Reads one keyset page of current symbols whose identities fall under an exact producer prefix.
+    /// @param id_prefix Exact symbol identity prefix.
+    /// @param after_entity_id Exclusive entity cursor; empty starts at the prefix lower bound.
+    /// @param limit Maximum identities copied into the page.
+    /// @return Current matching identities in lexicographic order, or an argument/storage error.
+    [[nodiscard]] core::Result<std::vector<std::string>>
+    symbol_ids_with_prefix_page(std::string_view id_prefix, std::string_view after_entity_id,
+                                std::size_t limit) const {
+        if (!connection_ || id_prefix.empty() || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol identity prefix page is outside its supported bounds"));
+        std::string upper_bound{id_prefix};
+        upper_bound.push_back(static_cast<char>(0x7f));
+        const std::vector<std::string> parameters{
+            project_.value(), std::string{id_prefix}, upper_bound, std::string{after_entity_id}, std::to_string(limit)};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT s.entity_id FROM symbols AS s JOIN current_entity_events AS current "
+            "ON current.project_id=? AND current.aggregate_kind='symbol' AND current.entity_id=s.entity_id "
+            "WHERE s.entity_id>=? AND s.entity_id<? AND s.entity_id>? ORDER BY s.entity_id LIMIT ?;",
+            parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::vector<std::string> identities;
+        identities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U || !row.front().starts_with(id_prefix))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Symbol prefix query returned an invalid identity row"));
+            identities.push_back(row.front());
+        }
+        return identities;
     }
 
     /// Selects the lowest-ID active function candidate at an exact entry using the 64-bit-safe address index.

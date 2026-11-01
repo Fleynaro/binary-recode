@@ -105,9 +105,11 @@ inline constexpr std::uint32_t data_object_removed_event_schema_version{event_sc
 /// @return Version-one DataObjectRemoved event for the requested candidate.
 [[nodiscard]] inline EventDraft data_object_removed(const ProjectId& project, const EntityId& id,
                                                     const CorrelationId& correlation,
-                                                    std::string idempotency_key) {
+                                                    std::string idempotency_key,
+                                                    std::string source = "user") {
     return EventDraft{project, "data_object", id.value(), "DataObjectRemoved", data_object_removed_event_schema_version,
-                      correlation, std::nullopt, "user", std::move(idempotency_key), encode_fields({{"id", id.value()}})};
+                      correlation, std::nullopt, std::move(source), std::move(idempotency_key),
+                      encode_fields({{"id", id.value()}})};
 }
 
 } // namespace recode::core::events

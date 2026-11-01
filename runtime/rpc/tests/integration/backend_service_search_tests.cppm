@@ -158,6 +158,56 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlite
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
     EXPECT_EQ(snapshot_count, 1U);
+
+    // The analyzer stores this as an untyped selected DataObject; Listing must render its address-backed range.
+    const auto active_image_id = image_id();
+    const auto string_address = response.at("results").array().front().at("navigation").at("address").string();
+    const auto string_position = service().handle(
+        "listing/resolvePosition", object({{"imageId", active_image_id}, {"address", string_address}}));
+    ASSERT_NE(string_position.find("position"), nullptr) << string_position.stringify();
+    const auto string_range_request = object({{"imageId", active_image_id},
+                                              {"startPosition", string_position.at("position")},
+                                              {"count", std::int64_t{4}}});
+    const auto listing_started = std::chrono::steady_clock::now();
+    const auto string_listing = service().handle("listing/range", string_range_request);
+    const auto first_listing_duration = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - listing_started)
+                                            .count();
+    ASSERT_FALSE(string_listing.at("entries").array().empty()) << string_listing.stringify();
+    const auto& string_root = string_listing.at("entries").array().front();
+    EXPECT_EQ(string_root.at("kind").string(), "data") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("address").string(), string_address) << string_listing.stringify();
+    EXPECT_EQ(string_root.at("dataTypeName").string(), "string") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("dataTypeKind").string(), "string") << string_listing.stringify();
+    EXPECT_EQ(string_root.find("dataTypeId"), nullptr) << string_listing.stringify();
+    EXPECT_NE(string_root.at("value").string().find("GTA-like native analysis integration fixture"),
+              std::string::npos)
+        << string_listing.stringify();
+    ASSERT_GT(string_listing.at("entries").array().size(), 1U) << string_listing.stringify();
+    EXPECT_TRUE(string_listing.at("entries").array()[1].at("coveredByDataType").boolean())
+        << string_listing.stringify();
+    const auto data_root_query = std::ranges::find_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.data_objects_starting_at";
+    });
+    ASSERT_NE(data_root_query, captured_spans.spans().end());
+    EXPECT_LT(data_root_query->duration_ms, 3000.0)
+        << "Address-backed data lookup must stay within the hard Listing RPC latency budget";
+    std::vector<double> repeated_listing_durations{first_listing_duration};
+    // Repeated bounded pages provide a small-fixture response-time sample without scanning unrelated entities.
+    for (std::size_t attempt{}; attempt < 4U; ++attempt) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto repeated_listing = service().handle("listing/range", string_range_request);
+        repeated_listing_durations.push_back(
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+        ASSERT_FALSE(repeated_listing.find("error") != nullptr) << repeated_listing.stringify();
+    }
+    double total_listing_duration{};
+    for (const auto duration : repeated_listing_durations) {
+        total_listing_duration += duration;
+        EXPECT_LT(duration, 3000.0) << "Every Listing response must remain below the RPC hard limit";
+    }
+    EXPECT_LT(total_listing_duration / static_cast<double>(repeated_listing_durations.size()), 1000.0)
+        << "The average bounded Listing response must stay below the one-second target";
 }
 
 /// Verifies analyzer bookmarks, bounded empty-query pages, category totals, keyset continuation, and immutable deletion
@@ -174,6 +224,13 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         return result.at("kind").string() == "bookmarks" &&
                result.at("id").string().starts_with("bookmark.analysis.");
     }));
+    // The demangler emits a SymbolRecord independently of its FunctionSnapshot; both identities must be searchable.
+    const auto analyzer_symbol_search = service().handle(
+        "search/global", object({{"query", "add"}, {"filter", "functions"},
+                                  {"requestId", "rpc-analysis-symbol-search"}, {"limit", std::int64_t{30}}}));
+    EXPECT_TRUE(std::ranges::any_of(analyzer_symbol_search.at("results").array(), [](const auto& result) {
+        return result.at("id").string().starts_with("symbol.legacy-analysis.") && result.at("name").string() == "add";
+    })) << analyzer_symbol_search.stringify();
 
     const auto listing_entry = first_instruction_entry();
     const auto listing_entry_id = listing_entry.at("id").string();

@@ -1,6 +1,6 @@
 // Module purpose: This module adapts the legacy analyzer profile into runtime contracts and direct project events. It
-// preserves provider diagnostics and converts complete current function, listing, symbol, type, and reference facts for
-// the project session to commit after successful analysis.
+// preserves provider diagnostics and converts current data-object, function, listing, symbol, type, and reference facts
+// for the project session to commit after successful analysis.
 export module recode.runtime.project.analysis.legacy_analysis_adapter;
 
 import analyzer;
@@ -17,6 +17,24 @@ import std;
 
 namespace recode::runtime::project::analysis {
 namespace {
+
+/// Keeps analyzer output scopes distinct while retaining a readable provenance prefix for durable data rows.
+/// @param producer Analyzer name captured by AnalysisContext; an empty value represents context-level PE facts.
+/// @return Length-delimited provenance token that can be queried by exact producer identity.
+[[nodiscard]] std::string legacy_analysis_data_provenance(std::string_view producer) {
+    if (producer.empty())
+        producer = "legacy-context";
+    return "legacy-analysis:" + std::to_string(producer.size()) + ":" + std::string{producer};
+}
+
+/// Builds an entity-ID prefix for one analyzer so partial runs can reconcile only outputs they actually executed.
+/// @param producer Analyzer name captured by AnalysisContext; an empty value represents context-level PE facts.
+/// @return Stable symbol prefix derived from the producer name without embedding arbitrary analyzer text in IDs.
+[[nodiscard]] std::string legacy_analysis_symbol_id_prefix(std::string_view producer) {
+    if (producer.empty())
+        producer = "legacy-context";
+    return "symbol.legacy-analysis." + core::sha256_digest_hex(producer) + ".";
+}
 
 /// Owns temporary copies of external legacy-analysis inputs so a file cannot change between fingerprinting and use.
 class LegacyInputStaging final {
@@ -527,45 +545,18 @@ public:
             }
             span.attribute("recode.analysis.bookmark_count",
                            static_cast<std::int64_t>(legacy_context.bookmarks().size()));
-            // Persist analyzer strings as selected typed-data snapshots so the indexed Global Search path can find
-            // them after the transient legacy analysis context is discarded. Address plus extent keeps overlapping
-            // interpretations distinct while allowing a rerun to update the same candidate.
-            for (const auto& legacy_string : legacy_context.strings()) {
-                const auto string_size = static_cast<std::uint64_t>(legacy_string.size);
-                if (string_size == 0U || string_size - 1U >
-                                             std::numeric_limits<std::uint64_t>::max() - legacy_string.address) {
-                    // AnalysisContext accepts 64-bit addresses; reject an unrepresentable inclusive range instead of
-                    // allowing the final offset to wrap into an unrelated part of the listing.
-                    const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Legacy analyzer produced a string with an invalid range");
-                    span.fail(error, "promote_legacy_string");
-                    return std::unexpected(error);
-                }
-                const core::Address start{core::AddressSpaceId{"ram"}, legacy_string.address};
-                core::DataObject data;
-                data.id = core::EntityId{std::format("data.analysis.string.0x{:X}.0x{:X}", legacy_string.address,
-                                                     legacy_string.size)};
-                data.range = {start, core::Address{start.space, start.offset + string_size - 1U}};
-                data.display = legacy_string.value;
-                data.value_state = core::FactState::present;
-                data.value = legacy_string.value;
-                data.selection = core::CandidateSelectionState::selected;
-                data.aligned = legacy_string.aligned;
-                data.string_value = true;
-                data.provenance = "legacy-analysis";
-                promoted_mutations.push_back(core::events::data_object_state_changed(
-                    config.id, data, correlation, "legacy-analysis"));
-            }
-            span.attribute("recode.analysis.string_count",
-                           static_cast<std::int64_t>(legacy_context.strings().size()));
             std::map<std::string, core::DataTypeDescriptor> signature_types;
             if (snapshot.query)
                 for (auto& type : snapshot.query->data_types())
                     signature_types.try_emplace(type.id, std::move(type));
+            std::size_t promoted_function_signature_count{};
             std::size_t imported_signature_count{};
             std::size_t unsupported_signature_count{};
+            std::size_t unsupported_legacy_signature_count{};
             std::size_t preserved_canonical_function_body_count{};
             std::set<std::string> emitted_signature_type_ids;
+            std::set<std::string> emitted_pdb_signature_type_ids;
+            std::set<std::string> emitted_legacy_signature_type_ids;
             std::vector<std::uint32_t> pdb_signature_type_indices;
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
                 static_cast<void>(entry);
@@ -638,6 +629,309 @@ public:
                 if (binding_changed)
                     promoted_mutations.push_back(core::events::type_file_state_changed(config.id, binding, correlation));
             }
+            // The persistent type model is indexed by canonical IDs, while legacy analysis emits type spellings. Build
+            // a resolver only for names already represented in the project; keep unrecognized spellings in the
+            // DataObject display rather than inventing catalog types that source generation cannot define.
+            std::set<std::string> legacy_data_type_names;
+            for (const auto& [address, legacy_data] : legacy_context.data()) {
+                static_cast<void>(address);
+                if (!legacy_data.string_data && !legacy_data.type.empty())
+                    legacy_data_type_names.insert(legacy_data.type);
+            }
+            std::map<std::string, std::string> legacy_data_type_ids;
+            for (const auto& [type_id, type] : signature_types) {
+                const bool requested_name = legacy_data_type_names.contains(type.name);
+                const bool requested_id = legacy_data_type_names.contains(type_id);
+                if (!requested_name && !requested_id)
+                    continue;
+                if (requested_name) {
+                    const auto existing = legacy_data_type_ids.find(type.name);
+                    if (existing == legacy_data_type_ids.end() ||
+                        signature_types.at(existing->second).source_priority < type.source_priority)
+                        legacy_data_type_ids.insert_or_assign(type.name, type_id);
+                }
+                if (requested_id)
+                    legacy_data_type_ids.try_emplace(type_id, type_id);
+            }
+            const auto resolve_legacy_data_type = [&](std::string_view type_name) -> std::optional<core::DataTypeId> {
+                if (type_name.empty())
+                    return std::nullopt;
+                const std::string owned_type_name{type_name};
+                if (const auto found = legacy_data_type_ids.find(owned_type_name);
+                    found != legacy_data_type_ids.end())
+                    return core::DataTypeId{found->second};
+                if (signature_types.contains(owned_type_name))
+                    return core::DataTypeId{owned_type_name};
+                return std::nullopt;
+            };
+
+            std::map<legacy::Address, core::DataTypeId> pdb_data_type_ids_by_address;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
+                if (!pdb_symbol.function && pdb_symbol.type_index != 0U)
+                    if (const auto type = pdb_type_graph.type_ids_by_index.find(pdb_symbol.type_index);
+                        type != pdb_type_graph.type_ids_by_index.end())
+                        pdb_data_type_ids_by_address.insert_or_assign(pdb_symbol.address,
+                                                                      core::DataTypeId{type->second});
+
+            std::size_t promoted_data_object_count{};
+            std::vector<core::DataObject> promoted_data_objects;
+            // Each accepted legacy DataObject is projected once with its stable address identity. A string record not
+            // present in the address-keyed data map is emitted separately because the analyzer can retain overlapping
+            // string extents at the same start address.
+            const auto promote_data_object = [&](const legacy::DataObject& legacy_data, std::string id)
+                -> core::Result<void> {
+                const auto size = static_cast<std::uint64_t>(legacy_data.size);
+                if (size == 0U || size - 1U > std::numeric_limits<std::uint64_t>::max() - legacy_data.address) {
+                    // Context insertion rejects zero lengths; validate the inclusive range again at the durable model
+                    // boundary so malformed analyzer output cannot wrap onto an unrelated address.
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Legacy analyzer produced a data object with an invalid address range"));
+                }
+                const core::Address start{core::AddressSpaceId{"ram"}, legacy_data.address};
+                core::DataObject data;
+                data.id = core::EntityId{std::move(id)};
+                data.range = {start, core::Address{start.space, start.offset + size - 1U}};
+                // Legacy string width/type spellings are analyzer hints rather than canonical catalog IDs. Preserve
+                // the string flag/value and leave the type unresolved so Listing can render a string DataEntry.
+                if (!legacy_data.string_data) {
+                    if (const auto pdb_type = pdb_data_type_ids_by_address.find(legacy_data.address);
+                        pdb_type != pdb_data_type_ids_by_address.end()) {
+                        data.type = pdb_type->second;
+                        data.type_state = core::FactState::present;
+                    } else if (const auto type = resolve_legacy_data_type(legacy_data.type)) {
+                        data.type = *type;
+                        data.type_state = core::FactState::present;
+                    }
+                }
+                if (legacy_data.string_data || legacy_data.type.empty()) {
+                    data.display = legacy_data.value;
+                } else if (legacy_data.value.empty()) {
+                    data.display = legacy_data.type;
+                } else {
+                    data.display = legacy_data.type + ": " + legacy_data.value;
+                }
+                data.value = legacy_data.value;
+                data.value_state = legacy_data.value.empty() ? core::FactState::unknown : core::FactState::present;
+                data.selection = core::CandidateSelectionState::selected;
+                data.read_only = legacy_data.read_only;
+                data.aligned = legacy_data.alignment;
+                data.string_value = legacy_data.string_data;
+                data.provenance = legacy_analysis_data_provenance(legacy_data.producer);
+                promoted_data_objects.push_back(std::move(data));
+                ++promoted_data_object_count;
+                return {};
+            };
+            for (const auto& [address, legacy_data] : legacy_context.data()) {
+                static_cast<void>(address);
+                const auto id = legacy_data.string_data
+                                    ? std::format("data.analysis.string.0x{:X}.0x{:X}", legacy_data.address,
+                                                  legacy_data.size)
+                                    : std::format("data.analysis.object.0x{:X}", legacy_data.address);
+                if (const auto promoted = promote_data_object(legacy_data, id); !promoted) {
+                    span.fail(promoted.error(), "promote_legacy_data_object");
+                    return std::unexpected(promoted.error());
+                }
+            }
+            for (const auto& legacy_string : legacy_context.strings()) {
+                const auto existing = legacy_context.data().find(legacy_string.address);
+                if (existing != legacy_context.data().end() && existing->second.string_data &&
+                    existing->second.size == legacy_string.size && existing->second.type == legacy_string.type &&
+                    existing->second.value == legacy_string.value) {
+                    // The address-keyed DataObject pass already emitted this exact string; keep only additional
+                    // overlapping StringRecords as separate candidates.
+                    continue;
+                }
+                legacy::DataObject string_data{legacy_string.address, legacy_string.size, legacy_string.type,
+                                               legacy_string.value, false, legacy_string.aligned, true,
+                                               legacy_string.character_width};
+                string_data.producer = legacy_string.producer;
+                const auto id = std::format("data.analysis.string.0x{:X}.0x{:X}", legacy_string.address,
+                                            legacy_string.size);
+                if (const auto promoted = promote_data_object(string_data, id); !promoted) {
+                    span.fail(promoted.error(), "promote_legacy_string_candidate");
+                    return std::unexpected(promoted.error());
+                }
+            }
+
+            if (!snapshot.query) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Legacy data-object reconciliation requires the pinned project query");
+                span.fail(error, "data_object_reconciliation_query");
+                return std::unexpected(error);
+            }
+            std::vector<core::Address> data_addresses;
+            data_addresses.reserve(promoted_data_objects.size());
+            for (const auto& data : promoted_data_objects)
+                data_addresses.push_back(data.range.start);
+            std::ranges::sort(data_addresses);
+            data_addresses.erase(std::unique(data_addresses.begin(), data_addresses.end()), data_addresses.end());
+            std::map<core::Address, core::DataObject> selected_roots;
+            constexpr auto listing_page_size = core::contracts::maximum_listing_query_page_size;
+            for (std::size_t offset{}; offset < data_addresses.size(); offset += listing_page_size) {
+                const auto count = std::min(listing_page_size, data_addresses.size() - offset);
+                const auto roots = snapshot.query->data_objects_starting_at(
+                    std::span<const core::Address>{data_addresses}.subspan(offset, count), true);
+                if (!roots) {
+                    span.fail(roots.error(), "resolve_selected_data_object_roots");
+                    return std::unexpected(roots.error());
+                }
+                for (const auto& root : *roots)
+                    selected_roots.insert_or_assign(root.range.start, root);
+            }
+            std::map<std::string, std::vector<core::events::EventDraft>> expected_data_events_by_provenance;
+            for (auto& data : promoted_data_objects) {
+                if (const auto selected = selected_roots.find(data.range.start);
+                    selected != selected_roots.end() && selected->second.provenance != "legacy-analysis" &&
+                    !selected->second.provenance.starts_with("legacy-analysis:"))
+                    data.selection = core::CandidateSelectionState::candidate;
+                const auto identity = data.id.value();
+                expected_data_events_by_provenance[data.provenance].push_back(core::events::data_object_state_changed(
+                    config.id, data, correlation, "legacy-analysis",
+                    "legacy-analysis-data-" + identity + "-" + correlation.value()));
+            }
+            for (auto& [provenance, events] : expected_data_events_by_provenance) {
+                static_cast<void>(provenance);
+                std::ranges::sort(events, {}, &core::events::EventDraft::aggregate_id);
+            }
+
+            constexpr auto reconciliation_page_size = core::contracts::maximum_project_model_enumeration_page_size;
+            std::vector<core::events::EventDraft> no_expected_data_events;
+            const auto reconcile_exact_data_provenance = [&](std::string_view provenance,
+                                                              std::vector<core::events::EventDraft>& expected_events)
+                -> core::Result<void> {
+                std::size_t expected_data_index{};
+                std::string data_cursor;
+                while (true) {
+                    const auto old_rows = snapshot.query->data_objects_by_provenance_page(
+                        provenance, data_cursor, reconciliation_page_size);
+                    if (!old_rows)
+                        return std::unexpected(old_rows.error());
+                    if (old_rows->empty())
+                        break;
+                    for (const auto& old : *old_rows) {
+                        data_cursor = old.id.value();
+                        while (expected_data_index < expected_events.size() &&
+                               expected_events[expected_data_index].aggregate_id < data_cursor) {
+                            promoted_mutations.push_back(std::move(expected_events[expected_data_index++]));
+                        }
+                        if (expected_data_index < expected_events.size() &&
+                            expected_events[expected_data_index].aggregate_id == data_cursor) {
+                            const auto old_snapshot = core::events::data_object_state_changed(
+                                config.id, old, correlation, "legacy-analysis");
+                            if (old_snapshot.payload != expected_events[expected_data_index].payload)
+                                promoted_mutations.push_back(std::move(expected_events[expected_data_index]));
+                            ++expected_data_index;
+                        } else {
+                            promoted_mutations.push_back(core::events::data_object_removed(
+                                config.id, old.id, correlation,
+                                "legacy-analysis-remove-" + data_cursor + "-" + correlation.value(),
+                                "legacy-analysis"));
+                        }
+                    }
+                    if (old_rows->size() < reconciliation_page_size)
+                        break;
+                }
+                while (expected_data_index < expected_events.size())
+                    promoted_mutations.push_back(std::move(expected_events[expected_data_index++]));
+                return {};
+            };
+            if (complete_profile) {
+                // Retire pre-scope data snapshots left by earlier builds before sweeping all producer-scoped rows.
+                if (const auto reconciled = reconcile_exact_data_provenance("legacy-analysis", no_expected_data_events);
+                    !reconciled) {
+                    span.fail(reconciled.error(), "page_legacy_data_objects");
+                    return std::unexpected(reconciled.error());
+                }
+                auto expected_provenance = expected_data_events_by_provenance.begin();
+                std::size_t expected_data_index{};
+                std::string after_provenance;
+                std::string after_entity_id;
+                while (true) {
+                    const auto old_rows = snapshot.query->data_objects_with_provenance_prefix_page(
+                        "legacy-analysis:", after_provenance, after_entity_id, reconciliation_page_size);
+                    if (!old_rows) {
+                        span.fail(old_rows.error(), "page_legacy_data_object_producers");
+                        return std::unexpected(old_rows.error());
+                    }
+                    if (old_rows->empty())
+                        break;
+                    for (const auto& old : *old_rows) {
+                        after_provenance = old.provenance;
+                        after_entity_id = old.id.value();
+                        while (expected_provenance != expected_data_events_by_provenance.end() &&
+                               expected_provenance->first < old.provenance) {
+                            const auto& events = expected_provenance->second;
+                            while (expected_data_index < events.size())
+                                promoted_mutations.push_back(std::move(expected_provenance->second[expected_data_index++]));
+                            ++expected_provenance;
+                            expected_data_index = 0U;
+                        }
+                        if (expected_provenance != expected_data_events_by_provenance.end() &&
+                            expected_provenance->first == old.provenance) {
+                            const auto& events = expected_provenance->second;
+                            while (expected_data_index < events.size() &&
+                                   events[expected_data_index].aggregate_id < old.id.value())
+                                promoted_mutations.push_back(
+                                    std::move(expected_provenance->second[expected_data_index++]));
+                            if (expected_data_index < events.size() &&
+                                events[expected_data_index].aggregate_id == old.id.value()) {
+                                const auto old_snapshot = core::events::data_object_state_changed(
+                                    config.id, old, correlation, "legacy-analysis");
+                                if (old_snapshot.payload != events[expected_data_index].payload)
+                                    promoted_mutations.push_back(
+                                        std::move(expected_provenance->second[expected_data_index]));
+                                ++expected_data_index;
+                            } else {
+                                promoted_mutations.push_back(core::events::data_object_removed(
+                                    config.id, old.id, correlation,
+                                    "legacy-analysis-remove-" + old.id.value() + "-" + correlation.value(),
+                                    "legacy-analysis"));
+                            }
+                        } else {
+                            promoted_mutations.push_back(core::events::data_object_removed(
+                                config.id, old.id, correlation,
+                                "legacy-analysis-remove-" + old.id.value() + "-" + correlation.value(),
+                                "legacy-analysis"));
+                        }
+                    }
+                    if (old_rows->size() < reconciliation_page_size)
+                        break;
+                }
+                while (expected_provenance != expected_data_events_by_provenance.end()) {
+                    const auto& events = expected_provenance->second;
+                    while (expected_data_index < events.size())
+                        promoted_mutations.push_back(std::move(expected_provenance->second[expected_data_index++]));
+                    ++expected_provenance;
+                    expected_data_index = 0U;
+                }
+            } else {
+                // Partial profiles visit only context facts and analyzer scopes that executed in this pass.
+                std::set<std::string> data_provenances_to_reconcile;
+                data_provenances_to_reconcile.insert(legacy_analysis_data_provenance("legacy-context"));
+                for (const auto& producer : unique_legacy_analyzers)
+                    data_provenances_to_reconcile.insert(legacy_analysis_data_provenance(producer));
+                for (const auto& [provenance, events] : expected_data_events_by_provenance) {
+                    static_cast<void>(events);
+                    data_provenances_to_reconcile.insert(provenance);
+                }
+                for (const auto& provenance : data_provenances_to_reconcile) {
+                    const auto expected = expected_data_events_by_provenance.find(provenance);
+                    auto& expected_events = expected == expected_data_events_by_provenance.end()
+                                                ? no_expected_data_events
+                                                : expected->second;
+                    if (const auto reconciled = reconcile_exact_data_provenance(provenance, expected_events);
+                        !reconciled) {
+                        span.fail(reconciled.error(), "page_legacy_data_objects");
+                        return std::unexpected(reconciled.error());
+                    }
+                }
+            }
+            span.attribute("recode.analysis.data_object_count", static_cast<std::int64_t>(promoted_data_object_count));
+            span.attribute("recode.analysis.string_count",
+                           static_cast<std::int64_t>(legacy_context.strings().size()));
+            std::size_t promoted_stack_variable_count{};
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
                 const core::FunctionKey function_key{core::EntityId{core::make_identifier("function", entry)},
                                                      core::Address{core::AddressSpaceId{"ram"}, entry}};
@@ -661,6 +955,77 @@ public:
                 if (profile_reanalyzes_function_bodies || !current_function)
                     function.analysis_status = "analyzed";
                 function.no_return = function.no_return || legacy_function.no_return;
+                // Partial analyzer selections can add a positive external/thunk fact without having run the provider
+                // that can prove the negative case, so only a complete profile clears prior truth values.
+                if (complete_profile || legacy_function.external) {
+                    function.external = legacy_function.external;
+                    function.external_state = core::FactState::present;
+                }
+                if (complete_profile || legacy_function.thunk || legacy_function.thunk_target) {
+                    if (legacy_function.thunk_target) {
+                        function.thunk_target = core::FunctionKey{
+                            core::EntityId{core::make_identifier("function", *legacy_function.thunk_target)},
+                            core::Address{core::AddressSpaceId{"ram"}, *legacy_function.thunk_target}};
+                        function.thunk_target_state = core::FactState::present;
+                    } else if (legacy_function.thunk) {
+                        function.thunk_target.reset();
+                        function.thunk_target_state = core::FactState::unavailable;
+                    } else {
+                        function.thunk_target.reset();
+                        function.thunk_target_state = core::FactState::empty;
+                    }
+                }
+                if (legacy_function.stack_frame_size != 0U) {
+                    // Core stack offsets use the same unsigned two's-complement encoding as recovered decompiler
+                    // storage, preserving negative legacy stack-pointer deltas without narrowing them.
+                    function.stack_frame = core::VariableStorage{{core::StorageLocation{
+                        "stack", static_cast<std::uint64_t>(legacy_function.stack_pointer_delta),
+                        legacy_function.stack_frame_size}}};
+                    function.stack_frame_state = core::FactState::present;
+                } else if (complete_profile) {
+                    function.stack_frame.reset();
+                    function.stack_frame_state = core::FactState::empty;
+                }
+                // A selected profile may not have run stack recovery. Replace its owned variable set only when a full
+                // profile or fresh stack output provides evidence; retain variables owned by users and other services.
+                if (complete_profile && current_function) {
+                    // A complete analyzer profile replaces its own stack variables but must not erase committed user
+                    // variables or facts owned by another analysis provider.
+                    for (const auto& current_variable : current_function->variables)
+                        if (!current_variable.source.starts_with("legacy-analysis-"))
+                            function.variables.push_back(current_variable);
+                }
+                if (complete_profile || !legacy_function.stack_variables.empty()) {
+                    std::erase_if(function.variables, [](const core::VariableDescription& variable) {
+                        return variable.source.starts_with("legacy-analysis-");
+                    });
+                    for (const auto& legacy_variable : legacy_function.stack_variables) {
+                        if (legacy_variable.size == 0U)
+                            continue;
+                        const auto stack_offset = static_cast<std::uint64_t>(legacy_variable.offset);
+                        const auto variable_kind = legacy_variable.parameter ? "parameter" : "local";
+                        core::VariableDescription variable;
+                        variable.id = core::EntityId{function.key.entity.value() + ".legacy-stack." + variable_kind +
+                                                     ".0x" + std::format("{:X}.0x{:X}", stack_offset,
+                                                                          legacy_variable.size)};
+                        variable.name_state = legacy_variable.name.empty() ? core::FactState::unknown
+                                                                           : core::FactState::present;
+                        variable.name = legacy_variable.name;
+                        variable.storage_state = core::FactState::present;
+                        variable.storage.pieces.emplace_back("stack", stack_offset, legacy_variable.size);
+                        variable.source = legacy_variable.parameter ? "legacy-analysis-parameter"
+                                                                    : "legacy-analysis-local";
+                        variable.committed = true;
+                        function.variables.push_back(std::move(variable));
+                        ++promoted_stack_variable_count;
+                    }
+                    function.variables_state = std::ranges::any_of(
+                                                   function.variables, [](const core::VariableDescription& variable) {
+                                                       return variable.committed;
+                                                   })
+                                                   ? core::FactState::present
+                                                   : core::FactState::empty;
+                }
                 if (current_function && current_function->signature &&
                     current_function->signature->source == "user") {
                     // A trusted PDB may refine analyzer output, but it must not replace an explicit user prototype.
@@ -670,7 +1035,7 @@ public:
                         legacy_function, legacy_context.pdb_types(), pdb_type_graph.type_ids_by_index,
                         snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{});
                     if (!imported_signature)
-                        imported_signature = import_pdb_signature(
+                        imported_signature = import_legacy_signature(
                             legacy_function, signature_types,
                             snapshot.architecture ? snapshot.architecture->pointer_size : 0U,
                             snapshot.architecture ? snapshot.architecture->compiler_spec_id : std::string{});
@@ -679,16 +1044,25 @@ public:
                         for (auto& [type_id, type] : imported_signature->synthesized_types) {
                             const auto [known, inserted] = signature_types.try_emplace(type_id, std::move(type));
                             static_cast<void>(known);
-                            if (inserted && emitted_signature_type_ids.insert(type_id).second)
+                            if (inserted && emitted_signature_type_ids.insert(type_id).second) {
                                 promoted_mutations.push_back(core::events::type_state_changed(
                                     config.id, signature_types.at(type_id), correlation));
+                                if (imported_signature->signature.source == "pdb")
+                                    emitted_pdb_signature_type_ids.insert(type_id);
+                                else
+                                    emitted_legacy_signature_type_ids.insert(type_id);
+                            }
                         }
-                        ++imported_signature_count;
-                    } else if (legacy_function.signature_committed &&
-                               legacy_function.signature_source == legacy::SymbolSource::imported) {
-                        // Do not publish a partial prototype when either exact TPI references or safe text conversion
-                        // cannot represent every part of the accepted PDB signature.
-                        ++unsupported_signature_count;
+                        ++promoted_function_signature_count;
+                        if (imported_signature->signature.source == "pdb")
+                            ++imported_signature_count;
+                    } else if (legacy_function.signature_committed) {
+                        // Do not publish a partial prototype when exact TPI references or safe spelling conversion
+                        // cannot represent every part of the committed function signature.
+                        if (legacy_function.signature_source == legacy::SymbolSource::imported)
+                            ++unsupported_signature_count;
+                        else
+                            ++unsupported_legacy_signature_count;
                     }
                 }
                 const auto current_body_bytes = current_function ? function_body_byte_count(current_function->body) : 0U;
@@ -752,18 +1126,29 @@ public:
                         }))
                         function.blocks.front().kind = core::BasicBlockKind::entry;
                 }
-                if (!function.body.empty())
+                // External declarations and stack-only analyzer facts remain useful project entities without a body.
+                if (!function.body.empty() || legacy_function.external || legacy_function.thunk ||
+                    legacy_function.thunk_target || legacy_function.signature_committed ||
+                    !legacy_function.stack_variables.empty() || legacy_function.no_return)
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
             }
+            span.attribute("recode.analysis.stack_variable_count",
+                           static_cast<std::int64_t>(promoted_stack_variable_count));
+            span.attribute("recode.analysis.function_signature_count",
+                           static_cast<std::int64_t>(promoted_function_signature_count));
             span.attribute("recode.analysis.pdb_function_signature_count",
                            static_cast<std::int64_t>(imported_signature_count));
             span.attribute("recode.analysis.pdb_function_signature_unsupported_count",
                            static_cast<std::int64_t>(unsupported_signature_count));
+            span.attribute("recode.analysis.legacy_function_signature_unsupported_count",
+                           static_cast<std::int64_t>(unsupported_legacy_signature_count));
             span.attribute("recode.analysis.preserved_canonical_function_body_count",
                            static_cast<std::int64_t>(preserved_canonical_function_body_count));
             span.attribute("recode.analysis.pdb_signature_type_count",
-                           static_cast<std::int64_t>(emitted_signature_type_ids.size()));
+                           static_cast<std::int64_t>(emitted_pdb_signature_type_ids.size()));
+            span.attribute("recode.analysis.legacy_signature_type_count",
+                           static_cast<std::int64_t>(emitted_legacy_signature_type_ids.size()));
             if (imported_signature_count != 0U || unsupported_signature_count != 0U)
                 telemetry::log(
                     telemetry::Severity::info, "analysis", "Promoted imported PDB function prototypes",
@@ -793,6 +1178,197 @@ public:
                     symbol.data_type = core::DataTypeId{type->second};
                 promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
             }
+            std::set<std::string> pdb_symbol_names;
+            for (const auto& pdb_symbol : legacy_context.pdb_symbols())
+                pdb_symbol_names.insert(std::to_string(pdb_symbol.address) + "\n" + pdb_symbol.name);
+            std::map<legacy::Address, const legacy::ExternalSymbol*> external_symbols_by_address;
+            for (const auto& external_symbol : legacy_context.external_symbols())
+                external_symbols_by_address.try_emplace(external_symbol.iat_address, &external_symbol);
+
+            std::size_t promoted_symbol_count{};
+            std::size_t skipped_unnamed_symbol_count{};
+            std::vector<core::events::EventDraft> expected_symbol_events;
+            std::map<std::string, std::vector<core::events::EventDraft>> expected_symbol_events_by_prefix;
+            for (const auto& legacy_symbol : legacy_context.symbols()) {
+                const auto& display_name = legacy_symbol.demangled_name.empty() ? legacy_symbol.mangled_name
+                                                                                 : legacy_symbol.demangled_name;
+                if (display_name.empty()) {
+                    // The durable Symbol contract requires a searchable identity; preserve the aggregate skip count
+                    // rather than inventing a user-visible name for a nameless analyzer record.
+                    ++skipped_unnamed_symbol_count;
+                    continue;
+                }
+                if (legacy_symbol.source == legacy::SymbolSource::imported) {
+                    const auto has_pdb_name = [&](std::string_view name) {
+                        return !name.empty() && pdb_symbol_names.contains(
+                                                    std::to_string(legacy_symbol.address) + "\n" + std::string{name});
+                    };
+                    // PDB data symbols are already emitted with their resolved type IDs, and PDB function names are
+                    // carried by FunctionSnapshot; avoid a duplicate generic symbol for the same PDB row.
+                    if (has_pdb_name(legacy_symbol.mangled_name) || has_pdb_name(legacy_symbol.demangled_name))
+                        continue;
+                }
+
+                core::Symbol symbol;
+                symbol.name = display_name;
+                symbol.namespace_name = legacy_symbol.namespace_name;
+                symbol.primary = legacy_symbol.primary;
+                symbol.source_priority = static_cast<std::int32_t>(legacy::symbol_source_priority(legacy_symbol.source));
+                switch (legacy_symbol.source) {
+                case legacy::SymbolSource::default_source:
+                    symbol.source = core::SymbolSource::default_name;
+                    break;
+                case legacy::SymbolSource::analysis:
+                    symbol.source = core::SymbolSource::analysis;
+                    break;
+                case legacy::SymbolSource::imported:
+                    symbol.source = core::SymbolSource::import;
+                    break;
+                case legacy::SymbolSource::user_defined:
+                    symbol.source = core::SymbolSource::user;
+                    break;
+                }
+                // Legacy analyzer kind strings include analyzer names as well as semantic labels. Prefer the known
+                // function/data collections when the spelling is not one of the canonical symbol classifications.
+                if (legacy_symbol.external) {
+                    symbol.kind = core::SymbolKind::external;
+                    if (const auto external = external_symbols_by_address.find(legacy_symbol.address);
+                        external != external_symbols_by_address.end()) {
+                        const auto& external_symbol = *external->second;
+                        symbol.external_identity = external_symbol.library;
+                        if (!symbol.external_identity.empty())
+                            symbol.external_identity.push_back('!');
+                        symbol.external_identity += external_symbol.name;
+                        if (external_symbol.ordinal)
+                            symbol.external_identity += "#" + std::to_string(*external_symbol.ordinal);
+                    } else {
+                        symbol.external_identity = legacy_symbol.mangled_name;
+                    }
+                } else if (legacy_symbol.kind == "function" ||
+                           legacy_context.functions().contains(legacy_symbol.address)) {
+                    symbol.kind = core::SymbolKind::function;
+                } else if (legacy_symbol.kind == "data" || legacy_symbol.kind == "global_data") {
+                    symbol.kind = core::SymbolKind::data;
+                } else if (legacy_symbol.kind == "label" || legacy_symbol.kind == "address_table" ||
+                           legacy_symbol.kind == "address_table_index" ||
+                           legacy_symbol.kind == "external_parameter") {
+                    symbol.kind = core::SymbolKind::label;
+                } else if (legacy_context.data().contains(legacy_symbol.address)) {
+                    symbol.kind = core::SymbolKind::data;
+                } else if (legacy_symbol.kind == "namespace_scope") {
+                    symbol.kind = core::SymbolKind::namespace_scope;
+                } else {
+                    symbol.kind = core::SymbolKind::unknown;
+                }
+                const bool address_is_resolved = legacy_symbol.address != 0U ||
+                                                 legacy_context.functions().contains(legacy_symbol.address) ||
+                                                 legacy_context.data().contains(legacy_symbol.address) ||
+                                                 external_symbols_by_address.contains(legacy_symbol.address);
+                if (address_is_resolved)
+                    symbol.address = core::Address{core::AddressSpaceId{"ram"}, legacy_symbol.address};
+                if (!legacy_symbol.external && legacy_symbol.mangled_name != display_name)
+                    symbol.external_identity = legacy_symbol.mangled_name;
+                if (const auto pdb_type = pdb_data_type_ids_by_address.find(legacy_symbol.address);
+                    pdb_type != pdb_data_type_ids_by_address.end()) {
+                    symbol.data_type = pdb_type->second;
+                } else if (const auto data = legacy_context.data().find(legacy_symbol.address);
+                           data != legacy_context.data().end() && !data->second.string_data) {
+                    symbol.data_type = resolve_legacy_data_type(data->second.type);
+                }
+                // Content-address snapshots keep each immutable symbol event self-describing; the producer prefix
+                // lets partial runs tombstone only the old snapshots from analyzers that actually executed.
+                const auto symbol_identity =
+                    std::to_string(legacy_symbol.address) + "\n" +
+                    std::to_string(std::to_underlying(symbol.source)) + "\n" +
+                    std::to_string(symbol.source_priority) + "\n" +
+                    std::to_string(std::to_underlying(symbol.kind)) + "\n" + symbol.name + "\n" +
+                    symbol.namespace_name + "\n" + symbol.external_identity + "\n" + legacy_symbol.kind + "\n" +
+                    legacy_symbol.mangled_name + "\n" + legacy_symbol.demangled_name + "\n" +
+                    (symbol.primary ? "primary" : "secondary") + "\n" +
+                    (symbol.data_type ? symbol.data_type->value() : std::string{});
+                const auto producer_prefix = legacy_analysis_symbol_id_prefix(legacy_symbol.producer);
+                symbol.id = core::EntityId{producer_prefix + core::sha256_digest_hex(symbol_identity)};
+                const auto symbol_id = symbol.id.value();
+                auto event = core::events::symbol_state_changed(
+                    config.id, symbol, correlation,
+                    "legacy-analysis-symbol-" + symbol_id + "-" + correlation.value());
+                if (complete_profile)
+                    expected_symbol_events.push_back(std::move(event));
+                else
+                    expected_symbol_events_by_prefix[producer_prefix].push_back(std::move(event));
+                ++promoted_symbol_count;
+            }
+            const auto reconcile_symbol_scope = [&](std::string_view id_prefix,
+                                                    std::vector<core::events::EventDraft>& expected_events)
+                -> core::Result<void> {
+                std::size_t expected_symbol_index{};
+                std::string symbol_cursor;
+                while (true) {
+                    const auto old_ids = snapshot.query->symbol_ids_with_prefix_page(
+                        id_prefix, symbol_cursor, reconciliation_page_size);
+                    if (!old_ids)
+                        return std::unexpected(old_ids.error());
+                    if (old_ids->empty())
+                        break;
+                    for (const auto& old_id : *old_ids) {
+                        symbol_cursor = old_id;
+                        while (expected_symbol_index < expected_events.size() &&
+                               expected_events[expected_symbol_index].aggregate_id < old_id)
+                            promoted_mutations.push_back(std::move(expected_events[expected_symbol_index++]));
+                        if (expected_symbol_index < expected_events.size() &&
+                            expected_events[expected_symbol_index].aggregate_id == old_id) {
+                            ++expected_symbol_index; // Content-addressing means the current snapshot already matches.
+                        } else {
+                            promoted_mutations.push_back(core::events::symbol_removed(
+                                config.id, core::EntityId{old_id}, correlation,
+                                "legacy-analysis-symbol-remove-" + old_id + "-" + correlation.value(),
+                                "legacy-analysis"));
+                        }
+                    }
+                    if (old_ids->size() < reconciliation_page_size)
+                        break;
+                }
+                while (expected_symbol_index < expected_events.size())
+                    promoted_mutations.push_back(std::move(expected_events[expected_symbol_index++]));
+                return {};
+            };
+            if (complete_profile) {
+                std::ranges::sort(expected_symbol_events, {}, &core::events::EventDraft::aggregate_id);
+                if (const auto reconciled = reconcile_symbol_scope("symbol.legacy-analysis.", expected_symbol_events);
+                    !reconciled) {
+                    span.fail(reconciled.error(), "page_legacy_symbols");
+                    return std::unexpected(reconciled.error());
+                }
+            } else {
+                for (auto& [producer_prefix, events] : expected_symbol_events_by_prefix) {
+                    static_cast<void>(producer_prefix);
+                    std::ranges::sort(events, {}, &core::events::EventDraft::aggregate_id);
+                }
+                // Reconcile only scopes whose analyzers ran, plus context-level PE facts present on every pass.
+                std::set<std::string> symbol_prefixes_to_reconcile;
+                symbol_prefixes_to_reconcile.insert(legacy_analysis_symbol_id_prefix("legacy-context"));
+                for (const auto& producer : unique_legacy_analyzers)
+                    symbol_prefixes_to_reconcile.insert(legacy_analysis_symbol_id_prefix(producer));
+                for (const auto& [producer_prefix, events] : expected_symbol_events_by_prefix) {
+                    static_cast<void>(events);
+                    symbol_prefixes_to_reconcile.insert(producer_prefix);
+                }
+                std::vector<core::events::EventDraft> no_expected_symbol_events;
+                for (const auto& producer_prefix : symbol_prefixes_to_reconcile) {
+                    auto expected = expected_symbol_events_by_prefix.find(producer_prefix);
+                    auto& expected_events = expected == expected_symbol_events_by_prefix.end()
+                                                ? no_expected_symbol_events
+                                                : expected->second;
+                    if (const auto reconciled = reconcile_symbol_scope(producer_prefix, expected_events);
+                        !reconciled) {
+                        span.fail(reconciled.error(), "page_legacy_symbols");
+                        return std::unexpected(reconciled.error());
+                    }
+                }
+            }
+            span.attribute("recode.analysis.symbol_count", static_cast<std::int64_t>(promoted_symbol_count));
+            span.attribute("recode.analysis.unnamed_symbol_skip_count",
+                           static_cast<std::int64_t>(skipped_unnamed_symbol_count));
             if (!object_store || !projection) {
                 const auto error = core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
@@ -969,20 +1545,37 @@ public:
         return imported;
     }
 
-    /// Converts one committed imported legacy prototype into the canonical project signature model.
-    /// @param function Legacy function snapshot whose signature source and ABI spellings were accepted by an importer.
+    /// Converts one committed legacy prototype into the canonical project signature model.
+    /// @param function Legacy function snapshot whose committed ABI spellings should be retained.
     /// @param known_types Current canonical descriptors indexed by stable type ID and used without replacement.
     /// @param pointer_size Target architecture pointer width in bytes; zero disables pointer-type conversion.
     /// @param compiler_spec_id Target compiler-spec identity retained with the calling convention.
     /// @return Complete canonical signature and any opaque/pointer descriptors it needs, or no value when the
-    /// signature is absent, not imported, or contains a type spelling that cannot be mapped safely.
+    /// signature is absent or contains a type spelling that cannot be mapped safely.
     [[nodiscard]] static std::optional<LegacyImportedSignature>
-    import_pdb_signature(const legacy::Function& function,
-                         const std::map<std::string, core::DataTypeDescriptor>& known_types,
-                         std::uint32_t pointer_size, const std::string& compiler_spec_id) {
-        if (!function.signature_committed || function.signature_source != legacy::SymbolSource::imported ||
-            function.return_type.empty() || function.calling_convention.empty())
+    import_legacy_signature(const legacy::Function& function,
+                            const std::map<std::string, core::DataTypeDescriptor>& known_types,
+                            std::uint32_t pointer_size, const std::string& compiler_spec_id) {
+        if (!function.signature_committed || function.return_type.empty() || function.calling_convention.empty())
             return std::nullopt;
+
+        std::string signature_source;
+        switch (function.signature_source) {
+        case legacy::SymbolSource::default_source:
+            signature_source = "default";
+            break;
+        case legacy::SymbolSource::analysis:
+            signature_source = "analysis";
+            break;
+        case legacy::SymbolSource::imported:
+            signature_source = "pdb";
+            break;
+        case legacy::SymbolSource::user_defined:
+            signature_source = "user";
+            break;
+        }
+        const auto signature_source_priority =
+            static_cast<std::int32_t>(legacy::symbol_source_priority(function.signature_source));
 
         std::map<std::string, core::DataTypeDescriptor> synthesized_types;
         const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
@@ -1006,7 +1599,7 @@ public:
             descriptor.size = size;
             descriptor.alignment = std::max<std::uint32_t>(size, 1U);
             descriptor.signed_value = signed_value;
-            descriptor.source_priority = 3;
+            descriptor.source_priority = signature_source_priority;
             synthesized_types.try_emplace(stable_id, std::move(descriptor));
             return core::DataTypeId{stable_id};
         };
@@ -1151,19 +1744,24 @@ public:
                 };
                 if (!map_named_type(known_types))
                     static_cast<void>(map_named_type(synthesized_types));
-                if (!type_id && pointer_depth != 0U &&
-                    std::ranges::all_of(base_spelling, [](unsigned char character) {
+                const bool representable_name =
+                    !base_spelling.empty() && std::ranges::all_of(base_spelling, [](unsigned char character) {
                         return std::isalnum(character) || character == '_' || character == ':';
-                    })) {
-                    // Preserve named pointer ABI classes when PDB exposes no layout; no object size is invented.
-                    const auto opaque_id = "type.pdb.signature.opaque." + core::sha256_digest_hex(base_spelling);
+                    });
+                if (!type_id && representable_name &&
+                    (pointer_depth != 0U || function.signature_source != legacy::SymbolSource::imported)) {
+                    // Keep analyzer-recovered named types even when no layout is known; imported PDB prototypes stay
+                    // conservative for unsupported by-value types, while pointers can safely refer to opaque types.
+                    const auto opaque_id =
+                        "type." + signature_source + ".signature.opaque." + core::sha256_digest_hex(base_spelling);
                     if (!find_type(opaque_id)) {
                         core::DataTypeDescriptor opaque;
                         opaque.id = opaque_id;
                         opaque.name = base_spelling;
-                        opaque.kind = core::DataTypeKind::structure;
+                        opaque.kind = pointer_depth != 0U ? core::DataTypeKind::structure
+                                                          : core::DataTypeKind::unknown;
                         opaque.alignment = 1U;
-                        opaque.source_priority = 3;
+                        opaque.source_priority = signature_source_priority;
                         synthesized_types.try_emplace(opaque.id, std::move(opaque));
                     }
                     type_id = core::DataTypeId{opaque_id};
@@ -1174,17 +1772,19 @@ public:
             for (std::size_t depth = 0; depth < pointer_depth; ++depth) {
                 if (pointer_size == 0U || !std::has_single_bit(pointer_size))
                     return std::nullopt;
-                const auto pointer_id = "type.pdb.signature.pointer." +
+                const auto pointer_id = "type." + signature_source + ".signature.pointer." +
                                         core::sha256_digest_hex(type_id->value());
                 if (!find_type(pointer_id)) {
                     core::DataTypeDescriptor pointer;
                     pointer.id = pointer_id;
-                    pointer.name = "PdbSignaturePointer";
+                    pointer.name = function.signature_source == legacy::SymbolSource::imported
+                                       ? "PdbSignaturePointer"
+                                       : "LegacySignaturePointer";
                     pointer.kind = core::DataTypeKind::pointer;
                     pointer.size = pointer_size;
                     pointer.alignment = pointer_size;
                     pointer.element_type = type_id->value();
-                    pointer.source_priority = 3;
+                    pointer.source_priority = signature_source_priority;
                     synthesized_types.try_emplace(pointer.id, std::move(pointer));
                 }
                 type_id = core::DataTypeId{pointer_id};
@@ -1204,7 +1804,7 @@ public:
         result.signature.this_call = function.calling_convention == "__thiscall";
         result.signature.variadic = function.variadic;
         result.signature.no_return = function.no_return;
-        result.signature.source = "pdb";
+        result.signature.source = signature_source;
         result.signature.parameters.reserve(function.parameters.size());
         for (std::size_t index = 0; index < function.parameters.size(); ++index) {
             const auto& legacy_parameter = function.parameters[index];
@@ -1212,13 +1812,19 @@ public:
             if (!type)
                 return std::nullopt;
             const auto ordinal = static_cast<std::uint32_t>(index);
-            result.signature.parameters.push_back(core::FunctionParameter{
+            core::FunctionParameter parameter{
                 .name = legacy_parameter.name.empty() ? "param_" + std::to_string(index + 1U) : legacy_parameter.name,
                 .type = *type,
                 .ordinal = ordinal,
                 .indirect = legacy_parameter.indirect,
-                .id = "pdb.parameter." + std::to_string(index),
-            });
+                .id = signature_source + ".parameter." + std::to_string(index),
+            };
+            if (!legacy_parameter.storage.empty() && legacy_parameter.size != 0U) {
+                const auto storage_space = legacy_parameter.storage.starts_with("stack") ? "stack" : "register";
+                parameter.storage.push_back(core::StorageLocation{
+                    storage_space, static_cast<std::uint64_t>(legacy_parameter.storage_offset), legacy_parameter.size});
+            }
+            result.signature.parameters.push_back(std::move(parameter));
         }
         result.synthesized_types = std::move(synthesized_types);
         return result;
