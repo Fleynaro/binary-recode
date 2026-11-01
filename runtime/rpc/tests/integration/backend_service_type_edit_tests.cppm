@@ -328,6 +328,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerPara
 /// Verifies custom structure-pointer headers are imported by the function header, not duplicated in its source.
 TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsHeaderAndRegeneratesSource) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"snapshot_damage"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function_id = function_id_for_export("snapshot_damage");
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
@@ -551,15 +553,23 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
                                                                                        {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
-    // The imported executable may expose either a named or unknown calling convention for this function.
-    const auto expected_typed_signature = std::format("uint32_t {}(", function_name);
-    EXPECT_NE(read_source().find(expected_typed_signature), std::string::npos) << read_source();
+    // Preserve the selected return type while accepting the imported calling convention in the declaration.
+    const auto has_typed_signature = [&](std::string_view source_text) {
+        const auto name_offset = source_text.find(function_name + "(");
+        if (name_offset == std::string_view::npos)
+            return false;
+        const auto line_start = source_text.rfind('\n', name_offset);
+        const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
+        return source_text.substr(declaration_start, name_offset - declaration_start).find("uint32_t") !=
+               std::string_view::npos;
+    };
+    EXPECT_TRUE(has_typed_signature(read_source())) << read_source();
     std::ifstream changed_header_file(header_path, std::ios::binary);
     ASSERT_TRUE(changed_header_file) << "Unable to read generated damage header: " << header_path;
     const std::string changed_header((std::istreambuf_iterator<char>(changed_header_file)),
                                      std::istreambuf_iterator<char>());
     changed_header_file.close();
-    EXPECT_NE(changed_header.find(expected_typed_signature), std::string::npos) << changed_header;
+    EXPECT_TRUE(has_typed_signature(changed_header)) << changed_header;
 
     const auto updated_function_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto field_entry = std::ranges::find_if(updated_function_map.at("entries").array(), [](const auto& entry) {
@@ -662,10 +672,10 @@ TEST_F(BackendServiceIntegrationTest, BitFieldPointerTypeRendersFixtureReadsAndW
     std::ifstream type_file(type_path, std::ios::binary);
     ASSERT_TRUE(type_file) << "Unable to read generated bitfield type header: " << type_path;
     const std::string type_header((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());
-    EXPECT_NE(type_header.find("uint4 enabled : 1;"), std::string::npos) << type_header;
-    EXPECT_NE(type_header.find("uint4 mode : 3;"), std::string::npos) << type_header;
-    EXPECT_NE(type_header.find("uint4 retry_count : 4;"), std::string::npos) << type_header;
-    EXPECT_NE(type_header.find("uint4 payload_class : 8;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("std::uint32_t enabled : 1;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("std::uint32_t mode : 3;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("std::uint32_t retry_count : 4;"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("std::uint32_t payload_class : 8;"), std::string::npos) << type_header;
 }
 
 /// Verifies the real analyzer fixture structures are available in their own generated header and can type a function

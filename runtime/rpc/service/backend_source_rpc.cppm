@@ -4246,10 +4246,12 @@ public:
         }
         if (parameters.empty())
             return;
-        const auto name_offset = source.find(function.name);
+        const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, function.signature && function.signature->this_call);
+        const auto name_offset = find_function_declaration_name(source, emitted_function_name, 0U);
         if (name_offset == std::string_view::npos)
             return;
-        const auto open = source.find('(', name_offset + function.name.size());
+        const auto open = source.find('(', name_offset + emitted_function_name.size());
         if (open == std::string_view::npos)
             return;
         auto close = std::string_view::npos;
@@ -4346,12 +4348,11 @@ public:
             throw RpcError{-32001, "Generated function artifact could not be pinned for source-map generation"};
         if (std::filesystem::path(path).extension() == ".h") {
             const auto header = generated_function_header(function, artifact->source, artifact->signature);
-            auto signature = artifact->signature ? artifact->signature : function.signature;
-            if (!signature) {
-                // Some analyzed fixture functions have only native ABI text; recover the same lightweight signature
-                // used by prototype editing so header type tokens remain navigable without requiring a DB mutation.
-                signature = function_signature_for_source(function, artifact->source);
-            }
+            // Source rendering can preserve imported spellings whose canonical analyzer type is opaque. Resolve
+            // the actual declaration first so F12 targets match the tokens the editor sees in the generated header.
+            auto signature = function_signature_for_source(function, artifact->source, {}, nullptr, true);
+            if (!signature)
+                signature = artifact->signature ? artifact->signature : function.signature;
             const auto comments = artifact->signature ? function_comment_text(*artifact->signature) : std::string{};
             const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
             const auto declaration_search_start =
@@ -4395,9 +4396,11 @@ public:
             }
             // Generated implementations also expose navigable return/parameter types. Recover the ABI from the
             // already materialized declaration when older durable artifacts lack a separate signature payload.
-            auto signature = artifact->signature ? artifact->signature : function.signature;
+            // Prefer the complete type identities resolved from the emitted declaration when imported analyzer
+            // metadata retained an opaque type ID for a source spelling such as `uint32_t`.
+            auto signature = function_signature_for_source(function, artifact->source, {}, nullptr, true);
             if (!signature)
-                signature = function_signature_for_source(function, artifact->source);
+                signature = artifact->signature ? artifact->signature : function.signature;
             if (signature) {
                 append_function_signature_type_entries(entries, function, artifact->source, signature);
                 append_function_parameter_name_entries(entries, function, artifact->source, signature);
@@ -4857,16 +4860,17 @@ public:
     /// @param source Source text to inspect or transform.
     /// @param project_query Optional caller query reused while resolving type names.
     /// @param metadata Optional revision snapshot containing the precomputed source-spelling index.
+    /// @param prefer_source_signature Resolve the emitted declarator even when analyzer metadata has a signature.
     /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
     [[nodiscard]] std::optional<core::FunctionSignature>
     function_signature_for_source(
         const core::FunctionSnapshot& function, std::string_view source,
         std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
-        const SourceProjectMetadata* metadata = nullptr) const {
-        if (function.signature)
+        const SourceProjectMetadata* metadata = nullptr, bool prefer_source_signature = false) const {
+        if (function.signature && !prefer_source_signature)
             return function.signature;
         if (const auto preserved = context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
-            preserved != context_.source_state.local_type_signature_overrides.end()) {
+            preserved != context_.source_state.local_type_signature_overrides.end() && !prefer_source_signature) {
             auto signature = preserved->second;
             for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
                 const auto symbol_id = function.key.entity.value() + ".parameter." + std::to_string(index);
@@ -4879,52 +4883,28 @@ public:
         if (!context_.project_state.facade || source.empty())
             return std::nullopt;
 
-        // The native decompiler can retain an address-derived token such as `FUN_...`
-        // after a user rename, so recover the declarator from its body boundary instead
-        // of assuming the current analysis name appears in generated C.
-        const auto body_open = source.find('{');
-        if (body_open == std::string_view::npos)
+        // Find either the namespace-level basename or fully qualified member definition emitted from the persisted
+        // signature, then balance its parameter list before looking for the definition body.
+        const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, function.signature && function.signature->this_call);
+        const auto name_offset = find_function_declaration_name(source, emitted_function_name, 0U);
+        if (name_offset == std::string_view::npos)
             return std::nullopt;
-        const auto close = source.rfind(')', body_open);
-        if (close == std::string_view::npos)
+        const auto open = source.find('(', name_offset + emitted_function_name.size());
+        if (open == std::string_view::npos)
             return std::nullopt;
-        std::size_t open = std::string_view::npos;
         std::size_t parenthesis_depth = 0;
-        for (auto cursor = close + 1U; cursor > 0U;) {
-            const auto character = source[--cursor];
-            if (character == ')')
+        auto close = std::string_view::npos;
+        for (auto cursor = open; cursor < source.size(); ++cursor) {
+            if (source[cursor] == '(') {
                 ++parenthesis_depth;
-            else if (character == '(' && --parenthesis_depth == 0U) {
-                open = cursor;
+            } else if (source[cursor] == ')' && parenthesis_depth > 0U && --parenthesis_depth == 0U) {
+                close = cursor;
                 break;
             }
         }
-        if (open == std::string_view::npos)
+        if (close == std::string_view::npos || source.find('{', close + 1U) == std::string_view::npos)
             return std::nullopt;
-        auto name_end = open;
-        while (name_end > 0U && std::isspace(static_cast<unsigned char>(source[name_end - 1U])))
-            --name_end;
-        auto name_offset = std::string_view::npos;
-        if (!function.name.empty()) {
-            // Operator and template names contain punctuation that the plain-identifier fallback cannot recognize.
-            const auto project_name_offset = source.rfind(function.name, name_end);
-            if (project_name_offset != std::string_view::npos) {
-                const auto after_name = project_name_offset + function.name.size();
-                if (source.find_first_not_of(" \t\r\n", after_name) == open)
-                    name_offset = project_name_offset;
-            }
-        }
-        if (name_offset == std::string_view::npos) {
-            name_offset = name_end;
-            while (name_offset > 0U) {
-                const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
-                if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
-                    break;
-                --name_offset;
-            }
-            if (name_offset == name_end)
-                return std::nullopt;
-        }
         const auto name_line_start = source.rfind('\n', name_offset);
         auto declaration_start = name_line_start == std::string_view::npos ? 0U : name_line_start + 1U;
         while (declaration_start != 0U) {
@@ -5014,6 +4994,32 @@ public:
                 if (descriptor && *descriptor)
                     resolved = core::DataTypeId{(**descriptor).id};
             }
+            // Canonical primitive rows can be present by stable ID even when an imported type-name index cannot
+            // disambiguate a compiler spelling. Accept these exact built-in aliases only when their rows exist.
+            constexpr std::array primitive_spellings{
+                std::pair{std::string_view{"void_t"}, std::string_view{"type.void"}},
+                std::pair{std::string_view{"int1"}, std::string_view{"type.int1"}},
+                std::pair{std::string_view{"uint1"}, std::string_view{"type.uint1"}},
+                std::pair{std::string_view{"int2"}, std::string_view{"type.int2"}},
+                std::pair{std::string_view{"uint2"}, std::string_view{"type.uint2"}},
+                std::pair{std::string_view{"int4"}, std::string_view{"type.int4"}},
+                std::pair{std::string_view{"uint4"}, std::string_view{"type.uint4"}},
+                std::pair{std::string_view{"int8"}, std::string_view{"type.int8"}},
+                std::pair{std::string_view{"uint8"}, std::string_view{"type.uint8"}},
+                std::pair{std::string_view{"uint32_t"}, std::string_view{"type.uint32"}},
+                std::pair{std::string_view{"uint64_t"}, std::string_view{"type.uint64"}},
+            };
+            if (!resolved)
+                for (const auto& [spelling, type_id] : primitive_spellings)
+                    if (normalized == spelling) {
+                        const bool exists = metadata != nullptr
+                                                ? metadata->type_indices.contains(std::string{type_id})
+                                                : fallback_type_query &&
+                                                      fallback_type_query->data_type(type_id).has_value();
+                        if (exists)
+                            resolved = core::DataTypeId{std::string{type_id}};
+                        break;
+                    }
             // These compiler-spec scalars are native built-ins but are not rows in GTA's imported type catalog.
             // Keep them as transient provider names; the native TypeFactory resolves them by its existing name.
             if (!resolved && (normalized == "float4" || normalized == "float8"))
@@ -5256,6 +5262,48 @@ public:
         return signature;
     }
 
+    /// Finds a function name occurrence that begins a declaration instead of matching an include path or comment.
+    /// @param source Generated header or implementation text to search.
+    /// @param function_name Canonical source name emitted in the declaration.
+    /// @param search_start Initial position in the document.
+    /// @return Byte offset of a name followed by its parameter list, or npos when no declaration is present.
+    [[nodiscard]] static std::size_t find_function_declaration_name(std::string_view source,
+                                                                    std::string_view function_name,
+                                                                    std::size_t search_start) {
+        if (function_name.empty())
+            return std::string_view::npos;
+        const auto is_identifier_character = [](char character) {
+            const auto value = static_cast<unsigned char>(character);
+            return std::isalnum(value) || character == '_';
+        };
+        for (auto offset = source.find(function_name, search_start); offset != std::string_view::npos;
+             offset = source.find(function_name, offset + 1U)) {
+            const auto end = offset + function_name.size();
+            if (offset > 0U && is_identifier_character(function_name.front()) &&
+                is_identifier_character(source[offset - 1U]))
+                continue;
+            if (end < source.size() && is_identifier_character(function_name.back()) &&
+                is_identifier_character(source[end]))
+                continue;
+            auto after_name = source.find_first_not_of(" \t\r\n", end);
+            if (after_name == std::string_view::npos || source[after_name] != '(')
+                continue;
+            const auto line_start = source.rfind('\n', offset);
+            auto declaration_prefix = source.substr(
+                line_start == std::string_view::npos ? 0U : line_start + 1U,
+                offset - (line_start == std::string_view::npos ? 0U : line_start + 1U));
+            const auto first = declaration_prefix.find_first_not_of(" \t\r");
+            if (first != std::string_view::npos) {
+                declaration_prefix.remove_prefix(first);
+                if (declaration_prefix.starts_with("//") || declaration_prefix.starts_with("*") ||
+                    declaration_prefix.starts_with("#"))
+                    continue;
+            }
+            return offset;
+        }
+        return std::string_view::npos;
+    }
+
     /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
     /// @param entries Entries to serialize, compare, or retrieve from the collection.
     /// @param function Function identity or snapshot to process.
@@ -5263,11 +5311,14 @@ public:
     /// @param search_start Initial replay position for the search.
     void append_function_prototype_name_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                               std::string_view source, std::size_t search_start = 0U) const {
-        const auto name_offset = source.find(function.name, search_start);
+        const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, function.signature && function.signature->this_call);
+        const auto name_offset = find_function_declaration_name(source, emitted_function_name, search_start);
         if (name_offset == std::string_view::npos)
             return;
         const auto [start_line, start_character] = source_position(source, name_offset);
-        const auto [end_line, end_character] = source_position(source, name_offset + function.name.size());
+        const auto [end_line, end_character] =
+            source_position(source, name_offset + emitted_function_name.size());
         entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
                                   {"entityType", "function"},
                                   {"entityId", function.key.entity.value()},
@@ -5282,12 +5333,14 @@ public:
     /// @param search_start Initial replay position for the search.
     void append_function_prototype_range_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                std::string_view source, std::size_t search_start = 0U) const {
-        const auto name_offset = source.find(function.name, search_start);
+        const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, function.signature && function.signature->this_call);
+        const auto name_offset = find_function_declaration_name(source, emitted_function_name, search_start);
         if (name_offset == std::string_view::npos)
             return;
         const auto line_start = source.rfind('\n', name_offset);
         const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
-        const auto open = source.find('(', name_offset + function.name.size());
+        const auto open = source.find('(', name_offset + emitted_function_name.size());
         const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
         const auto declaration_end =
             close == std::string_view::npos ? std::string_view::npos : source.find_first_of(";{", close + 1U);
@@ -5333,10 +5386,12 @@ public:
         if (!context_.project_state.facade || !signature)
             return;
         const auto function_id = function.key.entity.value();
-        const auto name_offset = source.find(function.name, search_start);
+        const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, signature->this_call);
+        const auto name_offset = find_function_declaration_name(source, emitted_function_name, search_start);
         if (name_offset == std::string_view::npos)
             return;
-        const auto open = source.find('(', name_offset + function.name.size());
+        const auto open = source.find('(', name_offset + emitted_function_name.size());
         const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
         if (open == std::string_view::npos || close == std::string_view::npos)
             return;
@@ -5360,7 +5415,7 @@ public:
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         const auto type_token = [&](std::string_view type_id) -> std::optional<std::string> {
             if (type_id == "type.void")
-                return "void";
+                return "void_t";
             const auto descriptor_for = [&](std::string_view requested_id)
                 -> std::optional<core::DataTypeDescriptor> {
                 if (metadata) {

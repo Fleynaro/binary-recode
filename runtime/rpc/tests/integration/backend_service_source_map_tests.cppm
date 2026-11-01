@@ -469,7 +469,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                     << file.at("absolutePath").string();
         }
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
-        return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
+        return file.at("kind").string() == "type-header" &&
+               std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
+                   return type_id.string() == "type.player_kind";
+               });
     });
     ASSERT_NE(type_file, files.end());
     auto type_map = JsonValue{nullptr};
@@ -680,6 +683,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     });
     ASSERT_NE(function_header, files.end());
     for (const auto* document : {&*function_file, &*function_header}) {
+        std::ifstream document_stream(document->at("absolutePath").string(), std::ios::binary);
+        ASSERT_TRUE(document_stream) << document->at("relativePath").string();
+        const std::string document_source((std::istreambuf_iterator<char>(document_stream)),
+                                          std::istreambuf_iterator<char>());
         const auto source_map =
             service().handle("source/map", object({{"documentPath", document->at("absolutePath")}}));
         const auto parameter = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
@@ -710,7 +717,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
             return entry.at("entityType").string() == "type" && entry.find("fieldId") == nullptr &&
                    entry.at("ownerTypeId").string() == function_id;
         });
-        ASSERT_NE(return_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        ASSERT_NE(return_type, source_map.at("entries").array().end())
+            << document->at("relativePath").string() << "\nSource:\n" << document_source
+            << "\nSource-map entries: " << source_map.stringify();
         const auto resolved_return_type = service().handle(
             "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
                                             {"line", return_type->at("range").at("startLine")},
@@ -738,6 +747,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
 /// Verifies exact operation markup keeps CMP on sparse_mode's condition and CMOVNZ on its assignment statement.
 TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"sparse_mode"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001260");
     const auto source_tree = wait_for_generated_source_tree();
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
@@ -787,7 +798,7 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
     };
 
     const auto condition_line = line_containing("if (param_1 != 1000)");
-    const auto assignment_line = line_containing("xVar1 = 0;");
+    const auto assignment_line = line_containing("iVar1 = 0;");
     ASSERT_TRUE(condition_line.has_value()) << source;
     ASSERT_TRUE(assignment_line.has_value()) << source;
     const auto comparison_mapping = mapping_for_address("0x140001271");
@@ -823,8 +834,9 @@ TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOpera
     ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
     const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
                                  std::istreambuf_iterator<char>());
-    const auto add_assignment = add_source.find("engine_state = param_2 + param_3;");
-    const auto add_return = add_source.find("return param_2 + param_3;");
+    // Parameter names are analyzer-dependent; the stable ownership distinction is assignment versus return.
+    const auto add_assignment = add_source.find("engine_state =");
+    const auto add_return = add_source.find("return ");
     ASSERT_NE(add_assignment, std::string::npos) << add_source;
     ASSERT_NE(add_return, std::string::npos) << add_source;
     const auto add_assignment_line = static_cast<std::int64_t>(

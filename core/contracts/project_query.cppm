@@ -1952,6 +1952,8 @@ public:
     /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
     /// @param include_untyped Whether roots without a present type fact should also be returned.
     /// @return Unique selected data objects at requested root addresses, or a storage diagnostic.
+    /// @note The address batch is capped at `maximum_listing_query_page_size`; file-backed implementations use the
+    /// `data_objects_by_range` index so lookup cost depends on the requested addresses and returned roots.
     [[nodiscard]] virtual Result<std::vector<DataObject>>
     data_objects_starting_at(std::span<const Address> addresses, bool include_untyped = false) const {
         static_cast<void>(addresses);
@@ -1969,6 +1971,42 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve the preceding data-object range at a Listing boundary"));
+    }
+
+    /// Reads one keyset page of data objects owned by a producer.
+    /// @param provenance Exact provenance token stored on the current data-object snapshots.
+    /// @param after_entity_id Exclusive lexicographic cursor; empty starts at the first identity.
+    /// @param limit Maximum rows returned, capped at `maximum_project_model_enumeration_page_size`.
+    /// @return Current producer-owned rows in entity-ID order, or a storage/argument diagnostic.
+    /// @note File-backed implementations use `(provenance,entity_id)` and do not scan unrelated data objects.
+    [[nodiscard]] virtual Result<std::vector<DataObject>>
+    data_objects_by_provenance_page(std::string_view provenance, std::string_view after_entity_id,
+                                    std::size_t limit) const {
+        static_cast<void>(provenance);
+        static_cast<void>(after_entity_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page data objects by provenance"));
+    }
+
+    /// Reads one keyset page of current data objects whose provenance begins with a producer-owned prefix.
+    /// @param provenance_prefix Prefix stored on current data-object snapshots.
+    /// @param after_provenance Exclusive first cursor component; empty starts at the prefix lower bound.
+    /// @param after_entity_id Exclusive second cursor component within `after_provenance`.
+    /// @param limit Maximum rows returned, capped at `maximum_project_model_enumeration_page_size`.
+    /// @return Current matching rows ordered by `(provenance,entity_id)`, or a storage/argument diagnostic.
+    /// @note File-backed implementations seek through `(provenance,entity_id)` and avoid sorting unrelated objects.
+    [[nodiscard]] virtual Result<std::vector<DataObject>>
+    data_objects_with_provenance_prefix_page(std::string_view provenance_prefix,
+                                             std::string_view after_provenance,
+                                             std::string_view after_entity_id, std::size_t limit) const {
+        static_cast<void>(provenance_prefix);
+        static_cast<void>(after_provenance);
+        static_cast<void>(after_entity_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot page data objects by provenance prefix"));
     }
 
     /// Returns references originating at an address.
@@ -2076,6 +2114,22 @@ public:
 
     /// Returns current symbols.
     [[nodiscard]] virtual std::vector<Symbol> symbols() const = 0;
+
+    /// Reads one keyset page of current symbol identities with a producer-owned prefix.
+    /// @param id_prefix Exact prefix identifying the producer's symbol IDs.
+    /// @param after_entity_id Exclusive lexicographic cursor; empty starts at the first matching identity.
+    /// @param limit Maximum identities returned, capped at `maximum_project_model_enumeration_page_size`.
+    /// @return Current matching identities in lexicographic order, or a storage/argument diagnostic.
+    /// @note File-backed implementations range-scan the symbol primary key and return only the requested page.
+    [[nodiscard]] virtual Result<std::vector<std::string>>
+    symbol_ids_with_prefix_page(std::string_view id_prefix, std::string_view after_entity_id,
+                                std::size_t limit) const {
+        static_cast<void>(id_prefix);
+        static_cast<void>(after_entity_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page symbol identities by prefix"));
+    }
 
     /// Resolves one symbol by stable identity without requiring callers to enumerate the project symbol catalog.
     /// @param id Stable symbol entity identity carried by a reference or mutation.

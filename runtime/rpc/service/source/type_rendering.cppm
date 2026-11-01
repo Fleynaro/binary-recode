@@ -290,41 +290,19 @@ public:
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
 
-    /// Converts a function name into its emitted C++ spelling for namespace-scoped generated functions.
+    /// Converts a function name into its emitted C++ basename without discarding its stored namespace metadata.
     /// @param name Original function name, optionally including namespace qualification.
-    /// @return A valid function identifier/operator spelling suitable for declarations and direct calls.
+    /// @return A valid identifier for use inside the function's actual namespace.
     [[nodiscard]] static std::string source_function_identifier(std::string_view name) {
         const auto separator = name.rfind("::");
         const auto leaf = separator == std::string_view::npos ? name : name.substr(separator + 2U);
         return source_identifier(leaf);
     }
 
-    /// Gives generated functions a reserved namespace domain that cannot collide with imported class/type names.
-    /// @param name_space Canonical function namespace path, which may include a class scope.
-    /// @return Namespace components safe to declare even when an imported class has the same spelling.
-    [[nodiscard]] static std::string source_function_namespace_name(std::string_view name_space) {
-        std::string result;
-        std::size_t begin{};
-        while (begin < name_space.size()) {
-            const auto separator = name_space.find("::", begin);
-            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
-            const auto component = name_space.substr(begin, end - begin);
-            if (!component.empty()) {
-                if (!result.empty())
-                    result += "::";
-                result += "recode_function_namespace_" + source_identifier(component);
-            }
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
-        }
-        return result;
-    }
-
-    /// Builds a collision-safe fully qualified function spelling from canonical name and namespace metadata.
+    /// Builds the source spelling from a function's preserved namespace path and compilable leaf name.
     /// @param name Original function name, optionally already namespace-qualified.
     /// @param name_space Explicit namespace metadata when available.
-    /// @return Namespace-qualified emitted name matching generated namespace blocks.
+    /// @return A namespace-qualified C++ name with the original namespace components retained.
     [[nodiscard]] static std::string source_qualified_function_name(std::string_view name,
                                                                     std::string_view name_space = {}) {
         const auto separator = name.rfind("::");
@@ -337,9 +315,57 @@ public:
                 effective_namespace.starts_with(std::string{embedded_namespace} + "::"))
                 effective_namespace = embedded_namespace;
         }
-        const auto rendered_namespace = source_function_namespace_name(effective_namespace);
-        const auto rendered_leaf = source_function_identifier(leaf);
+        const auto rendered_namespace = source_namespace_name(effective_namespace);
+        const auto rendered_leaf = source_identifier(leaf);
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
+    }
+
+    /// Selects a method's fully qualified spelling or a free function's basename for its generated declaration.
+    /// @param name Original function name, optionally already namespace-qualified.
+    /// @param name_space Persisted namespace path.
+    /// @param member_function True when the signature has an implicit object parameter and defines a class method.
+    /// @return Fully qualified method name or a valid free-function identifier.
+    [[nodiscard]] static std::string source_function_declaration_name(std::string_view name,
+                                                                      std::string_view name_space,
+                                                                      bool member_function) {
+        return member_function ? source_qualified_function_name(name, name_space) : source_function_identifier(name);
+    }
+
+    /// Opens the actual stored namespace components for a generated free function.
+    /// @param name_space Canonical namespace path sanitized by `source_namespace_name`.
+    /// @return Nested namespace declarations or an empty string for global scope.
+    [[nodiscard]] static std::string open_source_namespace(std::string_view name_space) {
+        std::string result;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            result += "namespace " + std::string{name_space.substr(begin, end - begin)} + " {\n";
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return result;
+    }
+
+    /// Closes actual namespace components opened by `open_source_namespace` in reverse order.
+    /// @param name_space Canonical namespace path sanitized by `source_namespace_name`.
+    /// @return Namespace closing comments or an empty string for global scope.
+    [[nodiscard]] static std::string close_source_namespace(std::string_view name_space) {
+        std::vector<std::string_view> components;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            components.push_back(name_space.substr(begin, end - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        std::string result;
+        for (auto component = components.rbegin(); component != components.rend(); ++component)
+            result += "} // namespace " + std::string{*component} + "\n";
+        return result;
     }
 
     /// Maps one archived namespace path to its source namespace without changing saved metadata.
@@ -443,9 +469,9 @@ public:
         return std::nullopt;
     }
 
-    /// Converts an arbitrary archived name or namespace component into a valid, collision-safe C++ identifier.
+    /// Converts an archived name or namespace component into a short, readable C++ identifier.
     /// @param value Original identifier or category component from an external type manager.
-    /// @return The original spelling when safe, otherwise an injective hexadecimal encoding.
+    /// @return The original spelling when valid, otherwise a normalized spelling with unsafe punctuation replaced.
     [[nodiscard]] static std::string source_identifier(std::string_view value) {
         const auto ascii_alpha = [](unsigned char character) {
             return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
@@ -457,37 +483,38 @@ public:
             "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield",
             "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
             "export", "extern", "false", "float", "for", "friend", "goto", "if", "import", "inline", "int",
-            "long", "mutable", "module", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
-            "private", "protected", "public", "register", "reinterpret_cast", "requires", "return", "short",
-            "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template", "this",
-            "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
-            "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
-        bool safe = !value.empty() && (ascii_alpha(static_cast<unsigned char>(value.front())) || value.front() == '_');
+            "long", "mutable", "module", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator",
+            "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires", "return",
+            "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template",
+            "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
+            "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
+
+        std::string identifier;
+        identifier.reserve(value.size() + 2U);
+        bool previous_was_replacement{};
         for (const auto character : value) {
             const auto byte = static_cast<unsigned char>(character);
-            if (!ascii_alpha(byte) && !ascii_digit(byte) && character != '_') {
-                safe = false;
-                break;
+            if (ascii_alpha(byte) || ascii_digit(byte) || character == '_') {
+                identifier.push_back(character);
+                previous_was_replacement = false;
+            } else if (character == '$' || character == '\'' || character == static_cast<char>(0x60)) {
+                // Demangler adornments do not carry useful information in generated C++ identifiers.
+                continue;
+            } else if (!previous_was_replacement) {
+                // Collapse punctuation runs into one separator instead of expanding them into long encoded tokens.
+                identifier.push_back('_');
+                previous_was_replacement = true;
             }
         }
-        // Escaping this reserved prefix keeps encoded names disjoint from unchanged source identifiers.
-        if (value.starts_with("recode_encoded_") || value.starts_with("recode_function_namespace_") ||
-            keywords.contains(value))
-            safe = false;
-        if (safe)
-            return std::string{value};
 
-        static constexpr char hex_digits[] = "0123456789abcdef";
-        std::string encoded{"recode_encoded_"};
-        encoded.reserve(encoded.size() + value.size() * 2U);
-        for (const auto character : value) {
-            const auto byte = static_cast<unsigned char>(character);
-            encoded.push_back(hex_digits[byte >> 4U]);
-            encoded.push_back(hex_digits[byte & 0x0fU]);
-        }
-        return encoded;
+        if (identifier.empty())
+            identifier = "unnamed";
+        if (ascii_digit(static_cast<unsigned char>(identifier.front())))
+            identifier.insert(0U, "n_");
+        if (keywords.contains(identifier))
+            identifier.push_back('_');
+        return identifier;
     }
-
     /// Computes a stable short suffix from a canonical type identity for readable generated type names.
     /// @param identity Stable project or archive identity of one data type.
     /// @return A deterministic sixteen-digit lowercase hexadecimal suffix.

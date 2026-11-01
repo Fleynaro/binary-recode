@@ -174,6 +174,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesScaleLea
     const std::array<std::string_view, 1> target_names{"demangle_fixture::Calculator::scale"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(target_names)) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("demangle_fixture::Calculator::scale");
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
     const auto tests_directory = test_directory_for_function(function_id);
     std::error_code error;
     std::filesystem::create_directories(tests_directory, error);

@@ -171,7 +171,8 @@ private:
         const auto resolved_signature = context_.recoverable_function_signature(function);
         if (!resolved_signature)
             throw RpcError{-32602,
-                           "The function has no recoverable prototype. Refresh its signature before creating tests."};
+                           "The function has no recoverable prototype. Refresh its signature before creating tests: " +
+                               function.name + " (" + function.key.entity.value() + ")"};
         auto signature = *resolved_signature;
         // The decompiler may retain a prototype while leaving its calling convention explicitly unknown. For this
         // Windows PE backend, that missing ABI fact has the same verified x64 default as an absent signature and must

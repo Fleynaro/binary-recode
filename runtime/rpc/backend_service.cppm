@@ -3016,6 +3016,9 @@ private:
                     throw RpcError{-32001, "The migrated project's primary input is incomplete."};
             }
             open_descriptor(descriptor, state_lock, true);
+            // Seed canonical primitives before the migration stream commit so the returned physical-storage
+            // measurements include every durable projection row and event created for the ready project.
+            ensure_builtin_type_projection();
             auto source_metadata = JsonValue::parse(inspection->metadata_json);
             source_metadata.object().emplace("program", std::move(program_metadata));
             std::size_t prefetched_index{};
@@ -3099,9 +3102,6 @@ private:
             project_state_.analyzed = true;
             project_state_.descriptor.analysisComplete = true;
             write_descriptor();
-            // Migration import bypasses the ordinary project-open seed path; restore the bounded native primitive
-            // descriptor batch before any generated header is published so aliases and F12 targets are available.
-            ensure_builtin_type_projection();
             refresh_model();
             // Loading the extracted input above used the ordinary PE loader, input manifest, and model event path.
             // Publish the complete imported type/global headers before source workers start. source/tree intentionally
@@ -4298,7 +4298,7 @@ private:
         }
     }
 
-    /// Adds selected data-object facts to one bounded static Listing page.
+    /// Adds selected address-backed data objects and canonical types to one bounded static Listing page.
     /// @param response Static Listing range response whose data and padding entries may be decorated in place.
     /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
     /// @param type_query Current type catalog query used for complete display names and nested field types.
@@ -4327,7 +4327,7 @@ private:
         if (requested_addresses.empty())
             return;
 
-        // The page cap is 512 rows; include untyped objects so imported strings are attached to their visible roots.
+        // The page cap is 512 rows; one indexed batch resolves typed and untyped roots visible on this page.
         const auto root_objects = project_query->data_objects_starting_at(requested_addresses, true);
         if (!root_objects) {
             telemetry::log(telemetry::Severity::warning, "listing",
@@ -4517,7 +4517,7 @@ private:
             const bool string_type_hint =
                 source::TypeRendering::is_string_type_name(initial_type_name_text) ||
                 (type && source::TypeRendering::is_string_type_name(type->name));
-            // Keep a string-like symbol row renderable even when its archive type descriptor is unresolved.
+            // Keep unresolved string rows renderable and let selected DataObjects use the common bounded decoder.
             if (!type && data_object == nullptr && !string_type_hint)
                 continue;
 
@@ -4712,8 +4712,10 @@ private:
             if (!bytes.empty())
                 fields["bytes"] = bytes_string(bytes.first(displayed_size)) + (preview_truncated ? " ..." : "");
             auto rendered_value = listing_data_value(type_id, {}, bytes, string_data, type_query, unicode_string);
-            if (rendered_value.empty() && data_object != nullptr) {
-                // Preserve archive-provided values when image bytes are unavailable, but cap text returned by one page.
+            const bool preserve_untyped_display = data_object != nullptr && !type && !string_data;
+            if ((rendered_value.empty() || preserve_untyped_display) && data_object != nullptr) {
+                // Preserve analyzer display hints on opaque objects and fall back to stored values when bytes are
+                // unavailable. Cap text returned by one Listing page in either case.
                 const auto stored_value = data_object->display.empty()
                                               ? std::string_view{data_object->value}
                                               : std::string_view{data_object->display};

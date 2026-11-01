@@ -1248,9 +1248,11 @@ public:
             const bool has_project_name =
                 !function.name.empty() && function.name != std::format("FUN_{:X}", function.key.entry.offset);
             const std::string function_name = has_project_name ? function.name : native_name;
+            const bool member_function = signature && signature->this_call;
             if (!signature || !context.source_type_declaration) {
                 // Keep native ABI text when no project prototype exists, but make its name a legal C++ identifier.
-                const auto emitted_name = TypeRendering::source_function_identifier(function_name);
+                const auto emitted_name = TypeRendering::source_function_declaration_name(
+                    function_name, function.namespace_name, member_function);
                 if (native_name != emitted_name)
                     declaration.replace(native_name_start, native_name_end - native_name_start, emitted_name);
                 return omit_unknown_calling_convention(std::move(declaration));
@@ -1302,7 +1304,8 @@ public:
                     convention.clear();
             }
 
-            const auto emitted_function_name = TypeRendering::source_function_identifier(function_name);
+            const auto emitted_function_name = TypeRendering::source_function_declaration_name(
+                function_name, function.namespace_name, member_function);
             auto result = render_signature_type_declaration(signature->return_type.value(), emitted_function_name, context);
             if (result.empty()) {
                 // A missing type descriptor must not undo the name correction that remains possible from source text.
@@ -1355,49 +1358,21 @@ public:
             header.push_back('\n');
 
         const auto declaration = render_function_declaration(function, source, signature, context);
+        const bool member_function = signature && signature->this_call;
         const auto qualified_function_name =
             TypeRendering::source_qualified_function_name(function.name, function.namespace_name);
-        const auto separator = qualified_function_name.rfind("::");
-        const auto name_space = separator == std::string::npos ? std::string{}
-                                                               : qualified_function_name.substr(0U, separator);
-        const auto open_namespace = [](std::string_view qualified_namespace) {
-            std::string result;
-            std::size_t begin{};
-            while (begin < qualified_namespace.size()) {
-                const auto separator_position = qualified_namespace.find("::", begin);
-                const auto end = separator_position == std::string_view::npos ? qualified_namespace.size()
-                                                                              : separator_position;
-                result += "namespace " + std::string{qualified_namespace.substr(begin, end - begin)} + " {\n";
-                if (separator_position == std::string_view::npos)
-                    break;
-                begin = separator_position + 2U;
-            }
-            return result;
-        };
-        const auto close_namespace = [](std::string_view qualified_namespace) {
-            std::vector<std::string_view> components;
-            std::size_t begin{};
-            while (begin < qualified_namespace.size()) {
-                const auto separator_position = qualified_namespace.find("::", begin);
-                const auto end = separator_position == std::string_view::npos ? qualified_namespace.size()
-                                                                              : separator_position;
-                components.push_back(qualified_namespace.substr(begin, end - begin));
-                if (separator_position == std::string_view::npos)
-                    break;
-                begin = separator_position + 2U;
-            }
-            std::string result;
-            for (auto component = components.rbegin(); component != components.rend(); ++component)
-                result += "} // namespace " + std::string{*component} + "\n";
-            return result;
-        };
+        const auto namespace_separator = qualified_function_name.rfind("::");
+        const auto function_namespace = !member_function && namespace_separator != std::string::npos
+                                            ? std::string_view{qualified_function_name}.substr(0U, namespace_separator)
+                                            : std::string_view{};
+        const auto declaration_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, member_function);
         const auto body = (signature ? function_comment_text(*signature) : std::string{}) +
                           (declaration.empty()
-                               ? "void " + TypeRendering::source_function_identifier(function.name) + "();\n"
+                               ? "void " + declaration_name + "();\n"
                                : declaration + ";\n");
-        if (name_space.empty())
-            return header + body;
-        return header + open_namespace(name_space) + body + close_namespace(name_space);
+        return header + TypeRendering::open_source_namespace(function_namespace) + body +
+               TypeRendering::close_source_namespace(function_namespace);
     }
 
 private:

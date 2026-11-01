@@ -340,9 +340,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         EXPECT_NE(c_source.find(std::string{expected_name} + "("), std::string_view::npos) << markdown;
         if (address == "0x140001E90") {
             EXPECT_NE(c_source.find("#include \"globals/default.h\""), std::string_view::npos) << markdown;
-            EXPECT_NE(c_source.find("engine::Asset::recode_encoded_6076667461626c6527"),
-                      std::string_view::npos)
-                << markdown;
+            EXPECT_NE(c_source.find("engine::Asset::vftable"), std::string_view::npos) << markdown;
             EXPECT_EQ(c_source.find("engine::Asset::`vftable'"), std::string_view::npos) << markdown;
         }
     }

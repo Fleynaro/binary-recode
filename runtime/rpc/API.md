@@ -325,6 +325,8 @@ For string-like type names such as `TerminatedCString`, the `bytes` preview read
 | `listing/settings/get` | `{}` | `ListingSettings`: visibility flags (including `showUnknownBytes`, which defaults to `true`), `maxPCodeLines`, and address/bytes/code column widths. |
 | `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
 
+`listing/range` resolves selected `DataObject` roots for only the distinct addresses in its bounded page (maximum 512) through the SQLite `data_objects_by_range` index; it does not scan the project's complete data-object set. Listing requests include untyped roots so analyzer strings and opaque data remain visible. Untyped string rows use `dataTypeKind: "string"`, omit `dataTypeId`, and carry their stored value; unresolved non-string roots use `dataTypeKind: "unknown"`. Root ranges determine `byteLength`, and covered continuation rows carry `coveredByDataType`.
+
 ### Generated Source and Symbols
 
 `globals/default.h` contains non-string data-symbol declarations. Selected string-backed data at the same address is kept in the generated symbol inventory for identity and reference resolution, but is not emitted as an `extern` variable; string constants remain literal data in Listing. String classification batches typed-global addresses in groups of at most 512 and resolves each batch through the `data_objects_by_range` index, retaining only string root addresses in the bounded source-metadata cache rather than enumerating all project data objects.

@@ -41,6 +41,8 @@ inline constexpr std::uint32_t analyzer_reference_set_manifest{1U};
 inline constexpr std::uint32_t function_state_changed{3U};
 /// Active schema for complete symbol snapshots.
 inline constexpr std::uint32_t symbol_state_changed{3U};
+/// Active schema for symbol removal tombstones.
+inline constexpr std::uint32_t symbol_removed{1U};
 /// Active schema for canonical data type snapshots.
 inline constexpr std::uint32_t type_state_changed{2U};
 /// Active schema for generated type file snapshots.
@@ -81,6 +83,7 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"AnalyzerReferenceSetManifest", event_schema_versions::analyzer_reference_set_manifest},
     ActiveEventSchema{"FunctionStateChanged", event_schema_versions::function_state_changed},
     ActiveEventSchema{"SymbolStateChanged", event_schema_versions::symbol_state_changed},
+    ActiveEventSchema{"SymbolRemoved", event_schema_versions::symbol_removed},
     ActiveEventSchema{"TypeStateChanged", event_schema_versions::type_state_changed},
     ActiveEventSchema{"TypeFileStateChanged", event_schema_versions::type_file_state_changed},
     ActiveEventSchema{"TypeRemoved", event_schema_versions::type_removed},

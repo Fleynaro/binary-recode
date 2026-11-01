@@ -1262,15 +1262,16 @@ public:
             includes += global_reference_declarations;
         }
         includes.push_back('\n');
-        // Function definitions are emitted in the same sanitized namespace blocks as their headers.
+        const bool member_function = artifact.signature && artifact.signature->this_call;
         const auto qualified_function_name = source_qualified_function_name(function);
-        const auto function_namespace_separator = qualified_function_name.rfind("::");
-        const auto function_namespace = function_namespace_separator == std::string::npos
-                                            ? std::string{}
-                                            : qualified_function_name.substr(0U, function_namespace_separator);
-        const auto namespace_open = open_source_namespace(function_namespace);
-        const auto namespace_close = close_source_namespace(function_namespace);
-        // Markup belongs to the C body; header paths and generated namespace wrappers precede its source ranges.
+        const auto declaration_function_name = TypeRendering::source_function_declaration_name(
+            function.name, function.namespace_name, member_function);
+        const auto namespace_separator = qualified_function_name.rfind("::");
+        const auto function_namespace = !member_function && namespace_separator != std::string::npos
+                                            ? std::string_view{qualified_function_name}.substr(0U, namespace_separator)
+                                            : std::string_view{};
+        const auto namespace_open = TypeRendering::open_source_namespace(function_namespace);
+        const auto namespace_close = TypeRendering::close_source_namespace(function_namespace);
         const auto source_body_offset = includes.size() + namespace_open.size();
         artifact.source = includes + namespace_open + artifact.source + namespace_close;
         // Preserve the canonical namespace on direct calls whose decompiler spelling omits it. Ghidra can emit
@@ -1578,8 +1579,8 @@ public:
                  }()},
             }));
         }
-        const auto emitted_function_name = TypeRendering::source_function_identifier(function.name);
-        const auto function_name_offset = artifact.source.find(emitted_function_name, function_declaration_search_start);
+        const auto function_name_offset =
+            artifact.source.find(declaration_function_name, function_declaration_search_start);
         context.append_declaration_entries(artifact.entries, function, artifact.signature, artifact.source,
                                            function_declaration_search_start);
         // Preserve call-site identity in the same source-map entries used by
@@ -1879,7 +1880,7 @@ public:
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos
-                                        : artifact.source.find('(', function_name_offset + emitted_function_name.size());
+                                        : artifact.source.find('(', function_name_offset + declaration_function_name.size());
         const auto parameter_close =
             parameter_open == std::string::npos ? std::string::npos : artifact.source.find(')', parameter_open);
         if (parameter_open != std::string::npos && parameter_close != std::string::npos) {
@@ -2523,43 +2524,6 @@ private:
     /// @return Namespace-qualified name without duplicating a prefix already present in the function name.
     [[nodiscard]] static std::string source_qualified_function_name(const core::FunctionSnapshot& function) {
         return TypeRendering::source_qualified_function_name(function.name, function.namespace_name);
-    }
-
-    /// Opens the generated namespace components around one function definition.
-    /// @param name_space Already sanitized namespace path from `TypeRendering`.
-    /// @return Nested namespace declarations or an empty string for global scope.
-    [[nodiscard]] static std::string open_source_namespace(std::string_view name_space) {
-        std::string result;
-        std::size_t begin{};
-        while (begin < name_space.size()) {
-            const auto separator = name_space.find("::", begin);
-            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
-            result += "namespace " + std::string{name_space.substr(begin, end - begin)} + " {\n";
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
-        }
-        return result;
-    }
-
-    /// Closes namespace components opened around one function definition.
-    /// @param name_space Already sanitized namespace path from `TypeRendering`.
-    /// @return Reverse-order namespace closing comments or an empty string for global scope.
-    [[nodiscard]] static std::string close_source_namespace(std::string_view name_space) {
-        std::vector<std::string_view> components;
-        std::size_t begin{};
-        while (begin < name_space.size()) {
-            const auto separator = name_space.find("::", begin);
-            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
-            components.push_back(name_space.substr(begin, end - begin));
-            if (separator == std::string_view::npos)
-                break;
-            begin = separator + 2U;
-        }
-        std::string result;
-        for (auto component = components.rbegin(); component != components.rend(); ++component)
-            result += "} // namespace " + std::string{*component} + "\n";
-        return result;
     }
 
     /// Checks whether one decompiler markup spelling identifies the supplied canonical function.

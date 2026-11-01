@@ -2936,6 +2936,10 @@ public:
     /// containing permissively inserted overlapping instructions build and query exact page-clipped intervals.
     [[nodiscard]] bool add_data(DataObject data) {
         MutationScope mutation{*this, "data"};
+        // Preserve the producer at insertion time so a later partial profile can reconcile this output without
+        // treating data omitted by other analyzers as deleted.
+        if (data.producer.empty())
+            data.producer = active_analyzer_name_.empty() ? "legacy-context" : active_analyzer_name_;
         if (data.size == 0) {
             return false;
         }
@@ -2979,6 +2983,8 @@ public:
     /// Adds one recovered string and the corresponding listing data object.
     [[nodiscard]] bool add_string(StringRecord string) {
         MutationScope mutation{*this, "string"};
+        if (string.producer.empty())
+            string.producer = active_analyzer_name_.empty() ? "legacy-context" : active_analyzer_name_;
         if (string.size == 0 || string.value.empty() || string.character_width == 0) {
             return false;
         }
@@ -3010,6 +3016,8 @@ public:
     /// @return True when a new symbol record is stored; false for a duplicate identity.
     [[nodiscard]] bool add_symbol(SymbolRecord symbol) {
         MutationScope mutation{*this, "symbol"};
+        if (symbol.producer.empty())
+            symbol.producer = active_analyzer_name_.empty() ? "legacy-context" : active_analyzer_name_;
         const auto duplicate = std::find_if(symbols_.begin(), symbols_.end(), [&](const SymbolRecord& existing) {
             return existing.address == symbol.address && existing.demangled_name == symbol.demangled_name &&
                    existing.kind == symbol.kind;
@@ -3021,6 +3029,7 @@ public:
             }
             // A later reliable import can strengthen an existing record without creating a duplicate label.
             duplicate->source = symbol.source;
+            duplicate->producer = std::move(symbol.producer);
             if (symbol.primary) {
                 for (auto& existing : symbols_) {
                     if (existing.address == symbol.address && existing.primary &&

@@ -12,6 +12,16 @@ export namespace recode::core::events {
 
 /// Current durable schema for SymbolStateChanged payloads.
 inline constexpr std::uint32_t symbol_event_schema_version{event_schema_versions::symbol_state_changed};
+/// Current durable schema for SymbolRemoved payloads.
+inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_versions::symbol_removed};
+
+/// Validates the one-field tombstone format used to remove a current symbol.
+/// @param fields Decoded key-value payload from a SymbolRemoved event.
+/// @return True only for the required non-empty identity and no additional fields.
+[[nodiscard]] inline bool has_supported_symbol_removed_fields_v1(
+    const std::map<std::string, std::string>& fields) {
+    return fields.size() == 1U && fields.contains("id") && !fields.at("id").empty();
+}
 
 /// Validates the exact field set owned by the active SymbolStateChanged format.
 /// @param fields Decoded key-value payload fields from one symbol event.
@@ -112,7 +122,10 @@ inline constexpr std::uint32_t symbol_event_schema_version{event_schema_versions
 /// @param correlation Correlation identity used to associate this request with its result.
 /// @return Versioned event draft whose replay reconstructs the complete canonical symbol.
 [[nodiscard]] inline EventDraft symbol_state_changed(const ProjectId& project, const Symbol& symbol,
-                                                     const CorrelationId& correlation) {
+                                                     const CorrelationId& correlation,
+                                                     std::string idempotency_key = {}) {
+    if (idempotency_key.empty())
+        idempotency_key = "symbol-" + symbol.id.value();
     return EventDraft{project,
                       "symbol",
                       symbol.id.value(),
@@ -121,7 +134,7 @@ inline constexpr std::uint32_t symbol_event_schema_version{event_schema_versions
                       correlation,
                       std::nullopt,
                       "symbol",
-                      "symbol-" + symbol.id.value(),
+                      std::move(idempotency_key),
                       encode_fields({{"id", symbol.id.value()},
                                      {"address", symbol.address ? std::to_string(symbol.address->offset) : ""},
                                      {"address_space", symbol.address ? std::string{symbol.address->space.name()} : ""},
@@ -136,6 +149,21 @@ inline constexpr std::uint32_t symbol_event_schema_version{event_schema_versions
                                      {"supersedes", symbol.supersedes_symbol_id
                                                           ? symbol.supersedes_symbol_id->value()
                                                           : ""}})};
+}
+
+/// Creates a tombstone that removes one current symbol without erasing its history.
+/// @param project Project whose symbol is being removed.
+/// @param id Stable identity of the symbol.
+/// @param correlation Correlation identity shared with the removal operation.
+/// @param idempotency_key Stable operation identity used to distinguish later recreation/removal cycles.
+/// @param source Producer responsible for the removal.
+/// @return Version-one SymbolRemoved event for the requested identity.
+[[nodiscard]] inline EventDraft symbol_removed(const ProjectId& project, const EntityId& id,
+                                               const CorrelationId& correlation, std::string idempotency_key,
+                                               std::string source = "user") {
+    return EventDraft{project, "symbol", id.value(), "SymbolRemoved", symbol_removed_event_schema_version,
+                      correlation, std::nullopt, std::move(source), std::move(idempotency_key),
+                      encode_fields({{"id", id.value()}})};
 }
 
 } // namespace recode::core::events

@@ -836,19 +836,34 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     const auto header = read_artifact(header_file->at("absolutePath").string());
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto function_name = function.at("name").string();
-    const auto source_signature_position = source.find(function_name + "(");
-    const auto header_signature_position = header.find(function_name + "(");
+    const auto declaration_position = [&](std::string_view text) {
+        for (auto position = text.find(function_name); position != std::string_view::npos;
+             position = text.find(function_name, position + 1U)) {
+            const auto after_name = text.find_first_not_of(" \t\r\n", position + function_name.size());
+            if (after_name != std::string_view::npos && text[after_name] == '(')
+                return position;
+        }
+        return std::string_view::npos;
+    };
+    const auto source_signature_position = declaration_position(source);
+    const auto header_signature_position = declaration_position(header);
     ASSERT_NE(source_signature_position, std::string::npos) << source;
     ASSERT_NE(header_signature_position, std::string::npos) << header;
-    const auto source_signature_start = source.rfind('\n', source_signature_position);
-    const auto source_signature_end = source.find('\n', source_signature_position);
-    const auto header_signature_start = header.rfind('\n', header_signature_position);
-    const auto header_signature_end = header.find('\n', header_signature_position);
+    const auto source_signature_line_start = source.rfind('\n', source_signature_position);
+    const auto source_signature_start = source_signature_line_start == std::string::npos
+                                            ? 0U
+                                            : source_signature_line_start + 1U;
+    const auto source_signature_end = source.find_first_of(";{", source_signature_position);
+    const auto header_signature_line_start = header.rfind('\n', header_signature_position);
+    const auto header_signature_start = header_signature_line_start == std::string::npos
+                                            ? 0U
+                                            : header_signature_line_start + 1U;
+    const auto header_signature_end = header.find_first_of(";{", header_signature_position);
     const auto source_signature = source.substr(
-        source_signature_start == std::string::npos ? 0U : source_signature_start + 1U,
+        source_signature_start,
         source_signature_end == std::string::npos ? std::string::npos : source_signature_end - source_signature_start);
     const auto header_signature = header.substr(
-        header_signature_start == std::string::npos ? 0U : header_signature_start + 1U,
+        header_signature_start,
         header_signature_end == std::string::npos ? std::string::npos : header_signature_end - header_signature_start);
 
     EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
@@ -1382,7 +1397,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     std::ostringstream integration_source;
     integration_source << integration_file_stream.rdbuf();
     const auto integration_source_text = integration_source.str();
-    const auto bitfield_width_marker = integration_source_text.find("uint4 mode : 3;");
+    const auto bitfield_width_marker = integration_source_text.find("std::uint32_t mode : 3;");
     ASSERT_NE(bitfield_width_marker, std::string::npos) << integration_source_text;
     const auto bitfield_line_number = static_cast<std::int64_t>(
         std::count(integration_source_text.begin(),
@@ -1393,8 +1408,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     const auto bitfield_line = integration_source_text.substr(
         bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U,
         bitfield_line_end - (bitfield_line_start == std::string::npos ? 0U : bitfield_line_start + 1U));
-    const auto bitfield_width_position = bitfield_line.find("3", bitfield_line.find(':'));
-    ASSERT_NE(bitfield_width_position, std::string::npos);
     const auto type_source_map = service().handle("source/map", object({{"documentPath", integration_path}}));
     const auto mapped_width = std::ranges::find_if(type_source_map.at("entries").array(), [](const auto& entry) {
         const auto* edit_target = entry.find("editTarget");
@@ -1405,12 +1418,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(mapped_width->at("entityId").string(), "type.packet_control_flags.field.mode");
     EXPECT_EQ(mapped_width->at("bitSize").integer(), 3);
     EXPECT_EQ(mapped_width->at("range").at("startLine").integer(), bitfield_line_number);
-    EXPECT_EQ(mapped_width->at("range").at("startCharacter").integer(),
-              static_cast<std::int64_t>(bitfield_width_position));
+    const auto mapped_width_position = static_cast<std::size_t>(mapped_width->at("range").at("startCharacter").integer());
+    ASSERT_LT(mapped_width_position, bitfield_line.size()) << bitfield_line << "\n" << mapped_width->stringify();
+    EXPECT_EQ(bitfield_line[mapped_width_position], '3')
+        << "Bit-size source mapping must point at the literal in the generated field declaration: " << bitfield_line
+        << "\n" << mapped_width->stringify();
     const auto bitfield_symbol = service().handle(
         "source/resolveSymbol", object({{"documentPath", integration_path},
                                         {"line", bitfield_line_number},
-                                        {"character", static_cast<std::int64_t>(bitfield_width_position)}}));
+                                        {"character", static_cast<std::int64_t>(mapped_width_position)}}));
     ASSERT_FALSE(bitfield_symbol.is_null());
     EXPECT_EQ(bitfield_symbol.at("entityType").string(), "field");
     EXPECT_EQ(bitfield_symbol.at("entityId").string(), "type.packet_control_flags.field.mode");

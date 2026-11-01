@@ -43,7 +43,7 @@ performance based on the 10K default.
 
 ## Durable Event Registry and Ownership
 
-The source currently defines 19 named durable project event types. The detailed producer/reducer account remains in
+The source currently defines 24 named durable project event types. The detailed producer/reducer account remains in
 [`EVENTS_AND_SQLITE_PROJECTION.md`](EVENTS_AND_SQLITE_PROJECTION.md); the source cross-check is:
 
 | Event kind | Current schema | Payload builder | Current materialization |
@@ -59,6 +59,7 @@ The source currently defines 19 named durable project event types. The detailed 
 | `ListingChunkUnpublished` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Removes one active listing-scope publication and its derived flow rows. |
 | `FunctionStateChanged` | 3 | [`function_events.cppm`](../../core/events/function_events.cppm) | Compact function row, exact body-range index, prototype identity, committed variables, and RAM function map; instruction membership vectors are derived. |
 | `SymbolStateChanged` | 3 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Compact classified `symbols` row, atomic trigram search document, and RAM symbol map; only the active schema is accepted. |
+| `SymbolRemoved` | 1 | [`symbol_events.cppm`](../../core/events/symbol_events.cppm) | Deletes one current symbol row and its trigram posting; the stable identity and tombstone remain in history. |
 | `AnalyzerReferenceSetStateChanged` | 2 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Producer/scope replacement in `references_projection`; reference queries read SQLite. |
 | `AnalyzerReferenceSetPart` | 1 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Hidden bounded producer/scope row staging; current XREF rows remain active until the manifest. |
 | `AnalyzerReferenceSetManifest` | 1 | [`reference_events.cppm`](../../core/events/reference_events.cppm) | Digest verification and atomic active-scope switch for the exact ordered part set. |
@@ -186,6 +187,7 @@ existing small-project baseline and were not recalculated because the user defer
 | `analysis_runs` | 4,096 |
 | `applied_events` | 405,504 |
 | `data_objects` | 4,096 |
+| `data_objects_by_provenance_entity` | 4,096 |
 | `data_type_files` | 4,096 |
 | `data_types` | 4,096 |
 | `event_history` | 5,869,568 |

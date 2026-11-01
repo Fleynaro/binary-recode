@@ -149,26 +149,78 @@ TEST(RuntimeRpcTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
     EXPECT_EQ(outer.find("outer_parameter"), std::string::npos);
 }
 
-/// Verifies readable imported identifiers stay intact while invalid names map injectively.
-TEST(RuntimeRpcTypeRendering, PreservesReadableIdentifiersAndEncodesInvalidOnes) {
+/// Verifies readable imported identifiers stay intact while invalid names map to readable compilable spellings.
+TEST(RuntimeRpcTypeRendering, PreservesReadableIdentifiersAndRendersInvalidOnesReadably) {
     const auto dollar_name = source::TypeRendering::source_identifier("$fun");
     const auto punctuation_name = source::TypeRendering::source_identifier("??fdfda");
-    EXPECT_EQ(dollar_name, "recode_encoded_2466756e");
-    EXPECT_EQ(punctuation_name, "recode_encoded_3f3f6664666461");
+    EXPECT_EQ(dollar_name, "fun");
+    EXPECT_EQ(punctuation_name, "_fdfda");
+    EXPECT_EQ(source::TypeRendering::source_identifier("__query_new_handler$fin$0"),
+              "__query_new_handlerfin0");
+    EXPECT_EQ(source::TypeRendering::source_identifier("`quoted'"), "quoted");
+    EXPECT_EQ(source::TypeRendering::source_identifier("operator()"), "operator_");
+    EXPECT_EQ(source::TypeRendering::source_identifier("1st-option"), "n_1st_option");
     EXPECT_EQ(source::TypeRendering::source_identifier("_fclose_internal"), "_fclose_internal");
+    EXPECT_EQ(source::TypeRendering::source_identifier("__crt_cached_ptd_host"), "__crt_cached_ptd_host");
     EXPECT_EQ(source::TypeRendering::source_identifier("uint2"), "uint2");
-    EXPECT_NE(dollar_name, source::TypeRendering::source_identifier("_fun"));
-    EXPECT_NE(source::TypeRendering::source_identifier("recode_encoded_2466756e"), dollar_name);
-    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::module"),
-              "engine::recode_encoded_6d6f64756c65");
+    EXPECT_EQ(dollar_name, source::TypeRendering::source_identifier("fun"));
+    EXPECT_EQ(source::TypeRendering::source_namespace_name("engine::module"), "engine::module_");
     EXPECT_EQ(source::TypeRendering::source_qualified_name("$global", "engine"),
-              "engine::recode_encoded_24676c6f62616c");
+              "engine::global");
     EXPECT_EQ(source::TypeRendering::source_identifier("recode_type_namespace_engine"),
               "recode_type_namespace_engine");
     EXPECT_EQ(source::TypeRendering::source_global_qualified_name("global", "engine", "symbol.global"),
               "engine::global");
+    EXPECT_EQ(source::TypeRendering::source_qualified_function_name("$fun", "class"),
+              "class_::fun");
+    EXPECT_EQ(source::TypeRendering::source_qualified_function_name("function", ""), "function");
     EXPECT_EQ(source::TypeRendering::source_global_identifier("internal_state", "Symbols:5060"),
               "internal_state");
+}
+
+/// Verifies type and global namespaces come from stored metadata rather than synthetic function wrappers.
+TEST(RuntimeRpcTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlobals) {
+    core::DataTypeDescriptor type;
+    type.id = "type.library_record";
+    type.name = "LibraryRecord";
+    type.namespace_name = "winnt";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 1U;
+    type.alignment = 1U;
+
+    const auto find_type = [&type](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == type.id ? std::addressof(type) : nullptr;
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array types{type};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(types, "types/winnt/LibraryRecord.h",
+                                                                             context);
+    std::map<std::string, source::GeneratedGlobalSymbol> globals;
+    globals.emplace("Symbols:winnt", source::GeneratedGlobalSymbol{
+                                         .id = "Symbols:winnt",
+                                         .name = "library_state",
+                                         .type_id = type.id,
+                                         .space = "ram",
+                                         .address = 0x1000U,
+                                         .size = 1U,
+                                         .namespace_name = "winnt"});
+    const auto global_header = source::GeneratedSourceTextBuilder::render_global_file(globals, context);
+
+    EXPECT_NE(header.find("namespace winnt {"), std::string::npos) << header;
+    EXPECT_NE(header.find("struct LibraryRecord"), std::string::npos) << header;
+    EXPECT_NE(global_header.find("namespace winnt {"), std::string::npos) << global_header;
+    EXPECT_NE(global_header.find("extern winnt::LibraryRecord library_state;"), std::string::npos) << global_header;
+    EXPECT_EQ(header.find("recode_function_namespace_"), std::string::npos) << header;
+    EXPECT_EQ(global_header.find("recode_function_namespace_"), std::string::npos) << global_header;
+    EXPECT_EQ(source::TypeRendering::source_namespace_name(""), "");
 }
 
 /// Verifies generated declarations use the imported type and global names without identity-derived suffixes.
@@ -519,10 +571,11 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     invalid_name_function.signature = invalid_name_signature;
     const auto invalid_name_header = source::GeneratedSourceTextBuilder::render_function_header(
         invalid_name_function, "int4 $fun(void) { return 0; }", invalid_name_function.signature, context);
-    EXPECT_NE(invalid_name_header.find("namespace recode_function_namespace_engine {"), std::string::npos)
+    EXPECT_NE(invalid_name_header.find("namespace engine {"), std::string::npos) << invalid_name_header;
+    EXPECT_NE(invalid_name_header.find("int4 fun(void);"), std::string::npos) << invalid_name_header;
+    EXPECT_EQ(invalid_name_header.find("namespace recode_function_namespace_"), std::string::npos)
         << invalid_name_header;
-    EXPECT_NE(invalid_name_header.find("int4 recode_encoded_2466756e(void);"), std::string::npos)
-        << invalid_name_header;
+    EXPECT_EQ(invalid_name_header.find("recode_encoded_"), std::string::npos) << invalid_name_header;
     EXPECT_EQ(invalid_name_header.find("int4 engine::$fun"), std::string::npos) << invalid_name_header;
 }
 
