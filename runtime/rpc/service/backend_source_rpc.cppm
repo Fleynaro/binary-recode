@@ -4548,6 +4548,26 @@ public:
             if (effective_type_id.empty())
                 effective_type_id = "type.uint1";
 
+            // Global declarations use a collision-free C++ spelling that includes the stable project identity.
+            // Search and Listing keep the original display name, so resolve the emitted token from the same helper
+            // used by the header renderer instead of searching for the unmodified symbol name.
+            const auto qualified_emitted_name = TypeRendering::source_global_qualified_name(
+                effective_name, symbol->namespace_name, symbol->id);
+            const auto emitted_name_separator = qualified_emitted_name.rfind("::");
+            const auto emitted_name = emitted_name_separator == std::string::npos
+                                          ? qualified_emitted_name
+                                          : qualified_emitted_name.substr(emitted_name_separator + 2U);
+            const auto find_global_name_token = [&](std::string_view line)
+                -> std::optional<std::pair<std::size_t, std::string_view>> {
+                if (const auto position = find_identifier(line, emitted_name))
+                    return std::pair{*position, std::string_view{emitted_name}};
+                // Preserve navigation for imported headers that already contain the original C++ spelling. Newly
+                // rendered headers use the stable unique token above; both spellings map to the same symbol ID.
+                if (const auto position = find_identifier(line, effective_name))
+                    return std::pair{*position, std::string_view{effective_name}};
+                return std::nullopt;
+            };
+
             const auto global_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
                                      GeneratedSourceRepository::global_header_relative_path();
             const auto marker = "// <recode-global id=\"" + selected_global_id->string() + "\">";
@@ -4561,14 +4581,24 @@ public:
                     if (!line.empty() && line.back() == '\r')
                         line.pop_back();
                     if (line == marker) {
-                        if (!std::getline(input, line))
+                        // The marker can be followed by generated namespace wrappers before the extern declaration.
+                        // Stay within this one marker block and skip only those wrappers; the work is bounded by the
+                        // selected symbol's namespace depth and never scans the surrounding project inventory.
+                        while (std::getline(input, line)) {
+                            ++line_number;
+                            if (!line.empty() && line.back() == '\r')
+                                line.pop_back();
+                            if (line == "// </recode-global>")
+                                break;
+                            if (line.starts_with("namespace ") || line.starts_with("} // namespace "))
+                                continue;
+                            const auto name_token = find_global_name_token(line);
+                            if (name_token && line_number <= std::numeric_limits<std::uint32_t>::max())
+                                return std::pair{static_cast<std::uint32_t>(line_number), std::move(line)};
+                            // A generated declaration occupies one line. Do not allow a malformed marker to match
+                            // an unrelated later global declaration.
                             break;
-                        if (!line.empty() && line.back() == '\r')
-                            line.pop_back();
-                        ++line_number;
-                        const auto name_position = find_identifier(line, effective_name);
-                        if (name_position && line_number <= std::numeric_limits<std::uint32_t>::max())
-                            return std::pair{static_cast<std::uint32_t>(line_number), std::move(line)};
+                        }
                         break;
                     }
                     ++line_number;
@@ -4580,7 +4610,7 @@ public:
             };
             auto declaration = selected_global_declaration;
             bool used_cursor_line_hint = declaration.has_value();
-            if (declaration && !find_identifier(declaration->second, effective_name)) {
+            if (declaration && !find_global_name_token(declaration->second)) {
                 // The editor can hold an older declaration after a rename/type rewrite. Fall back to the stable
                 // marker only for this stale-line case; the normal cursor path remains independent of header size.
                 declaration.reset();
@@ -4600,14 +4630,15 @@ public:
             }
             if (!declaration)
                 throw RpcError{-32001, "The selected global declaration is absent from the generated global header."};
-            const auto name_position = find_identifier(declaration->second, effective_name);
-            if (!name_position)
+            const auto name_token = find_global_name_token(declaration->second);
+            if (!name_token)
                 throw RpcError{-32001, "The selected global name is absent from its generated declaration."};
+            const auto [name_position, source_name] = *name_token;
             JsonValue::Array selected_entries;
             selected_entries.push_back(object({{"range", source_range(
-                                                    declaration->first, static_cast<std::uint32_t>(*name_position),
+                                                    declaration->first, static_cast<std::uint32_t>(name_position),
                                                     declaration->first, static_cast<std::uint32_t>(
-                                                                           *name_position + effective_name.size()))},
+                                                                           name_position + source_name.size()))},
                                                {"entityType", "global"},
                                                {"entityId", selected_global_id->string()},
                                                {"name", effective_name},
@@ -4634,7 +4665,7 @@ public:
             if (concrete_type) {
                 const auto type_token = TypeRendering::source_name(*concrete_type);
                 const auto type_position = find_identifier(
-                    std::string_view{declaration->second}.substr(0U, *name_position), type_token);
+                    std::string_view{declaration->second}.substr(0U, name_position), type_token);
                 if (type_position) {
                     std::string definition_type_path;
                     const std::array requested_type_ids{concrete_type->id};

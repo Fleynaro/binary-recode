@@ -696,6 +696,14 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
 
     // Imported Listing types must use the complete source declarator and nested function-pointer signatures rather
     // than exposing raw Ghidra manager IDs or stopping at a pointer's base type.
+    const auto c_exit_search = migration_service.handle(
+        "search/global", object({{"query", "c_exit_complete"}, {"filter", "globals"},
+                                 {"requestId", "migration-c-exit-global-navigation"}}));
+    const auto c_exit_global = std::ranges::find_if(
+        c_exit_search.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "c_exit_complete";
+        });
+    ASSERT_NE(c_exit_global, c_exit_search.at("results").array().end()) << c_exit_search.stringify();
     const auto c_exit_position = migration_service.handle(
         "listing/resolvePosition", object({{"imageId", workspace.at("image").at("imageId")},
                                             {"address", "0x140017AF8"}}));
@@ -714,6 +722,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(c_exit_entry->at("dataTypeName").string(), "bool") << c_exit_entry->stringify();
     ASSERT_NE(c_exit_entry->find("symbolName"), nullptr) << c_exit_entry->stringify();
     EXPECT_EQ(c_exit_entry->at("symbolName").string(), "c_exit_complete") << c_exit_entry->stringify();
+    ASSERT_NE(c_exit_entry->find("globalId"), nullptr) << c_exit_entry->stringify();
+    EXPECT_EQ(c_exit_entry->at("globalId").string(), c_exit_global->at("id").string())
+        << c_exit_entry->stringify();
     EXPECT_EQ(c_exit_entry->at("value").string(), "false") << c_exit_entry->stringify();
 
     const auto ctrlc_position = migration_service.handle(

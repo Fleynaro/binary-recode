@@ -4357,6 +4357,29 @@ private:
         // Source generation retains a budgeted address-backed global catalog; pin it once so rows can reuse inferred
         // decompiler types without scanning every generated symbol or re-reading function artifacts per page.
         const auto generated_globals = source_state_.repository.generated_global_symbols();
+        // Analyzer-added symbols live in the current SQLite projection, while query_state_.symbols can describe the
+        // initial binary load only. Resolve symbol identities for this bounded page from the same pinned projection
+        // used by Global Search so Listing links do not depend on whether a symbol came from PDB analysis or GZF.
+        std::vector<core::AddressRange> symbol_address_ranges;
+        symbol_address_ranges.reserve(requested_addresses.size());
+        for (const auto& address : requested_addresses)
+            symbol_address_ranges.push_back(core::AddressRange{address, address});
+        std::map<core::Address, std::vector<core::Symbol>> page_symbols_by_address;
+        const auto collect_page_symbols = [&](core::SymbolKind kind) {
+            auto symbols = project_query->symbols_of_kind_in_address_ranges(kind, symbol_address_ranges);
+            if (!symbols) {
+                telemetry::log(telemetry::Severity::warning, "listing",
+                               "Current project symbols were unavailable for a Listing page",
+                               std::array{telemetry::Field{"recode.error.code",
+                                                           std::string{core::diagnostic_code_name(symbols.error().code)}}});
+                return;
+            }
+            for (auto& symbol : *symbols)
+                if (symbol.address)
+                    page_symbols_by_address[*symbol.address].push_back(std::move(symbol));
+        };
+        collect_page_symbols(core::SymbolKind::data);
+        collect_page_symbols(core::SymbolKind::label);
 
         /// Records one bounded data interval used to collapse raw rows represented by its parent object.
         struct DataObjectRange final {
@@ -4423,30 +4446,35 @@ private:
                     type_id = override->second;
             }
 
-            const auto symbol_end = query_state_.symbols.begin() +
-                                    static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
-            auto symbol = std::ranges::lower_bound(
-                query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
-                [](const auto& candidate) -> const core::Address& { return *candidate.address; });
-            for (; symbol != symbol_end; ++symbol) {
-                const auto& candidate = *symbol;
-                if (!candidate.address || *candidate.address != address)
-                    break;
-                if ((candidate.kind == core::SymbolKind::external &&
+            const auto consider_symbol = [&](const core::Symbol& candidate) {
+                if (!candidate.address || *candidate.address != address ||
+                    (candidate.kind == core::SymbolKind::external &&
                      candidate.source == core::SymbolSource::import) ||
                     candidate.kind == core::SymbolKind::function)
-                    continue;
+                    return;
                 if (candidate.kind == core::SymbolKind::data && symbol_name.empty())
                     symbol_name = candidate.name;
-                // GZF may import an untyped global as LABEL, while generated default.h still has its Symbols:<id>
-                // marker. Match both named data symbols and labels so Listing can route the click to that marker.
+                // Match canonical identities by the exact address in the current projection, including globals
+                // imported by ordinary analyzers after the initial Listing model was built.
                 if (declaration_global_id.empty() && !symbol_name.empty() &&
                     (candidate.kind == core::SymbolKind::data || candidate.kind == core::SymbolKind::label) &&
                     candidate.name == symbol_name)
                     declaration_global_id = candidate.id.value();
                 if (data_object == nullptr && type_id.empty() && candidate.data_type)
                     type_id = candidate.data_type->value();
-            }
+            };
+            if (const auto candidates = page_symbols_by_address.find(address);
+                candidates != page_symbols_by_address.end())
+                for (const auto& candidate : candidates->second)
+                    consider_symbol(candidate);
+
+            const auto symbol_end = query_state_.symbols.begin() +
+                                    static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
+            auto symbol = std::ranges::lower_bound(
+                query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
+                [](const auto& candidate) -> const core::Address& { return *candidate.address; });
+            for (; symbol != symbol_end && symbol->address && *symbol->address == address; ++symbol)
+                consider_symbol(*symbol);
             // Decompiled globals may have a precise type even when the canonical symbol row has no type fact.
             // Prefer project-symbol types above, then use the source artifact's stable address identity as fallback.
             if (data_object == nullptr && type_id.empty() && generated_global != nullptr)

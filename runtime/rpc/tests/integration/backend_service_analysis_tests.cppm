@@ -532,6 +532,47 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
               std::format("0x{:X}", fixture_symbols().data_address("engine_static_cache", preferred_base)))
         << pdb_only_global->stringify();
 
+    // Ordinary analyzer globals use the current SQLite symbol identity even when the initial Listing model did not
+    // contain the analyzer-added symbol. Listing must expose that same identity for source declaration navigation.
+    const auto global_image = pdb_service.handle("workspace/load", object({})).at("image");
+    const auto global_address = pdb_only_global->at("navigation").at("address").string();
+    const auto global_position = pdb_service.handle(
+        "listing/resolvePosition",
+        object({{"imageId", global_image.at("imageId")}, {"address", global_address}}));
+    const auto global_listing = pdb_service.handle(
+        "listing/range",
+        object({{"imageId", global_image.at("imageId")},
+                {"startPosition", global_position.at("position")}, {"count", std::int64_t{4}}}));
+    const auto global_listing_entry = std::ranges::find_if(
+        global_listing.at("entries").array(), [&](const auto& entry) {
+            return entry.at("address").string() == global_address;
+        });
+    ASSERT_NE(global_listing_entry, global_listing.at("entries").array().end()) << global_listing.stringify();
+    ASSERT_NE(global_listing_entry->find("symbolName"), nullptr) << global_listing_entry->stringify();
+    EXPECT_EQ(global_listing_entry->at("symbolName").string(), pdb_only_global->at("name").string())
+        << global_listing_entry->stringify();
+    ASSERT_NE(global_listing_entry->find("globalId"), nullptr) << global_listing_entry->stringify();
+    EXPECT_EQ(global_listing_entry->at("globalId").string(), pdb_only_global->at("id").string())
+        << global_listing_entry->stringify();
+
+    const auto generated_tree = pdb_service.handle("source/tree", object({}));
+    const auto global_header = std::ranges::find_if(generated_tree.at("files").array(), [](const auto& file) {
+        return file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_header, generated_tree.at("files").array().end()) << generated_tree.stringify();
+    const auto global_source_map = pdb_service.handle(
+        "source/map", object({{"documentPath", global_header->at("absolutePath")},
+                               {"globalId", pdb_only_global->at("id")}}));
+    const auto& global_source_entries = global_source_map.at("entries").array();
+    const auto mapped_global_name = std::ranges::find_if(global_source_entries, [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" &&
+               entry.at("entityId").string() == pdb_only_global->at("id").string() &&
+               entry.at("editTarget").string() == "name";
+    });
+    ASSERT_NE(mapped_global_name, global_source_entries.end()) << global_source_map.stringify();
+    EXPECT_EQ(mapped_global_name->at("name").string(), "engine_static_cache")
+        << global_source_map.stringify();
+
     EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
 }
 
