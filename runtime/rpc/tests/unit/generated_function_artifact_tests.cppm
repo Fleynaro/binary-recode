@@ -626,8 +626,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesScopedMsvcGlobalNames) {
     const auto artifact = build_named_function_artifact(function, decompilation);
 
     EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
-    EXPECT_NE(artifact.source.find("recode_type_namespace_engine::recode_type_namespace_Asset::"
-                                   "recode_encoded_6076667461626c6527"),
+    EXPECT_NE(artifact.source.find("engine::Asset::recode_encoded_6076667461626c6527"),
               std::string::npos)
         << artifact.source;
     EXPECT_EQ(artifact.source.find("engine::Asset::`vftable'"), std::string::npos) << artifact.source;

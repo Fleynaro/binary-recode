@@ -192,21 +192,27 @@ public:
     /// @return Namespace-qualified source name suitable for generated C++.
     [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
         const auto name = source_name(type);
-        // Imported function-signature namespaces often share a spelling with an aggregate tag. The stable type ID
-        // gives their generated aliases a collision-free global source name.
-        if (type.kind == core::DataTypeKind::function_definition && type.source_archive &&
-            *type.source_archive == "ghidra.gzf")
+        // Anonymous GZF function-signature descriptors use an identity-derived alias that is shared across scopes.
+        if (uses_synthetic_ghidra_function_type_name(type))
             return name;
         const auto name_space = source_namespace_name(type.namespace_name);
         return name_space.empty() ? name : name_space + "::" + name;
+    }
+
+    /// Identifies GZF function descriptors whose archive supplies only a generic placeholder instead of a name.
+    /// @param type Canonical type descriptor whose function-type name is inspected.
+    /// @return True when a stable generated alias is needed because no meaningful name was imported.
+    [[nodiscard]] static bool uses_synthetic_ghidra_function_type_name(const core::DataTypeDescriptor& type) noexcept {
+        return type.kind == core::DataTypeKind::function_definition && type.source_archive &&
+               *type.source_archive == "ghidra.gzf" &&
+               (type.name.empty() || type.name == "_function_type" || type.name == "function_type");
     }
 
     /// Returns the identifier used in generated C++ while preserving imported names in the project model.
     /// @param type Canonical descriptor whose source spelling may differ from its archive display name.
     /// @return A valid source identifier, with GZF scalar names mapped to ReCode's width-explicit aliases.
     [[nodiscard]] static std::string source_name(const core::DataTypeDescriptor& type) {
-        if (type.kind == core::DataTypeKind::function_definition && type.source_archive &&
-            *type.source_archive == "ghidra.gzf")
+        if (uses_synthetic_ghidra_function_type_name(type))
             return "recode_function_type_" + source_identifier(type.id);
         if (type.kind == core::DataTypeKind::boolean)
             return "bool";
@@ -226,13 +232,8 @@ public:
             if (type.kind == core::DataTypeKind::floating_point && (type.size == 4U || type.size == 8U))
                 return "float" + std::to_string(type.size);
         }
-        // Imported aggregate and alias spellings are not globally unique: separate PDB archives commonly contain
-        // several unrelated definitions named `_CONTEXT`, `DName`, or `EngineConfig`. A stable identity suffix keeps
-        // separately generated headers composable without building a project-wide name index during publication.
-        if (type.kind == core::DataTypeKind::structure || type.kind == core::DataTypeKind::union_type ||
-            type.kind == core::DataTypeKind::enumeration || type.kind == core::DataTypeKind::typedef_type ||
-            type.kind == core::DataTypeKind::unknown || type.kind == core::DataTypeKind::function_definition)
-            return source_identifier(type.name) + "_recode_type_" + stable_identity_suffix(type.id);
+        // Keep the imported declaration spelling in generated source. Stable IDs remain in the marker comments and
+        // source maps, where they provide identity without making the C++ declaration unreadable.
         return source_identifier(type.name);
     }
 
@@ -257,19 +258,20 @@ public:
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
 
-    /// Builds a stable, project-unique global identifier that remains readable and matches function references.
+    /// Builds the source identifier for a global while retaining its stable ID for lookup and mapping elsewhere.
     /// @param name Imported or user-selected display name retained for the global symbol.
     /// @param stable_id Stable project identity of the symbol, independent of its current display name.
-    /// @return A valid identifier whose reserved prefix separates globals from imported type aliases.
+    /// @return The valid source identifier derived from the imported or user-selected global name.
     [[nodiscard]] static std::string source_global_identifier(std::string_view name, std::string_view stable_id) {
-        return "recode_global_" + source_identifier(name) + "_" + source_identifier(stable_id);
+        static_cast<void>(stable_id);
+        return source_identifier(name);
     }
 
-    /// Qualifies a unique global identifier inside its sanitized imported namespace.
+    /// Qualifies a global identifier inside its sanitized imported namespace.
     /// @param name Imported or user-selected display name retained for the global symbol.
     /// @param name_space Archived namespace path whose components are sanitized independently.
     /// @param stable_id Stable project identity of the symbol, independent of its current display name.
-    /// @return A namespace-qualified spelling that can be shared by global and function artifacts.
+    /// @return A namespace-qualified spelling shared by global and function artifacts.
     [[nodiscard]] static std::string source_global_qualified_name(std::string_view name,
                                                                   std::string_view name_space,
                                                                   std::string_view stable_id) {
@@ -340,9 +342,9 @@ public:
         return rendered_namespace.empty() ? rendered_leaf : rendered_namespace + "::" + rendered_leaf;
     }
 
-    /// Maps one archived namespace path into a reserved generated namespace domain without changing saved metadata.
+    /// Maps one archived namespace path to its source namespace without changing saved metadata.
     /// @param name_space Source category or namespace path joined with `::`.
-    /// @return Collision-isolated namespace path, or an empty string for global scope.
+    /// @return Sanitized namespace path, or an empty string for global scope.
     [[nodiscard]] static std::string source_namespace_name(std::string_view name_space) {
         std::string result;
         std::size_t begin{};
@@ -353,7 +355,7 @@ public:
             if (!component.empty()) {
                 if (!result.empty())
                     result += "::";
-                result += "recode_type_namespace_" + source_identifier(component);
+                result += source_identifier(component);
             }
             if (separator == std::string_view::npos)
                 break;
@@ -469,9 +471,8 @@ public:
             }
         }
         // Escaping this reserved prefix keeps encoded names disjoint from unchanged source identifiers.
-        if (value.starts_with("recode_encoded_") || value.starts_with("recode_global_") ||
-            value.starts_with("recode_function_namespace_") ||
-            value.starts_with("recode_type_namespace_") || keywords.contains(value))
+        if (value.starts_with("recode_encoded_") || value.starts_with("recode_function_namespace_") ||
+            keywords.contains(value))
             safe = false;
         if (safe)
             return std::string{value};

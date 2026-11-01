@@ -328,7 +328,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
                   std::string::npos)
             << markdown;
         if (address == "0x140001E90")
-            EXPECT_NE(markdown.find("- **Signature:** `recode_type_namespace_engine::Asset* __thiscall Asset("),
+            EXPECT_NE(markdown.find("- **Signature:** `engine::Asset* __thiscall Asset("),
                       std::string::npos)
                 << markdown;
         const auto c_fence_start = markdown.find("```c", markdown.find("## Decompiled C"));
@@ -340,8 +340,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
         EXPECT_NE(c_source.find(std::string{expected_name} + "("), std::string_view::npos) << markdown;
         if (address == "0x140001E90") {
             EXPECT_NE(c_source.find("#include \"globals/default.h\""), std::string_view::npos) << markdown;
-            EXPECT_NE(c_source.find("recode_type_namespace_engine::recode_type_namespace_Asset::"
-                                    "recode_encoded_6076667461626c6527"),
+            EXPECT_NE(c_source.find("engine::Asset::recode_encoded_6076667461626c6527"),
                       std::string_view::npos)
                 << markdown;
             EXPECT_EQ(c_source.find("engine::Asset::`vftable'"), std::string_view::npos) << markdown;

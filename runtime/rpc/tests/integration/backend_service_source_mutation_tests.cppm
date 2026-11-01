@@ -1157,8 +1157,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                                               std::istreambuf_iterator<char>());
     EXPECT_NE(initial_global_contents.find("#include \"types/primitives.h\""), std::string::npos)
         << initial_global_contents;
-    const auto original_emitted_prefix = "recode_global_" + original_name + "_";
-    EXPECT_NE(initial_global_contents.find(original_emitted_prefix), std::string::npos) << initial_global_contents;
+    EXPECT_NE(initial_global_contents.find(original_name), std::string::npos) << initial_global_contents;
     initial_global_header.close();
 
     const auto global_header_path = global_file->at("absolutePath").string();
@@ -1214,7 +1213,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(typed_global_header);
     const std::string typed_global_contents((std::istreambuf_iterator<char>(typed_global_header)),
                                             std::istreambuf_iterator<char>());
-    EXPECT_NE(typed_global_contents.find("extern uint8 " + original_emitted_prefix), std::string::npos)
+    EXPECT_NE(typed_global_contents.find("extern uint8 " + original_name), std::string::npos)
         << typed_global_contents;
     typed_global_header.close();
 
@@ -1240,7 +1239,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_TRUE(renamed_global_header);
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
                                               std::istreambuf_iterator<char>());
-    EXPECT_NE(renamed_global_contents.find("recode_global_lol_"), std::string::npos) << renamed_global_contents;
+    EXPECT_NE(renamed_global_contents.find("extern uint8 lol"), std::string::npos) << renamed_global_contents;
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
@@ -1256,7 +1255,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
         EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos) << source;
-        EXPECT_NE(source.find("recode_global_lol_"), std::string::npos) << source;
+        EXPECT_NE(source.find("lol"), std::string::npos) << source;
         EXPECT_EQ(source.find(original_name), std::string::npos) << source;
         const auto updated_map =
             service().handle("source/map", object({{"documentPath", referenced_file->at("absolutePath")}}));

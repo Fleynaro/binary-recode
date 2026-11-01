@@ -482,8 +482,8 @@ public:
                           ".\n// </recode-type>\n\n";
                 continue;
             }
-            const bool global_function_type = type.kind == core::DataTypeKind::function_definition &&
-                                              type.source_archive && *type.source_archive == "ghidra.gzf";
+            const bool global_function_type =
+                TypeRendering::uses_synthetic_ghidra_function_type_name(type);
             const auto type_namespace = global_function_type ? std::string{}
                                                                : TypeRendering::source_namespace_name(type.namespace_name);
             const auto type_name = TypeRendering::source_name(type);
