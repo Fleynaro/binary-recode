@@ -489,6 +489,63 @@ TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
     EXPECT_NE(header.find("extern int4 global_value;"), std::string::npos) << header;
 }
 
+/// Verifies selected string addresses suppress both unresolved and misleadingly typed generated extern globals.
+TEST(RuntimeRpcTypeRendering, OmitsStringBackedGlobalDeclarations) {
+    core::DataTypeDescriptor unknown_string_type;
+    unknown_string_type.id = "type.terminated-c-string";
+    unknown_string_type.name = "TerminatedCString";
+    unknown_string_type.kind = core::DataTypeKind::unknown;
+    unknown_string_type.size = 1U;
+
+    core::DataTypeDescriptor integer_type;
+    integer_type.id = "type.uint4";
+    integer_type.name = "uint4";
+    integer_type.kind = core::DataTypeKind::unsigned_integer;
+    integer_type.size = 4U;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {unknown_string_type.id, unknown_string_type}, {integer_type.id, integer_type}};
+    /// Supplies an unresolved string label and an ordinary type so only address metadata controls string filtering.
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+        .is_string_data_at_address = [](std::string_view space, std::uint64_t address) {
+            return space == "ram" && address == 0x2000U;
+        },
+    };
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("global.string-type", source::GeneratedGlobalSymbol{
+                                                "global.string-type", "s_format_string", unknown_string_type.id, "ram",
+                                                0x1000U, 1U});
+    symbols.emplace("global.string-value", source::GeneratedGlobalSymbol{
+                                                 "global.string-value", "s_saved_literal", integer_type.id, "ram",
+                                                 0x2000U, 4U});
+    symbols.emplace("global.counter", source::GeneratedGlobalSymbol{
+                                           "global.counter", "counter", integer_type.id, "ram", 0x3000U, 4U});
+
+    const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
+
+    EXPECT_EQ(header.find("s_format_string"), std::string::npos) << header;
+    EXPECT_EQ(header.find("s_saved_literal"), std::string::npos) << header;
+    EXPECT_NE(header.find("extern uint4 counter;"), std::string::npos) << header;
+    EXPECT_TRUE(source::TypeRendering::is_string_type_name("TerminatedCString"));
+    EXPECT_TRUE(source::TypeRendering::is_c_string_type_name("TerminatedCString"));
+    EXPECT_TRUE(source::TypeRendering::is_string_type_name("unicode"));
+    EXPECT_TRUE(source::TypeRendering::is_unicode_string_type_name("Unicode"));
+    EXPECT_TRUE(source::TypeRendering::is_unicode_string_type_name("UTF-16 string"));
+    EXPECT_FALSE(source::TypeRendering::is_unicode_string_type_name("TerminatedCString"));
+    EXPECT_FALSE(source::TypeRendering::is_c_string_type_name("UnicodeString"));
+}
+
 /// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.
 TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

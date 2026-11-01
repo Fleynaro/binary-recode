@@ -19,6 +19,31 @@ struct ParsedSourceParameter final {
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    /// Identifies imported string types whose data-type kind may remain unknown in the project catalog.
+    /// @param type_name Canonical or display type name retained from the source archive.
+    /// @return True when the name identifies an ordinary or Unicode string, ignoring character case.
+    [[nodiscard]] static bool is_string_type_name(std::string_view type_name) noexcept {
+        return contains_ascii_case_insensitive(type_name, "string") ||
+               is_unicode_string_type_name(type_name);
+    }
+
+    /// Identifies UTF-16-like string names used by Ghidra and imported type archives.
+    /// @param type_name Canonical or display type name retained from the source archive.
+    /// @return True for Unicode, UTF-16, or wide-string names, ignoring character case.
+    [[nodiscard]] static bool is_unicode_string_type_name(std::string_view type_name) noexcept {
+        return contains_ascii_case_insensitive(type_name, "unicode") ||
+               contains_ascii_case_insensitive(type_name, "utf16") ||
+               contains_ascii_case_insensitive(type_name, "utf-16") ||
+               contains_ascii_case_insensitive(type_name, "wstring");
+    }
+
+    /// Identifies C-string types whose byte representation ends at a NUL terminator.
+    /// @param type_name Canonical or display type name retained from the source archive.
+    /// @return True when the name contains the ASCII spelling `cstring`, ignoring character case.
+    [[nodiscard]] static bool is_c_string_type_name(std::string_view type_name) noexcept {
+        return contains_ascii_case_insensitive(type_name, "cstring");
+    }
+
     /// Splits and parses a bounded parameter list while respecting nested declarators and array brackets.
     ///
     /// Generated decompiler source includes declarations such as `float4 value` and
@@ -497,6 +522,32 @@ public:
             return result;
         };
         return spelling(spelling, id).first;
+    }
+
+private:
+    /// Compares imported type names without allocating a normalized copy for each displayed data row.
+    /// @param value Type name scanned for a string marker.
+    /// @param marker ASCII marker compared case-insensitively.
+    /// @return True when the marker appears in the type name, or false for a shorter or nonmatching name.
+    [[nodiscard]] static bool contains_ascii_case_insensitive(std::string_view value,
+                                                               std::string_view marker) noexcept {
+        if (marker.empty() || value.size() < marker.size())
+            return false;
+        for (std::size_t offset{}; offset <= value.size() - marker.size(); ++offset) {
+            bool matches = true;
+            for (std::size_t index{}; index < marker.size(); ++index) {
+                auto character = value[offset + index];
+                if (character >= 'A' && character <= 'Z')
+                    character = static_cast<char>(character + ('a' - 'A'));
+                if (character != marker[index]) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches)
+                return true;
+        }
+        return false;
     }
 };
 

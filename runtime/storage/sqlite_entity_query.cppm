@@ -2357,19 +2357,21 @@ public:
 
     /// Resolves selected data-object roots at exact Listing addresses through the range index.
     /// @param addresses Distinct canonical addresses from a single image and address-space page.
+    /// @param include_untyped Whether roots without a present type fact should also be returned.
     /// @return Unique verified current root events, or an argument, SQLite, or history diagnostic.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
-    data_objects_starting_at(std::span<const core::Address> addresses) const {
+    data_objects_starting_at(std::span<const core::Address> addresses, bool include_untyped) const {
         telemetry::Span span{"storage.sqlite_entity_query.data_objects_starting_at",
                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project_.value());
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
         span.attribute("recode.storage.sqlite.page.requested_addresses",
                        static_cast<std::int64_t>(addresses.size()));
+        span.attribute("recode.storage.sqlite.page.include_untyped", static_cast<std::int64_t>(include_untyped));
         if (!connection_ || !event_store_ || addresses.size() > contracts::maximum_listing_query_page_size) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "Typed-data root lookup requires a reader and no more than one bounded Listing page");
+                "Data-object root lookup requires a reader and no more than one bounded Listing page");
             span.fail(error, "validate_address_batch");
             return std::unexpected(error);
         }
@@ -2394,11 +2396,15 @@ public:
                "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY current.sequence_key DESC,d.entity_id) "
                "AS selected_row "
                "FROM requested CROSS JOIN data_objects d CROSS JOIN current_entity_events current "
-               "WHERE d.space=requested.space AND d.start_key=requested.start_key AND d.type_state=? "
-               "AND d.selection=? AND current.project_id=? AND current.aggregate_kind='data_object' "
+               "WHERE d.space=requested.space AND d.start_key=requested.start_key ";
+        if (!include_untyped) {
+            // Typed-only consumers keep their established scope; Listing opts in to string and undefined roots.
+            sql += "AND d.type_state=? ";
+            parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
+        }
+        sql += "AND d.selection=? AND current.project_id=? AND current.aggregate_kind='data_object' "
                "AND current.entity_id=d.entity_id) "
                "SELECT event_id,entity_id FROM matches WHERE selected_row=1 ORDER BY entity_id;";
-        parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
         parameters.push_back(std::to_string(std::to_underlying(core::CandidateSelectionState::selected)));
         parameters.push_back(project_.value());
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
@@ -2409,7 +2415,7 @@ public:
         if (rows->size() > addresses.size()) {
             const auto error = core::Error::make(
                 core::DiagnosticCode::event_corrupt,
-                "Typed-data root lookup returned more objects than requested Listing addresses");
+                "Data-object root lookup returned more objects than requested Listing addresses");
             span.fail(error, "validate_address_result_count");
             return std::unexpected(error);
         }

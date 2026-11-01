@@ -1948,15 +1948,17 @@ public:
     /// Returns all current data objects.
     [[nodiscard]] virtual std::vector<DataObject> data_objects() const = 0;
 
-    /// Resolves selected typed-data objects whose roots start on one bounded Listing page.
+    /// Resolves selected data-object roots whose starts occur on one bounded Listing page.
     /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
-    /// @return Unique selected, present data objects at requested root addresses, or a storage diagnostic.
+    /// @param include_untyped Whether roots without a present type fact should also be returned.
+    /// @return Unique selected data objects at requested root addresses, or a storage diagnostic.
     [[nodiscard]] virtual Result<std::vector<DataObject>>
-    data_objects_starting_at(std::span<const Address> addresses) const {
+    data_objects_starting_at(std::span<const Address> addresses, bool include_untyped = false) const {
         static_cast<void>(addresses);
+        static_cast<void>(include_untyped);
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
-            "This project query provider cannot resolve typed-data roots by a bounded address batch"));
+            "This project query provider cannot resolve data-object roots by a bounded address batch"));
     }
 
     /// Returns references originating at an address.

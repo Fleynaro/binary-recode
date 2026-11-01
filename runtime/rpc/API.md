@@ -296,6 +296,12 @@ project returns `-32001`.
 
 ### Listing, Bookmarks, and Settings
 
+Selected data objects rooted at addresses in the bounded listing page are emitted as `data` entries even when no canonical type descriptor is available. Such entries omit `dataTypeId`, use `dataTypeKind: "unknown"` and `dataTypeName: "undefined"` (or `"string"` for string-marked objects), and report the object's inclusive byte-range length. Continuation bytes remain covered by the root entry. Lookup remains one exact-address batch of at most 512 page addresses through the `data_objects_by_range` index; unselected candidate interpretations are not rendered.
+
+String-backed `data` entries display the literal text decoded from bounded image bytes (falling back to the stored `DataObject` value) without the synthetic symbol name, `symbolName`, or `globalId`. The persisted `Symbol.name` remains available as an address identity. When a dynamic string descriptor has no fixed size, the selected object's inclusive address range supplies `byteLength`.
+
+For string-like type names such as `TerminatedCString`, the `bytes` preview reads up to 16 bytes even when the declared type extent is one byte. Single-byte C strings stop after their first `00`; UTF-16LE strings decode to UTF-8 and stop after the first aligned `00 00` code unit, so preview lookahead does not show bytes from following rows. This does not change `byteLength`, row positions, or continuation coverage; preview reads remain subject to the existing 64 KiB per-object and 256 KiB per-page limits.
+
 | Method | Parameters | Result and behavior |
 |---|---|---|
 | `listing/info` | `{ imageId }` | `ListingInfoResponse`: listing identity/count/address bounds/version, current `ListingSettings`, and a compact `segments` catalog with one stable section identity, canonical header position, inclusive address bounds, and inclusive final row position per loader-owned PE region. This catalog is available before any `listing/range` page is loaded so the frontend can identify the active section after arbitrary scrolling. The count includes one semantic header for each loader-owned PE memory region and, by default, one row for every mapped byte not already represented by a code instruction or known symbol. Address bounds cover the first through last mapped byte. |
@@ -320,6 +326,8 @@ project returns `-32001`.
 | `listing/settings/set` | Full `ListingSettings` object. | The accepted `ListingSettings`. |
 
 ### Generated Source and Symbols
+
+`globals/default.h` contains non-string data-symbol declarations. Selected string-backed data at the same address is kept in the generated symbol inventory for identity and reference resolution, but is not emitted as an `extern` variable; string constants remain literal data in Listing. String classification batches typed-global addresses in groups of at most 512 and resolves each batch through the `data_objects_by_range` index, retaining only string root addresses in the bounded source-metadata cache rather than enumerating all project data objects.
 
 | Method | Parameters | Result and behavior |
 |---|---|---|

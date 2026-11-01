@@ -33,6 +33,7 @@ import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
+import recode.runtime.rpc.service.source.type_rendering;
 import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
@@ -4131,17 +4132,84 @@ private:
         return expected_count > rendered_count || (depth >= 8U && expected_count > 0U);
     }
 
+    /// Decodes one bounded UTF-16LE Listing string into UTF-8, stopping at its two-byte NUL terminator.
+    /// @param bytes Static little-endian string bytes already bounded to the Listing read budget.
+    /// @return Readable UTF-8 text with quotes, backslashes, and control characters escaped.
+    [[nodiscard]] static std::string decode_utf16le_listing_string(std::span<const std::uint8_t> bytes) {
+        std::string result;
+        const auto append_code_point = [&result](std::uint32_t code_point) {
+            if (code_point <= 0x7FU) {
+                result.push_back(static_cast<char>(code_point));
+            } else if (code_point <= 0x7FFU) {
+                result.push_back(static_cast<char>(0xC0U | (code_point >> 6U)));
+                result.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+            } else if (code_point <= 0xFFFFU) {
+                result.push_back(static_cast<char>(0xE0U | (code_point >> 12U)));
+                result.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3FU)));
+                result.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+            } else {
+                result.push_back(static_cast<char>(0xF0U | (code_point >> 18U)));
+                result.push_back(static_cast<char>(0x80U | ((code_point >> 12U) & 0x3FU)));
+                result.push_back(static_cast<char>(0x80U | ((code_point >> 6U) & 0x3FU)));
+                result.push_back(static_cast<char>(0x80U | (code_point & 0x3FU)));
+            }
+        };
+        for (std::size_t offset{}; offset + 1U < bytes.size();) {
+            const auto code_unit = static_cast<std::uint16_t>(bytes[offset]) |
+                                   (static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+            offset += 2U;
+            if (code_unit == 0U)
+                break;
+            if (code_unit == 0xFEFFU && result.empty())
+                continue;
+
+            std::uint32_t code_point = code_unit;
+            if (code_unit >= 0xD800U && code_unit <= 0xDBFFU) {
+                if (offset + 1U < bytes.size()) {
+                    const auto low_surrogate = static_cast<std::uint16_t>(bytes[offset]) |
+                                               (static_cast<std::uint16_t>(bytes[offset + 1U]) << 8U);
+                    if (low_surrogate >= 0xDC00U && low_surrogate <= 0xDFFFU) {
+                        code_point = 0x10000U + ((static_cast<std::uint32_t>(code_unit) - 0xD800U) << 10U) +
+                                     (static_cast<std::uint32_t>(low_surrogate) - 0xDC00U);
+                        offset += 2U;
+                    } else {
+                        code_point = 0xFFFDU;
+                    }
+                } else {
+                    code_point = 0xFFFDU;
+                }
+            } else if (code_unit >= 0xDC00U && code_unit <= 0xDFFFU) {
+                code_point = 0xFFFDU;
+            }
+
+            if (code_point == static_cast<std::uint32_t>('"') || code_point == static_cast<std::uint32_t>('\\')) {
+                result.push_back('\\');
+                result.push_back(static_cast<char>(code_point));
+            } else if (code_point < 0x20U || code_point == 0x7FU) {
+                result += std::format("\\u{:04x}", code_point);
+            } else {
+                append_code_point(code_point);
+            }
+            if (result.size() >= 512U) {
+                result += "...";
+                break;
+            }
+        }
+        return result;
+    }
+
     /// Formats a static field value while recognizing character arrays and printable magic signatures.
     /// @param type_id Canonical type identity that defines the field's storage and scalar interpretation.
     /// @param field_name Optional field name used only for unambiguous magic/signature byte pairs.
     /// @param bytes Available image bytes for the field, already bounded to the declared field width.
     /// @param string_value Whether the persisted data object explicitly requests string display.
     /// @param type_query Type catalog query for callers building a static Listing response.
-    /// @return A quoted string, a typed scalar spelling, or a bounded hexadecimal value.
+    /// @return A readable string, a typed scalar spelling, or a bounded hexadecimal value.
     [[nodiscard]] std::string listing_data_value(std::string_view type_id, std::string_view field_name,
                                                  std::span<const std::uint8_t> bytes,
                                                  bool string_value = false,
-                                                 std::shared_ptr<const core::contracts::IProjectQuery> type_query = {}) const {
+                                                 std::shared_ptr<const core::contracts::IProjectQuery> type_query = {},
+                                                 bool unicode_string = false) const {
         if (bytes.empty())
             return {};
         const auto query = type_query ? std::move(type_query)
@@ -4171,7 +4239,18 @@ private:
             (normalized_field_name.find("magic") != std::string::npos ||
              normalized_field_name.find("signature") != std::string::npos) &&
             std::ranges::all_of(bytes, [](std::uint8_t byte) { return byte >= 0x20U && byte <= 0x7eU; });
-        if (string_value || is_character_array || printable_signature)
+        unicode_string = unicode_string ||
+                         (type && source::TypeRendering::is_unicode_string_type_name(type->name));
+        if (string_value || unicode_string) {
+            const auto bounded_bytes = bytes.first(std::min<std::size_t>(bytes.size(), 4096U));
+            auto value = unicode_string ? decode_utf16le_listing_string(bounded_bytes)
+                                        : runtime_data_value({}, "string", bounded_bytes);
+            // Listing's value cell shows the literal itself; the synthetic `s_` symbol is not its display value.
+            if (value.size() >= 2U && value.front() == '"' && value.back() == '"')
+                value = value.substr(1U, value.size() - 2U);
+            return value;
+        }
+        if (is_character_array || printable_signature)
             return runtime_data_value({}, "string", bytes.first(std::min<std::size_t>(bytes.size(), 4096U)));
         const auto value_kind = type ? listing_data_type_kind(type->kind) : std::string{};
         const auto value_bytes = bytes.first(std::min<std::size_t>(bytes.size(), 16U));
@@ -4211,11 +4290,11 @@ private:
         }
     }
 
-    /// Adds canonical and user-assigned type facts to one bounded static Listing page.
+    /// Adds selected data-object facts to one bounded static Listing page.
     /// @param response Static Listing range response whose data and padding entries may be decorated in place.
     /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
     /// @param type_query Current type catalog query used for complete display names and nested field types.
-    /// @return Nothing; typed roots receive static values and covered continuation rows receive a hidden-row marker.
+    /// @return Nothing; roots receive bounded values and covered continuation rows receive a hidden-row marker.
     void decorate_listing_data_entries(JsonValue& response,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
                                        const std::shared_ptr<const core::contracts::IProjectQuery>& type_query) {
@@ -4240,11 +4319,11 @@ private:
         if (requested_addresses.empty())
             return;
 
-        // The page cap is 512 rows; exact start keys resolve only roots visible on this page in one SQL batch.
-        const auto root_objects = project_query->data_objects_starting_at(requested_addresses);
+        // The page cap is 512 rows; include untyped objects so imported strings are attached to their visible roots.
+        const auto root_objects = project_query->data_objects_starting_at(requested_addresses, true);
         if (!root_objects) {
             telemetry::log(telemetry::Severity::warning, "listing",
-                           "Typed-data root lookup was unavailable for a Listing page",
+                           "Data-object root lookup was unavailable for a Listing page",
                            std::array{telemetry::Field{"recode.error.code",
                                                        std::string{core::diagnostic_code_name(root_objects.error().code)}}});
         }
@@ -4259,21 +4338,22 @@ private:
         // decompiler types without scanning every generated symbol or re-reading function artifacts per page.
         const auto generated_globals = source_state_.repository.generated_global_symbols();
 
-        /// Records one bounded typed interval used to collapse raw rows already represented by its parent object.
-        struct TypedRange final {
-            /// Inclusive address at which the typed object begins.
+        /// Records one bounded data interval used to collapse raw rows represented by its parent object.
+        struct DataObjectRange final {
+            /// Inclusive address at which the data object begins.
             core::Address start;
-            /// Inclusive final byte covered by the declared type.
+            /// Inclusive final byte covered by the data object.
             core::Address end;
         };
-        std::vector<TypedRange> typed_ranges;
-        typed_ranges.reserve(page_root_data_objects.size() + entries.size());
+        std::vector<DataObjectRange> data_object_ranges;
+        data_object_ranges.reserve(page_root_data_objects.size() + entries.size());
         for (const auto& data : page_root_data_objects)
-            typed_ranges.push_back(TypedRange{data.range.start, data.range.end});
+            data_object_ranges.push_back(DataObjectRange{data.range.start, data.range.end});
 
+        // Keep one page's decoded image bytes to 256 KiB and each object read to 64 KiB, even for large arrays.
         std::size_t remaining_image_read_bytes = 256U * 1024U;
         std::size_t remaining_field_nodes = 512U;
-        constexpr std::size_t maximum_single_typed_read = 64U * 1024U;
+        constexpr std::size_t maximum_single_data_read = 64U * 1024U;
         constexpr std::size_t maximum_displayed_bytes = 16U;
         // One bounded request-local cache is shared by root rows and their visible child rows.
         std::unordered_map<std::string, std::string> displayed_type_names;
@@ -4291,6 +4371,10 @@ private:
             const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
             const auto* listing_type_id = entry.find("dataTypeId");
             const auto* initial_type_name = entry.find("dataTypeName");
+            // Keep the row label available when an archive's type identity cannot resolve in the canonical catalog.
+            const auto initial_type_name_text = initial_type_name != nullptr && initial_type_name->is_string()
+                                                    ? initial_type_name->string()
+                                                    : std::string{};
             if (data_object == nullptr && initial_type_name != nullptr && initial_type_name->is_string() &&
                 initial_type_name->string() == "external symbol")
                 continue;
@@ -4311,7 +4395,7 @@ private:
                 if (generated != generated_globals->symbols.end())
                     generated_global = std::addressof(generated->second);
             }
-            if (data_object != nullptr) {
+            if (data_object != nullptr && data_object->type_state == core::FactState::present) {
                 type_id = data_object->type.value();
             } else {
                 if (const auto override = source_state_.global_type_overrides.find(global_id);
@@ -4369,9 +4453,8 @@ private:
             // concrete type from the symbol at the same address. Keep that row-level type as the fallback.
             if (type_id.empty() && listing_type_id != nullptr && listing_type_id->is_string())
                 type_id = listing_type_id->string();
-            if (type_id.empty())
-                continue;
-            auto type = type_query->data_type(type_id);
+            auto type = type_id.empty() ? std::optional<core::DataTypeDescriptor>{}
+                                        : type_query->data_type(type_id);
             // A migrated symbol can retain an unresolved archive identity while the generated-source catalog has
             // the same global's resolved canonical type. Use that exact-address artifact only as a fallback, so an
             // explicit imported data object's selected type remains authoritative.
@@ -4383,43 +4466,131 @@ private:
                     type = std::move(generated_type);
                 }
             }
-            if (!type)
+            const bool string_type_hint =
+                source::TypeRendering::is_string_type_name(initial_type_name_text) ||
+                (type && source::TypeRendering::is_string_type_name(type->name));
+            // Keep a string-like symbol row renderable even when its archive type descriptor is unresolved.
+            if (!type && data_object == nullptr && !string_type_hint)
                 continue;
-            std::size_t effective_type_size = type->size;
-            if (effective_type_size == 0U && type->kind == core::DataTypeKind::array &&
-                !type->element_type.empty() && type->element_count > 0U) {
-                const auto element_type = type_query->data_type(type->element_type);
-                if (element_type && element_type->size > 0U) {
-                    // Imported GZF arrays can retain their element count while their byte-size field is zero.
-                    // Infer only a bounded whole-element prefix so listing reads stay capped at 64 KiB.
-                    const auto bounded_element_count =
-                        std::min<std::size_t>(type->element_count, maximum_single_typed_read / element_type->size);
-                    effective_type_size = bounded_element_count * element_type->size;
+
+            const auto inclusive_data_object_size = [](const core::DataObject& object)
+                -> std::optional<std::size_t> {
+                const auto& range = object.range;
+                if (range.start.space != range.end.space || range.end.offset < range.start.offset)
+                    return std::nullopt;
+                const auto distance = range.end.offset - range.start.offset;
+                if (distance >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::nullopt;
+                const auto byte_count = distance + 1U;
+                if (byte_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                    return std::nullopt;
+                return static_cast<std::size_t>(byte_count);
+            };
+            std::size_t effective_data_size{};
+            std::string data_type_name;
+            std::string data_type_kind;
+            if (type) {
+                effective_data_size = type->size;
+                if (effective_data_size == 0U && type->kind == core::DataTypeKind::array &&
+                    !type->element_type.empty() && type->element_count > 0U) {
+                    const auto element_type = type_query->data_type(type->element_type);
+                    if (element_type && element_type->size > 0U) {
+                        // Imported GZF arrays can retain their element count while their byte-size field is zero.
+                        // Infer only a bounded whole-element prefix so listing reads stay capped at 64 KiB.
+                        const auto bounded_element_count =
+                            std::min<std::size_t>(type->element_count, maximum_single_data_read / element_type->size);
+                        effective_data_size = bounded_element_count * element_type->size;
+                    }
                 }
+                // Dynamic string descriptors such as TerminatedCString have no fixed type size; the selected
+                // DataObject's persisted range still provides the exact listing extent.
+                if (effective_data_size == 0U && data_object != nullptr)
+                    if (const auto object_size = inclusive_data_object_size(*data_object))
+                        effective_data_size = *object_size;
+                // A string symbol without a selected DataObject can still carry its bounded Listing row extent.
+                if (effective_data_size == 0U && string_type_hint && data_object == nullptr) {
+                    const auto* row_length = entry.find("byteLength");
+                    if (row_length != nullptr && row_length->is_integer() && row_length->integer() > 0)
+                        effective_data_size = static_cast<std::size_t>(row_length->integer());
+                }
+                data_type_name =
+                    listing_data_type_display_name(type_id, type_query, displayed_type_names, type);
+                data_type_kind = data_object != nullptr && data_object->string_value
+                                     ? "string"
+                                     : listing_data_type_kind(type->kind);
+            } else {
+                if (data_object != nullptr) {
+                    // Address-backed objects without a usable type remain semantic rows instead of `??` rows.
+                    const auto object_size = inclusive_data_object_size(*data_object);
+                    if (!object_size)
+                        continue;
+                    effective_data_size = *object_size;
+                    data_type_name = data_object->string_value
+                                         ? "string"
+                                         : string_type_hint ? initial_type_name_text : "undefined";
+                    data_type_kind = data_object->string_value || string_type_hint ? "string" : "unknown";
+                } else {
+                    // Retain a string-like symbol row and use its base row length when no canonical type resolves.
+                    const auto* row_length = entry.find("byteLength");
+                    if (row_length == nullptr || !row_length->is_integer() || row_length->integer() <= 0)
+                        continue;
+                    effective_data_size = static_cast<std::size_t>(row_length->integer());
+                    data_type_name = initial_type_name_text;
+                    data_type_kind = "string";
+                }
+                type_id.clear();
             }
-            // Resolve and expose the complete type before checking whether Listing can read its backing bytes.
-            // Imported rows remain semantically typed even when the cached memory-region model cannot decode them.
+            // Older archives may preserve `TerminatedCString` only as a type name, with no string-value flag.
+            const bool unicode_string =
+                source::TypeRendering::is_unicode_string_type_name(type ? std::string_view{type->name}
+                                                                        : std::string_view{}) ||
+                source::TypeRendering::is_unicode_string_type_name(data_type_name) ||
+                source::TypeRendering::is_unicode_string_type_name(initial_type_name_text);
+            const bool string_data =
+                (data_object != nullptr && data_object->string_value) ||
+                source::TypeRendering::is_string_type_name(type ? std::string_view{type->name} : std::string_view{}) ||
+                source::TypeRendering::is_string_type_name(data_type_name) ||
+                source::TypeRendering::is_string_type_name(initial_type_name_text);
+            const bool null_terminated_string = unicode_string ||
+                source::TypeRendering::is_c_string_type_name(type ? std::string_view{type->name} : std::string_view{}) ||
+                source::TypeRendering::is_c_string_type_name(data_type_name) ||
+                source::TypeRendering::is_c_string_type_name(initial_type_name_text);
+            if (string_data)
+                data_type_kind = "string";
+            // Expose the selected object before checking backing bytes so every supported root keeps its semantic row.
             auto& fields = entry.object();
             if (data_object != nullptr) {
                 fields["id"] = "data." + data_object->id.value();
                 fields["kind"] = "data";
             }
-            fields["dataTypeId"] = type_id;
-            fields["dataTypeName"] = listing_data_type_display_name(type_id, type_query, displayed_type_names, type);
-            fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
-                                          ? "string"
-                                          : listing_data_type_kind(type->kind);
-            fields["byteLength"] = static_cast<std::int64_t>(effective_type_size);
-            if (type->kind == core::DataTypeKind::array)
+            if (type)
+                fields["dataTypeId"] = type_id;
+            else
+                fields.erase("dataTypeId");
+            fields["dataTypeName"] = data_type_name;
+            fields["dataTypeKind"] = data_type_kind;
+            fields["byteLength"] = static_cast<std::int64_t>(effective_data_size);
+            if (type && type->kind == core::DataTypeKind::array)
                 fields["dataTypeElementCount"] = static_cast<std::int64_t>(type->element_count);
-            if (!symbol_name.empty())
-                fields["symbolName"] = symbol_name;
-            if (!declaration_global_id.empty())
-                fields["globalId"] = declaration_global_id;
-            if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
-                fields["eolComment"] = symbol_name;
-            // A persisted string object can begin as an unknown-byte row and become typed here. Preserve the
-            // DataEntry contract before zero-sized or otherwise unreadable types take an early exit below.
+            if (string_data) {
+                // A string's symbol is an address identity, not its displayed value; keep the row literal-only.
+                fields.erase("symbolName");
+                fields.erase("globalId");
+                if (!symbol_name.empty()) {
+                    const auto* comment = entry.find("eolComment");
+                    if (comment != nullptr && comment->is_string() && comment->string() == symbol_name)
+                        fields.erase("eolComment");
+                }
+            } else {
+                if (!symbol_name.empty())
+                    fields["symbolName"] = symbol_name;
+                if (!declaration_global_id.empty())
+                    fields["globalId"] = declaration_global_id;
+                if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
+                    fields["eolComment"] = symbol_name;
+            }
+            // A persisted string or untyped object can begin as an unknown-byte row; establish its DataEntry fields
+            // before a zero-sized or unreadable typed layout takes an early exit below.
             const auto* current_children = entry.find("children");
             if (current_children == nullptr || !current_children->is_array())
                 fields["children"] = JsonValue{JsonValue::Array{}};
@@ -4427,7 +4598,7 @@ private:
                 fields["childrenTruncated"] = JsonValue{false};
             if (fields.find("expandable") == fields.end())
                 fields["expandable"] = JsonValue{false};
-            if (effective_type_size == 0U) {
+            if (effective_data_size == 0U) {
                 // Imported pointers and arrays can keep size zero when the archive omits a fixed storage extent.
                 // Preserve their semantic label even though no bounded memory object can be decoded.
                 continue;
@@ -4435,12 +4606,23 @@ private:
             const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
                 return candidate.range.contains(address);
             });
-            if (region == query_state_.memory_regions.end() || region->permissions.executable ||
-                effective_type_size - 1U > region->range.end.offset - address.offset)
+            if (region == query_state_.memory_regions.end() || region->permissions.executable)
                 continue;
 
-            const auto read_size = std::min<std::size_t>({effective_type_size, maximum_single_typed_read,
-                                                          remaining_image_read_bytes});
+            const auto bytes_after_address = region->range.end.offset - address.offset;
+            if (!string_data && effective_data_size - 1U > bytes_after_address)
+                continue;
+            const auto available_region_bytes =
+                bytes_after_address >= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())
+                    ? std::numeric_limits<std::size_t>::max()
+                    : static_cast<std::size_t>(bytes_after_address + 1U);
+            // Imported TerminatedCString layouts can have a one-byte type extent; read a short lookahead without
+            // changing byteLength or the addresses considered covered by this row.
+            const auto requested_read_size = string_data
+                                                 ? std::max(effective_data_size, maximum_displayed_bytes)
+                                                 : effective_data_size;
+            const auto read_size = std::min<std::size_t>({requested_read_size, maximum_single_data_read,
+                                                          remaining_image_read_bytes, available_region_bytes});
             core::Bytes image_bytes;
             if (read_size > 0U) {
                 remaining_image_read_bytes -= read_size;
@@ -4449,22 +4631,77 @@ private:
                     image_bytes = *raw;
             }
             const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
-            const auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
-            fields["bytes"] = bytes_string(bytes.first(displayed_size)) +
-                               (displayed_size < bytes.size() || bytes.size() < effective_type_size ? " ..." : "");
-            fields["value"] = listing_data_value(type_id, {}, bytes,
-                                                  data_object != nullptr && data_object->string_value, type_query);
-            const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
-            std::size_t field_budget = initial_field_budget;
-            auto children = listing_data_fields(type_id, 0U, field_budget, type_query, displayed_type_names);
-            remaining_field_nodes -= initial_field_budget - field_budget;
-            const auto children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
-            update_listing_data_fields(children, bytes, type_query);
+            auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
+            bool string_terminator_is_displayed{};
+            if (null_terminated_string) {
+                // Stop at the encoding-width terminator so lookahead cannot include adjacent Listing rows.
+                std::optional<std::size_t> terminator_offset;
+                const auto terminator_width = unicode_string ? 2U : 1U;
+                if (unicode_string) {
+                    for (std::size_t offset{}; offset + 1U < bytes.size(); offset += 2U)
+                        if (bytes[offset] == 0U && bytes[offset + 1U] == 0U) {
+                            terminator_offset = offset;
+                            break;
+                        }
+                } else if (const auto terminator = std::ranges::find(bytes, std::uint8_t{});
+                           terminator != bytes.end()) {
+                    terminator_offset = static_cast<std::size_t>(std::distance(bytes.begin(), terminator));
+                }
+                if (terminator_offset && *terminator_offset < displayed_size &&
+                    terminator_width <= displayed_size - *terminator_offset) {
+                    displayed_size = *terminator_offset + terminator_width;
+                    string_terminator_is_displayed = true;
+                }
+            }
+            const bool preview_truncated =
+                null_terminated_string
+                    ? (!string_terminator_is_displayed &&
+                       (bytes.size() >= maximum_displayed_bytes || bytes.size() < requested_read_size))
+                    : (displayed_size < bytes.size() || bytes.size() < effective_data_size ||
+                       (string_data && requested_read_size > effective_data_size &&
+                        bytes.size() >= requested_read_size));
+            // Preserve the base Listing preview when this bounded read yielded no replacement bytes.
+            if (!bytes.empty())
+                fields["bytes"] = bytes_string(bytes.first(displayed_size)) + (preview_truncated ? " ..." : "");
+            auto rendered_value = listing_data_value(type_id, {}, bytes, string_data, type_query, unicode_string);
+            if (rendered_value.empty() && data_object != nullptr) {
+                // Preserve archive-provided values when image bytes are unavailable, but cap text returned by one page.
+                const auto stored_value = data_object->display.empty()
+                                              ? std::string_view{data_object->value}
+                                              : std::string_view{data_object->display};
+                if (!stored_value.empty()) {
+                    constexpr std::size_t maximum_stored_value_bytes = 512U;
+                    auto visible_bytes = std::min(stored_value.size(), maximum_stored_value_bytes);
+                    if (visible_bytes < stored_value.size()) {
+                        // Back up over UTF-8 continuation bytes so truncation does not produce invalid JSON text.
+                        while (visible_bytes > 0U &&
+                               (static_cast<unsigned char>(stored_value[visible_bytes]) & 0xC0U) == 0x80U)
+                            --visible_bytes;
+                        rendered_value = std::string{stored_value.substr(0U, visible_bytes)} + "...";
+                    } else {
+                        rendered_value = std::string{stored_value};
+                    }
+                }
+            }
+            if (rendered_value.empty() && string_data && symbol_name.starts_with("s_"))
+                rendered_value = symbol_name.substr(2U);
+            if (!rendered_value.empty())
+                fields["value"] = std::move(rendered_value);
+            JsonValue::Array children;
+            bool children_truncated{};
+            if (type) {
+                const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
+                std::size_t field_budget = initial_field_budget;
+                children = listing_data_fields(type_id, 0U, field_budget, type_query, displayed_type_names);
+                remaining_field_nodes -= initial_field_budget - field_budget;
+                children_truncated = listing_data_children_truncated(type_id, children.size(), 0U, type_query);
+                update_listing_data_fields(children, bytes, type_query);
+            }
             fields["expandable"] = !children.empty();
             fields["childrenTruncated"] = children_truncated;
             fields["children"] = JsonValue{std::move(children)};
-            typed_ranges.push_back(
-                TypedRange{address, core::Address{address.space, address.offset + effective_type_size - 1U}});
+            data_object_ranges.push_back(
+                DataObjectRange{address, core::Address{address.space, address.offset + effective_data_size - 1U}});
         }
 
         for (auto& entry : entries) {
@@ -4475,7 +4712,7 @@ private:
                 (kind_value->string() != "data" && kind_value->string() != "padding"))
                 continue;
             const auto address = parse_address(address_value->string());
-            const auto covered = std::ranges::any_of(typed_ranges, [&](const auto& range) {
+            const auto covered = std::ranges::any_of(data_object_ranges, [&](const auto& range) {
                 return range.start.space == address.space && address.offset >= range.start.offset &&
                        address.offset <= range.end.offset && address != range.start;
             });

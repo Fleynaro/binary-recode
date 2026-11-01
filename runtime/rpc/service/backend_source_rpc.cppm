@@ -116,6 +116,8 @@ struct SourceProjectMetadata final {
     std::vector<core::DataTypeDescriptor> data_types;
     /// Address-backed typed data symbols; function, import, and untyped symbol rows are discarded during paging.
     std::vector<core::Symbol> typed_global_symbols;
+    /// Selected string-data roots used only to suppress string-as-variable declarations in generated headers.
+    std::set<std::pair<std::string, std::uint64_t>> string_global_addresses;
     /// Generated header ownership for data types, cached to avoid a whole-project scan per function publication.
     std::vector<core::DataTypeFileBinding> data_type_files;
     /// Stable type identity to descriptor index, allowing nested field resolution without repeated linear scans.
@@ -128,6 +130,8 @@ struct SourceProjectMetadata final {
     bool global_symbol_intervals_indexed{};
     /// Distinguishes a symbol-free function snapshot from one whose project symbol catalog was loaded.
     bool typed_global_symbols_loaded{};
+    /// Prevents retrying the bounded string-root lookup for a provider that reports it as unsupported.
+    bool string_global_address_lookup_attempted{};
     /// Distinguishes a selected dependency closure from the complete catalog needed by type-tree generation.
     bool all_data_types_loaded{};
     bool source_type_spellings_indexed{};
@@ -704,6 +708,7 @@ private:
     }
 
     /// Reuses the global header only when its project revision and on-disk identity match its own small manifest.
+    /// Generator schema advances independently of project source revisions so semantic rendering changes republish it.
     /// @param project_root Absolute root of the project owning the generated sources.
     /// @param project_id Stable project identity.
     /// @param source_version Canonical/source-overlay revision represented by the header.
@@ -741,7 +746,8 @@ private:
             const auto* stored_header_size = marker.find("headerSize");
             const auto* stored_header_modified = marker.find("headerModified");
             const auto* stored_global_count = marker.find("globalCount");
-            if (schema == nullptr || !schema->is_integer() || schema->integer() != 1 ||
+            if (schema == nullptr || !schema->is_integer() ||
+                schema->integer() != generated_global_header_manifest_schema_version ||
                 stored_project == nullptr || !stored_project->is_string() || stored_project->string() != project_id ||
                 stored_root == nullptr || !stored_root->is_string() ||
                 stored_root->string() != project_root.generic_string() ||
@@ -773,7 +779,7 @@ private:
         const auto header_modified = std::filesystem::last_write_time(header_path, error);
         if (error)
             return false;
-        const auto marker = object({{"schemaVersion", std::int64_t{1}},
+        const auto marker = object({{"schemaVersion", generated_global_header_manifest_schema_version},
                                     {"projectId", std::string{project_id}},
                                     {"projectRoot", project_root.generic_string()},
                                     {"sourceVersion", std::to_string(source_version)},
@@ -840,6 +846,9 @@ private:
     mutable std::mutex recovered_function_signatures_mutex_;
 
 private:
+    /// Invalidates cached default.h files when declaration-rendering semantics change without project data edits.
+    static constexpr std::int64_t generated_global_header_manifest_schema_version = 2;
+
     /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
     // One shared revision snapshot avoids repeating large, serialized source metadata preparation across queue
     // workers. The GTA5 catalog is estimated at about 196 MiB; the fixed 256 MiB ceiling admits that one snapshot
@@ -1021,6 +1030,7 @@ private:
             source_project_metadata_cache_->revision == revision &&
             (!build_global_symbol_intervals || source_project_metadata_cache_->global_symbol_intervals_indexed) &&
             (!include_typed_global_symbols || source_project_metadata_cache_->typed_global_symbols_loaded) &&
+            (!include_typed_global_symbols || source_project_metadata_cache_->string_global_address_lookup_attempted) &&
             (!load_all_data_types || source_project_metadata_cache_->all_data_types_loaded) &&
             (!build_source_type_spellings || source_project_metadata_cache_->source_type_spellings_indexed)) {
             span.attribute("recode.source.metadata.cache_hit", true);
@@ -1030,6 +1040,8 @@ private:
                            static_cast<std::int64_t>(source_project_metadata_cache_->typed_global_symbols.size()));
             span.attribute("recode.source.metadata.type_file_count",
                            static_cast<std::int64_t>(source_project_metadata_cache_->data_type_files.size()));
+            span.attribute("recode.source.metadata.string_global_address_count",
+                           static_cast<std::int64_t>(source_project_metadata_cache_->string_global_addresses.size()));
             span.result("cache_hit");
             return source_project_metadata_cache_;
         }
@@ -1173,6 +1185,50 @@ private:
                        : classification_pages_supported ? "indexed_data_classification"
                                                         : "compatibility_full_symbol_enumeration");
         span.attribute("recode.source.metadata.typed_globals_load_elapsed_us",
+                       std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - stage_started).count());
+        stage_started = std::chrono::steady_clock::now();
+        std::size_t string_address_query_batches{};
+        bool string_address_lookup_supported = true;
+        if (include_typed_global_symbols) {
+            constexpr auto address_batch_size = core::contracts::maximum_listing_query_page_size;
+            for (std::size_t offset{}; offset < metadata->typed_global_symbols.size(); offset += address_batch_size) {
+                std::vector<core::Address> addresses;
+                addresses.reserve(std::min(address_batch_size, metadata->typed_global_symbols.size() - offset));
+                const auto page_end = std::min(metadata->typed_global_symbols.size(), offset + address_batch_size);
+                for (std::size_t index = offset; index < page_end; ++index)
+                    if (metadata->typed_global_symbols[index].address)
+                        addresses.push_back(*metadata->typed_global_symbols[index].address);
+                if (addresses.empty())
+                    continue;
+
+                auto roots = query->data_objects_starting_at(addresses, true);
+                if (!roots) {
+                    if (roots.error().code == core::DiagnosticCode::unsupported) {
+                        // Do not guess from a synthesized symbol name when a provider cannot expose string facts.
+                        string_address_lookup_supported = false;
+                        break;
+                    }
+                    span.fail(roots.error(), "read_string_global_data_roots");
+                    throw RpcError{-32001, "Unable to read string global data objects: " + roots.error().message};
+                }
+                ++string_address_query_batches;
+                for (const auto& data_object : *roots)
+                    if (data_object.string_value)
+                        metadata->string_global_addresses.emplace(data_object.range.start.space.name(),
+                                                                   data_object.range.start.offset);
+            }
+        }
+        metadata->string_global_address_lookup_attempted = include_typed_global_symbols;
+        span.attribute("recode.source.metadata.string_global_address_count",
+                       static_cast<std::int64_t>(metadata->string_global_addresses.size()));
+        span.attribute("recode.source.metadata.string_global_address_query_batches",
+                       static_cast<std::int64_t>(string_address_query_batches));
+        span.attribute("recode.source.metadata.string_global_address_query_mode",
+                       !include_typed_global_symbols ? "skipped"
+                       : string_address_lookup_supported ? "indexed_address_batches"
+                                                         : "unsupported_unfiltered_fallback");
+        span.attribute("recode.source.metadata.string_global_address_lookup_elapsed_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - stage_started).count());
         const auto type_file_estimate = [](const auto& binding) { return estimate_type_file_binding_bytes(binding); };
@@ -1401,8 +1457,13 @@ private:
             (metadata->data_types.capacity() - metadata->data_types.size()) * sizeof(core::DataTypeDescriptor) +
                 (metadata->typed_global_symbols.capacity() - metadata->typed_global_symbols.size()) * sizeof(core::Symbol) +
                 (metadata->data_type_files.capacity() - metadata->data_type_files.size()) *
-                    sizeof(core::DataTypeFileBinding) +
+                     sizeof(core::DataTypeFileBinding) +
                 metadata->global_symbol_intervals.size() * 96U);
+        for (const auto& [space, address] : metadata->string_global_addresses) {
+            static_cast<void>(address);
+            metadata->estimated_bytes = add_estimated_bytes(
+                metadata->estimated_bytes, space.capacity() + sizeof(std::uint64_t) + 96U);
+        }
         // Prototype fallback runs only when analysis has no signature. Precompute its canonical spelling map once
         // per revision so it does not enumerate all type pages for every signature-less function.
         const auto resolve_descriptor = [metadata](std::string_view id)
@@ -2810,6 +2871,9 @@ public:
                 if (!binding->has_value())
                     return std::nullopt;
                 return binding->value().relative_path;
+            },
+            .is_string_data_at_address = [metadata](std::string_view space, std::uint64_t address) {
+                return metadata && metadata->string_global_addresses.contains(std::pair{std::string{space}, address});
             }};
     }
 
@@ -3430,7 +3494,8 @@ public:
         return entries;
     }
 
-    /// Adds typed globals directly from the pinned SQLite projection before any function artifact is available.
+    /// Adds typed globals to the pinned source inventory before any function artifact is available.
+    /// The global-header renderer filters string-backed addresses without removing identities needed by source maps.
     /// @param symbols Map being assembled for the generated global header and editor source maps.
     /// @param metadata Bounded revision snapshot containing canonical data symbols and their type descriptors.
     void merge_project_global_symbols(std::map<std::string, GeneratedGlobalSymbol>& symbols,

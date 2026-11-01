@@ -131,7 +131,7 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchTypeFieldNamesReusePinnedDescr
     EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
 }
 
-/// Confirms ordinary analyzer output is committed to the SQLite string-search page and returned as a string result.
+/// Confirms analyzer strings are searchable and render as address-backed listing objects without catalog type IDs.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlitePage) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
@@ -158,6 +158,53 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlite
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
     EXPECT_EQ(snapshot_count, 1U);
+
+    // The analyzer stores this string as an untyped selected DataObject; Listing must render its range, not just bytes.
+    const auto active_image_id = image_id();
+    const auto string_address = response.at("results").array().front().at("navigation").at("address").string();
+    const auto string_position = service().handle(
+        "listing/resolvePosition", object({{"imageId", active_image_id}, {"address", string_address}}));
+    ASSERT_NE(string_position.find("position"), nullptr) << string_position.stringify();
+    const auto string_listing = service().handle(
+        "listing/range", object({{"imageId", active_image_id},
+                                 {"startPosition", string_position.at("position")},
+                                 {"count", std::int64_t{4}}}));
+    ASSERT_FALSE(string_listing.at("entries").array().empty()) << string_listing.stringify();
+    const auto& string_root = string_listing.at("entries").array().front();
+    EXPECT_EQ(string_root.at("kind").string(), "data") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("address").string(), string_address) << string_listing.stringify();
+    EXPECT_EQ(string_root.at("dataTypeName").string(), "string") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("dataTypeKind").string(), "string") << string_listing.stringify();
+    EXPECT_EQ(string_root.find("dataTypeId"), nullptr) << string_listing.stringify();
+    EXPECT_NE(string_root.at("value").string().find("GTA-like native analysis integration fixture"),
+              std::string::npos)
+        << string_listing.stringify();
+    ASSERT_GT(string_listing.at("entries").array().size(), 1U) << string_listing.stringify();
+    EXPECT_TRUE(string_listing.at("entries").array()[1].at("coveredByDataType").boolean())
+        << string_listing.stringify();
+
+    // The address overlay stays within the 512-row RPC budget and below its hard three-second request limit.
+    const auto listing_range_span =
+        std::ranges::find(captured_spans.spans(), "rpc.listing.range", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(listing_range_span, captured_spans.spans().end());
+    EXPECT_LT(listing_range_span->duration_ms, 1000.0);
+    EXPECT_LE(listing_range_span->duration_ms, 3000.0);
+    const auto data_object_query_span = std::ranges::find(
+        captured_spans.spans(), "storage.sqlite_entity_query.data_objects_starting_at",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(data_object_query_span, captured_spans.spans().end());
+    const auto requested_address_count = std::ranges::find_if(data_object_query_span->attributes, [](const auto& field) {
+        return field.key == "recode.storage.sqlite.page.requested_addresses";
+    });
+    ASSERT_NE(requested_address_count, data_object_query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(requested_address_count->value));
+    EXPECT_LE(std::get<std::int64_t>(requested_address_count->value), 512);
+    const auto include_untyped = std::ranges::find_if(data_object_query_span->attributes, [](const auto& field) {
+        return field.key == "recode.storage.sqlite.page.include_untyped";
+    });
+    ASSERT_NE(include_untyped, data_object_query_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(include_untyped->value));
+    EXPECT_EQ(std::get<std::int64_t>(include_untyped->value), 1);
 }
 
 /// Verifies analyzer bookmarks, bounded empty-query pages, category totals, keyset continuation, and immutable deletion

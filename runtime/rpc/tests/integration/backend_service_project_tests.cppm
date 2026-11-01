@@ -377,8 +377,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationUsesCanonicalEntityAndList
 }
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
-/// Exact counts and native type-file queries guard type visibility; twenty report-selected functions check saved
-/// parameter names and control-flow behavior without bulk-decompiling the fixture's entire function catalog.
+/// Exact counts and native type-file queries guard type visibility; the imported string verifies that its selected
+/// address-backed DataObject retains a decoded listing row without bulk-decompiling the full function catalog.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -540,6 +540,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     generated_global_header.close();
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
+        << "A string-backed symbol remains addressable in the project but is not a generated global variable";
+    const auto global_header_manifest_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
+    std::ifstream generated_global_manifest_file{global_header_manifest_path, std::ios::binary};
+    ASSERT_TRUE(generated_global_manifest_file.is_open());
+    const auto generated_global_manifest = JsonValue::parse(
+        std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
+    generated_global_manifest_file.close();
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 2);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -938,6 +947,116 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(searched_string.at("results").array().front().at("navigation").at("address").string(),
               "0x14000C290");
 
+    // A migrated string remains a semantic listing row with its decoded value and covered continuation bytes.
+    const auto string_position = checked_migration_rpc(
+        "imported string listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", "0x14000C290"}}));
+    ASSERT_NE(string_position.find("position"), nullptr) << string_position.stringify();
+    const auto string_listing = checked_migration_rpc(
+        "imported string listing page", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", string_position.at("position")}, {"count", std::int64_t{4}}}));
+    ASSERT_FALSE(string_listing.at("entries").array().empty()) << string_listing.stringify();
+    const auto& string_root = string_listing.at("entries").array().front();
+    EXPECT_EQ(string_root.at("kind").string(), "data") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("address").string(), "0x14000C290") << string_listing.stringify();
+    EXPECT_EQ(string_root.at("dataTypeKind").string(), "string") << string_listing.stringify();
+    EXPECT_EQ(string_root.find("symbolName"), nullptr) << string_listing.stringify();
+    EXPECT_EQ(string_root.find("globalId"), nullptr) << string_listing.stringify();
+    EXPECT_NE(string_root.at("bytes").string().find("47 54 41 2D"), std::string::npos)
+        << "String rows must retain several backing bytes in their preview: " << string_listing.stringify();
+    EXPECT_NE(string_root.at("value").string().find("GTA-like native analysis integration fixture"),
+              std::string::npos)
+        << string_listing.stringify();
+    ASSERT_GT(string_listing.at("entries").array().size(), 1U) << string_listing.stringify();
+    EXPECT_TRUE(string_listing.at("entries").array()[1].at("coveredByDataType").boolean())
+        << string_listing.stringify();
+
+    // Preserve the literal for a dynamic TerminatedCString whose type descriptor has no fixed storage size.
+    const auto friday_search = checked_migration_rpc(
+        "Friday string search", "search/global",
+        object({{"query", "Friday"}, {"filter", "strings"}, {"requestId", "migration-friday-string"}}));
+    ASSERT_FALSE(friday_search.at("results").array().empty()) << friday_search.stringify();
+    const auto friday_address = friday_search.at("results").array().front().at("navigation").at("address").string();
+    EXPECT_EQ(friday_address, "0x14000C8A4") << friday_search.stringify();
+    const auto friday_position = checked_migration_rpc(
+        "Friday listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", friday_address}}));
+    ASSERT_NE(friday_position.find("position"), nullptr) << friday_position.stringify();
+    const auto friday_listing = checked_migration_rpc(
+        "Friday listing page", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", friday_position.at("position")}, {"count", std::int64_t{2}}}));
+    ASSERT_FALSE(friday_listing.at("entries").array().empty()) << friday_listing.stringify();
+    const auto& friday_root = friday_listing.at("entries").array().front();
+    EXPECT_EQ(friday_root.at("dataTypeName").string(), "TerminatedCString") << friday_listing.stringify();
+    EXPECT_EQ(friday_root.at("dataTypeKind").string(), "string") << friday_listing.stringify();
+    EXPECT_EQ(friday_root.at("value").string(), "Friday") << friday_listing.stringify();
+    EXPECT_EQ(friday_root.at("bytes").string(), "46 72 69 64 61 79 00") << friday_listing.stringify();
+    EXPECT_EQ(friday_root.at("byteLength").integer(), 7) << friday_listing.stringify();
+    EXPECT_EQ(friday_root.find("symbolName"), nullptr) << friday_listing.stringify();
+    EXPECT_EQ(friday_root.find("globalId"), nullptr) << friday_listing.stringify();
+
+    // A UTF-16LE Friday string decodes as a complete value and its preview ends before the next two byte rows.
+    const auto unicode_friday_result = std::ranges::find_if(
+        friday_search.at("results").array(), [](const auto& result) {
+            return result.at("navigation").at("address").string() == "0x14000CA40";
+        });
+    ASSERT_NE(unicode_friday_result, friday_search.at("results").array().end()) << friday_search.stringify();
+    const auto unicode_friday_position = checked_migration_rpc(
+        "Unicode Friday listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", "0x14000CA40"}}));
+    ASSERT_NE(unicode_friday_position.find("position"), nullptr) << unicode_friday_position.stringify();
+    const auto unicode_friday_listing = checked_migration_rpc(
+        "Unicode Friday listing page", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", unicode_friday_position.at("position")}, {"count", std::int64_t{3}}}));
+    ASSERT_EQ(unicode_friday_listing.at("entries").array().size(), 3U) << unicode_friday_listing.stringify();
+    const auto& unicode_friday_root = unicode_friday_listing.at("entries").array().front();
+    EXPECT_EQ(unicode_friday_root.at("dataTypeName").string(), "unicode") << unicode_friday_listing.stringify();
+    EXPECT_EQ(unicode_friday_root.at("value").string(), "Friday") << unicode_friday_listing.stringify();
+    EXPECT_EQ(unicode_friday_root.at("bytes").string(), "46 00 72 00 69 00 64 00 61 00 79 00 00 00")
+        << unicode_friday_listing.stringify();
+    EXPECT_EQ(unicode_friday_root.at("byteLength").integer(), 14) << unicode_friday_listing.stringify();
+    const auto after_unicode_friday_position = checked_migration_rpc(
+        "Unicode Friday following-byte position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", "0x14000CA4E"}}));
+    ASSERT_NE(after_unicode_friday_position.find("position"), nullptr) << after_unicode_friday_position.stringify();
+    const auto after_unicode_friday_listing = checked_migration_rpc(
+        "Unicode Friday following-byte rows", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", after_unicode_friday_position.at("position")}, {"count", std::int64_t{2}}}));
+    ASSERT_EQ(after_unicode_friday_listing.at("entries").array().size(), 2U)
+        << after_unicode_friday_listing.stringify();
+    EXPECT_EQ(after_unicode_friday_listing.at("entries").array()[0].at("address").string(), "0x14000CA4E")
+        << after_unicode_friday_listing.stringify();
+    EXPECT_EQ(after_unicode_friday_listing.at("entries").array()[1].at("address").string(), "0x14000CA4F")
+        << after_unicode_friday_listing.stringify();
+
+    // PE import-name strings from the second screenshot must render as text instead of a raw `??` value.
+    const auto local_alloc_search = checked_migration_rpc(
+        "LocalAlloc string search", "search/global",
+        object({{"query", "LocalAlloc"}, {"filter", "strings"}, {"requestId", "migration-local-alloc-string"}}));
+    ASSERT_FALSE(local_alloc_search.at("results").array().empty()) << local_alloc_search.stringify();
+    const auto local_alloc_address =
+        local_alloc_search.at("results").array().front().at("navigation").at("address").string();
+    EXPECT_EQ(local_alloc_address, "0x140015F76") << local_alloc_search.stringify();
+    const auto local_alloc_position = checked_migration_rpc(
+        "LocalAlloc listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", local_alloc_address}}));
+    ASSERT_NE(local_alloc_position.find("position"), nullptr) << local_alloc_position.stringify();
+    const auto local_alloc_listing = checked_migration_rpc(
+        "LocalAlloc listing page", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", local_alloc_position.at("position")}, {"count", std::int64_t{2}}}));
+    ASSERT_FALSE(local_alloc_listing.at("entries").array().empty()) << local_alloc_listing.stringify();
+    const auto& local_alloc_root = local_alloc_listing.at("entries").array().front();
+    EXPECT_EQ(local_alloc_root.at("dataTypeName").string(), "TerminatedCString") << local_alloc_listing.stringify();
+    EXPECT_EQ(local_alloc_root.at("value").string(), "LocalAlloc") << local_alloc_listing.stringify();
+    EXPECT_EQ(local_alloc_root.at("bytes").string(), "4C 6F 63 61 6C 41 6C 6C 6F 63 00")
+        << local_alloc_listing.stringify();
+    EXPECT_EQ(local_alloc_root.at("byteLength").integer(), 11) << local_alloc_listing.stringify();
+
     // Functions use the same event-backed search index and paging contract as analyzer-created projects.
     const auto searchable_functions = checked_migration_rpc(
         "empty function search", "search/global",
@@ -1033,6 +1152,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                   initial_counts.at("superseded").integer() + initial_counts.at("paused").integer(),
               0) << "Migration and indexing must not automatically admit function decompilation tasks: "
                  << migration_queue_status.stringify();
+
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = decompiler_get_when_ready(
         migration_service, first_function_result->at("id").string());
@@ -1746,6 +1866,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(reopened_source->is_string()) << reopened_decompilation.stringify();
     EXPECT_NE(reopened_source->string().find(first_function_result->at("name").string()),
               std::string::npos);
+
     const auto reopened_close = reopened_service.handle("project/close", object({}));
     EXPECT_EQ(reopened_close.at("state").string(), "closed");
 }

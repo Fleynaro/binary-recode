@@ -2855,20 +2855,21 @@ public:
                                                            "data_objects");
     }
 
-    /// Resolves only selected typed-data roots whose starts occur on one bounded Listing page.
+    /// Resolves selected data-object roots whose starts occur on one bounded Listing page.
     /// @param addresses Distinct or repeated addresses from a single Listing page.
+    /// @param include_untyped Whether roots without a present type fact should also be returned.
     /// @return Unique address-ordered selected objects, or a projection/storage diagnostic.
     [[nodiscard]] core::Result<std::vector<core::DataObject>>
-    data_objects_starting_at(std::span<const core::Address> addresses) const override {
+    data_objects_starting_at(std::span<const core::Address> addresses, bool include_untyped = false) const override {
         if (addresses.size() > core::contracts::maximum_listing_query_page_size)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "Typed-data root lookup cannot exceed one bounded Listing page"));
+                "Data-object root lookup cannot exceed one bounded Listing page"));
         if (addresses.empty())
             return std::vector<core::DataObject>{};
 
         if (auto entity_query = entity_query_handle(); entity_query) {
-            auto events = (*entity_query)->data_objects_starting_at(addresses);
+            auto events = (*entity_query)->data_objects_starting_at(addresses, include_untyped);
             if (!events) {
                 log_entity_query_failure("data_objects_starting_at", events.error());
                 return std::unexpected(events.error());
@@ -2896,7 +2897,8 @@ public:
         for (const auto& [id, data] : data_objects_) {
             static_cast<void>(id);
             if (data.selection == core::CandidateSelectionState::selected &&
-                data.type_state == core::FactState::present && requested.contains(data.range.start))
+                (include_untyped || data.type_state == core::FactState::present) &&
+                requested.contains(data.range.start))
                 selected.try_emplace(data.id, data);
         }
         std::vector<core::DataObject> rows;
