@@ -166,6 +166,7 @@ using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.name.capacity()));
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.type_id.capacity()));
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.space.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(global.namespace_name.capacity()));
     }
     return bytes;
 }
@@ -183,6 +184,7 @@ using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.name.capacity()));
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.type_id.capacity()));
         bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.space.capacity()));
+        bytes = saturating_add(bytes, static_cast<std::uint64_t>(symbol.namespace_name.capacity()));
     }
     return bytes;
 }

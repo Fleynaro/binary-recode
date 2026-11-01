@@ -252,20 +252,34 @@ public:
                     if (!type->comment.empty() && line == marker_line - 1)
                         return make_symbol("type", type->id, type->name, "comment", line, 0,
                                            lines[marker_line - 1].size(), {}, {}, type->comment);
-                    const auto declaration_line = marker_line + 1;
-                    const auto declaration_name = TypeRendering::find_identifier(lines[declaration_line], type->name);
-                    if (declaration_name)
-                        if (auto result = make_symbol("type", type->id, type->name, "name", declaration_line,
-                                                      *declaration_name, *declaration_name + type->name.size());
+                    const auto emitted_type_name = TypeRendering::source_name(*type);
+                    std::optional<std::int64_t> declaration_line;
+                    std::optional<std::size_t> declaration_name;
+                    for (auto candidate_line = marker_line + 1; candidate_line < section_end; ++candidate_line) {
+                        const auto candidate_name =
+                            TypeRendering::find_identifier(lines[candidate_line], emitted_type_name);
+                        if (!candidate_name)
+                            continue;
+                        declaration_line = candidate_line;
+                        declaration_name = candidate_name;
+                        break;
+                    }
+                    if (declaration_line && declaration_name)
+                        if (auto result = make_symbol("type", type->id, type->name, "name", *declaration_line,
+                                                      *declaration_name, *declaration_name + emitted_type_name.size());
                             !result.is_null())
                             return result;
                     if (type->kind == core::DataTypeKind::typedef_type) {
                         const auto target_name = context_.source_type_spelling(type->element_type);
-                        const auto target_position = TypeRendering::find_identifier(
-                            lines[declaration_line], target_name,
-                            declaration_name ? *declaration_name + type->name.size() : 0U);
-                        if (target_position)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", declaration_line,
+                        const auto target_position = declaration_line
+                                                         ? TypeRendering::find_identifier(
+                                                               lines[*declaration_line], target_name,
+                                                               declaration_name ? *declaration_name +
+                                                                                      emitted_type_name.size()
+                                                                                : 0U)
+                                                         : std::nullopt;
+                        if (target_position && declaration_line)
+                            if (auto result = make_symbol("type", type->id, type->name, "type", *declaration_line,
                                                           *target_position, *target_position + target_name.size(),
                                                           type->element_type, {}, type->comment);
                                 !result.is_null())
@@ -277,8 +291,9 @@ public:
                              ++candidate_line) {
                             const auto type_position =
                                 TypeRendering::find_identifier(lines[candidate_line], field_type_name);
+                            const auto emitted_field_name = TypeRendering::source_identifier(field.name);
                             const auto name_position = TypeRendering::find_identifier(
-                                lines[candidate_line], field.name,
+                                lines[candidate_line], emitted_field_name,
                                 type_position ? *type_position + field_type_name.size() : 0U);
                             if (!name_position)
                                 continue;
@@ -292,7 +307,8 @@ public:
                                     return result;
                             if (auto result =
                                     make_symbol("field", field.id, field.name, "name", candidate_line, *name_position,
-                                                *name_position + field.name.size(), field.type_id, {}, field.comment);
+                                                *name_position + emitted_field_name.size(), field.type_id, {},
+                                                field.comment);
                                 !result.is_null())
                                 return result;
                             if (type_position)
@@ -304,7 +320,8 @@ public:
                             // Resolve only the displayed decimal width; names, punctuation, and comments keep their own
                             // actions.
                             if (field.bit_size != 0) {
-                                const auto colon = lines[candidate_line].find(':', *name_position + field.name.size());
+                                const auto colon =
+                                    lines[candidate_line].find(':', *name_position + emitted_field_name.size());
                                 if (colon != std::string::npos) {
                                     const auto literal_start =
                                         lines[candidate_line].find_first_not_of(" \t", colon + 1);
@@ -331,8 +348,9 @@ public:
                     for (const auto& value : type->enum_values) {
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
+                            const auto emitted_value_name = TypeRendering::source_identifier(value.name);
                             const auto name_position =
-                                TypeRendering::find_identifier(lines[candidate_line], value.name);
+                                TypeRendering::find_identifier(lines[candidate_line], emitted_value_name);
                             if (!name_position)
                                 continue;
                             const auto comment_position = lines[candidate_line].find("//");
@@ -345,11 +363,13 @@ public:
                                     !result.is_null())
                                     return result;
                             if (auto result = make_symbol("enum-value", value.id, value.name, "name", candidate_line,
-                                                          *name_position, *name_position + value.name.size(), type->id,
+                                                          *name_position, *name_position + emitted_value_name.size(),
+                                                          type->id,
                                                           std::to_string(value.value), value.comment);
                                 !result.is_null())
                                 return result;
-                            const auto equals = lines[candidate_line].find('=', *name_position + value.name.size());
+                            const auto equals =
+                                lines[candidate_line].find('=', *name_position + emitted_value_name.size());
                             if (equals != std::string::npos) {
                                 const auto literal_start = lines[candidate_line].find_first_not_of(" \t", equals + 1);
                                 const auto literal_end = lines[candidate_line].find_first_of(", ", literal_start);
@@ -365,20 +385,37 @@ public:
                         }
                     }
                     if (type->function_signature) {
+                        const auto emitted_type_name = TypeRendering::source_name(*type);
                         std::string signature_line =
-                            "using " + type->name + " = " +
+                            "using " + emitted_type_name + " = " +
                             context_.source_type_spelling(type->function_signature->return_type) + "(*) (";
-                        const auto signature_line_number =
-                            marker_line + 1 + static_cast<std::int64_t>(type->function_signature->parameters.size());
-                        const auto& signature_source = lines[signature_line_number];
-                        const auto return_prefix = signature_source.find(" = ") + 3;
-                        const auto return_end = signature_source.find("(*)", return_prefix);
-                        if (return_prefix < signature_source.size() && return_end != std::string::npos)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", signature_line_number,
-                                                          return_prefix, return_end,
+                        std::optional<std::int64_t> signature_line_number;
+                        for (auto candidate_line = marker_line + 1; candidate_line < section_end; ++candidate_line) {
+                            const auto using_position = lines[candidate_line].find("using ");
+                            if (using_position == std::string::npos ||
+                                !TypeRendering::find_identifier(lines[candidate_line], emitted_type_name,
+                                                                using_position + 6U))
+                                continue;
+                            signature_line_number = candidate_line;
+                            break;
+                        }
+                        if (signature_line_number) {
+                            const auto& signature_source = lines[static_cast<std::size_t>(*signature_line_number)];
+                            const auto separator = signature_source.find(" = ");
+                            const auto return_prefix = separator == std::string::npos ? signature_source.size()
+                                                                                      : separator + 3U;
+                            const auto return_type_name =
+                                context_.source_type_spelling(type->function_signature->return_type);
+                            const auto return_position =
+                                TypeRendering::find_identifier(signature_source, return_type_name, return_prefix);
+                            if (return_position)
+                            if (auto result = make_symbol("type", type->id, type->name, "type", *signature_line_number,
+                                                          *return_position,
+                                                          *return_position + return_type_name.size(),
                                                           type->function_signature->return_type, {}, type->comment);
                                 !result.is_null())
                                 return result;
+                        }
                         for (std::size_t parameter_index = 0;
                              parameter_index < type->function_signature->parameters.size(); ++parameter_index) {
                             const auto& parameter = type->function_signature->parameters[parameter_index];
@@ -392,19 +429,22 @@ public:
                             if (signature_line.back() != '(')
                                 signature_line += ", ";
                             const auto start_character = signature_line.size();
-                            signature_line += context_.source_type_spelling(parameter.type_id) + " " + parameter.name;
+                            const auto emitted_parameter_name = TypeRendering::source_identifier(parameter.name);
+                            signature_line += context_.source_type_spelling(parameter.type_id) + " " +
+                                              emitted_parameter_name;
                             const auto name_position =
-                                TypeRendering::find_identifier(signature_line, parameter.name, start_character);
+                                TypeRendering::find_identifier(signature_line, emitted_parameter_name, start_character);
                             if (name_position)
                                 if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "name",
-                                                              signature_line_number, *name_position,
-                                                              *name_position + parameter.name.size(), parameter.type_id,
+                                                              *signature_line_number, *name_position,
+                                                              *name_position + emitted_parameter_name.size(),
+                                                              parameter.type_id,
                                                               {}, parameter.comment);
                                     !result.is_null())
                                     return result;
                             const auto parameter_type_name = context_.source_type_spelling(parameter.type_id);
                             if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "type",
-                                                          signature_line_number, start_character,
+                                                          *signature_line_number, start_character,
                                                           start_character + parameter_type_name.size(),
                                                           parameter.type_id, {}, parameter.comment);
                                 !result.is_null())

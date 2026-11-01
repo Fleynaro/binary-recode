@@ -18,6 +18,8 @@ struct GeneratedSourceTextContext final {
     std::vector<core::DataTypeFileBinding> data_type_files;
     /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
     std::unordered_map<std::string, std::string> type_file_paths_by_id;
+    /// Cross-header dependencies omitted to break include cycles, keyed by owning header then dependency header.
+    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_type_file_dependencies;
     /// Callback that resolves a data-type identity to a descriptor borrowed from the active query snapshot.
     /// Returned pointers stay valid only while the snapshot or renderer-owned lookup cache remains alive.
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
@@ -29,6 +31,12 @@ struct GeneratedSourceTextContext final {
     std::function<std::optional<std::string>(std::string_view)> find_type_file_path;
     /// Callback that identifies selected string data by address so it stays a literal instead of a global declaration.
     std::function<bool(std::string_view, std::uint64_t)> is_string_data_at_address;
+};
+
+/// Bounded render-time plan for cross-header dependencies in strongly connected type-header components.
+struct GeneratedTypeFileDependencyPlan final {
+    /// Real dependency edges omitted to give each cyclic component a deterministic acyclic include order.
+    std::unordered_map<std::string, std::unordered_set<std::string>> omitted_dependencies;
 };
 
 /// Produces deterministic C++ text for canonical type files and generated global declarations.
@@ -48,6 +56,181 @@ public:
             for (const auto& type_id : binding.type_ids)
                 paths.try_emplace(type_id, binding.relative_path);
         return paths;
+    }
+
+    /// Finds a deterministic subset of real cross-header edges to omit so every generated type include graph is a DAG.
+    /// Only selected edges inside cyclic components are omitted; fields that require their definitions are rendered as
+    /// layout-preserving byte storage. The plan retains O(headers + dependency edges) data, including for large cycles.
+    /// @param bindings Canonical type-file bindings for the generated project headers.
+    /// @param types The selected type closure represented by those bindings.
+    /// @return Owning header to dependency headers whose includes would close a cycle.
+    [[nodiscard]] static GeneratedTypeFileDependencyPlan
+    index_cyclic_type_file_dependencies(std::span<const core::DataTypeFileBinding> bindings,
+                                        std::span<const core::DataTypeDescriptor> types) {
+        const auto paths_by_id = index_type_file_paths(bindings);
+        return index_cyclic_type_file_dependencies(bindings, types, paths_by_id);
+    }
+
+    /// Reuses the path index already prepared by a shared-header rendering pass.
+    /// @param bindings Canonical type-file bindings for generated project headers.
+    /// @param types The selected type closure represented by those bindings.
+    /// @param paths_by_id Existing stable type identity to header-path index.
+    /// @return Owning header to the small set of dependency edges omitted to break cycles.
+    [[nodiscard]] static GeneratedTypeFileDependencyPlan
+    index_cyclic_type_file_dependencies(
+        std::span<const core::DataTypeFileBinding> bindings, std::span<const core::DataTypeDescriptor> types,
+        const std::unordered_map<std::string, std::string>& paths_by_id) {
+        std::vector<std::string> file_paths;
+        file_paths.reserve(bindings.size());
+        for (const auto& binding : bindings)
+            if (!binding.relative_path.empty())
+                file_paths.push_back(std::filesystem::path{binding.relative_path}.generic_string());
+        std::ranges::sort(file_paths);
+        const auto unique_paths = std::ranges::unique(file_paths);
+        file_paths.erase(unique_paths.begin(), unique_paths.end());
+        std::unordered_map<std::string, std::size_t> file_indices;
+        file_indices.reserve(file_paths.size());
+        for (std::size_t index{}; index < file_paths.size(); ++index)
+            file_indices.emplace(file_paths[index], index);
+
+        std::unordered_map<std::string, const core::DataTypeDescriptor*> types_by_id;
+        types_by_id.reserve(types.size());
+        for (const auto& type : types)
+            types_by_id.try_emplace(type.id, std::addressof(type));
+
+        std::vector<std::vector<std::size_t>> dependencies(file_paths.size());
+        for (const auto& binding : bindings) {
+            if (binding.relative_path.empty())
+                continue;
+            const auto owner_key = std::filesystem::path{binding.relative_path}.generic_string();
+            const auto owner = file_indices.find(owner_key);
+            if (owner == file_indices.end())
+                continue;
+            for (const auto& type_id : binding.type_ids) {
+                const auto owner_type = types_by_id.find(type_id);
+                if (owner_type == types_by_id.end() || owner_type->second->kind == core::DataTypeKind::pointer ||
+                    owner_type->second->kind == core::DataTypeKind::array)
+                    continue;
+                const auto& type = *owner_type->second;
+                std::set<std::pair<std::string, bool>> visited;
+                const std::function<void(std::string_view, bool)> add_dependency = [&](std::string_view id,
+                                                                                        bool by_value) {
+                    const auto found = types_by_id.find(std::string{id});
+                    if (found == types_by_id.end())
+                        return;
+                    const auto& dependency = *found->second;
+                    if (!visited.emplace(dependency.id, by_value).second)
+                        return;
+                    if (dependency.kind == core::DataTypeKind::pointer) {
+                        const auto target = types_by_id.find(dependency.element_type);
+                        add_dependency(dependency.element_type,
+                                       target != types_by_id.end() &&
+                                               target->second->kind == core::DataTypeKind::array);
+                        return;
+                    }
+                    if (dependency.kind == core::DataTypeKind::array) {
+                        add_dependency(dependency.element_type, true);
+                        return;
+                    }
+                    const bool aggregate = dependency.kind == core::DataTypeKind::structure ||
+                                           dependency.kind == core::DataTypeKind::union_type ||
+                                           dependency.kind == core::DataTypeKind::enumeration;
+                    if (!by_value && aggregate)
+                        return;
+                    const auto dependency_path = paths_by_id.find(dependency.id);
+                    if (dependency_path == paths_by_id.end())
+                        return;
+                    const auto dependency_key = std::filesystem::path{dependency_path->second}.generic_string();
+                    const auto target = file_indices.find(dependency_key);
+                    if (target != file_indices.end() && target->second != owner->second) {
+                        dependencies[owner->second].push_back(target->second);
+                    }
+                };
+
+                if (!type.element_type.empty())
+                    add_dependency(type.element_type, true);
+                for (const auto& field : type.fields)
+                    add_dependency(field.type_id, true);
+                if (type.function_signature) {
+                    add_dependency(type.function_signature->return_type, true);
+                    for (const auto& parameter : type.function_signature->parameters)
+                        add_dependency(parameter.type_id, true);
+                }
+            }
+        }
+        std::vector<std::vector<std::size_t>> reverse_dependencies(file_paths.size());
+        for (std::size_t owner{}; owner < file_paths.size(); ++owner) {
+            auto& targets = dependencies[owner];
+            std::ranges::sort(targets);
+            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+            for (const auto target : targets)
+                reverse_dependencies[target].push_back(owner);
+        }
+
+        // Use iterative Kosaraju passes so even a very large imported type catalog cannot exhaust the C++ stack.
+        std::vector<bool> visited(file_paths.size());
+        std::vector<std::size_t> finish_order;
+        finish_order.reserve(file_paths.size());
+        std::vector<std::pair<std::size_t, std::size_t>> traversal;
+        for (std::size_t root{}; root < file_paths.size(); ++root) {
+            if (visited[root])
+                continue;
+            visited[root] = true;
+            traversal.emplace_back(root, 0U);
+            while (!traversal.empty()) {
+                auto& [owner, next_dependency] = traversal.back();
+                if (next_dependency < dependencies[owner].size()) {
+                    const auto target = dependencies[owner][next_dependency++];
+                    if (!visited[target]) {
+                        visited[target] = true;
+                        traversal.emplace_back(target, 0U);
+                    }
+                    continue;
+                }
+                finish_order.push_back(owner);
+                traversal.pop_back();
+            }
+        }
+
+        std::ranges::fill(visited, false);
+        GeneratedTypeFileDependencyPlan plan;
+        std::vector<std::size_t> component;
+        std::vector<std::size_t> pending;
+        std::vector<std::size_t> component_by_file(file_paths.size(), file_paths.size());
+        std::size_t component_id{};
+        for (auto position = finish_order.rbegin(); position != finish_order.rend(); ++position) {
+            const auto root = *position;
+            if (visited[root])
+                continue;
+            component.clear();
+            pending.push_back(root);
+            visited[root] = true;
+            while (!pending.empty()) {
+                const auto owner = pending.back();
+                pending.pop_back();
+                component.push_back(owner);
+                for (const auto target : reverse_dependencies[owner])
+                    if (!visited[target]) {
+                        visited[target] = true;
+                        pending.push_back(target);
+                    }
+            }
+            const bool self_cycle = component.size() == 1U &&
+                                    std::ranges::find(dependencies[root], root) != dependencies[root].end();
+            if (component.size() == 1U && !self_cycle)
+                continue;
+            for (const auto member : component)
+                component_by_file[member] = component_id;
+            ++component_id;
+        }
+        // Keep only edges from a path to a later path out of each cyclic component. Retained edges point strictly
+        // toward earlier paths, so the include graph is acyclic without expanding a cycle into every member header.
+        for (std::size_t owner{}; owner < dependencies.size(); ++owner)
+            if (component_by_file[owner] != file_paths.size())
+                for (const auto target : dependencies[owner])
+                    if (component_by_file[target] == component_by_file[owner] && target > owner)
+                        plan.omitted_dependencies[file_paths[owner]].emplace(file_paths[target]);
+        return plan;
     }
 
     /// Resolves a type's generated header in constant time, with a small-fixture fallback for direct builder callers.
@@ -85,32 +268,59 @@ public:
             return value;
         };
         std::set<std::string> dependencies;
-        /// Resolves wrapper types recursively so only emitted declarations become header dependencies.
-        const std::function<void(std::string_view)> add_dependency = [&](std::string_view id) {
-            const auto type = context.find_type(id);
-            if (!type)
+        std::set<std::string> include_dependencies;
+        /// Collects direct type dependencies while keeping pointer-only aggregate edges as forward declarations.
+        /// Typedefs and function aliases still need their headers even when reached through a pointer wrapper.
+        std::set<std::pair<std::string, bool>> visited_dependencies;
+        const std::function<void(std::string_view, bool)> add_dependency = [&](std::string_view id, bool by_value) {
+            const auto* type = context.find_type(id);
+            if (!type || !visited_dependencies.emplace(type->id, by_value).second)
                 return;
-            if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
-                add_dependency(type->element_type);
+            if (type->kind == core::DataTypeKind::pointer) {
+                const auto* target = context.find_type(type->element_type);
+                // A pointer to an array still requires its element object type to be complete.
+                add_dependency(type->element_type, target && target->kind == core::DataTypeKind::array);
+                return;
+            }
+            if (type->kind == core::DataTypeKind::array) {
+                add_dependency(type->element_type, true);
                 return;
             }
             dependencies.insert(type->id);
+            const bool aggregate = type->kind == core::DataTypeKind::structure ||
+                                   type->kind == core::DataTypeKind::union_type ||
+                                   type->kind == core::DataTypeKind::enumeration;
+            if (by_value || !aggregate)
+                include_dependencies.insert(type->id);
         };
         for (const auto& type : types) {
             if (!type.element_type.empty())
-                add_dependency(type.element_type);
+                add_dependency(type.element_type, true);
             for (const auto& field : type.fields)
-                add_dependency(field.type_id);
+                add_dependency(field.type_id, true);
             if (type.function_signature) {
-                add_dependency(type.function_signature->return_type);
+                add_dependency(type.function_signature->return_type, true);
                 for (const auto& parameter : type.function_signature->parameters)
-                    add_dependency(parameter.type_id);
+                    add_dependency(parameter.type_id, true);
             }
         }
 
         std::map<std::string, const core::DataTypeDescriptor*> declarations_by_id;
         for (const auto& type : types)
             declarations_by_id.emplace(type.id, &type);
+        const auto current_path = std::filesystem::path{relative_path}.generic_string();
+        const auto dependency_is_omitted = [&](std::string_view dependency_path) {
+            const auto owner = context.omitted_type_file_dependencies.find(current_path);
+            return owner != context.omitted_type_file_dependencies.end() &&
+                   owner->second.contains(std::filesystem::path{dependency_path}.generic_string());
+        };
+        const auto declaration_available = [&](std::string_view type_id) {
+            if (declarations_by_id.contains(std::string{type_id}))
+                return true;
+            const auto path = type_file_path(context, type_id);
+            return path && std::filesystem::path{*path}.generic_string() != current_path &&
+                   !dependency_is_omitted(*path);
+        };
         std::map<std::string, std::uint8_t> visit_state;
         std::vector<const core::DataTypeDescriptor*> ordered_types;
         /// Orders by-value dependencies before their users; pointer cycles remain legal because all aggregates are
@@ -121,28 +331,42 @@ public:
                 return;
             visit_state[type.id] = 1U;
             std::set<std::string> direct_dependencies;
-            /// Adds named definitions required to spell one field, retaining indirection as a forward-declaration edge.
-            const std::function<void(std::string_view)> add_definition_dependency = [&](std::string_view id) {
+            /// Orders named aliases and by-value aggregates while leaving pointer-only aggregate edges to the
+            /// forward declarations emitted before includes.
+            std::set<std::pair<std::string, bool>> inspected_dependencies;
+            std::function<void(std::string_view, bool)> add_definition_dependency;
+            add_definition_dependency = [&](std::string_view id, bool indirect) {
                 const auto dependency = context.find_type(id);
                 if (!dependency)
                     return;
-                if (dependency->kind == core::DataTypeKind::pointer)
+                if (!inspected_dependencies.emplace(dependency->id, indirect).second)
                     return;
-                if (dependency->kind == core::DataTypeKind::array) {
-                    add_definition_dependency(dependency->element_type);
+                if (dependency->kind == core::DataTypeKind::pointer) {
+                    const auto target = context.find_type(dependency->element_type);
+                    // A pointer to a fixed-size array still requires its complete element type.
+                    add_definition_dependency(dependency->element_type,
+                                              target && target->kind == core::DataTypeKind::array ? indirect : true);
                     return;
                 }
-                if (dependency->id != type.id && declarations_by_id.contains(dependency->id))
+                if (dependency->kind == core::DataTypeKind::array) {
+                    add_definition_dependency(dependency->element_type, indirect);
+                    return;
+                }
+                const bool aggregate = dependency->kind == core::DataTypeKind::structure ||
+                                       dependency->kind == core::DataTypeKind::union_type ||
+                                       dependency->kind == core::DataTypeKind::enumeration;
+                if ((!aggregate || !indirect) && dependency->id != type.id &&
+                    declarations_by_id.contains(dependency->id))
                     direct_dependencies.insert(dependency->id);
             };
             if (!type.element_type.empty())
-                add_definition_dependency(type.element_type);
+                add_definition_dependency(type.element_type, false);
             for (const auto& field : type.fields)
-                add_definition_dependency(field.type_id);
+                add_definition_dependency(field.type_id, false);
             if (type.function_signature) {
-                add_definition_dependency(type.function_signature->return_type);
+                add_definition_dependency(type.function_signature->return_type, true);
                 for (const auto& parameter : type.function_signature->parameters)
-                    add_definition_dependency(parameter.type_id);
+                    add_definition_dependency(parameter.type_id, true);
             }
             for (const auto& dependency_id : direct_dependencies) {
                 const auto dependency = declarations_by_id.find(dependency_id);
@@ -161,6 +385,10 @@ public:
         });
         for (const auto* type : stable_input_order)
             visit_type(visit_type, *type);
+        std::unordered_map<std::string, std::size_t> local_definition_order;
+        local_definition_order.reserve(ordered_types.size());
+        for (std::size_t index{}; index < ordered_types.size(); ++index)
+            local_definition_order.try_emplace(ordered_types[index]->id, index);
 
         /// Opens every namespace component so nested definitions also work when their parent has no prior declaration.
         const auto open_namespace = [](std::string_view qualified_namespace) {
@@ -169,8 +397,7 @@ public:
             while (begin < qualified_namespace.size()) {
                 const auto separator = qualified_namespace.find("::", begin);
                 const auto end = separator == std::string_view::npos ? qualified_namespace.size() : separator;
-                result += "namespace " + TypeRendering::source_identifier(qualified_namespace.substr(begin, end - begin)) +
-                          " {\n";
+                result += "namespace " + std::string{qualified_namespace.substr(begin, end - begin)} + " {\n";
                 if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
@@ -197,12 +424,25 @@ public:
 
         std::string result =
             "// Generated by ReCode C++23 type projection.\n#pragma once\n\n#include <cstddef>\n#include <cstdint>\n";
+        result += "// Define RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT to enable recovered ABI layout assertions.\n";
         // These declarations let independently generated headers refer to one another through pointers without
         // requiring a complete object layout at include time.
-        for (const auto* type : ordered_types) {
-            if (type->kind != core::DataTypeKind::structure && type->kind != core::DataTypeKind::union_type &&
-                type->kind != core::DataTypeKind::enumeration)
-                continue;
+        std::map<std::string, const core::DataTypeDescriptor*, std::less<>> forward_declarations;
+        const auto add_forward_declaration = [&](const core::DataTypeDescriptor& type) {
+            if (type.kind != core::DataTypeKind::structure && type.kind != core::DataTypeKind::union_type &&
+                type.kind != core::DataTypeKind::enumeration)
+                return;
+            const auto type_namespace = TypeRendering::source_namespace_name(type.namespace_name);
+            const auto type_name = TypeRendering::source_name(type);
+            const auto key = type_namespace.empty() ? type_name : type_namespace + "::" + type_name;
+            forward_declarations.try_emplace(key, std::addressof(type));
+        };
+        for (const auto* type : ordered_types)
+            add_forward_declaration(*type);
+        for (const auto& dependency_id : dependencies)
+            if (const auto* type = context.find_type(dependency_id))
+                add_forward_declaration(*type);
+        for (const auto& [unused, type] : forward_declarations) {
             const auto type_namespace = TypeRendering::source_namespace_name(type->namespace_name);
             const auto type_name = TypeRendering::source_name(*type);
             if (!type_namespace.empty())
@@ -220,14 +460,17 @@ public:
                 result += close_namespace(type_namespace);
         }
         std::set<std::string> include_paths;
-        for (const auto& dependency_id : dependencies)
-            if (const auto path = type_file_path(context, dependency_id); path && *path != relative_path)
-                include_paths.emplace(std::filesystem::path(*path).generic_string());
+        for (const auto& dependency_id : include_dependencies)
+            if (const auto path = type_file_path(context, dependency_id); path &&
+                std::filesystem::path{*path}.generic_string() != current_path && !dependency_is_omitted(*path))
+                include_paths.emplace(std::filesystem::path{*path}.generic_string());
         for (const auto& include_path : include_paths)
             result += "\n#include \"" + include_path + "\"";
         result += "\n\n";
         std::set<std::string> emitted_source_declarations;
-        for (const auto* type_pointer : ordered_types) {
+        for (std::size_t current_definition_order{}; current_definition_order < ordered_types.size();
+             ++current_definition_order) {
+            const auto* type_pointer = ordered_types[current_definition_order];
             const auto& type = *type_pointer;
             if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array) {
                 // Pointer and array descriptors are real Ghidra catalog entries, but C++ expresses them as declarators;
@@ -239,17 +482,27 @@ public:
                           ".\n// </recode-type>\n\n";
                 continue;
             }
-            const auto type_namespace = TypeRendering::source_namespace_name(type.namespace_name);
+            const bool global_function_type = type.kind == core::DataTypeKind::function_definition &&
+                                              type.source_archive && *type.source_archive == "ghidra.gzf";
+            const auto type_namespace = global_function_type ? std::string{}
+                                                               : TypeRendering::source_namespace_name(type.namespace_name);
             const auto type_name = TypeRendering::source_name(type);
             const auto declaration_key = type_namespace.empty() ? type_name : type_namespace + "::" + type_name;
             if (!emitted_source_declarations.emplace(declaration_key).second)
                 continue;
-            // `bool` is a C++ built-in; emitting `using bool = bool` would make the whole imported header ill-formed.
-            if (type.kind == core::DataTypeKind::boolean && type_name == "bool")
+            // These spellings are intrinsic C++ types; redeclaring any as a using-alias is ill-formed.
+            if (type_name == "bool" || type_name == "float" || type_name == "double" || type_name == "wchar_t" ||
+                type_name == "char8_t" || type_name == "char16_t" || type_name == "char32_t")
                 continue;
             if (!type.comment.empty())
                 result += "// " + comment(type.comment) + "\n";
             result += "// <recode-type id=\"" + type.id + "\">\n";
+            if (type.function_signature)
+                for (const auto& parameter : type.function_signature->parameters)
+                    result += "// Parameter " + comment(parameter.name) + ": " +
+                              (parameter.comment.empty() ? "No comment" : comment(parameter.comment)) + "\n";
+            const auto declaration_guard = TypeRendering::source_identity_macro(type.id);
+            result += "#ifndef " + declaration_guard + "\n#define " + declaration_guard + "\n";
             // Namespace blocks keep the declaration identifier itself valid C++ while preserving its PDB scope.
             if (!type_namespace.empty())
                 result += open_namespace(type_namespace);
@@ -272,8 +525,19 @@ public:
                     });
                     // Synthetic byte arrays fill exact gaps without entering the persisted type descriptor.
                     std::set<std::string> occupied_names;
-                    for (const auto* field : ordered_fields)
-                        occupied_names.insert(field->name);
+                    std::map<const core::DataTypeField*, std::string> emitted_field_names;
+                    for (const auto* field : ordered_fields) {
+                        const auto base_name = TypeRendering::source_identifier(field->name);
+                        auto emitted_name = base_name;
+                        std::size_t suffix{};
+                        while (!occupied_names.insert(emitted_name).second)
+                            emitted_name = base_name + "_recode_field_" + std::to_string(field->ordinal) +
+                                           "_" + std::to_string(++suffix);
+                        emitted_field_names.emplace(field, std::move(emitted_name));
+                    }
+                    const auto emitted_field_name = [&](const core::DataTypeField* field) -> const std::string& {
+                        return emitted_field_names.at(field);
+                    };
                     std::size_t padding_index = 0;
                     /// Selects a deterministic synthetic field name that cannot collide with a real member.
                     const auto next_padding_name = [&]() {
@@ -292,84 +556,256 @@ public:
                         result += "    std::uint8_t " + name + "[" + std::to_string(length) + "]; // " +
                                   std::string{reason} + " (synthetic)\n";
                     };
-                    std::uint64_t cursor = 0;
-                    std::size_t index = 0;
-                    while (index < ordered_fields.size()) {
-                        const auto* field = ordered_fields[index];
-                        if (is_structure && field->offset > cursor) {
-                            emit_padding(static_cast<std::uint64_t>(field->offset) - cursor, "layout gap");
-                            cursor = field->offset;
+                    bool layout_assertions_valid = true;
+                    /// Detects field types that cannot have an object member in C++, including direct `void` and
+                    /// flexible arrays. Pointers remain valid even when their pointee is incomplete.
+                    const auto invalid_by_value_type = [&](const auto& self, std::string_view id,
+                                                           std::set<std::string>& active) -> bool {
+                        const auto* field_type = context.find_type(id);
+                        if (!field_type || !active.emplace(field_type->id).second)
+                            return true;
+                        const bool has_declaration = declaration_available(field_type->id);
+                        bool invalid = false;
+                        if (field_type->kind == core::DataTypeKind::pointer) {
+                            const auto* target = context.find_type(field_type->element_type);
+                            if (target && target->kind == core::DataTypeKind::array)
+                                invalid = self(self, target->id, active);
+                            else if (target &&
+                                     (target->kind == core::DataTypeKind::typedef_type ||
+                                      target->kind == core::DataTypeKind::unknown ||
+                                      target->kind == core::DataTypeKind::function_definition))
+                                invalid = !declaration_available(target->id);
+                        } else if (field_type->kind == core::DataTypeKind::array)
+                            invalid = field_type->element_count == 0U || self(self, field_type->element_type, active);
+                        else if (field_type->kind == core::DataTypeKind::typedef_type)
+                            invalid = !has_declaration || self(self, field_type->element_type, active);
+                        else if (field_type->kind == core::DataTypeKind::structure ||
+                                 field_type->kind == core::DataTypeKind::union_type ||
+                                 field_type->kind == core::DataTypeKind::enumeration) {
+                            const auto local_definition = local_definition_order.find(field_type->id);
+                            invalid = !has_declaration ||
+                                      (local_definition != local_definition_order.end() &&
+                                       local_definition->second >= current_definition_order);
                         }
-                        if (is_structure && field->bit_size != 0) {
-                            const auto storage_offset = field->offset;
-                            const auto storage_length = field->length;
-                            const auto storage_type = field->type_id;
-                            std::vector<const core::DataTypeField*> storage_fields;
-                            do {
-                                storage_fields.push_back(ordered_fields[index]);
-                                ++index;
-                            } while (index < ordered_fields.size() && ordered_fields[index]->bit_size != 0 &&
-                                     ordered_fields[index]->offset == storage_offset &&
-                                     ordered_fields[index]->length == storage_length &&
-                                     ordered_fields[index]->type_id == storage_type);
-                            std::ranges::stable_sort(storage_fields, [](const auto* left, const auto* right) {
-                                return left->bit_offset < right->bit_offset ||
-                                       (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
-                            });
-                            std::uint64_t bit_cursor = 0;
-                            for (const auto* bit_field : storage_fields) {
-                                const auto referenced = context.find_type(bit_field->type_id);
-                                const auto field_type =
-                                    referenced ? context.source_type_spelling(bit_field->type_id) : std::string{"void"};
-                                if (bit_field->bit_offset > bit_cursor)
-                                    result +=
-                                        "    " + field_type + " : " +
-                                        std::to_string(static_cast<std::uint64_t>(bit_field->bit_offset) - bit_cursor) +
-                                        "; // synthetic bit padding\n";
-                                result += "    " + field_type + " " + bit_field->name + " : " +
-                                          std::to_string(bit_field->bit_size) + "; // offset " +
-                                          std::to_string(bit_field->offset) + " | bit offset " +
-                                          std::to_string(bit_field->bit_offset) + " | " +
-                                          (bit_field->comment.empty() ? "No comment" : comment(bit_field->comment)) +
-                                          "\n";
-                                bit_cursor = static_cast<std::uint64_t>(bit_field->bit_offset) + bit_field->bit_size;
+                        else if (field_type->kind == core::DataTypeKind::unknown ||
+                                 field_type->kind == core::DataTypeKind::function_definition)
+                            invalid = !has_declaration;
+                        else
+                            invalid = field_type->kind == core::DataTypeKind::void_type;
+                        active.erase(field_type->id);
+                        return invalid;
+                    };
+                    const auto member_declaration = [&](const core::DataTypeField* field) {
+                        std::set<std::string> active;
+                        const auto* field_type = context.find_type(field->type_id);
+                        const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
+                        if (field->length == 0U)
+                            layout_assertions_valid = false;
+                        if (field_type && field->length != 0U && field_type->size > field->length)
+                            layout_assertions_valid = false;
+                        const auto& field_name = emitted_field_name(field);
+                        if (invalid_type) {
+                            // Preserve the archived byte extent when a partially recovered type cannot be represented
+                            // as a C++ object, rather than emitting invalid forms such as `void member;`.
+                            // The archived alignment may rely on the unavailable dependency, so do not assert a
+                            // recovered field layout against a fallback representation.
+                            layout_assertions_valid = false;
+                            const auto storage_length = std::max<std::uint32_t>(1U, field->length);
+                            return "std::uint8_t " + field_name + "[" + std::to_string(storage_length) + "]";
+                        }
+                        return context.source_type_declaration(field->type_id, field_name);
+                    };
+                    const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent) {
+                        const auto declaration = member_declaration(field);
+                        const auto* field_type = context.find_type(field->type_id);
+                        std::set<std::string> active;
+                        const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
+                        if (!invalid_type && field->length != 0U) {
+                            result += std::string{indent} + "union {\n" + std::string{indent} + "    " + declaration +
+                                      ";\n" + std::string{indent} + "    std::uint8_t " + next_padding_name() + "[" +
+                                      std::to_string(field->length) + "];\n" + std::string{indent} + "};\n";
+                            if (field_type && field_type->size > field->length)
+                                layout_assertions_valid = false;
+                        } else {
+                            result += std::string{indent} + declaration + "; // offset " +
+                                      std::to_string(field->offset) + " | " +
+                                      (field->comment.empty() ? "No comment" : comment(field->comment)) + "\n";
+                        }
+                    };
+                    const auto emit_bitfield_storage = [&](std::span<const core::DataTypeField* const> bit_fields,
+                                                           std::string_view indent) {
+                        std::uint64_t storage_length{};
+                        for (const auto* bit_field : bit_fields)
+                            storage_length = std::max<std::uint64_t>(storage_length, bit_field->length);
+                        if (storage_length == 0U) {
+                            storage_length = 1U;
+                            layout_assertions_valid = false;
+                        }
+                        if (storage_length != 1U && storage_length != 2U && storage_length != 4U && storage_length != 8U)
+                            layout_assertions_valid = false;
+                        const auto storage_bits = std::min<std::uint64_t>(64U, storage_length * 8U);
+                        const auto storage_width = storage_bits <= 8U ? 8U : storage_bits <= 16U ? 16U
+                                                         : storage_bits <= 32U ? 32U : 64U;
+                        std::vector<const core::DataTypeField*> ordered_bit_fields(bit_fields.begin(), bit_fields.end());
+                        std::ranges::stable_sort(ordered_bit_fields, [](const auto* left, const auto* right) {
+                            return left->bit_offset < right->bit_offset ||
+                                   (left->bit_offset == right->bit_offset && left->ordinal < right->ordinal);
+                        });
+                        result += std::string{indent} + "union {\n" + std::string{indent} + "    struct {\n";
+                        std::uint64_t bit_cursor{};
+                        const auto storage_type = "std::uint" + std::to_string(storage_width) + "_t";
+                        for (const auto* bit_field : ordered_bit_fields) {
+                            const auto bit_offset = static_cast<std::uint64_t>(bit_field->bit_offset);
+                            const auto bit_size = static_cast<std::uint64_t>(bit_field->bit_size);
+                            if (bit_offset < bit_cursor || bit_size == 0U || bit_size > storage_bits ||
+                                bit_offset + bit_size > storage_bits) {
+                                layout_assertions_valid = false;
+                                result += std::string{indent} + "        " + storage_type + " " +
+                                          emitted_field_name(bit_field) + "; // unsupported bit-field layout\n";
+                                continue;
                             }
-                            cursor = std::max(cursor, static_cast<std::uint64_t>(storage_offset) + storage_length);
-                            continue;
+                            if (bit_offset > bit_cursor)
+                                result += std::string{indent} + "        " + storage_type + " : " +
+                                          std::to_string(bit_offset - bit_cursor) + "; // synthetic bit padding\n";
+                            result += std::string{indent} + "        " + storage_type + " " +
+                                      emitted_field_name(bit_field) + " : " + std::to_string(bit_size) +
+                                      "; // offset " + std::to_string(bit_field->offset) + " | bit offset " +
+                                      std::to_string(bit_field->bit_offset) + " | " +
+                                      (bit_field->comment.empty() ? "No comment" : comment(bit_field->comment)) +
+                                      "\n";
+                            bit_cursor = bit_offset + bit_size;
                         }
-                        const auto referenced = context.find_type(field->type_id);
-                        const auto field_declaration =
-                            referenced ? context.source_type_declaration(field->type_id, field->name)
-                                       : "void " + field->name;
-                        result += "    " + field_declaration + "; // offset " + std::to_string(field->offset) + " | " +
-                                  (field->comment.empty() ? "No comment" : comment(field->comment)) + "\n";
+                        result += std::string{indent} + "    };\n" + std::string{indent} + "    std::uint8_t " +
+                                  next_padding_name() + "[" + std::to_string(storage_length) + "];\n" +
+                                  std::string{indent} + "};\n";
+                    };
+
+                    std::uint64_t cursor = 0U;
+                    std::size_t index = 0U;
+                    while (index < ordered_fields.size()) {
+                        const auto component_start = static_cast<std::uint64_t>(ordered_fields[index]->offset);
+                        std::uint64_t component_end =
+                            component_start + std::max<std::uint64_t>(1U, ordered_fields[index]->length);
+                        std::size_t component_limit = index + 1U;
+                        while (component_limit < ordered_fields.size() &&
+                               ordered_fields[component_limit]->offset < component_end) {
+                            component_end = std::max(
+                                component_end, static_cast<std::uint64_t>(ordered_fields[component_limit]->offset) +
+                                                  std::max<std::uint64_t>(1U, ordered_fields[component_limit]->length));
+                            ++component_limit;
+                        }
+                        if (is_structure && component_end > type.size)
+                            layout_assertions_valid = false;
+                        std::vector<const core::DataTypeField*> bit_fields;
+                        std::vector<const core::DataTypeField*> ordinary_fields;
+                        for (auto member = index; member < component_limit; ++member) {
+                            const auto* candidate = ordered_fields[member];
+                            (candidate->bit_size != 0U ? bit_fields : ordinary_fields).push_back(candidate);
+                        }
+                        if (is_structure && component_start > cursor) {
+                            emit_padding(component_start - cursor, "layout gap");
+                            cursor = component_start;
+                        }
+                        const bool overlapping = component_limit - index > 1U;
+                        if (is_structure && overlapping)
+                            result += "    union {\n";
+                        const auto branch_indent = is_structure && overlapping ? std::string_view{"        "}
+                                                                               : std::string_view{"    "};
+                        if (is_structure && overlapping) {
+                            std::map<std::uint32_t, std::vector<const core::DataTypeField*>> bit_groups;
+                            for (const auto* bit_field : bit_fields)
+                                bit_groups[bit_field->offset].push_back(bit_field);
+                            for (const auto& [offset, fields_at_offset] : bit_groups) {
+                                result += std::string{branch_indent} + "struct {\n";
+                                if (offset > component_start)
+                                    result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
+                                              "[" + std::to_string(offset - component_start) + "];\n";
+                                emit_bitfield_storage(fields_at_offset, std::string{branch_indent} + "    ");
+                                result += std::string{branch_indent} + "};\n";
+                            }
+                            for (const auto* ordinary_field : ordinary_fields) {
+                                result += std::string{branch_indent} + "struct {\n";
+                                if (ordinary_field->offset > component_start)
+                                    result += std::string{branch_indent} + "    std::uint8_t " + next_padding_name() +
+                                              "[" + std::to_string(ordinary_field->offset - component_start) +
+                                              "];\n";
+                                emit_member_storage(ordinary_field, std::string{branch_indent} + "    ");
+                                result += std::string{branch_indent} + "};\n";
+                            }
+                            result += "    };\n";
+                        } else if (is_structure && !bit_fields.empty()) {
+                            emit_bitfield_storage(bit_fields, branch_indent);
+                        } else if (!bit_fields.empty()) {
+                            std::map<std::uint32_t, std::vector<const core::DataTypeField*>> bit_groups;
+                            for (const auto* bit_field : bit_fields)
+                                bit_groups[bit_field->offset].push_back(bit_field);
+                            for (const auto& [offset, fields_at_offset] : bit_groups) {
+                                if (offset != 0U) {
+                                    result += "    struct {\n";
+                                    const auto padding_name = next_padding_name();
+                                    result += "        std::uint8_t " + padding_name + "[" +
+                                              std::to_string(offset) + "]; // union bit-field offset (synthetic)\n";
+                                    emit_bitfield_storage(fields_at_offset, "        ");
+                                    result += "    };\n";
+                                } else {
+                                    emit_bitfield_storage(fields_at_offset, "    ");
+                                }
+                            }
+                        }
+                        if (!is_structure) {
+                            for (const auto* ordinary_field : ordinary_fields) {
+                                if (ordinary_field->offset != 0U) {
+                                    result += "    struct {\n";
+                                    const auto padding_name = next_padding_name();
+                                    result += "        std::uint8_t " + padding_name + "[" +
+                                              std::to_string(ordinary_field->offset) +
+                                              "]; // union member offset (synthetic)\n";
+                                    emit_member_storage(ordinary_field, "        ");
+                                    result += "    };\n";
+                                } else {
+                                    emit_member_storage(ordinary_field, "    ");
+                                }
+                                if (ordinary_field->length == 0U ||
+                                    static_cast<std::uint64_t>(ordinary_field->offset) + ordinary_field->length >
+                                        type.size)
+                                    layout_assertions_valid = false;
+                            }
+                        }
+                        if (is_structure && !overlapping)
+                            for (const auto* ordinary_field : ordinary_fields)
+                                emit_member_storage(ordinary_field, branch_indent);
                         if (is_structure)
-                            cursor = std::max(cursor, static_cast<std::uint64_t>(field->offset) + field->length);
-                        ++index;
+                            cursor = std::max(cursor, component_end);
+                        index = component_limit;
                     }
                     if (is_structure && type.size > cursor)
                         emit_padding(static_cast<std::uint64_t>(type.size) - cursor, "trailing layout gap");
                     if (!is_structure) {
-                        std::uint64_t largest_member = 0;
-                        for (const auto* field : ordered_fields)
-                            largest_member = std::max<std::uint64_t>(largest_member, field->length);
-                        if (type.size > largest_member)
+                        if (type.size != 0U)
                             // Union members overlap at byte zero, so a backing byte-array member must span the
-                            // complete declared extent rather than only the difference from the largest field.
+                            // complete declared extent even when every recovered member is smaller.
                             emit_padding(type.size, "union storage extent");
                     }
                     result += "};\n#pragma pack(pop)\n";
-                    if (type.size != 0)
-                        result += "static_assert(sizeof(" + type_name + ") == " + std::to_string(type.size) +
-                                  ", \"ReCode type size mismatch: " + type_name + "\");\n";
-                    if (type.alignment != 0)
-                        result += "static_assert(alignof(" + type_name + ") == " + std::to_string(type.alignment) +
-                                  ", \"ReCode type alignment mismatch: " + type_name + "\");\n";
-                    for (const auto& field : type.fields)
-                        if (field.bit_size == 0)
-                            result += "static_assert(offsetof(" + type_name + ", " + field.name +
-                                      ") == " + std::to_string(field.offset) +
-                                      ", \"ReCode field offset mismatch: " + field.name + "\");\n";
+                    if (layout_assertions_valid) {
+                        result += "#ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT\n";
+                        if (type.size != 0 && (type.alignment == 0U || type.size % type.alignment == 0U))
+                            result += "static_assert(sizeof(" + type_name + ") == " + std::to_string(type.size) +
+                                      ", \"ReCode type size mismatch: " + type_name + "\");\n";
+                        if (type.alignment != 0 &&
+                            (type.size == 0U || type.size % type.alignment == 0U))
+                            result += "static_assert(alignof(" + type_name + ") == " +
+                                      std::to_string(type.alignment) +
+                                      ", \"ReCode type alignment mismatch: " + type_name + "\");\n";
+                        for (const auto& field : type.fields)
+                            if (field.bit_size == 0)
+                                result += "static_assert(offsetof(" + type_name + ", " +
+                                          emitted_field_name(std::addressof(field)) +
+                                          ") == " + std::to_string(field.offset) +
+                                          ", \"ReCode field offset mismatch: " +
+                                          emitted_field_name(std::addressof(field)) + "\");\n";
+                        result += "#endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT\n";
+                    }
                     break;
                 }
                 case core::DataTypeKind::enumeration: {
@@ -377,15 +813,18 @@ public:
                     const auto width = type.size * 8U;
                     result += "enum class " + type_name + " : std::" + signed_type + std::to_string(width) + "_t {\n";
                     for (const auto& value : type.enum_values)
-                        result += "    " + value.name + " = " + std::to_string(value.value) + "," + " // " +
+                        result += "    " + TypeRendering::source_identifier(value.name) + " = " +
+                                  std::to_string(value.value) + "," + " // " +
                                   (value.comment.empty() ? "No comment" : comment(value.comment)) + "\n";
                     result += "};\n";
+                    result += "#ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT\n";
                     if (type.size != 0)
                         result += "static_assert(sizeof(" + type_name + ") == " + std::to_string(type.size) +
                                   ", \"ReCode enum size mismatch: " + type_name + "\");\n";
                     if (type.alignment != 0)
                         result += "static_assert(alignof(" + type_name + ") == " + std::to_string(type.alignment) +
                                   ", \"ReCode enum alignment mismatch: " + type_name + "\");\n";
+                    result += "#endif // RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT\n";
                     break;
                 }
                 case core::DataTypeKind::typedef_type:
@@ -399,11 +838,10 @@ public:
                         result += "using " + type_name + " = " + function_spelling + ";\n";
                         break;
                     }
-                    for (const auto& parameter : type.function_signature->parameters)
-                        result += "// Parameter " + parameter.name + ": " +
-                                  (parameter.comment.empty() ? "No comment" : comment(parameter.comment)) + "\n";
                     if (type.source_archive && *type.source_archive == "ghidra.gzf") {
-                        const auto function_type = context.source_type_declaration(type.id, std::string{});
+                        // Ghidra's function definition represents a callable signature. Store it as a pointer alias so
+                        // fields and ordinary type-ids have a usable object representation in standard C++.
+                        const auto function_type = context.source_type_declaration(type.id, "*");
                         result += "using " + type_name + " = " + function_type + ";\n";
                         break;
                     }
@@ -413,7 +851,7 @@ public:
                         if (index != 0)
                             result += ", ";
                         const auto& parameter = type.function_signature->parameters[index];
-                        result += context.source_type_spelling(parameter.type_id) + " " + parameter.name;
+                        result += context.source_type_spelling(parameter.type_id);
                     }
                     if (type.function_signature->variadic) {
                         if (!type.function_signature->parameters.empty())
@@ -439,6 +877,7 @@ public:
             result += "// </recode-type>\n\n";
             if (!type_namespace.empty())
                 result += close_namespace(type_namespace) + "\n";
+            result += "#endif // " + declaration_guard + "\n\n";
         }
         // The decompiler emits `code **` for indirect calls with no recovered prototype. A plain function type keeps
         // its existing `(**(code **)slot)()` expressions valid C++ while preserving the x64 RAX result width.
@@ -542,28 +981,69 @@ public:
             return std::tuple{std::string_view{left->space}, left->address, effective_name(left)} <
                    std::tuple{std::string_view{right->space}, right->address, effective_name(right)};
         });
+        const auto open_global_namespace = [](std::string_view name_space) {
+            std::string result;
+            std::size_t begin{};
+            while (begin < name_space.size()) {
+                const auto separator = name_space.find("::", begin);
+                const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+                result += "namespace " + std::string{name_space.substr(begin, end - begin)} + " {\n";
+                if (separator == std::string_view::npos)
+                    break;
+                begin = separator + 2U;
+            }
+            return result;
+        };
+        const auto close_global_namespace = [](std::string_view name_space) {
+            std::vector<std::string_view> components;
+            std::size_t begin{};
+            while (begin < name_space.size()) {
+                const auto separator = name_space.find("::", begin);
+                const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+                components.push_back(name_space.substr(begin, end - begin));
+                if (separator == std::string_view::npos)
+                    break;
+                begin = separator + 2U;
+            }
+            std::string result;
+            for (auto component = components.rbegin(); component != components.rend(); ++component)
+                result += "} // namespace " + std::string{*component} + "\n";
+            return result;
+        };
         for (const auto* symbol : ordered_symbols) {
             const auto& name = effective_name(symbol);
-            result += "// <recode-global id=\"" + symbol->id + "\">\nextern ";
+            const auto qualified_name =
+                TypeRendering::source_global_qualified_name(name, symbol->namespace_name, symbol->id);
+            const auto namespace_separator = qualified_name.rfind("::");
+            const auto emitted_namespace = namespace_separator == std::string::npos
+                                               ? std::string{}
+                                               : qualified_name.substr(0U, namespace_separator);
+            const auto emitted_name = namespace_separator == std::string::npos
+                                          ? qualified_name
+                                          : qualified_name.substr(namespace_separator + 2U);
+            result += "// <recode-global id=\"" + symbol->id + "\">\n";
+            if (!emitted_namespace.empty())
+                result += open_global_namespace(emitted_namespace);
+            result += "extern ";
             const auto override = global_type_overrides.find(symbol->id);
             const auto type_id = override == global_type_overrides.end() ? std::string_view{symbol->type_id}
                                                                           : std::string_view{override->second};
             const auto* type = type_id.empty() ? nullptr : context.find_type(type_id);
-            if (type && type->kind == core::DataTypeKind::array) {
-                result += context.source_type_spelling(type->element_type) + " " + std::string{name} + "[" +
-                          std::to_string(type->element_count) + "]";
-            } else if (type && type->kind != core::DataTypeKind::void_type &&
-                       type->kind != core::DataTypeKind::unknown) {
-                result += context.source_type_spelling(type_id) + " " + std::string{name};
+            if (type && type->kind != core::DataTypeKind::void_type &&
+                type->kind != core::DataTypeKind::unknown && context.source_type_declaration) {
+                result += context.source_type_declaration(type_id, emitted_name);
             } else if (symbol->size == 1 || symbol->size == 2 || symbol->size == 4 || symbol->size == 8) {
                 const auto width = symbol->size * 8U;
-                result += has_primitive_file ? "uint" + std::to_string(symbol->size) + " " + std::string{name}
-                                             : "std::uint" + std::to_string(width) + "_t " + std::string{name};
+                result += has_primitive_file ? "uint" + std::to_string(symbol->size) + " " + emitted_name
+                                             : "std::uint" + std::to_string(width) + "_t " + emitted_name;
             } else {
                 const auto byte_type = has_primitive_file ? "uint1 " : "std::uint8_t ";
-                result += byte_type + std::string{name} + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
+                result += byte_type + emitted_name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
             }
-            result += ";\n// </recode-global>\n\n";
+            result += ";\n";
+            if (!emitted_namespace.empty())
+                result += close_global_namespace(emitted_namespace);
+            result += "// </recode-global>\n\n";
         }
         return result;
     }
@@ -769,9 +1249,10 @@ public:
                 !function.name.empty() && function.name != std::format("FUN_{:X}", function.key.entry.offset);
             const std::string function_name = has_project_name ? function.name : native_name;
             if (!signature || !context.source_type_declaration) {
-                // Keep native ABI text when no project prototype exists, but still render a known function identity.
-                if (has_project_name && native_name != function.name)
-                    declaration.replace(native_name_start, native_name_end - native_name_start, function.name);
+                // Keep native ABI text when no project prototype exists, but make its name a legal C++ identifier.
+                const auto emitted_name = TypeRendering::source_function_identifier(function_name);
+                if (native_name != emitted_name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, emitted_name);
                 return omit_unknown_calling_convention(std::move(declaration));
             }
 
@@ -821,15 +1302,16 @@ public:
                     convention.clear();
             }
 
-            auto result = render_signature_type_declaration(signature->return_type.value(), function_name, context);
+            const auto emitted_function_name = TypeRendering::source_function_identifier(function_name);
+            auto result = render_signature_type_declaration(signature->return_type.value(), emitted_function_name, context);
             if (result.empty()) {
                 // A missing type descriptor must not undo the name correction that remains possible from source text.
-                if (has_project_name && native_name != function.name)
-                    declaration.replace(native_name_start, native_name_end - native_name_start, function.name);
+                if (native_name != emitted_function_name)
+                    declaration.replace(native_name_start, native_name_end - native_name_start, emitted_function_name);
                 return omit_unknown_calling_convention(std::move(declaration));
             }
             if (!convention.empty()) {
-                const auto rendered_name = result.rfind(function_name);
+                const auto rendered_name = result.rfind(emitted_function_name);
                 if (rendered_name != std::string::npos)
                     result.insert(rendered_name, convention + " ");
             }
@@ -839,7 +1321,8 @@ public:
                 if (index != 0U)
                     result += ", ";
                 const auto& parameter = signature->parameters[index];
-                result += render_signature_type_declaration(parameter.type.value(), parameter.name, context);
+                result += render_signature_type_declaration(
+                    parameter.type.value(), TypeRendering::source_identifier(parameter.name), context);
             }
             if (signature->variadic) {
                 if (!signature->parameters.empty())
@@ -872,10 +1355,49 @@ public:
             header.push_back('\n');
 
         const auto declaration = render_function_declaration(function, source, signature, context);
-        if (!declaration.empty())
-            return header + (signature ? function_comment_text(*signature) : std::string{}) + declaration + ";\n";
-        return header + (signature ? function_comment_text(*signature) : std::string{}) + "void " + function.name +
-               "();\n";
+        const auto qualified_function_name =
+            TypeRendering::source_qualified_function_name(function.name, function.namespace_name);
+        const auto separator = qualified_function_name.rfind("::");
+        const auto name_space = separator == std::string::npos ? std::string{}
+                                                               : qualified_function_name.substr(0U, separator);
+        const auto open_namespace = [](std::string_view qualified_namespace) {
+            std::string result;
+            std::size_t begin{};
+            while (begin < qualified_namespace.size()) {
+                const auto separator_position = qualified_namespace.find("::", begin);
+                const auto end = separator_position == std::string_view::npos ? qualified_namespace.size()
+                                                                              : separator_position;
+                result += "namespace " + std::string{qualified_namespace.substr(begin, end - begin)} + " {\n";
+                if (separator_position == std::string_view::npos)
+                    break;
+                begin = separator_position + 2U;
+            }
+            return result;
+        };
+        const auto close_namespace = [](std::string_view qualified_namespace) {
+            std::vector<std::string_view> components;
+            std::size_t begin{};
+            while (begin < qualified_namespace.size()) {
+                const auto separator_position = qualified_namespace.find("::", begin);
+                const auto end = separator_position == std::string_view::npos ? qualified_namespace.size()
+                                                                              : separator_position;
+                components.push_back(qualified_namespace.substr(begin, end - begin));
+                if (separator_position == std::string_view::npos)
+                    break;
+                begin = separator_position + 2U;
+            }
+            std::string result;
+            for (auto component = components.rbegin(); component != components.rend(); ++component)
+                result += "} // namespace " + std::string{*component} + "\n";
+            return result;
+        };
+        const auto body = (signature ? function_comment_text(*signature) : std::string{}) +
+                          (declaration.empty()
+                               ? "void " + TypeRendering::source_function_identifier(function.name) + "();\n"
+                               : declaration + ";\n");
+        if (name_space.empty())
+            return header + body;
+        return header + open_namespace(name_space) + body + close_namespace(name_space);
     }
 
 private:

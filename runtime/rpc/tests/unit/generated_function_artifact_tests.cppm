@@ -147,6 +147,29 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddres
     EXPECT_EQ(artifact.source.find("FUN_140002AB4"), std::string::npos) << artifact.source;
 }
 
+/// Ensures punctuation-heavy function and namespace names are emitted consistently as legal C++ identifiers.
+TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesFunctionNamesAndWrapsTheirNamespaces) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"punctuation-heavy-function"}, core::Address{ram, 0x140001000U}};
+    function.name = "$fun";
+    function.namespace_name = "class";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void FUN_140001000(void) { return; }\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+    EXPECT_NE(artifact.source.find("namespace recode_function_namespace_recode_encoded_636c617373 {"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_NE(artifact.source.find("void recode_encoded_2466756e(void)"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("} // namespace recode_function_namespace_recode_encoded_636c617373"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("void $fun("), std::string::npos) << artifact.source;
+}
+
 /// Ensures source calls retain their canonical namespace when native C emits a class constructor without it.
 TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnConstructorCalls) {
     const core::AddressSpaceId ram{"ram"};
@@ -166,15 +189,24 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnConstructorCalls) 
     decompilation.c_source = "void FUN_140001000(void) { Asset::Asset(); }\n";
 
     const auto artifact = build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
-    EXPECT_NE(artifact.source.find("engine::Asset::Asset();"), std::string::npos) << artifact.source;
-    EXPECT_EQ(artifact.source.find("engine::Asset::engine::Asset::Asset"), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("recode_function_namespace_engine::recode_function_namespace_Asset::Asset();"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find(
+                  "recode_function_namespace_engine::recode_function_namespace_Asset::recode_function_namespace_engine"),
+              std::string::npos)
+        << artifact.source;
 
     decompilation.c_source = "void FUN_140001000(void) { engine::Asset::Asset(); }\n";
     const auto already_qualified =
         build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
-    EXPECT_NE(already_qualified.source.find("engine::Asset::Asset();"), std::string::npos)
+    EXPECT_NE(already_qualified.source.find(
+                  "recode_function_namespace_engine::recode_function_namespace_Asset::Asset();"),
+              std::string::npos)
         << already_qualified.source;
-    EXPECT_EQ(already_qualified.source.find("engine::Asset::engine::Asset::Asset"), std::string::npos)
+    EXPECT_EQ(already_qualified.source.find(
+                  "recode_function_namespace_engine::recode_function_namespace_Asset::recode_function_namespace_engine"),
+              std::string::npos)
         << already_qualified.source;
 }
 
@@ -199,9 +231,11 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesNamespaceOnDestructorCalls) {
 
     const auto artifact = build_named_function_artifact(caller, decompilation, {}, nullptr, {}, {}, callees);
 
-    EXPECT_NE(artifact.source.find("engine::ScriptAsset::~ScriptAsset(&asset);"), std::string::npos)
+    EXPECT_NE(artifact.source.find(
+                  "recode_function_namespace_engine::recode_function_namespace_ScriptAsset::ScriptAsset(&asset);"),
+              std::string::npos)
         << artifact.source;
-    EXPECT_EQ(artifact.source.find("~engine::ScriptAsset::ScriptAsset"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("~recode_function_namespace_engine::"), std::string::npos) << artifact.source;
 }
 
 /// Ensures function-scoped global lookup callbacks provide names without a project-wide symbol snapshot.
@@ -304,7 +338,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
         object({{"source", std::int64_t{1}}, {"target", std::int64_t{2}}}));
     artifact.high_pcode_source_nodes.push_back(object({{"node", std::int64_t{7}}, {"address", "0x140001000"}}));
     artifact.globals.push_back(source::GeneratedGlobalSymbol{"global.counter", "counter", "type.int4", "ram",
-                                                              0x140001040U, 4U});
+                                                              0x140001040U, 4U, "engine"});
     artifact.entries.push_back(object({{"entityType", "function"}, {"entityId", "function:calculate"}}));
     artifact.instruction_mappings.push_back(
         object({{"instruction", "0x140001000"}, {"line", std::int64_t{1}}}));
@@ -337,6 +371,9 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     EXPECT_EQ(decoded.at("schemaVersion").integer(),
               source::GeneratedFunctionArtifact::presentation_schema_version);
     const auto restored = source::GeneratedFunctionArtifact::from_json(decoded, signature);
+    ASSERT_EQ(restored.globals.size(), 1U);
+    EXPECT_EQ(restored.globals.front().namespace_name, "engine");
+    EXPECT_EQ(decoded.at("globals").array().front().at("namespaceName").string(), "engine");
     auto legacy_decoded = decoded;
     legacy_decoded.object()["schemaVersion"] = std::int64_t{1};
     // Version-one rows remain readable during migration, while production reads rebuild them from retained native input.
@@ -554,8 +591,8 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInMultilineDeclaratio
     EXPECT_EQ(artifact.source.find("FUN_140001BF0("), std::string::npos) << artifact.source;
 }
 
-/// Ensures parentheses inside a callable operator name are not mistaken for the start of its parameter list.
-TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesCanonicalCallOperatorName) {
+/// Ensures class-scoped operator spellings become legal namespace-scoped generated function identifiers.
+TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesCanonicalCallOperatorName) {
     const core::AddressSpaceId ram{"ram"};
     core::FunctionSnapshot function;
     function.key = core::FunctionKey{core::EntityId{"lambda-call-operator"}, core::Address{ram, 0x140003044U}};
@@ -567,10 +604,33 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesCanonicalCallOperatorName) {
 
     const auto artifact = build_named_function_artifact(function, decompilation);
 
-    EXPECT_NE(artifact.source.find("void <lambda_fixture>::operator()(undefined8 *param_1)"), std::string::npos)
+    const auto emitted_operator = source::TypeRendering::source_function_identifier("operator()");
+    EXPECT_NE(artifact.source.find("void " + emitted_operator + "(undefined8 *param_1)"), std::string::npos)
         << artifact.source;
-    EXPECT_EQ(artifact.source.find("<lambda_fixture><lambda_fixture>"), std::string::npos) << artifact.source;
-    EXPECT_EQ(artifact.source.find("operator()()"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("<lambda_fixture>"), std::string::npos) << artifact.source;
+    EXPECT_EQ(artifact.source.find("operator()"), std::string::npos) << artifact.source;
+}
+
+/// Ensures MSVC backtick-quoted scoped globals use their generated declaration and include.
+TEST(RuntimeRpcGeneratedFunctionArtifact, SanitizesScopedMsvcGlobalNames) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"scoped-msvc-global"}, core::Address{ram, 0x140003055U}};
+    function.name = "scoped_msvc_global_fixture";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "void scoped_msvc_global_fixture(void) { "
+                             "(void)engine::Asset::`vftable'; }\n";
+
+    const auto artifact = build_named_function_artifact(function, decompilation);
+
+    EXPECT_NE(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
+    EXPECT_NE(artifact.source.find("recode_type_namespace_engine::recode_type_namespace_Asset::"
+                                   "recode_encoded_6076667461626c6527"),
+              std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("engine::Asset::`vftable'"), std::string::npos) << artifact.source;
 }
 
 /// Verifies an inter-function tail branch is reported as a callee while a branch inside the current body is not.

@@ -149,10 +149,9 @@ using recode::runtime::rpc::JsonValue;
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
-    // Version 3 rebuilds presentations whose source includes were published before indexed call-target facts were
-    // available. Native decompilation provenance remains reusable; only the derived source/navigation projection is
-    // refreshed from the current bounded function-body and symbol indexes.
-    static constexpr std::int64_t presentation_schema_version{3};
+    // Version 4 adds namespace metadata to generated global declarations; native decompilation provenance remains
+    // reusable while only the derived source/navigation presentation is rebuilt.
+    static constexpr std::int64_t presentation_schema_version{4};
 
     /// Complete generated C source for this function.
     std::string source;
@@ -191,6 +190,7 @@ struct GeneratedFunctionArtifact final {
         JsonValue::Array serialized_globals;
         for (const auto& global : globals)
             serialized_globals.emplace_back(JsonValue::Object{{"id", global.id}, {"name", global.name},
+                                                               {"namespaceName", global.namespace_name},
                                                                {"typeId", global.type_id}, {"space", global.space},
                                                                {"address", std::to_string(global.address)},
                                                                {"size", static_cast<std::int64_t>(global.size)}});
@@ -234,11 +234,16 @@ struct GeneratedFunctionArtifact final {
         artifact.high_control_flow_edges = value.at("highControlFlowEdges").array();
         artifact.high_pcode_source_nodes = value.at("highPcodeSourceNodes").array();
         for (const auto& global_value : value.at("globals").array()) {
+            std::string namespace_name;
+            if (const auto* namespace_value = global_value.find("namespaceName");
+                namespace_value != nullptr && namespace_value->is_string())
+                namespace_name = namespace_value->string();
             artifact.globals.push_back(GeneratedGlobalSymbol{
                 global_value.at("id").string(), global_value.at("name").string(), global_value.at("typeId").string(),
                 global_value.at("space").string(),
                 generated_function_artifact_detail::parse_u64(global_value.at("address"), "global address"),
-                generated_function_artifact_detail::parse_u32(global_value.at("size"), "global size")});
+                generated_function_artifact_detail::parse_u32(global_value.at("size"), "global size"),
+                std::move(namespace_name)});
         }
         artifact.entries = value.at("entries").array();
         artifact.instruction_mappings = value.at("instructionMappings").array();

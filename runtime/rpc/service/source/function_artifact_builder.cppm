@@ -365,6 +365,8 @@ struct GeneratedFunctionArtifactBuildContext final {
         render_function_declaration;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that resolves one referenced type to its generated header without loading the project-wide catalog.
+    std::function<std::optional<std::string>(std::string_view)> type_file_path;
     /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
     std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
@@ -393,6 +395,104 @@ public:
     [[nodiscard]] static core::Decompilation restore_from_durable(const core::FunctionSnapshot& function,
                                                                   const JsonValue& durable_envelope) {
         return function_artifact_decoder_detail::restore(function, durable_envelope);
+    }
+
+    /// Renders a bounded function-local declaration for an address-backed global and collects its type header.
+    /// The project global header can be published before an asynchronously discovered label is attached to the
+    /// artifact, so carrying the declaration in this translation unit keeps the source independently compilable.
+    [[nodiscard]] static std::string render_global_reference_declaration(
+        const GeneratedGlobalSymbol& global, const GeneratedFunctionArtifactBuildContext& context,
+        std::set<std::string>& required_type_headers) {
+        const auto qualified_name = TypeRendering::source_global_qualified_name(
+            global.name, global.namespace_name, global.id);
+        const auto separator = qualified_name.rfind("::");
+        const auto rendered_namespace = separator == std::string::npos
+                                            ? std::string{}
+                                            : qualified_name.substr(0U, separator);
+        const auto emitted_name = separator == std::string::npos
+                                      ? qualified_name
+                                      : qualified_name.substr(separator + 2U);
+        const auto open_namespace = [](std::string_view value) {
+            std::string output;
+            std::size_t begin{};
+            while (begin < value.size()) {
+                const auto end = value.find("::", begin);
+                output += "namespace " + std::string{value.substr(
+                              begin, end == std::string_view::npos ? value.size() - begin : end - begin)} + " {\n";
+                if (end == std::string_view::npos)
+                    break;
+                begin = end + 2U;
+            }
+            return output;
+        };
+        const auto close_namespace = [](std::string_view value) {
+            std::vector<std::string_view> components;
+            std::size_t begin{};
+            while (begin < value.size()) {
+                const auto end = value.find("::", begin);
+                components.push_back(value.substr(
+                    begin, end == std::string_view::npos ? value.size() - begin : end - begin));
+                if (end == std::string_view::npos)
+                    break;
+                begin = end + 2U;
+            }
+            std::string output;
+            for (auto component = components.rbegin(); component != components.rend(); ++component)
+                output += "} // namespace " + std::string{*component} + "\n";
+            return output;
+        };
+
+        std::string declaration;
+        const auto resolve = [&context](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+            if (context.find_data_type) {
+                if (const auto* type = context.find_data_type(id))
+                    return *type;
+            }
+            for (const auto& type : context.data_types)
+                if (type.id == id)
+                    return type;
+            return std::nullopt;
+        };
+        auto type_id = std::string_view{global.type_id};
+        std::set<std::string> visited_types;
+        const core::DataTypeDescriptor* declaration_type{};
+        while (!type_id.empty() && visited_types.emplace(type_id).second) {
+            const auto type = resolve(type_id);
+            if (!type)
+                break;
+            if (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) {
+                type_id = type->element_type;
+                continue;
+            }
+            declaration_type = context.find_data_type ? context.find_data_type(type_id) : nullptr;
+            if (declaration_type == nullptr) {
+                const auto found = std::ranges::find(context.data_types, type_id, &core::DataTypeDescriptor::id);
+                if (found != context.data_types.end())
+                    declaration_type = std::addressof(*found);
+            }
+            if (context.type_file_path)
+                if (const auto path = context.type_file_path(type_id))
+                    required_type_headers.insert(std::filesystem::path{*path}.generic_string());
+            break;
+        }
+
+        if (!global.type_id.empty() && declaration_type != nullptr &&
+            declaration_type->kind != core::DataTypeKind::void_type &&
+            declaration_type->kind != core::DataTypeKind::unknown) {
+            declaration = TypeRendering::source_declaration(global.type_id, emitted_name, resolve);
+        } else if (global.size == 1U || global.size == 2U || global.size == 4U || global.size == 8U) {
+            declaration = "std::uint" + std::to_string(global.size * 8U) + "_t " + emitted_name;
+        } else {
+            declaration = "std::uint8_t " + emitted_name + "[" +
+                          std::to_string(std::max(1U, global.size)) + "]";
+        }
+        std::string output;
+        if (!rendered_namespace.empty())
+            output += open_namespace(rendered_namespace);
+        output += "extern " + declaration + ";\n";
+        if (!rendered_namespace.empty())
+            output += close_namespace(rendered_namespace);
+        return output;
     }
 
     /// Rebuilds a complete RPC presentation from provenance retained with the durable native artifact.
@@ -1043,6 +1143,7 @@ public:
         }
 
         std::map<std::string, GeneratedGlobalSymbol> globals;
+        std::map<std::uint64_t, std::string> global_names_by_markup;
         for (const auto& node : result->markup_nodes) {
             if (!node.varnode_ref)
                 continue;
@@ -1064,6 +1165,14 @@ public:
                                   : data_symbol != nullptr ? data_symbol->name
                                   : named_global_symbol != nullptr ? named_global_symbol->name
                                                                    : varnode->high_variable_name;
+            const auto namespace_name = data_symbol != nullptr ? data_symbol->namespace_name
+                                        : named_global_symbol != nullptr ? named_global_symbol->namespace_name
+                                                                         : std::string{};
+            const auto source_symbol_id = data_symbol != nullptr && data_symbol->data_type
+                                               ? data_symbol->id.value()
+                                               : id;
+            global_names_by_markup.insert_or_assign(
+                node.id, TypeRendering::source_global_qualified_name(name, namespace_name, source_symbol_id));
             std::string type_id;
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
             const auto* data_object = data_object_for(context, varnode->space, varnode->offset);
@@ -1071,17 +1180,58 @@ public:
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
+            if (const auto override = context.global_type_overrides.find(id);
+                override != context.global_type_overrides.end())
+                type_id = override->second;
             const auto* declared_type = type_descriptor(context, type_id);
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
                                          : varnode->size;
             globals.try_emplace(id, GeneratedGlobalSymbol{id, name, std::move(type_id), varnode->space, global_offset,
-                                                          global_size});
+                                                          global_size, namespace_name});
         }
         for (auto& [unused, global] : globals) {
             static_cast<void>(unused);
             artifact.globals.push_back(std::move(global));
         }
+
+        // Invalid or namespaced global references need the same emitted spelling as their header declaration.
+        for (const auto& node : result->markup_nodes) {
+            if (!node.varnode_ref)
+                continue;
+            const auto rendered_name = global_names_by_markup.find(node.id);
+            if (rendered_name == global_names_by_markup.end() || rendered_name->second == node.content)
+                continue;
+            artifact.source = replace_identifier(std::move(artifact.source), node.content, rendered_name->second);
+        }
+
+        // Only transformed names require a source rewrite; valid native identifiers keep the existing fast path.
+        const auto sanitize_emitted_name = [&](std::string_view name) {
+            const auto emitted_name = TypeRendering::source_identifier(name);
+            if (emitted_name != name)
+                artifact.source = replace_identifier(std::move(artifact.source), name, emitted_name);
+        };
+        const auto sanitize_function_name = [&](std::string_view name) {
+            const auto emitted_name = TypeRendering::source_function_identifier(name);
+            if (emitted_name != name)
+                artifact.source = replace_identifier(std::move(artifact.source), name, emitted_name);
+        };
+        sanitize_function_name(function.name);
+        if (const auto rename = context.function_renames.find(function.key.entity.value());
+            rename != context.function_renames.end())
+            sanitize_function_name(rename->second.second);
+        for (const auto& variable : function.variables)
+            sanitize_emitted_name(variable.name);
+        if (artifact.signature)
+            for (const auto& parameter : artifact.signature->parameters)
+                sanitize_emitted_name(parameter.name);
+        for (auto rename = function_variable_rename_range.first; rename != function_variable_rename_range.second; ++rename)
+            sanitize_emitted_name(rename->second.second);
+        for (const auto& [unused, renamed] : committed_name_corrections) {
+            static_cast<void>(unused);
+            sanitize_emitted_name(renamed);
+        }
+        const bool has_scoped_msvc_global = sanitize_scoped_msvc_global_names(artifact.source);
 
         // The own declaration header carries the function's type dependencies.
         // Add only directly called function headers to avoid duplicate type includes.
@@ -1095,19 +1245,41 @@ public:
             if (included_headers.insert(include_path).second)
                 includes += "#include \"" + include_path + "\"\n";
         }
-        if (!artifact.globals.empty() && included_headers.insert("globals/default.h").second)
+        if ((!artifact.globals.empty() || has_scoped_msvc_global) &&
+            included_headers.insert("globals/default.h").second)
             includes += "#include \"globals/default.h\"\n";
+        std::string global_reference_declarations;
+        std::set<std::string> global_type_headers;
+        for (const auto& global : artifact.globals)
+            if (global.type_id.empty())
+                global_reference_declarations +=
+                    render_global_reference_declaration(global, context, global_type_headers);
+        if (!global_reference_declarations.empty()) {
+            includes += "#include <cstdint>\n";
+            for (const auto& path : global_type_headers)
+                if (included_headers.insert(path).second)
+                    includes += "#include \"" + path + "\"\n";
+            includes += global_reference_declarations;
+        }
         includes.push_back('\n');
-        // Markup belongs to the C body; header paths can repeat callee identifiers.
-        const auto source_body_offset = includes.size();
-        artifact.source = includes + artifact.source;
+        // Function definitions are emitted in the same sanitized namespace blocks as their headers.
+        const auto qualified_function_name = source_qualified_function_name(function);
+        const auto function_namespace_separator = qualified_function_name.rfind("::");
+        const auto function_namespace = function_namespace_separator == std::string::npos
+                                            ? std::string{}
+                                            : qualified_function_name.substr(0U, function_namespace_separator);
+        const auto namespace_open = open_source_namespace(function_namespace);
+        const auto namespace_close = close_source_namespace(function_namespace);
+        // Markup belongs to the C body; header paths and generated namespace wrappers precede its source ranges.
+        const auto source_body_offset = includes.size() + namespace_open.size();
+        artifact.source = includes + namespace_open + artifact.source + namespace_close;
         // Preserve the canonical namespace on direct calls whose decompiler spelling omits it. Ghidra can emit
         // constructor calls such as `Asset::Asset` even when the projected callee belongs to `engine::Asset`.
         // Qualify only calls resolved to a canonical callee; unresolved and indirect calls keep native spelling.
         const auto function_body_open = artifact.source.find('{', source_body_offset);
         if (function_body_open != std::string::npos)
             for (const auto* callee : callees)
-                if (callee != nullptr && !callee->namespace_name.empty())
+                if (callee != nullptr && source_qualified_function_name(*callee) != callee->name)
                     qualify_namespaced_calls(artifact.source, function_body_open + 1U, *callee);
         auto function_declaration_search_start = source_body_offset;
         if (artifact.signature) {
@@ -1148,15 +1320,13 @@ public:
             if (node.content.empty())
                 continue;
             auto effective_content = node.content;
+            const core::FunctionSnapshot* mapped_callee{};
             if (node.element == "funcname") {
                 const auto callee = std::ranges::find_if(callees, [&](const auto* candidate) {
                     return candidate != nullptr && function_name_matches(node.content, *candidate, context);
                 });
-                if (callee != callees.end() && !(*callee)->namespace_name.empty()) {
-                    const auto qualified_name = source_qualified_function_name(**callee);
-                    if (artifact.source.find(qualified_name, search_cursor) != std::string::npos)
-                        effective_content = qualified_name;
-                }
+                if (callee != callees.end())
+                    mapped_callee = *callee;
             }
             for (auto rename = function_variable_rename_range.first;
                  rename != function_variable_rename_range.second; ++rename)
@@ -1170,6 +1340,21 @@ public:
                 rename != context.function_renames.end())
                 effective_content =
                     replace_identifier(std::move(effective_content), rename->second.first, rename->second.second);
+            if (mapped_callee != nullptr) {
+                const auto qualified_name = source_qualified_function_name(*mapped_callee);
+                if (artifact.source.find(qualified_name, search_cursor) != std::string::npos)
+                    effective_content = qualified_name;
+                else
+                    effective_content = TypeRendering::source_function_identifier(mapped_callee->name);
+            } else if (node.varnode_ref) {
+                if (const auto rendered_name = global_names_by_markup.find(node.id);
+                    rendered_name != global_names_by_markup.end())
+                    effective_content = rendered_name->second;
+            } else if (node.element == "var") {
+                effective_content = TypeRendering::source_identifier(effective_content);
+            }
+            if (effective_content.find("::`") != std::string::npos)
+                static_cast<void>(sanitize_scoped_msvc_global_names(effective_content));
 
             // Keep a separate source range for each native Clang statement. Debug-only instruction coverage uses
             // this range, while semantic instruction mappings below continue to use their original token origins.
@@ -1393,7 +1578,8 @@ public:
                  }()},
             }));
         }
-        const auto function_name_offset = artifact.source.find(function.name, function_declaration_search_start);
+        const auto emitted_function_name = TypeRendering::source_function_identifier(function.name);
+        const auto function_name_offset = artifact.source.find(emitted_function_name, function_declaration_search_start);
         context.append_declaration_entries(artifact.entries, function, artifact.signature, artifact.source,
                                            function_declaration_search_start);
         // Preserve call-site identity in the same source-map entries used by
@@ -1693,7 +1879,7 @@ public:
         }
         const auto parameter_open = function_name_offset == std::string::npos
                                         ? std::string::npos
-                                        : artifact.source.find('(', function_name_offset + function.name.size());
+                                        : artifact.source.find('(', function_name_offset + emitted_function_name.size());
         const auto parameter_close =
             parameter_open == std::string::npos ? std::string::npos : artifact.source.find(')', parameter_open);
         if (parameter_open != std::string::npos && parameter_close != std::string::npos) {
@@ -1729,9 +1915,12 @@ public:
             }
         }
         for (const auto& variable : function.variables) {
+            const auto rename = context.variable_renames.find(variable.id.value());
+            const auto effective_name = rename == context.variable_renames.end() ? variable.name : rename->second.second;
+            const auto emitted_name = TypeRendering::source_identifier(effective_name);
             std::size_t variable_cursor = 0;
-            while ((variable_cursor = artifact.source.find(variable.name, variable_cursor)) != std::string::npos) {
-                const auto end = variable_cursor + variable.name.size();
+            while ((variable_cursor = artifact.source.find(emitted_name, variable_cursor)) != std::string::npos) {
+                const auto end = variable_cursor + emitted_name.size();
                 const auto left = variable_cursor == 0 ? '\0' : artifact.source[variable_cursor - 1];
                 const auto right = end == artifact.source.size() ? '\0' : artifact.source[end];
                 /// Defines the identifier-token boundary used to avoid matching a variable inside a longer name.
@@ -1747,7 +1936,7 @@ public:
                         {"range", range_for(variable_cursor, end)},
                         {"entityType", is_parameter ? "parameter" : "local"},
                         {"entityId", variable.id.value()},
-                        {"name", variable.name},
+                        {"name", effective_name},
                     }));
                 }
                 variable_cursor = end;
@@ -1758,14 +1947,17 @@ public:
                 const auto& parameter = function.signature->parameters[index];
                 std::size_t parameter_cursor = 0;
                 const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                while ((parameter_cursor = artifact.source.find(parameter.name, parameter_cursor)) !=
+                const auto rename = context.variable_renames.find(parameter_id);
+                const auto effective_name = rename == context.variable_renames.end() ? parameter.name : rename->second.second;
+                const auto emitted_name = TypeRendering::source_identifier(effective_name);
+                while ((parameter_cursor = artifact.source.find(emitted_name, parameter_cursor)) !=
                        std::string::npos) {
-                    const auto end = parameter_cursor + parameter.name.size();
+                    const auto end = parameter_cursor + emitted_name.size();
                     artifact.entries.push_back(object({
                         {"range", range_for(parameter_cursor, end)},
                         {"entityType", "parameter"},
                         {"entityId", parameter_id},
-                        {"name", parameter.name},
+                        {"name", effective_name},
                     }));
                     parameter_cursor = end;
                 }
@@ -2056,10 +2248,11 @@ private:
     /// @return The half-open byte range of the declaration name, or no value when no declaration is found.
     [[nodiscard]] static std::optional<std::pair<std::size_t, std::size_t>> find_local_declaration_range(
         std::string_view source, std::string_view function_name, std::string_view variable_name) {
-        const auto function_name_offset = source.find(function_name);
+        const auto emitted_function_name = TypeRendering::source_function_identifier(function_name);
+        const auto function_name_offset = source.find(emitted_function_name);
         const auto body_open = function_name_offset == std::string::npos
                                    ? std::string::npos
-                                   : source.find('{', function_name_offset + function_name.size());
+                                   : source.find('{', function_name_offset + emitted_function_name.size());
         if (body_open == std::string::npos)
             return std::nullopt;
         const auto is_identifier_character = [](char character) {
@@ -2329,9 +2522,44 @@ private:
     /// @param function Canonical function whose namespace and leaf name form the source-level qualified name.
     /// @return Namespace-qualified name without duplicating a prefix already present in the function name.
     [[nodiscard]] static std::string source_qualified_function_name(const core::FunctionSnapshot& function) {
-        if (function.namespace_name.empty() || function.name.starts_with(function.namespace_name + "::"))
-            return function.name;
-        return function.namespace_name + "::" + function.name;
+        return TypeRendering::source_qualified_function_name(function.name, function.namespace_name);
+    }
+
+    /// Opens the generated namespace components around one function definition.
+    /// @param name_space Already sanitized namespace path from `TypeRendering`.
+    /// @return Nested namespace declarations or an empty string for global scope.
+    [[nodiscard]] static std::string open_source_namespace(std::string_view name_space) {
+        std::string result;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            result += "namespace " + std::string{name_space.substr(begin, end - begin)} + " {\n";
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return result;
+    }
+
+    /// Closes namespace components opened around one function definition.
+    /// @param name_space Already sanitized namespace path from `TypeRendering`.
+    /// @return Reverse-order namespace closing comments or an empty string for global scope.
+    [[nodiscard]] static std::string close_source_namespace(std::string_view name_space) {
+        std::vector<std::string_view> components;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            components.push_back(name_space.substr(begin, end - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        std::string result;
+        for (auto component = components.rbegin(); component != components.rend(); ++component)
+            result += "} // namespace " + std::string{*component} + "\n";
+        return result;
     }
 
     /// Checks whether one decompiler markup spelling identifies the supplied canonical function.
@@ -2346,6 +2574,22 @@ private:
             return !spelling.empty();
         const auto qualified_name = source_qualified_function_name(function);
         if (spelling == qualified_name)
+            return true;
+        const auto name_separator = function.name.rfind("::");
+        const auto leaf_name = name_separator == std::string::npos ? function.name
+                                                                   : function.name.substr(name_separator + 2U);
+        auto raw_namespace = function.namespace_name;
+        if (name_separator != std::string::npos) {
+            const auto embedded_namespace = function.name.substr(0U, name_separator);
+            if (raw_namespace.empty() || embedded_namespace == raw_namespace ||
+                embedded_namespace.starts_with(raw_namespace + "::") ||
+                raw_namespace.starts_with(embedded_namespace + "::"))
+                raw_namespace = embedded_namespace;
+        }
+        if (!raw_namespace.empty() &&
+            (spelling == raw_namespace + "::" + leaf_name || spelling == raw_namespace + "::~" + leaf_name))
+            return true;
+        if (spelling == TypeRendering::source_function_identifier(function.name))
             return true;
         return spelling.size() < qualified_name.size() && qualified_name.ends_with(spelling) &&
                qualified_name[qualified_name.size() - spelling.size() - 1U] == ':' &&
@@ -2412,23 +2656,32 @@ private:
             }
         };
 
-        const auto separator = callee.namespace_name.rfind("::");
-        const auto leaf_namespace = separator == std::string::npos
+        const auto separator = callee.name.rfind("::");
+        const auto leaf_name = separator == std::string::npos ? callee.name : callee.name.substr(separator + 2U);
+        auto raw_namespace = callee.namespace_name;
+        if (separator != std::string::npos) {
+            const auto embedded_namespace = callee.name.substr(0U, separator);
+            if (raw_namespace.empty() || embedded_namespace == raw_namespace ||
+                embedded_namespace.starts_with(raw_namespace + "::") ||
+                raw_namespace.starts_with(embedded_namespace + "::"))
+                raw_namespace = embedded_namespace;
+        }
+        if (!raw_namespace.empty()) {
+            // Rebuild already-qualified C-style constructor/destructor pseudo-calls as ordinary generated functions.
+            replace_scoped_call(raw_namespace + "::" + leaf_name);
+            replace_scoped_call(raw_namespace + "::~" + leaf_name);
+        }
+        const auto namespace_separator = callee.namespace_name.rfind("::");
+        const auto leaf_namespace = namespace_separator == std::string::npos
                                         ? callee.namespace_name
-                                        : callee.namespace_name.substr(separator + 2U);
-        replace_scoped_call(leaf_namespace + "::" + callee.name);
+                                        : callee.namespace_name.substr(namespace_separator + 2U);
+        replace_scoped_call(leaf_namespace.empty() ? leaf_name : leaf_namespace + "::" + leaf_name);
 
-        // Namespace-scope calls may be emitted as bare `name(...)`; do not alter member calls, already qualified
-        // names, or same-named identifiers that are not being called.
-        if (callee.name.empty() ||
-            !(std::isalpha(static_cast<unsigned char>(callee.name.front())) || callee.name.front() == '_') ||
-            !std::ranges::all_of(callee.name, [](char value) {
-                return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
-            }))
-            return;
+        // Namespace-scope calls may be emitted as bare names, including archived punctuation-heavy identifiers.
+        // Preserve member calls and already qualified spellings while rewriting only a direct call token.
         std::size_t cursor = body_start;
-        while ((cursor = source.find(callee.name, cursor)) != std::string::npos) {
-            const auto end = cursor + callee.name.size();
+        while ((cursor = source.find(leaf_name, cursor)) != std::string::npos) {
+            const auto end = cursor + leaf_name.size();
             const bool left_boundary = cursor == body_start ||
                                        !(std::isalnum(static_cast<unsigned char>(source[cursor - 1U])) ||
                                          source[cursor - 1U] == '_');
@@ -2447,7 +2700,7 @@ private:
             const bool qualified_suffix = end < source.size() && source[end] == ':';
             if (left_boundary && right_boundary && !member_access && !destructor_designator && !qualified_suffix &&
                 call_paren < source.size() && source[call_paren] == '(') {
-                source.replace(cursor, callee.name.size(), qualified_name);
+                source.replace(cursor, leaf_name.size(), qualified_name);
                 cursor += qualified_name.size();
             } else {
                 cursor = end;
@@ -2479,6 +2732,54 @@ private:
             }
         }
         return source;
+    }
+
+    /// Rewrites MSVC's scoped backtick-quoted global spellings into generated namespace-safe C++ names.
+    /// @param source Decompiled source text to normalize in place.
+    /// @return True when a scoped quoted global was rewritten and needs the generated global header.
+    [[nodiscard]] static bool sanitize_scoped_msvc_global_names(std::string& source) {
+        bool changed = false;
+        std::size_t cursor{};
+        while ((cursor = source.find("::`", cursor)) != std::string::npos) {
+            const auto quoted_name_start = cursor + 2U;
+            const auto quoted_name_end = source.find('\'', quoted_name_start + 1U);
+            if (quoted_name_end == std::string::npos) {
+                cursor = quoted_name_start;
+                continue;
+            }
+
+            const auto final_component_end = cursor;
+            auto name_start = final_component_end;
+            while (name_start > 0U) {
+                const auto character = static_cast<unsigned char>(source[name_start - 1U]);
+                if (std::isalnum(character) == 0 && character != '_')
+                    break;
+                --name_start;
+            }
+            if (name_start == final_component_end) {
+                cursor = quoted_name_end + 1U;
+                continue;
+            }
+            while (name_start >= 2U && source.compare(name_start - 2U, 2U, "::") == 0) {
+                const auto component_end = name_start - 2U;
+                auto component_start = component_end;
+                while (component_start > 0U) {
+                    const auto character = static_cast<unsigned char>(source[component_start - 1U]);
+                    if (std::isalnum(character) == 0 && character != '_')
+                        break;
+                    --component_start;
+                }
+                if (component_start == component_end)
+                    break;
+                name_start = component_start;
+            }
+            const auto raw_name = std::string_view{source}.substr(name_start, quoted_name_end + 1U - name_start);
+            const auto emitted_name = TypeRendering::source_qualified_name(raw_name);
+            source.replace(name_start, raw_name.size(), emitted_name);
+            cursor = name_start + emitted_name.size();
+            changed = true;
+        }
+        return changed;
     }
 
     /// Formats a canonical address using the stable uppercase hexadecimal source spelling.

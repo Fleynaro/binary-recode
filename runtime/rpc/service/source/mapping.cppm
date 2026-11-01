@@ -106,11 +106,12 @@ public:
                         referenced_type = context.find_type(referenced_type->element_type);
                     if (!referenced_type || line_index >= lines.size())
                         return std::nullopt;
+                    const auto emitted_type_name = TypeRendering::source_name(*referenced_type);
                     const auto type_position =
-                        TypeRendering::find_identifier(lines[line_index], referenced_type->name, search_start);
-                    if (!type_position || *type_position + referenced_type->name.size() > search_end)
+                        TypeRendering::find_identifier(lines[line_index], emitted_type_name, search_start);
+                    if (!type_position || *type_position + emitted_type_name.size() > search_end)
                         return std::nullopt;
-                    const auto type_end = *type_position + referenced_type->name.size();
+                    const auto type_end = *type_position + emitted_type_name.size();
                     entries.push_back(object({{"range", source_range(static_cast<std::uint32_t>(line_index),
                                                                      static_cast<std::uint32_t>(*type_position),
                                                                      static_cast<std::uint32_t>(line_index),
@@ -139,17 +140,28 @@ public:
                     wanted_tokens.reserve(1U + type->fields.size() + type->enum_values.size() +
                                           (type->function_signature ? type->function_signature->parameters.size()
                                                                     : 0U));
-                    wanted_tokens.emplace(type->name);
+                    std::vector<std::string> emitted_tokens;
+                    emitted_tokens.reserve(1U + type->fields.size() + type->enum_values.size() +
+                                          (type->function_signature ? type->function_signature->parameters.size()
+                                                                    : 0U));
+                    emitted_tokens.push_back(TypeRendering::source_name(*type));
+                    wanted_tokens.emplace(emitted_tokens.back());
                     for (const auto& field : type->fields)
-                        if (!field.name.empty())
-                            wanted_tokens.emplace(field.name);
+                        if (!field.name.empty()) {
+                            emitted_tokens.push_back(TypeRendering::source_identifier(field.name));
+                            wanted_tokens.emplace(emitted_tokens.back());
+                        }
                     for (const auto& value : type->enum_values)
-                        if (!value.name.empty())
-                            wanted_tokens.emplace(value.name);
+                        if (!value.name.empty()) {
+                            emitted_tokens.push_back(TypeRendering::source_identifier(value.name));
+                            wanted_tokens.emplace(emitted_tokens.back());
+                        }
                     if (type->function_signature)
                         for (const auto& parameter : type->function_signature->parameters)
-                            if (!parameter.name.empty())
-                                wanted_tokens.emplace(parameter.name);
+                            if (!parameter.name.empty()) {
+                                emitted_tokens.push_back(TypeRendering::source_identifier(parameter.name));
+                                wanted_tokens.emplace(emitted_tokens.back());
+                            }
 
                     std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>> token_positions;
                     token_positions.reserve(wanted_tokens.size());
@@ -198,39 +210,48 @@ public:
                                                     static_cast<std::uint32_t>(*character + token.size()));
                         return std::nullopt;
                     };
-                    if (const auto range = token_range(type->name, marker_line + 1U, section_end))
-                        entries.push_back(object(
-                            {{"range", *range}, {"entityType", "type"}, {"entityId", type->id}, {"name", type->name}}));
-
-                    const auto declaration_line = marker_line + 1U;
+                    const auto emitted_type_name = TypeRendering::source_name(*type);
+                    const auto declaration_range = token_range(emitted_type_name, marker_line + 1U, section_end);
+                    if (declaration_range)
+                        entries.push_back(object({{"range", *declaration_range},
+                                                  {"entityType", "type"},
+                                                  {"entityId", type->id},
+                                                  {"name", type->name}}));
+                    if (!declaration_range)
+                        continue;
+                    const auto declaration_line = static_cast<std::size_t>(
+                        declaration_range->at("startLine").integer());
                     if (declaration_line >= lines.size())
                         continue;
-                    const auto declaration_name = TypeRendering::find_identifier(lines[declaration_line], type->name);
+                    const auto declaration_name =
+                        TypeRendering::find_identifier(lines[declaration_line], emitted_type_name);
                     if (type->kind == core::DataTypeKind::typedef_type && declaration_name)
                         static_cast<void>(append_type_reference(type->element_type, declaration_line,
-                                                                *declaration_name + type->name.size(),
+                                                                *declaration_name + emitted_type_name.size(),
                                                                 lines[declaration_line].size(), {}));
                     if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
                         declaration_name) {
-                        auto type_cursor = *declaration_name + type->name.size();
+                        auto type_cursor = *declaration_name + emitted_type_name.size();
                         const auto return_end =
                             append_type_reference(type->function_signature->return_type, declaration_line, type_cursor,
                                                   lines[declaration_line].size(), {});
                         if (return_end)
                             type_cursor = *return_end;
                         for (const auto& parameter : type->function_signature->parameters) {
-                            const auto parameter_name =
-                                TypeRendering::find_identifier(lines[declaration_line], parameter.name, type_cursor);
+                            const auto emitted_parameter_name = TypeRendering::source_identifier(parameter.name);
+                            const auto parameter_name = TypeRendering::find_identifier(
+                                lines[declaration_line], emitted_parameter_name, type_cursor);
                             if (!parameter_name)
                                 continue;
                             static_cast<void>(append_type_reference(parameter.type_id, declaration_line, type_cursor,
                                                                     *parameter_name, parameter.id));
-                            type_cursor = *parameter_name + parameter.name.size();
+                            type_cursor = *parameter_name + emitted_parameter_name.size();
                         }
                     }
 
                     for (const auto& field : type->fields) {
-                        const auto field_range = token_range(field.name, marker_line + 1U, section_end);
+                        const auto emitted_field_name = TypeRendering::source_identifier(field.name);
+                        const auto field_range = token_range(emitted_field_name, marker_line + 1U, section_end);
                         if (!field_range)
                             continue;
                         entries.push_back(object({{"range", *field_range},
@@ -245,7 +266,7 @@ public:
                             static_cast<std::size_t>(field_range->at("startCharacter").integer());
                         // Width tokens get a separate editable range so bit-size actions never replace field names.
                         if (field.bit_size != 0U && field_line < lines.size()) {
-                            const auto colon = lines[field_line].find(':', field_position + field.name.size());
+                            const auto colon = lines[field_line].find(':', field_position + emitted_field_name.size());
                             if (colon != std::string::npos) {
                                 const auto width_start = lines[field_line].find_first_not_of(" \t", colon + 1U);
                                 if (width_start != std::string::npos) {
@@ -277,22 +298,26 @@ public:
                     }
 
                     for (const auto& value : type->enum_values)
-                        if (const auto range = token_range(value.name, marker_line + 1U, section_end))
+                        if (const auto range = token_range(TypeRendering::source_identifier(value.name),
+                                                           marker_line + 1U, section_end))
                             entries.push_back(object({{"range", *range},
                                                       {"entityType", "enum-value"},
                                                       {"entityId", value.id},
                                                       {"name", value.name},
                                                       {"typeId", type->id},
                                                       {"parentTypeId", type->id}}));
-                    if (type->function_signature)
-                        for (const auto& parameter : type->function_signature->parameters)
-                            if (const auto range = token_range(parameter.name, marker_line + 1U, section_end))
+                    if (type->function_signature) {
+                        for (const auto& parameter : type->function_signature->parameters) {
+                            const auto emitted_parameter_name = TypeRendering::source_identifier(parameter.name);
+                            if (const auto range = token_range(emitted_parameter_name, marker_line + 1U, section_end))
                                 entries.push_back(object({{"range", *range},
                                                           {"entityType", "type-parameter"},
                                                           {"entityId", parameter.id},
                                                           {"name", parameter.name},
                                                           {"parentTypeId", type->id},
                                                           {"fieldId", parameter.id}}));
+                        }
+                    }
                 }
                 return object({{"documentPath", path},
                                {"sourceVersion", static_cast<std::int64_t>(context.source_version)},

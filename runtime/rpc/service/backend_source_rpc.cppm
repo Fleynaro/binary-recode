@@ -1774,7 +1774,11 @@ public:
                 return {};
             }
 
-            const auto text_context = generated_source_text_context(project_query, metadata, true, true);
+            auto text_context = generated_source_text_context(project_query, metadata, true, true);
+            const auto type_file_dependency_plan =
+                source::GeneratedSourceTextBuilder::index_cyclic_type_file_dependencies(
+                    metadata->data_type_files, metadata->data_types, text_context.type_file_paths_by_id);
+            text_context.omitted_type_file_dependencies = type_file_dependency_plan.omitted_dependencies;
             if (owns_state_lock) {
                 state_lock.lock();
                 if (context_.project_state.descriptor.id != project_id ||
@@ -1814,13 +1818,14 @@ public:
                 ++scanned_binding_count;
                 std::vector<core::DataTypeDescriptor> bound_types;
                 bound_types.reserve(binding.type_ids.size());
+                std::unordered_set<std::string_view> inserted_type_ids;
+                inserted_type_ids.reserve(binding.type_ids.size());
                 for (const auto& type_id : binding.type_ids) {
                     const auto found = metadata->type_indices.find(type_id);
-                    if (found == metadata->type_indices.end())
+                    if (found == metadata->type_indices.end() || !inserted_type_ids.emplace(type_id).second)
                         continue;
                     const auto& descriptor = metadata->data_types[found->second];
-                    if (descriptor.kind == core::DataTypeKind::pointer ||
-                        descriptor.kind == core::DataTypeKind::array)
+                    if (descriptor.kind == core::DataTypeKind::pointer || descriptor.kind == core::DataTypeKind::array)
                         continue;
                     bound_types.push_back(descriptor);
                 }
@@ -3406,24 +3411,43 @@ public:
                     const auto symbol_iterator = symbols.find(std::string{marker_id});
                     if (symbol_iterator != symbols.end() && line_index < std::numeric_limits<std::uint32_t>::max() &&
                         line_end != std::string::npos) {
-                        const auto declaration_start = line_end + 1U;
-                        const auto declaration_end = source.find('\n', declaration_start);
-                        const auto declaration = std::string_view{source}.substr(
+                        const auto& [id, symbol] = *symbol_iterator;
+                        auto declaration_start = line_end + 1U;
+                        auto declaration_end = source.find('\n', declaration_start);
+                        auto declaration_line = line_index + 1U;
+                        auto declaration = std::string_view{source}.substr(
                             declaration_start, declaration_end == std::string::npos
                                                    ? std::string::npos
                                                    : declaration_end - declaration_start);
-                        const auto& [id, symbol] = *symbol_iterator;
+                        // Namespaced declarations are wrapped in a short namespace block after their marker.
+                        while (declaration.starts_with("namespace ") || declaration.starts_with("} // namespace ")) {
+                            if (declaration_end == std::string::npos)
+                                break;
+                            declaration_start = declaration_end + 1U;
+                            declaration_end = source.find('\n', declaration_start);
+                            ++declaration_line;
+                            declaration = std::string_view{source}.substr(
+                                declaration_start, declaration_end == std::string::npos
+                                                       ? std::string::npos
+                                                       : declaration_end - declaration_start);
+                        }
                         const auto override = context_.source_state.global_type_overrides.find(id);
                         auto type_id = override == context_.source_state.global_type_overrides.end()
                                            ? symbol.type_id
                                            : override->second;
-                        const auto name_position = find_identifier(declaration, symbol.name);
+                        const auto qualified_name = TypeRendering::source_global_qualified_name(
+                            symbol.name, symbol.namespace_name, symbol.id);
+                        const auto qualified_separator = qualified_name.rfind("::");
+                        const auto emitted_name = qualified_separator == std::string::npos
+                                                      ? qualified_name
+                                                      : qualified_name.substr(qualified_separator + 2U);
+                        const auto name_position = find_identifier(declaration, emitted_name);
                         if (name_position) {
-                            const auto line = static_cast<std::uint32_t>(line_index);
+                            const auto line = static_cast<std::uint32_t>(declaration_line);
                             entries.push_back(
                                 object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
                                                                static_cast<std::uint32_t>(*name_position +
-                                                                                          symbol.name.size()))},
+                                                                                          emitted_name.size()))},
                                         {"entityType", "global"},
                                         {"entityId", id},
                                         {"name", symbol.name},
@@ -3448,13 +3472,14 @@ public:
                                         break;
                                 }
                                 if (type) {
+                                    const auto emitted_type_name = TypeRendering::source_name(*type);
                                     const auto type_position = find_identifier(declaration.substr(0, *name_position),
-                                                                               type->name);
+                                                                               emitted_type_name);
                                     if (type_position) {
                                         entries.push_back(object(
                                             {{"range", source_range(line, static_cast<std::uint32_t>(*type_position),
                                                                      line, static_cast<std::uint32_t>(
-                                                                               *type_position + type->name.size()))},
+                                                                               *type_position + emitted_type_name.size()))},
                                              {"entityType", "global"},
                                              {"entityId", id},
                                              {"name", symbol.name},
@@ -3466,7 +3491,7 @@ public:
                                         entries.push_back(object(
                                             {{"range", source_range(line, static_cast<std::uint32_t>(*type_position),
                                                                      line, static_cast<std::uint32_t>(
-                                                                               *type_position + type->name.size()))},
+                                                                               *type_position + emitted_type_name.size()))},
                                              {"entityType", "type"},
                                              {"entityId", type->id},
                                              {"name", type->name},
@@ -3508,7 +3533,8 @@ public:
                 type != metadata.type_indices.end())
                 size = metadata.data_types[type->second].size;
             auto canonical = GeneratedGlobalSymbol{symbol.id.value(), symbol.name, symbol.data_type->value(),
-                                                   symbol.address->space.name(), symbol.address->offset, size};
+                                                   symbol.address->space.name(), symbol.address->offset, size,
+                                                   symbol.namespace_name};
             // The project symbol is authoritative for its identity; artifact-only discoveries still fill absent IDs.
             symbols.insert_or_assign(canonical.id, std::move(canonical));
         }
@@ -3559,7 +3585,8 @@ public:
                 size = type->size;
         }
         return GeneratedGlobalSymbol{symbol->id.value(), symbol->name, std::move(type_id),
-                                     symbol->address->space.name(), symbol->address->offset, size};
+                                     symbol->address->space.name(), symbol->address->offset, size,
+                                     symbol->namespace_name};
     }
 
     /// Converts a half-open source range into the wire representation shared by
@@ -3836,6 +3863,7 @@ public:
         metadata->revision = query->current_revision().value;
         struct FunctionTypeCache final {
             std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> descriptors;
+            std::unordered_map<std::string, std::optional<std::string>> type_file_paths;
             std::size_t estimated_bytes{};
             bool budget_exceeded{};
         };
@@ -3886,6 +3914,27 @@ public:
                 function_type_cache->descriptors.emplace(key, std::move(descriptor));
             static_cast<void>(unused);
             return inserted->second ? std::addressof(*inserted->second) : nullptr;
+        };
+        const auto find_function_type_file_path = [query, function_type_cache, find_function_type](
+                                                      std::string_view type_id) -> std::optional<std::string> {
+            const std::string key{type_id};
+            if (const auto found = function_type_cache->type_file_paths.find(key);
+                found != function_type_cache->type_file_paths.end())
+                return found->second;
+            const auto* type = find_function_type(type_id);
+            if (type == nullptr || type->file_id.empty()) {
+                function_type_cache->type_file_paths.emplace(key, std::nullopt);
+                return std::nullopt;
+            }
+            const auto binding = query->data_type_file(type->file_id);
+            if (!binding)
+                throw RpcError{-32001, "Unable to resolve generated type-header membership: " +
+                                           binding.error().message};
+            const auto path = binding->has_value()
+                                  ? std::optional<std::string>{binding->value().relative_path}
+                                  : std::nullopt;
+            function_type_cache->type_file_paths.emplace(key, path);
+            return path;
         };
         telemetry::Span global_context_span{"source.function.global_context", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "source"};
@@ -4082,6 +4131,7 @@ public:
                 };
                 return TypeRendering::display_name(type_id, resolver);
             },
+            .type_file_path = find_function_type_file_path,
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
                 // optional name absent so the client can retain the raw storage coordinates for diagnostics.

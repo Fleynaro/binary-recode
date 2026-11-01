@@ -2345,7 +2345,7 @@ private:
         // Workspace initialization can reach this helper before a native project has opened.
         if (!project_state_.facade)
             return;
-        const auto existing_types = project_state_.facade->query()->data_types();
+        const auto query = project_state_.facade->query();
         std::vector<core::DataTypeDescriptor> primitives;
         /// Constructs one primitive descriptor under the canonical primitives header.
         /// @param id Stable identity used by project events and type mutations.
@@ -2400,31 +2400,36 @@ private:
         add_unknown_width("undefined8", 8);
         primitives.push_back(make_primitive("type.void", "void_t", core::DataTypeKind::void_type, 0));
 
+        std::vector<std::string> primitive_type_ids;
+        primitive_type_ids.reserve(primitives.size());
         for (const auto& type : primitives) {
-            // Preserve project-owned primitive edits and only migrate IDs that are absent from the stored project.
-            if (std::ranges::any_of(existing_types, [&](const auto& existing) { return existing.id == type.id; }))
+            // Exact indexed reads keep startup proportional to the fixed native primitive set, not imported type count.
+            if (const auto existing = query->data_type(type.id); existing) {
+                if (existing->file_id == "type-file.primitives")
+                    primitive_type_ids.push_back(existing->id);
                 continue;
+            }
             const auto result = project_state_.facade->upsert_data_type(type);
             // A partial migration would leave generated declarations inconsistent with project metadata.
             if (!result)
                 throw RpcError{-32001, "Unable to seed native primitive type: " + result.error().message};
+            primitive_type_ids.push_back(type.id);
         }
 
-        auto type_files = project_state_.facade->query()->data_type_files();
-        auto primitive_file =
-            std::ranges::find_if(type_files, [](const auto& file) { return file.id == "type-file.primitives"; });
-        const bool create_binding = primitive_file == type_files.end();
-        core::DataTypeFileBinding binding =
-            create_binding ? core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {}, true}
-                           : *primitive_file;
-        const auto migrated_types = project_state_.facade->query()->data_types();
-        // Existing files keep their order; newly initialized primitive aliases are appended once.
-        for (const auto& type : migrated_types) {
-            if (type.file_id == binding.id &&
-                std::ranges::find(binding.type_ids, type.id) == binding.type_ids.end())
-                binding.type_ids.push_back(type.id);
-        }
-        if (create_binding || binding.type_ids != primitive_file->type_ids) {
+        const auto primitive_file_result = query->data_type_file("type-file.primitives");
+        if (!primitive_file_result)
+            throw RpcError{-32001, "Unable to read native primitive type file: " + primitive_file_result.error().message};
+        const bool create_binding = !primitive_file_result->has_value();
+        core::DataTypeFileBinding binding = create_binding
+                                                ? core::DataTypeFileBinding{"type-file.primitives",
+                                                                            "types/primitives.h", {}, true}
+                                                : **primitive_file_result;
+        const auto original_type_ids = binding.type_ids;
+        // Preserve current file order and append only the fixed native aliases owned by this generated header.
+        for (const auto& type_id : primitive_type_ids)
+            if (std::ranges::find(binding.type_ids, type_id) == binding.type_ids.end())
+                binding.type_ids.push_back(type_id);
+        if (create_binding || binding.type_ids != original_type_ids) {
             const auto result = project_state_.facade->upsert_data_type_file(std::move(binding));
             if (!result)
                 throw RpcError{-32001, "Unable to initialize native primitive type file: " + result.error().message};
@@ -3094,6 +3099,9 @@ private:
             project_state_.analyzed = true;
             project_state_.descriptor.analysisComplete = true;
             write_descriptor();
+            // Migration import bypasses the ordinary project-open seed path; restore the bounded native primitive
+            // descriptor batch before any generated header is published so aliases and F12 targets are available.
+            ensure_builtin_type_projection();
             refresh_model();
             // Loading the extracted input above used the ordinary PE loader, input manifest, and model event path.
             // Publish the complete imported type/global headers before source workers start. source/tree intentionally

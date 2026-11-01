@@ -12,11 +12,18 @@ therefore only a presentation optimization and cannot bypass a newer task
 generation published by another backend process. Process-local source/type
 overlays remain scoped to their owning backend session.
 `GeneratedSourceTextBuilder` owns type, global, and
-function-header rendering. Function declarations use the canonical project
+function-header rendering. Generated identifiers preserve safe names and
+encode invalid or keyword names injectively; imported global declarations keep
+their namespace metadata and render inside namespace blocks. Global identifiers
+carry a reserved prefix and stable symbol identity, so repeated source names
+remain distinct without a project-wide collision pass and function references
+use the same emitted spelling. Generated function type/global scopes use a reserved namespace domain so imported namespace
+components cannot collide with aggregate type names from other headers. Function
+scopes use a separate reserved domain so class scopes cannot collide with type
+namespaces. Invalid callable names, including class-scoped operators emitted as
+namespace functions, are encoded into legal C++ identifiers. Function declarations use the canonical project
 function name even when native output falls back to an address-derived label,
 including when a long native declaration wraps across lines;
-callable names such as `operator()` are treated as complete names so their
-parentheses are not duplicated during declaration rebuilding;
 when a snapshot contains only its generated address label, an existing native
 semantic name is preserved. Without a recovered signature the renderer keeps
 native ABI text while still correcting a known project name. Function headers
@@ -73,6 +80,23 @@ Each datatype binding renders to its own category-preserving header; a shared
 identity-to-header index keeps cross-type include resolution bounded as the type
 catalog grows. Pointer and array wrapper headers document their canonical type
 identity so every imported type-file navigation path resolves to a real file.
+Migration seeds the fixed native primitive descriptors through exact ID lookups
+and publishes their `types/primitives.h` binding before shared headers, so
+primitive aliases and their source-map targets are available to migrated
+projects without enumerating the imported type catalog.
+Imported aggregate and alias type names append a deterministic short suffix
+from their stable type identity, so same-named definitions from independent
+archives can be included together without a project-wide collision scan. Type
+headers forward-declare referenced aggregates before includes, order same-file
+aliases and by-value dependencies, and model overlapping field ranges with
+union storage. Unresolved, void-by-value, and flexible-array members use their
+recorded byte extent as opaque storage so partial type recovery does not emit
+invalid C++. Cross-header dependencies are indexed once per shared-header
+publication pass; cyclic components retain a deterministic acyclic subset of
+their real include edges, and only fields requiring a cut definition fall back
+to byte storage. This keeps dependency scratch space proportional to headers
+and dependency edges and avoids copying a whole cycle into each member header.
+GZF function-definition aliases use a callable pointer declarator.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
 rename and local-type overlays. Function-scoped parameter and local edits
