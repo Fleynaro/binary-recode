@@ -1961,6 +1961,16 @@ public:
             "This project query provider cannot resolve data-object roots by a bounded address batch"));
     }
 
+    /// Resolves the nearest selected data-object root before a Listing page boundary when it covers that address.
+    /// @param address First mapped Listing address in the bounded page.
+    /// @return The preceding selected object covering the boundary, or no value when no such object exists.
+    [[nodiscard]] virtual Result<std::optional<DataObject>> data_object_covering_before(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve the preceding data-object range at a Listing boundary"));
+    }
+
     /// Returns references originating at an address.
     /// @param address Source address whose outgoing references are requested.
     /// @return Owned rows in deterministic projection insertion order.

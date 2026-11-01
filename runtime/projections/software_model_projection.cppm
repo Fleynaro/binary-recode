@@ -2910,6 +2910,53 @@ public:
         return rows;
     }
 
+    /// Finds the nearest selected data-object root before a Listing boundary when its range covers that address.
+    /// @param address First mapped Listing address in one bounded Listing page.
+    /// @return The covering preceding selected object, no object when absent, or a projection/storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::DataObject>>
+    data_object_covering_before(core::Address address) const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto event = (*entity_query)->data_object_covering_before(address);
+            if (!event) {
+                log_entity_query_failure("data_object_covering_before", event.error());
+                return std::unexpected(event.error());
+            }
+            if (!*event)
+                return std::optional<core::DataObject>{};
+            auto data = decode_entity_row<core::DataObject>(
+                **event, [](const auto& model) { return model.data_objects(); });
+            if (!data)
+                return std::unexpected(data.error());
+            if (data->range.start.space != address.space || data->range.end.space != address.space ||
+                data->range.start.offset >= address.offset || data->range.end.offset < address.offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Selected data-object predecessor does not cover its requested Listing boundary"));
+            return std::optional<core::DataObject>{std::move(*data)};
+        }
+        if (pinned_entity_query_ || uses_durable_read_head())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned typed-data boundary query is unavailable for the selected SQLite revision"));
+
+        // The in-memory provider is a small deterministic test/fallback model; production performs an indexed seek.
+        std::optional<core::DataObject> nearest;
+        std::shared_lock lock(mutex_);
+        for (const auto& [id, data] : data_objects_) {
+            static_cast<void>(id);
+            if (data.selection != core::CandidateSelectionState::selected ||
+                data.range.start.space != address.space || data.range.start.offset >= address.offset)
+                continue;
+            if (!nearest || data.range.start.offset > nearest->range.start.offset ||
+                (data.range.start.offset == nearest->range.start.offset &&
+                 data.range.end.offset > nearest->range.end.offset))
+                nearest = data;
+        }
+        if (!nearest || nearest->range.end.space != address.space || nearest->range.end.offset < address.offset)
+            return std::optional<core::DataObject>{};
+        return nearest;
+    }
+
     /// Returns copies of references from one address.
     /// @param address Source address whose outgoing references are requested.
     /// @return Owned rows in deterministic projection insertion order.

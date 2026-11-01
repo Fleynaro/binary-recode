@@ -4333,6 +4333,18 @@ private:
             page_root_data_objects = *root_objects;
             for (const auto& data : page_root_data_objects)
                 objects_by_start.insert_or_assign(data.range.start, data);
+
+            // A page may begin on a continuation byte whose selected data root starts on the preceding page.
+            const auto boundary_object = project_query->data_object_covering_before(requested_addresses.front());
+            if (!boundary_object) {
+                telemetry::log(
+                    telemetry::Severity::warning, "listing",
+                    "Data-object boundary lookup was unavailable for a Listing page",
+                    std::array{telemetry::Field{"recode.error.code",
+                                                std::string{core::diagnostic_code_name(boundary_object.error().code)}}});
+            } else if (*boundary_object) {
+                page_root_data_objects.push_back(**boundary_object);
+            }
         }
         // Source generation retains a budgeted address-backed global catalog; pin it once so rows can reuse inferred
         // decompiler types without scanning every generated symbol or re-reading function artifacts per page.

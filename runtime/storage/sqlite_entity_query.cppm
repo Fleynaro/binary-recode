@@ -2429,6 +2429,62 @@ public:
         return events;
     }
 
+    /// Finds the nearest selected data-object root before a Listing boundary through its partial start index.
+    /// @param address First mapped Listing address in the bounded page.
+    /// @return The nearest preceding selected object when its inclusive range covers the address.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    data_object_covering_before(core::Address address) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_object_covering_before",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.address_space", address.space.name());
+        span.attribute("recode.storage.sqlite.address_offset", std::to_string(address.offset));
+        if (!connection_ || !event_store_) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Data-object boundary lookup requires a SQLite reader and authoritative event store");
+            span.fail(error, "validate_reader");
+            return std::unexpected(error);
+        }
+
+        // The selected-only partial index finds one predecessor in O(log D), independent of unrelated project rows.
+        // The exact-address batch handles roots that start within the page; this lookup only supplies page coverage.
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT d.entity_id,current.event_id,d.end_key FROM data_objects AS d "
+            "INDEXED BY data_objects_selected_by_start CROSS JOIN current_entity_events AS current "
+            "INDEXED BY current_entity_events_identity WHERE d.space=? AND d.selection=1 AND d.start_key<? "
+            "AND current.project_id=? AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+            "ORDER BY d.start_key DESC,d.end_key DESC,d.entity_id LIMIT 1;",
+            std::array<std::string, 3>{address.space.name(), padded_decimal(address.offset), project_.value()});
+        if (!rows) {
+            span.fail(rows.error(), "select_preceding_root");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("no_preceding_root");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 3U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Data-object boundary lookup returned a malformed predecessor row");
+            span.fail(error, "validate_preceding_root_row");
+            return std::unexpected(error);
+        }
+        if (rows->front()[2] < padded_decimal(address.offset)) {
+            span.result("preceding_root_does_not_cover_boundary");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        auto event = read_verified_event(rows->front()[1], rows->front()[0], "data_object", "DataObjectStateChanged");
+        if (!event) {
+            span.fail(event.error(), "hydrate_preceding_root");
+            return std::unexpected(event.error());
+        }
+        span.result("preceding_root_covers_boundary");
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
     /// Selects the lowest-ID active function candidate at an exact entry using the 64-bit-safe address index.
     /// @param address Entry address whose current function snapshot is requested.
     /// @return The deterministically selected verified event, no value when absent, or an index/history diagnostic.

@@ -1033,6 +1033,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(after_unicode_friday_listing.at("entries").array()[1].at("address").string(), "0x14000CA4F")
         << after_unicode_friday_listing.stringify();
 
+    // The one-byte row between `Jul` and `Aug` must stay hidden inside the eight-byte UTF-16 data object.
+    const auto july_position = checked_migration_rpc(
+        "Unicode July listing position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", "0x14000CA98"}}));
+    ASSERT_NE(july_position.find("position"), nullptr) << july_position.stringify();
+    const auto july_listing = checked_migration_rpc(
+        "Unicode July listing page", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", july_position.at("position")}, {"count", std::int64_t{1}}}));
+    ASSERT_EQ(july_listing.at("entries").array().size(), 1U) << july_listing.stringify();
+    EXPECT_EQ(july_listing.at("entries").array().front().at("byteLength").integer(), 8)
+        << july_listing.stringify();
+    EXPECT_EQ(july_listing.at("entries").array().front().at("bytes").string(), "4A 00 75 00 6C 00 00 00")
+        << july_listing.stringify();
+    const auto july_terminator_last_byte_position = checked_migration_rpc(
+        "Unicode July terminator coverage position", "listing/resolvePosition",
+        object({{"imageId", workspace.at("image").at("imageId")}, {"address", "0x14000CA9F"}}));
+    ASSERT_NE(july_terminator_last_byte_position.find("position"), nullptr)
+        << july_terminator_last_byte_position.stringify();
+    const auto july_terminator_last_byte = checked_migration_rpc(
+        "Unicode July terminator coverage row", "listing/range",
+        object({{"imageId", workspace.at("image").at("imageId")},
+                {"startPosition", july_terminator_last_byte_position.at("position")},
+                {"count", std::int64_t{1}}}));
+    ASSERT_EQ(july_terminator_last_byte.at("entries").array().size(), 1U)
+        << july_terminator_last_byte.stringify();
+    ASSERT_NE(july_terminator_last_byte.at("entries").array().front().find("coveredByDataType"), nullptr)
+        << july_terminator_last_byte.stringify();
+    EXPECT_TRUE(july_terminator_last_byte.at("entries").array().front().at("coveredByDataType").boolean())
+        << july_terminator_last_byte.stringify();
+
     // PE import-name strings from the second screenshot must render as text instead of a raw `??` value.
     const auto local_alloc_search = checked_migration_rpc(
         "LocalAlloc string search", "search/global",
