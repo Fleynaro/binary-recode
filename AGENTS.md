@@ -6,6 +6,14 @@
 - The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
 - Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
+## Recovered Source Validity and Navigation
+
+- Binary-analysis output materialized as `.h` and `.cpp` files is the primary reverse-engineering deliverable: readable, behavior-preserving C++ intended to reconstruct the original program as compilable source, not pseudocode or isolated snippets.
+- Generated translation units and headers must form a valid, internally consistent C++ program or library under the declared target and toolchain. Use correct, stable file paths and names, identifiers, declarations and definitions, namespaces, types, linkage, include directives, and resolvable include paths. Keep declarations compatible with their definitions and make every project-owned dependency available. Do not emit dangling includes, conflicting symbols, placeholder identifiers, unresolved types or references, or invalid constructs while presenting the output as complete.
+- Preserve the project and compiler metadata needed to build and index the materialized source. Compilation settings or their equivalent must identify the relevant language standard, defines, include directories, and compiler options, and the generated files must be discoverable together as one project. Map definitions and references to their actual materialized source files.
+- Generated source and its dependencies must support VS Code's C++ language service. F12/Go to Definition for types and included files, Go to Type Definition where supported, Find All References, and related symbol navigation must resolve to the correct generated files and declarations, rather than to presentation-only listing entries.
+- Treat compileability and symbol navigation as acceptance criteria for source-generation and source-mapping changes. Compile the generated target with its declared configuration when available, and add focused compiler or editor-integration coverage for changed behavior. If a dependency or analysis result prevents compilation or resolution, expose that limitation and its diagnostics instead of presenting the source as validated and complete.
+
 ## Performance and Resource Budgets
 
 - Backend optimization must balance execution speed with RAM consumption. Do not trade an unbounded or unmeasured amount of RAM for speed by loading whole datasets, indexes, or intermediate results into memory.
