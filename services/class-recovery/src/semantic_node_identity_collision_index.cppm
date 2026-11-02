@@ -26,7 +26,7 @@ private:
     enum class AnchorKeyMode : std::uint8_t { unset, node_digest_prefix, generic_lexical_prefix, mixed_formats };
 
 public:
-    /// Reserves one 32-bit occurrence handle and one 64-bit lexical key per expected graph-node identity.
+    /// Reserves one 32-bit occurrence handle and one 32-bit lexical key per expected graph-node identity.
     /// @param occurrence_count Number of graph-backed node identities expected before synthetic entry ports.
     /// @effects Replaces capacity only when the current allocation cannot hold the expected rows.
     void reserve(std::size_t occurrence_count) {
@@ -40,7 +40,7 @@ public:
     /// @param prefix_override Optional test hook that forces key ties while exact comparisons remain authoritative.
     /// @effects Appends one 32-bit handle; the durable anchor text stays owned by the semantic model.
     void add(std::uint32_t occurrence_index, std::string_view stable_anchor,
-             std::optional<std::uint64_t> prefix_override = std::nullopt) {
+             std::optional<std::uint32_t> prefix_override = std::nullopt) {
         if (occurrence_index != anchor_prefix_by_occurrence_.size())
             throw std::logic_error{"Node identity collision handles must be staged in dense occurrence order"};
         const auto digest_prefix = node_digest_prefix_key(stable_anchor);
@@ -66,9 +66,9 @@ public:
         summary.captured_anchor_prefix_count = anchor_prefix_by_occurrence_.size();
         const auto prefix_capacity = anchor_prefix_by_occurrence_.capacity();
         summary.prefix_scratch_capacity_bytes = prefix_capacity >
-                std::numeric_limits<std::uint64_t>::max() / sizeof(std::uint64_t)
+                std::numeric_limits<std::uint64_t>::max() / sizeof(std::uint32_t)
             ? std::numeric_limits<std::uint64_t>::max()
-            : static_cast<std::uint64_t>(prefix_capacity * sizeof(std::uint64_t));
+            : static_cast<std::uint64_t>(prefix_capacity * sizeof(std::uint32_t));
         std::ranges::sort(occurrence_indices_, [&](std::uint32_t left, std::uint32_t right) {
             if (anchor_key_mode_ == AnchorKeyMode::mixed_formats) {
                 const auto left_anchor = nodes[left].stable_anchor;
@@ -94,10 +94,12 @@ public:
     /// Returns the first pair of graph-backed node rows with byte-identical stable anchors.
     /// @param nodes Complete node identity table with a rebuilt occurrence-to-row permutation.
     /// @return Duplicate occurrence handles in ascending handle order, or no value when anchors are unique.
-    /// @pre `sort_by_anchor` has been called for the current occurrence set.
+    /// @pre `sort_by_anchor` has been called for the current occurrence set and prefix scratch remains resident.
     template <typename NodeIndexTable>
     [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>> first_duplicate(
         const NodeIndexTable& nodes) const {
+        if (anchor_prefix_by_occurrence_.size() != occurrence_indices_.size())
+            throw std::logic_error{"Node identity prefix scratch was released before duplicate validation"};
         validate_handles(nodes);
         for (std::size_t position = 1U; position < occurrence_indices_.size(); ++position) {
             const auto previous = occurrence_indices_[position - 1U];
@@ -109,6 +111,13 @@ public:
                 return std::pair{previous, current};
         }
         return std::nullopt;
+    }
+
+    /// Releases lexical-prefix keys after duplicate validation while preserving anchor-sorted occurrence handles.
+    /// @effects Returns the per-occurrence prefix allocation immediately; the compact handle order remains usable
+    ///          for the later graph-to-entry-port merge.
+    void release_anchor_prefix_scratch() noexcept {
+        std::vector<std::uint32_t>{}.swap(anchor_prefix_by_occurrence_);
     }
 
     /// Exposes the sorted graph-backed handles for an exact merge with later synthetic-port anchors.
@@ -125,9 +134,9 @@ public:
             return std::numeric_limits<std::uint64_t>::max();
         const auto handle_bytes = occurrence_indices_.capacity() * sizeof(std::uint32_t);
         if (anchor_prefix_by_occurrence_.capacity() > std::numeric_limits<std::uint64_t>::max() /
-                                                           sizeof(std::uint64_t))
+                                                           sizeof(std::uint32_t))
             return std::numeric_limits<std::uint64_t>::max();
-        const auto prefix_bytes = anchor_prefix_by_occurrence_.capacity() * sizeof(std::uint64_t);
+        const auto prefix_bytes = anchor_prefix_by_occurrence_.capacity() * sizeof(std::uint32_t);
         if (prefix_bytes > std::numeric_limits<std::uint64_t>::max() - handle_bytes)
             return std::numeric_limits<std::uint64_t>::max();
         return static_cast<std::uint64_t>(handle_bytes + prefix_bytes);
@@ -137,25 +146,25 @@ public:
     /// @effects Sets size and capacity to zero without touching authoritative model rows.
     void release() noexcept {
         std::vector<std::uint32_t>{}.swap(occurrence_indices_);
-        std::vector<std::uint64_t>{}.swap(anchor_prefix_by_occurrence_);
+        std::vector<std::uint32_t>{}.swap(anchor_prefix_by_occurrence_);
         anchor_key_mode_ = AnchorKeyMode::unset;
     }
 
 private:
-    /// Decodes the first 64 digest bits when the current durable node-anchor scheme is in use.
+    /// Decodes the first 32 digest bits when the current durable node-anchor scheme is in use.
     /// @param anchor Stable digest label captured before the directory can use page-backed storage.
     /// @return Prefix key whose numeric order matches the bytewise order of the corresponding prefixes.
-    [[nodiscard]] static std::optional<std::uint64_t> node_digest_prefix_key(std::string_view anchor) noexcept {
+    [[nodiscard]] static std::optional<std::uint32_t> node_digest_prefix_key(std::string_view anchor) noexcept {
         constexpr std::string_view node_anchor_prefix{"psm-node-sha256-v1-"};
-        if (!anchor.starts_with(node_anchor_prefix) || anchor.size() < node_anchor_prefix.size() + 16U)
+        if (!anchor.starts_with(node_anchor_prefix) || anchor.size() < node_anchor_prefix.size() + 8U)
             return std::nullopt;
-        std::uint64_t digest_prefix{};
-        for (const auto hex_character : anchor.substr(node_anchor_prefix.size(), 16U)) {
-            std::uint64_t nibble{};
+        std::uint32_t digest_prefix{};
+        for (const auto hex_character : anchor.substr(node_anchor_prefix.size(), 8U)) {
+            std::uint32_t nibble{};
             if (hex_character >= '0' && hex_character <= '9')
-                nibble = static_cast<std::uint64_t>(hex_character - '0');
+                nibble = static_cast<std::uint32_t>(hex_character - '0');
             else if (hex_character >= 'a' && hex_character <= 'f')
-                nibble = 10U + static_cast<std::uint64_t>(hex_character - 'a');
+                nibble = 10U + static_cast<std::uint32_t>(hex_character - 'a');
             else
                 return std::nullopt;
             digest_prefix = (digest_prefix << 4U) | nibble;
@@ -163,11 +172,11 @@ private:
         return digest_prefix;
     }
 
-    /// Packs the first eight bytes for non-node-digest keys and future anchor formats.
+    /// Packs the first four bytes for non-node-digest keys and future anchor formats.
     /// @param anchor Arbitrary stable anchor text.
     /// @return Numeric prefix key preserving bytewise prefix order.
-    [[nodiscard]] static std::uint64_t pack_lexical_prefix(std::string_view anchor) noexcept {
-        std::uint64_t key{};
+    [[nodiscard]] static std::uint32_t pack_lexical_prefix(std::string_view anchor) noexcept {
+        std::uint32_t key{};
         const auto prefix_size = std::min(anchor.size(), sizeof(key));
         for (std::size_t index = 0U; index < prefix_size; ++index)
             key = (key << 8U) | static_cast<unsigned char>(anchor[index]);
@@ -189,7 +198,7 @@ private:
     /// Dense occurrence handles sorted by the durable anchor stored in the canonical model table.
     std::vector<std::uint32_t> occurrence_indices_;
     /// Lexical prefix key indexed by the corresponding dense occurrence handle.
-    std::vector<std::uint64_t> anchor_prefix_by_occurrence_;
+    std::vector<std::uint32_t> anchor_prefix_by_occurrence_;
     /// A mixed identity format falls back to exact full-anchor sorting to preserve cross-format lexical order.
     AnchorKeyMode anchor_key_mode_{AnchorKeyMode::unset};
 };

@@ -826,3 +826,131 @@ seconds. Its final guard sample was 25,756,119,040 bytes, below the 25,769,803,7
 sample found 24,252,313,600 bytes of available commit and a concurrent `analyzer_cli` process using about 9.25 GiB
 private memory; no user process was changed. The row-reservation change therefore remains unmeasured at L11. Do not
 retry until available commit recovers with adequate stable margin. The overall PSM objective and L11 remain incomplete.
+
+### Identity collision scratch compaction follow-up (2026-11-02)
+
+#### Task Statement
+
+Continue P2/P10 work in the `global-isolated-dfg` worktree. Reduce the temporary identity-collision index's peak and
+post-scan residency without weakening exact anchor ordering or duplicate detection. Preserve complete identity strings
+as the source of truth, add focused unit and density assertions, run them in snapshot VERIFY mode, and defer L11 unless
+system headroom is sufficient for the existing safety floor.
+
+#### Execution Timeline
+
+- 2026-11-02: rechecked the exact worktree, open P2/P10/L11 plan gates, and system resources. Initially a concurrent
+  `analyzer_cli` process held about 12.1 GiB private memory and available physical memory was about 6.9 GiB; no build
+  was started in that state.
+- 2026-11-02: after the process exited and memory recovered, added an explicit release of the per-occurrence anchor
+  prefix scratch immediately after graph-only duplicate validation. The ordered 32-bit handles remain available for
+  the later graph-to-symbolic-entry merge.
+- 2026-11-02: reduced each captured lexical key from 64 to 32 bits. Equal prefixes still fall back to exact full-anchor
+  string comparison, so digest prefixes remain a sorting accelerator rather than an identity/equality decision.
+- 2026-11-02: added a unit test for scratch release and handle-order preservation, plus density-test span assertions for
+  prefix bytes, released bytes, and retained handle capacity. Updated service/test READMEs and the P2/P10 plan history.
+- 2026-11-02: ran the focused snapshot VERIFY command twice: once for the 64-bit release implementation and again for
+  the final 32-bit implementation. The final run passed all six selected GoogleTests and both CTest entries.
+- 2026-11-02: compared the generated semantic and raw Global DFG report snapshots using their explicit category paths;
+  both pairs matched byte-for-byte. The initial comparison had selected the wrong source report because both categories
+  contain the same basename; correcting the paths resolved the apparent mismatch.
+
+#### Implementation Details
+
+- [semantic_node_identity_collision_index.cppm](../services/class-recovery/src/semantic_node_identity_collision_index.cppm)
+  stores one `uint32_t` lexical key per graph node. The first 32 digest bits preserve lexical prefix ordering; any tied
+  keys are ordered by exact stable-anchor bytes. After `first_duplicate` succeeds,
+  `release_anchor_prefix_scratch()` frees the prefix vector while retaining the sorted occurrence handles.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) emits peak collision-index
+  capacity, prefix capacity/released bytes, retained handle capacity, and the key strategy in the identity-sort span
+  and structured log.
+- [class_recovery_identity_collision_tests.cppm](../services/class-recovery/tests/class_recovery_identity_collision_tests.cppm)
+  verifies exact tie comparison, no lost handle ordering after release, and the expected scratch-capacity accounting.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) asserts the
+  emitted 10k density metrics: one 32-bit key per graph node before sorting, the same key payload released after the
+  duplicate audit, and one retained 32-bit merge handle per graph node.
+- The reduced prefix array saves about 4 bytes per graph node during node scanning; releasing it saves another 4 bytes
+  after the scan. At 20 million graph nodes, each phase accounts for roughly 76.3 MiB. This is a bounded scratch
+  reduction, not a whole-build memory bound.
+
+#### Problems and Resolutions
+
+- The first report-hash script selected the first same-named report under the entire reports tree, pairing the generated
+  semantic report with the raw Global DFG snapshot. It reported a false mismatch. The follow-up selected each explicit
+  `semantic_model` and `global_dfg/control_flow` path; both SHA-256 pairs then matched exactly.
+- The 32-bit lexical key creates more prefix ties than the previous 64-bit key. Exact anchor comparison remains the
+  tie-breaker, and both the near-collision unit fixture and the 10k density integration assertion pass; no equality or
+  durable identity semantics use the truncated key.
+- L11 was not retried. After focused validation, available commit was 33,506,369,536 bytes, about 7.7 GB above its
+  25,769,803,776-byte floor. Earlier dense attempts consumed more than that margin before completing the model, so this
+  sample is insufficient evidence for another full-duration run.
+
+#### Validation
+
+- Command, run twice from `services/class-recovery`:
+  `build.bat class_recovery --test --gtest_filter=ClassRecoveryIdentityCollisionIndex.*:ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity --snapshot-mode=VERIFY`.
+- Final run: build succeeded; five `ClassRecoveryIdentityCollisionIndex` tests and the 10k/500k representative-density
+  test passed (6 GoogleTests total). CTest passed 2/2 entries; the density case took 187.21 seconds and loader identity
+  took 0.08 seconds. The earlier 64-bit version also passed 2/2; its density case took 161.07 seconds. The different
+  wall times are machine samples and do not establish a speed regression or improvement.
+- Explicit SHA-256 comparison passed for both generated 10k snapshots: semantic model and raw Global DFG reports each
+  match their same-category checked-in source file. Snapshot VERIFY also passed.
+- `git diff --check` passed. Git printed only its existing LF-to-CRLF working-copy notices.
+- The final 10k artifact records a 1,030,000-row exact identity reservation (65,920,000 bytes), a 1,027,620,864-byte
+  semantic-build private-memory delta, and a 1,137,127,424-byte working-set delta. The identity scratch assertions
+  independently verify 4 bytes per node before and after release. These machine samples do not establish a causal
+  whole-build memory reduction.
+
+#### Performance and Process Reflection
+
+This continuation took about 25 minutes wall-clock, estimated from the UTC task timeline. The two focused build/VERIFY
+commands took approximately 6 minutes 57 seconds and 5 minutes 54 seconds each, including CMake reconfiguration,
+module compilation, and CTest; the selected density tests took 161.07 and 187.21 seconds respectively. Five unit tests
+ran in effectively zero reported time per test in the final pass. Source inspection and edits took roughly 10 minutes;
+the remaining time was build/test execution and output review. Running twice was justified because the first verified
+release behavior but subsequent source analysis showed that a 32-bit prefix could also reduce scan-time residency.
+Mermaid validation was not repeated because neither report source nor diagram syntax changed; both generated snapshots
+were compared directly. No agent, worktree, or rebase conflicts occurred.
+
+#### Final Outcome
+
+The identity-collision index now retains half as many prefix bytes during scanning and frees all prefix storage as soon
+as exact graph-only duplicate validation completes. Exact full-anchor comparisons and sorted merge handles remain
+intact. The new unit and density assertions compile and pass in VERIFY, and both paired report snapshots remain
+unchanged. This is a measured data-structure reduction only: it does not establish a whole-build residency bound or
+complete P2/P10/L11. L11 remains deferred until a stable commit margin can cover its previous measured peak plus the
+24 GiB floor; the active PSM objective remains incomplete.
+
+### Compact P-code descriptor handles continuation (2026-11-02)
+
+#### Execution Timeline
+
+- 2026-11-02: Continued the L11 projection-residency work in the `global-isolated-dfg` worktree. Replaced per-operation output, input-range, and memory-space pointers with checked 32-bit handles. Reworked source/projection adapters so identity fingerprints, unique-space normalization, and operand-storage lookup resolve the exact same descriptors. Added a compile-time descriptor-row size invariant and strengthened density assertions to require both compact-address and compact-handle savings.
+- 2026-11-02: Updated the class-recovery source/test READMEs and the design-plan history after confirming the generated x64 artifact's row-size and large-operation-count estimate. The measured 112-to-96-byte row reduction adds 160,000,000 fixed row bytes of savings at 10 million operations before graph-level pool-owner overhead.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) now stores output descriptors and input-range descriptors in graph-owned sparse directories. P-code memory-space indices resolve through the existing build-scoped stable address-space pool. Invalid or absent handles are distinguished using a reserved `UINT32_MAX` sentinel; directory construction rejects counts that cannot be represented. Canonical Global DFG operation storage and identity semantics remain intact.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) increases the minimum operation-row reduction required by the representative-density checks, so regressions that restore pointer-width fields are detected.
+- [README.md](../services/class-recovery/src/README.md), [tests/README.md](../services/class-recovery/tests/README.md), and [RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) describe the storage layout and record its focused validation.
+
+#### Problems and Resolutions
+
+- The first build preflight observed an active `analyzer_cli` process using about 12.9 GiB of private memory, with roughly 4 GiB physical memory available and commit headroom below the existing L11 threshold. The process was left untouched. It later exited naturally; a fresh preflight showed 16.5 GB physical and 33.5 GB commit available, and the focused build was run with the existing L11 guard unchanged.
+- The first compilation failed because an assumed 16-byte descriptor-struct size did not match the actual MSVC layout. The assertion was relaxed to the meaningful 24-byte compactness bound; density telemetry then confirmed the whole projected operation row is 96 bytes. Documentation and the scale estimate were updated to the observed value.
+- The requested worktree had no staged entries despite the earlier message saying the changes were staged. After verification, the eight modified tracked files belonging to this task were staged explicitly; no generated build artifacts or unrelated files were included.
+
+#### Validation
+
+- `git diff --check` passed after the descriptor-handle edits; Git emitted only the existing LF-to-CRLF working-copy notices.
+- Command run twice: `build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity:ClassRecoveryAbiIntegration.PartialEaxWritesAndTruncatedAddressesRemainQualified --snapshot-mode=VERIFY`. The first build stopped in about 35 seconds at the incorrect exact-size static assertion. The corrected run rebuilt the service and stress modules, passed both selected GoogleTests through CTest (2/2 targets; density 126.02 seconds, loader identity 0.08 seconds), and completed in about 220 seconds including incremental compilation. VERIFY passed for the generated report snapshots. The final density artifact records source/projected operation rows of 288/96 bytes and fixed-row reduction of 96,000,000 bytes over 500,000 operations.
+- Ran `build.bat class_recovery --test --gtest_filter=ClassRecoveryIdentityCollisionIndex.* --snapshot-mode=VERIFY` after the density build. The build was up to date; CTest passed 2/2 targets in 0.15 seconds, including all five selected identity-collision tests.
+- The five identity-collision unit tests were not included in this follow-up command; they passed in the preceding focused run documented above. The broader class-recovery suite and full 200k L11 case were not run.
+
+#### Performance and Process Reflection
+
+- This continuation's focused rebuild+VERIFY took about 220 seconds; the selected density test took 126.02 seconds. The first short failed build cost about 35 seconds and exposed only the overly strict compile-time layout assumption. The density case ran once after correction; the initial invocation failed before tests started. The identity-only check took 2.6 seconds wall-clock including wrapper setup. The external analyzer process exited naturally and was not terminated. Reusing the existing density workload and row telemetry provided fast feedback without another large fixture.
+- The 200k L11 case remains inappropriate until available commit headroom has substantially more margin above the unchanged 24 GiB floor.
+
+#### Final Outcome
+
+The pointer-to-index refactor and corresponding test/documentation updates pass the focused density+ABI VERIFY and identity-collision tests. The 96-byte row result is measured for this build, but no whole-build residency bound is claimed. A task-only checkpoint commit containing the reviewed source, tests, plan, and execution report was created in the requested worktree. Do not treat P2, P10, L11, or the overall PSM implementation objective as complete.

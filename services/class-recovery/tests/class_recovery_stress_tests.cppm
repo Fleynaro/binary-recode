@@ -13757,7 +13757,8 @@ void run_representative_density_inventory(const std::size_t function_count, cons
               static_cast<std::int64_t>(expected_operation_count) *
                   (*operation_row_source_bytes - *operation_row_projection_bytes));
     EXPECT_GE(*operation_row_source_bytes - *operation_row_projection_bytes,
-              static_cast<std::int64_t>(sizeof(Address) - sizeof(std::uint64_t)));
+              static_cast<std::int64_t>(std::max(sizeof(Address) - sizeof(std::uint64_t),
+                                                3U * (sizeof(void*) - sizeof(std::uint32_t)))));
     EXPECT_EQ(*operation_address_space_bytes_avoided,
               static_cast<std::int64_t>(expected_operation_count *
                                         (sizeof(Address) - sizeof(std::uint64_t))));
@@ -14588,14 +14589,23 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
         *identity_sort_span, "class_recovery.identity_collision_index.exact_anchor_prefix_tie_comparison_count");
     const auto identity_prefix_scratch_bytes = read_integer_span_attribute(
         *identity_sort_span, "class_recovery.identity_collision_index.prefix_scratch_peak_bytes");
+    const auto identity_prefix_scratch_released_bytes = read_integer_span_attribute(
+        *identity_sort_span, "class_recovery.identity_collision_index.prefix_scratch_released_bytes");
+    const auto identity_retained_handle_capacity_bytes = read_integer_span_attribute(
+        *identity_sort_span, "class_recovery.identity_collision_index.retained_handle_capacity_bytes");
     ASSERT_TRUE(identity_anchor_prefix_count.has_value());
     ASSERT_TRUE(identity_prefix_tie_comparison_count.has_value());
     ASSERT_TRUE(identity_prefix_scratch_bytes.has_value());
+    ASSERT_TRUE(identity_prefix_scratch_released_bytes.has_value());
+    ASSERT_TRUE(identity_retained_handle_capacity_bytes.has_value());
     EXPECT_EQ(*identity_anchor_prefix_count,
               static_cast<std::int64_t>((*model_result)->statistics.operations_scanned +
                                         (*model_result)->statistics.values_scanned));
     EXPECT_EQ(*identity_prefix_scratch_bytes,
-              *identity_anchor_prefix_count * static_cast<std::int64_t>(sizeof(std::uint64_t)));
+              *identity_anchor_prefix_count * static_cast<std::int64_t>(sizeof(std::uint32_t)));
+    EXPECT_EQ(*identity_prefix_scratch_released_bytes, *identity_prefix_scratch_bytes);
+    EXPECT_EQ(*identity_retained_handle_capacity_bytes,
+              *identity_anchor_prefix_count * static_cast<std::int64_t>(sizeof(std::uint32_t)));
     EXPECT_LT(identity_sort_duration_ms, 60'000.0)
         << "Sorting compact durable-node handles should not repeatedly reconstruct table views for every comparison.";
     const auto entry_only_input_fast_paths = read_integer_span_attribute(
@@ -14717,7 +14727,8 @@ TEST(ClassRecoveryScale, TwoHundredThousandFunctionInventoryKeepsPerCallContexts
     EXPECT_EQ(*operation_row_fixed_bytes_reduced,
               *projection_operation_count * (*operation_row_source_bytes - *operation_row_projection_bytes));
     EXPECT_GE(*operation_row_source_bytes - *operation_row_projection_bytes,
-              static_cast<std::int64_t>(sizeof(Address) - sizeof(std::uint64_t)));
+              static_cast<std::int64_t>(std::max(sizeof(Address) - sizeof(std::uint64_t),
+                                                3U * (sizeof(void*) - sizeof(std::uint32_t)))));
     EXPECT_EQ(*operation_address_space_bytes_avoided,
               *projection_operation_count * static_cast<std::int64_t>(sizeof(Address) - sizeof(std::uint64_t)));
     EXPECT_GE(*operation_input_arena_capacity_bytes,

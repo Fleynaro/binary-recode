@@ -73,7 +73,7 @@ TEST(ClassRecoveryIdentityCollisionIndex, FindsExactDuplicateAnchorsAfterDirecto
     EXPECT_GE(index.capacity_bytes(), anchors.size() * sizeof(std::uint32_t));
 }
 
-/// Full string comparison resolves equal 64-bit-looking prefixes without declaring distinct anchors duplicates.
+/// Full string comparison resolves equal captured prefixes without declaring distinct anchors duplicates.
 TEST(ClassRecoveryIdentityCollisionIndex, ComparesCompleteAnchorBytesForNearCollisions) {
     constexpr std::string_view first{"psm-node-sha256-v1-0123456789abcdef000000000000000000000000000000000000000000000000"};
     constexpr std::string_view second{"psm-node-sha256-v1-0123456789abcdef000000000000000000000000000000000000000000000001"};
@@ -94,7 +94,7 @@ TEST(ClassRecoveryIdentityCollisionIndex, ComparesCompleteAnchorBytesForNearColl
 
 /// Captured lexical keys avoid random page-backed reads for distinct anchors, while retaining exact tie checks.
 TEST(ClassRecoveryIdentityCollisionIndex, CapturesLexicalKeysBeforeDirectoryPaging) {
-    const std::array<std::string_view, 4U> anchors{"anchor-a", "anchor-b", "anchor-c", "anchor-d"};
+    const std::array<std::string_view, 4U> anchors{"alpha", "bravo", "charlie", "delta"};
     const auto nodes = make_identity_table(anchors);
     CountingNodeTable counted_nodes{nodes};
     SemanticNodeIdentityCollisionIndex index;
@@ -107,8 +107,30 @@ TEST(ClassRecoveryIdentityCollisionIndex, CapturesLexicalKeysBeforeDirectoryPagi
     EXPECT_EQ(sort_summary.exact_anchor_prefix_tie_comparison_count, 0U);
     EXPECT_EQ(counted_nodes.access_count, 0U)
         << "Distinct captured keys should not reread durable identity rows from the sort comparator or duplicate scan.";
-    EXPECT_EQ(sort_summary.prefix_scratch_capacity_bytes, nodes.size() * sizeof(std::uint64_t));
+    EXPECT_EQ(sort_summary.prefix_scratch_capacity_bytes, nodes.size() * sizeof(std::uint32_t));
     EXPECT_FALSE(index.first_duplicate(counted_nodes));
+}
+
+/// The later cross-table merge needs only sorted handles, so per-occurrence prefix keys should not remain resident.
+TEST(ClassRecoveryIdentityCollisionIndex, ReleasesPrefixScratchAndPreservesSortedMergeHandles) {
+    const std::array<std::string_view, 4U> anchors{"anchor-d", "anchor-b", "anchor-a", "anchor-c"};
+    const auto nodes = make_identity_table(anchors);
+    SemanticNodeIdentityCollisionIndex index;
+    index.reserve(anchors.size());
+    for (std::uint32_t occurrence = 0U; occurrence < anchors.size(); ++occurrence)
+        index.add(occurrence, anchors[occurrence]);
+
+    const auto summary = index.sort_by_anchor(nodes);
+    ASSERT_FALSE(index.first_duplicate(nodes));
+    const std::vector<std::uint32_t> sorted_handles(index.occurrence_indices().begin(),
+                                                    index.occurrence_indices().end());
+    const auto capacity_before_release = index.capacity_bytes();
+    ASSERT_GT(summary.prefix_scratch_capacity_bytes, 0U);
+
+    index.release_anchor_prefix_scratch();
+
+    EXPECT_EQ(index.capacity_bytes(), capacity_before_release - summary.prefix_scratch_capacity_bytes);
+    EXPECT_TRUE(std::ranges::equal(index.occurrence_indices(), sorted_handles));
 }
 
 /// A malformed staged handle is rejected before row access, and explicit release relinquishes its allocation.
@@ -121,7 +143,7 @@ TEST(ClassRecoveryIdentityCollisionIndex, RejectsInvalidHandlesAndReleasesScratc
 
     const SemanticNodeIndexTable empty_nodes;
     EXPECT_THROW(static_cast<void>(index.sort_by_anchor(empty_nodes)), std::logic_error);
-    EXPECT_GE(index.capacity_bytes(), 8U * sizeof(std::uint32_t) + 8U * sizeof(std::uint64_t));
+    EXPECT_GE(index.capacity_bytes(), 8U * sizeof(std::uint32_t) + 8U * sizeof(std::uint32_t));
     index.release();
     EXPECT_TRUE(index.occurrence_indices().empty());
     EXPECT_EQ(index.capacity_bytes(), 0U);

@@ -21,7 +21,8 @@ documentation-only oracles and are never passed to the analyzer.
   wrappers to keep MSVC translation-unit compiler pressure bounded without changing test behavior.
 - [class_recovery_identity_collision_tests.cppm](class_recovery_identity_collision_tests.cppm) verifies exact
   duplicate-anchor detection after identity-row sorting, complete-byte comparison for near-collision anchors,
-  malformed handle rejection, and scratch release for the compact temporary identity index.
+  malformed handle rejection, and release of per-node prefix scratch while preserving the sorted handles required by
+  the later cross-table merge.
 - [class_recovery_loader_identity_integration_tests.cppm](class_recovery_loader_identity_integration_tests.cppm) loads the checked-in PE fixture through the real PE loader service and the production PE-to-PSM source-manifest adapter, then proves PSM function/node anchors remain identical when the same module image is mapped at a different base. It also checks multi-module identity ordering/rebasing, partial-inventory conservatism, malformed and mixed-architecture rejection, the adapter's telemetry, and maximum-count 4,096-module source lookup and machine-data aggregation. The target is separate from the large aggregate test executable and runs with the focused `class_recovery_loader_identity` build mode.
 - [class_recovery_snapshot_store_tests.cppm](class_recovery_snapshot_store_tests.cppm) verifies content-addressed PSM
   snapshot publication, atomic generation reuse, reload integrity, path-safe locators, concurrent same-byte writers,
@@ -1037,7 +1038,7 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   The fixture additionally checks all 550,000 ordered SSA inputs survive in flat graph-owned arenas, confirms the
   per-operation input allocations are removed, and reports compact-row savings and arena capacity in the generated
   performance artifact. It verifies the validated shared function address-space strategy used by compact operation
-  addresses, then records 288-byte source rows versus 112-byte compact rows and 88,000,000 fewer fixed row bytes;
+  addresses, then records 288-byte source rows versus 96-byte compact rows and 96,000,000 fewer fixed row bytes;
   sparse P-code output descriptors, interned memory-space identities, and omission of provider-only sequence/operand
   annotations avoid retaining unused per-operation state in this analysis projection; the canonical Global DFG still
   retains its original P-code records. Operation identity and query answers are checked across exact source reload. It also asserts

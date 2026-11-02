@@ -249,11 +249,11 @@ not themselves the semantic evidence or the authority for a recovered type.
   residency gate. Since Global DFG keeps only instructions in the function entry address space, each detached operation
   stores its 64-bit instruction offset and reconstructs the full address from the owning function key. The handoff
   rejects a graph that violates this invariant, and operation identity/fingerprint generation uses the reconstructed
-  address. Nonredundant P-code output descriptors live in a sparse graph-owned arena, and memory-space names share
-  the same build-local interner; the common operation row stores only nullable descriptor references. In the
-  10,000-function density sample this changes a 288-byte source operation row to a 112-byte projected row:
-  88,000,000 fixed row bytes across 500,000 operations, including 16,000,000 bytes from repeated address-space
-  objects embedded in those rows. The sample's COPY outputs are exactly represented by SSA rows, so they add no
+  address. Nonredundant P-code input/output descriptors live in graph-owned arenas, and memory-space names share
+  the same build-local interner; each operation stores three 32-bit descriptor handles. In the 10,000-function
+  density sample this changes a 288-byte source operation row to a 96-byte projected row: 96,000,000 fixed row
+  bytes across 500,000 operations, including 16,000,000 bytes from repeated address-space objects embedded in those
+  rows. The sample's COPY outputs are exactly represented by SSA rows, so they add no
   sparse output-descriptor payload. These row figures do not establish a whole-build RSS reduction. Detached SSA values
   use compact `FunctionWorkValue` rows: ordered source IDs and PHI-edge IDs borrow from two graph-owned contiguous
   arenas, while reverse `uses` are omitted because Class Recovery derives consumers from operation inputs. Storage
@@ -806,3 +806,7 @@ During semantic-model construction, `SemanticNodeIndexTable` also interns byte-i
 across function owners. The open-addressed builder index has a 4 MiB slot cap, verifies full text on hash matches, and
 is released as soon as all graph and symbolic-entry identities are finalized. The versioned stable anchors remain
 per-occurrence; this only removes duplicate exact collision-preimage bytes and preserves snapshot/public identity data.
+The temporary identity-collision audit captures a 32-bit lexical prefix per graph node, then drops that array immediately
+after exact graph-only duplicate validation. It retains only sorted 32-bit occurrence handles for the later
+symbolic-entry merge. The smaller key halves scan-time prefix scratch; releasing it later frees another approximately
+76 MiB for 20 million graph nodes before the remaining whole-program stages.

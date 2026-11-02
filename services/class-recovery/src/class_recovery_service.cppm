@@ -370,6 +370,10 @@ struct FunctionWorkOptionalId final {
 
 static_assert(sizeof(FunctionWorkOptionalId) == sizeof(GlobalDfgId));
 
+/// Reserves the maximum 32-bit value for absent compact P-code descriptor handles.
+inline constexpr std::uint32_t function_work_no_pcode_descriptor =
+    std::numeric_limits<std::uint32_t>::max();
+
 /// Nullable view into a projection-owned span directory; empty rows pay one pointer instead of two words.
 template <typename T>
 struct FunctionWorkOptionalSpan final {
@@ -399,17 +403,17 @@ struct FunctionWorkOptionalSpan final {
 
 static_assert(sizeof(FunctionWorkOptionalSpan<GlobalDfgId>) == sizeof(void*));
 
-/// Stores P-code metadata without retaining one heap-owning input vector per projected operation.
-/// The operand span refers to the owning projection's immutable contiguous storage arena.
+/// Stores P-code metadata with fixed-width handles into sparse projection-owned operand tables.
+/// Input ranges are stored once in contiguous arenas; memory-space identities use the build-wide intern pool.
 struct FunctionWorkPcodeProjection final {
     /// P-code operation represented by this compact row.
     PcodeOpcode opcode{PcodeOpcode::unknown};
-    /// Original output storage, omitted only when the detached projection proved it is SSA-redundant.
-    const StorageLocation* output{};
-    /// Original ordered input storage for nonredundant rows, or an exact empty view after proven elision.
-    FunctionWorkOptionalSpan<StorageLocation> inputs;
-    /// Address-space identity used for memory operations.
-    const recode::core::AddressSpaceId* memory_space{};
+    /// Index into the owning projection's sparse output-storage table, or the reserved absent handle.
+    std::uint32_t output_storage_index{function_work_no_pcode_descriptor};
+    /// Index into the owning projection's sparse input-range table, or the reserved absent handle.
+    std::uint32_t input_range_index{function_work_no_pcode_descriptor};
+    /// Index into the build-wide address-space pool, or the reserved absent handle.
+    std::uint32_t memory_space_index{function_work_no_pcode_descriptor};
     /// True when the source architecture marks this memory operation as externally observable.
     bool volatile_access{};
     /// True when the source identifies this operation as atomic.
@@ -417,6 +421,9 @@ struct FunctionWorkPcodeProjection final {
     // Global DFG retains provider sequence/operand annotations. The semantic projection uses the canonical
     // operation ordinal and exact storage operands, so these non-semantic annotations are not copied here.
 };
+
+static_assert(sizeof(FunctionWorkPcodeProjection) <= 24U,
+              "Detached P-code rows must keep three 32-bit handles within a compact descriptor row.");
 
 /// Stores only operation metadata consumed by Class Recovery, with inputs borrowed from graph-owned flat arenas.
 /// All spans are assigned after their backing vectors reserve the complete exact payload and remain immutable.
@@ -462,7 +469,8 @@ public:
         const std::string_view name{space.name()};
         if (const auto found = by_name_.find(name); found != by_name_.end())
             return found->second;
-        if (spaces_.size() > std::numeric_limits<std::uint32_t>::max())
+        // UINT32_MAX is reserved as the absent P-code descriptor handle.
+        if (spaces_.size() >= std::numeric_limits<std::uint32_t>::max())
             throw std::length_error("The detached storage-space interner exceeds its 32-bit handle range.");
         spaces_.push_back(space);
         const auto index = static_cast<std::uint32_t>(spaces_.size() - 1U);
@@ -666,6 +674,8 @@ struct FunctionWorkGraphProjection final {
 
     /// Function identity and source entry address owning every local node.
     FunctionKey function;
+    /// Build-scoped descriptor owner used to resolve compact P-code and value storage-space handles.
+    const FunctionWorkStorageSpacePool* storage_space_pool{};
     /// Body revision used to invalidate nodes after a machine-body change.
     std::uint64_t graph_version{};
     /// Stable graph-format version for portable consumers.
@@ -722,6 +732,45 @@ struct FunctionWorkGraphProjection final {
     bool cfg_incomplete{};
     /// False when exits are unresolved, blocks diverge, or the CFG has a cycle under the terminating-path model.
     bool post_dominance_complete{};
+
+    /// Resolves one compact P-code input-range handle into the projection-owned flat storage arena.
+    /// @param pcode Compact operation descriptor whose range index is resolved.
+    /// @return Exact ordered input storage range, or an empty range for the absent descriptor.
+    /// @throws `std::logic_error` if the descriptor is outside its immutable projection directory.
+    [[nodiscard]] std::span<const StorageLocation> pcode_input_storage_range(
+        const FunctionWorkPcodeProjection& pcode) const {
+        if (pcode.input_range_index == function_work_no_pcode_descriptor)
+            return {};
+        if (pcode.input_range_index >= operation_pcode_input_ranges.size())
+            throw std::logic_error{"Detached P-code input range index is outside its graph projection"};
+        return operation_pcode_input_ranges[pcode.input_range_index];
+    }
+
+    /// Resolves one compact P-code output-storage handle into the projection-owned sparse table.
+    /// @param pcode Compact operation descriptor whose output index is resolved.
+    /// @return Exact storage descriptor, or null for the absent descriptor.
+    /// @throws `std::logic_error` if the descriptor is outside its immutable projection directory.
+    [[nodiscard]] const StorageLocation* pcode_output_storage(
+        const FunctionWorkPcodeProjection& pcode) const {
+        if (pcode.output_storage_index == function_work_no_pcode_descriptor)
+            return nullptr;
+        if (pcode.output_storage_index >= operation_pcode_output_storage.size())
+            throw std::logic_error{"Detached P-code output index is outside its graph projection"};
+        return std::addressof(operation_pcode_output_storage[pcode.output_storage_index]);
+    }
+
+    /// Resolves one compact memory-space handle while the build-scoped descriptor pool is alive.
+    /// @param pcode Compact operation descriptor whose optional memory space is resolved.
+    /// @return Interned address-space descriptor, or null when the source omitted it.
+    /// @throws `std::logic_error` if a nonempty handle has no live pool owner.
+    [[nodiscard]] const recode::core::AddressSpaceId* pcode_memory_space(
+        const FunctionWorkPcodeProjection& pcode) const {
+        if (pcode.memory_space_index == function_work_no_pcode_descriptor)
+            return nullptr;
+        if (!storage_space_pool)
+            throw std::logic_error{"Detached P-code memory-space handle has no build-scoped pool"};
+        return std::addressof(storage_space_pool->at(pcode.memory_space_index));
+    }
 
     /// Resolves the exact source guard for a canonical operation without expanding compact block guards.
     /// @param operation_id Stable local operation ID from this detached graph.
@@ -914,6 +963,48 @@ template <typename Graph>
     return storage ? storage_view(*storage) : FunctionWorkOptionalStorage{};
 }
 
+/// Returns the ordered P-code input descriptors from either the canonical source graph or compact projection.
+/// @param graph Source graph or detached projection owning the operation's descriptors.
+/// @param operation Operation whose exact ordered inputs are requested.
+/// @return Borrowed input range in original P-code ordinal order.
+template <typename Graph, typename Operation>
+[[nodiscard]] std::span<const StorageLocation> graph_pcode_input_storage_range(
+    const Graph& graph, const Operation& operation) {
+    if constexpr (requires { graph.pcode_input_storage_range(operation.low_pcode); }) {
+        return graph.pcode_input_storage_range(operation.low_pcode);
+    } else {
+        return std::span<const StorageLocation>{operation.low_pcode.inputs};
+    }
+}
+
+/// Returns the exact P-code output descriptor without materializing an owning optional for projected rows.
+/// @param graph Source graph or detached projection owning the operation's descriptor.
+/// @param operation Operation whose output storage is requested.
+/// @return Borrowed output storage, or null when the operation has no retained descriptor.
+template <typename Graph, typename Operation>
+[[nodiscard]] const StorageLocation* graph_pcode_output_storage(
+    const Graph& graph, const Operation& operation) {
+    if constexpr (requires { graph.pcode_output_storage(operation.low_pcode); }) {
+        return graph.pcode_output_storage(operation.low_pcode);
+    } else {
+        return operation.low_pcode.output ? std::addressof(*operation.low_pcode.output) : nullptr;
+    }
+}
+
+/// Returns the P-code memory-space descriptor from a source graph or its build-scoped compact handle.
+/// @param graph Source graph or detached projection owning the operation's descriptor.
+/// @param operation Operation whose memory address space is requested.
+/// @return Borrowed descriptor, or null when the source omitted it.
+template <typename Graph, typename Operation>
+[[nodiscard]] const recode::core::AddressSpaceId* graph_pcode_memory_space(
+    const Graph& graph, const Operation& operation) {
+    if constexpr (requires { graph.pcode_memory_space(operation.low_pcode); }) {
+        return graph.pcode_memory_space(operation.low_pcode);
+    } else {
+        return operation.low_pcode.memory_space ? std::addressof(*operation.low_pcode.memory_space) : nullptr;
+    }
+}
+
 /// Resolves the address-space identity from either canonical optional storage or its interned projection view.
 /// @param storage Present storage range whose address-space identity is needed.
 /// @return Borrowed stable address-space descriptor.
@@ -952,11 +1043,13 @@ template <typename Graph>
 
 template <typename Graph, typename Operation>
 [[nodiscard]] FunctionWorkOptionalStorage pcode_input_storage(const Graph& graph, const Operation& operation,
-                                                              std::size_t ordinal, bool storage_elided) noexcept {
-    if (!storage_elided)
-        return ordinal < operation.low_pcode.inputs.size()
-                   ? storage_view(operation.low_pcode.inputs[ordinal])
+                                                              std::size_t ordinal, bool storage_elided) {
+    if (!storage_elided) {
+        const auto inputs = graph_pcode_input_storage_range(graph, operation);
+        return ordinal < inputs.size()
+                   ? storage_view(inputs[ordinal])
                    : FunctionWorkOptionalStorage{};
+    }
     if (ordinal >= operation.inputs.size())
         return {};
     const auto* value = find_graph_value(graph, operation.inputs[ordinal]);
@@ -975,9 +1068,9 @@ template <typename Graph, typename Operation>
 /// @return Borrowed storage from the original descriptor or equivalent SSA value, when available.
 template <typename Graph, typename Operation>
 [[nodiscard]] FunctionWorkOptionalStorage pcode_output_storage(const Graph& graph, const Operation& operation,
-                                                               bool storage_elided) noexcept {
+                                                               bool storage_elided) {
     if (!storage_elided)
-        return storage_view(operation.low_pcode.output);
+        return storage_view(graph_pcode_output_storage(graph, operation));
     if (!operation.output)
         return {};
     const auto* value = find_graph_value(graph, *operation.output);
@@ -1330,6 +1423,7 @@ struct FunctionWorkGraphCompactionPlan final {
     FunctionWorkStorageSpacePool& storage_space_pool) {
     auto projection = std::make_shared<FunctionWorkGraphProjection>();
     projection->function = source.function;
+    projection->storage_space_pool = std::addressof(storage_space_pool);
     projection->graph_version = source.graph_version;
     projection->schema_version = source.schema_version;
     projection->source_body_manifest = source.source_body_manifest;
@@ -1384,6 +1478,11 @@ struct FunctionWorkGraphCompactionPlan final {
             }
         }
     }
+    constexpr auto maximum_descriptor_count =
+        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+    if (total_pcode_input_range_count > maximum_descriptor_count ||
+        total_pcode_output_count > maximum_descriptor_count)
+        throw std::length_error("The detached P-code descriptor directory exceeds its 32-bit handle range.");
     projection->operation_input_ids.reserve(total_operation_input_count);
     projection->operation_pcode_input_storage.reserve(total_pcode_input_count);
     projection->operation_pcode_input_ranges.reserve(total_pcode_input_range_count);
@@ -1417,20 +1516,21 @@ struct FunctionWorkGraphCompactionPlan final {
         operation.synthetic = source_operation.synthetic;
         operation.low_pcode.opcode = source_operation.low_pcode.opcode;
         if (!storage_elided && source_operation.low_pcode.output) {
+            operation.low_pcode.output_storage_index =
+                static_cast<std::uint32_t>(projection->operation_pcode_output_storage.size());
             projection->operation_pcode_output_storage.push_back(*source_operation.low_pcode.output);
-            operation.low_pcode.output = std::addressof(projection->operation_pcode_output_storage.back());
         }
         if (!storage_elided && !source_operation.low_pcode.inputs.empty()) {
             const auto input_range =
                 std::span<const StorageLocation>{projection->operation_pcode_input_storage}.subspan(
                     pcode_input_begin, source_operation.low_pcode.inputs.size());
+            operation.low_pcode.input_range_index =
+                static_cast<std::uint32_t>(projection->operation_pcode_input_ranges.size());
             projection->operation_pcode_input_ranges.push_back(input_range);
-            operation.low_pcode.inputs.bind(
-                std::addressof(projection->operation_pcode_input_ranges.back()));
         }
-        operation.low_pcode.memory_space = source_operation.low_pcode.memory_space
-            ? storage_space_pool.intern(*source_operation.low_pcode.memory_space)
-            : nullptr;
+        if (source_operation.low_pcode.memory_space)
+            operation.low_pcode.memory_space_index =
+                storage_space_pool.intern_index(*source_operation.low_pcode.memory_space);
         operation.low_pcode.volatile_access = source_operation.low_pcode.volatile_access;
         operation.low_pcode.atomic_access = source_operation.low_pcode.atomic_access;
         projection->operations.push_back(std::move(operation));
@@ -5660,9 +5760,9 @@ void append_unique_storage_slots(std::vector<UniqueStorageSlot>& destination, co
             slots.try_emplace(std::pair{storage.offset, storage.size}, static_cast<std::uint32_t>(slots.size()));
     };
     for (const auto& operation : graph.operations) {
-        if (operation.low_pcode.output)
-            add(*operation.low_pcode.output);
-        for (const auto& input : operation.low_pcode.inputs)
+        if (const auto* output = graph_pcode_output_storage(graph, operation))
+            add(*output);
+        for (const auto& input : graph_pcode_input_storage_range(graph, operation))
             add(input);
     }
     if (slots.size() > destination.max_size() - destination.size())
@@ -5931,7 +6031,9 @@ void append_pcode_fingerprint(std::string& destination, const Graph& graph, cons
                               bool pcode_storage_elided = false) {
     append_integer(destination, std::to_underlying(operation.low_pcode.opcode));
     append_graph_storage(destination, pcode_output_storage(graph, operation, pcode_storage_elided), unique_slots);
-    const auto input_count = pcode_storage_elided ? operation.inputs.size() : operation.low_pcode.inputs.size();
+    const auto input_count = pcode_storage_elided
+                                 ? operation.inputs.size()
+                                 : graph_pcode_input_storage_range(graph, operation).size();
     append_integer(destination, input_count);
     for (std::size_t ordinal = 0; ordinal < input_count; ++ordinal) {
         const auto storage = pcode_input_storage(graph, operation, ordinal, pcode_storage_elided);
@@ -5944,8 +6046,8 @@ void append_pcode_fingerprint(std::string& destination, const Graph& graph, cons
         }
         append_pcode_operand(destination, graph, operation, ordinal, storage, source_manifest, unique_slots);
     }
-    if (operation.low_pcode.memory_space)
-        append_component(destination, operation.low_pcode.memory_space->name());
+    if (const auto* memory_space = graph_pcode_memory_space(graph, operation))
+        append_component(destination, memory_space->name());
     else
         append_component(destination, "no-memory-space");
     append_component(destination, operation.low_pcode.volatile_access ? "volatile" : "ordinary");
@@ -5996,7 +6098,9 @@ template <typename Graph>
     const bool relative_address = append_relocatable_address(
         node_material, graph_operation_instruction_address(graph, operation), graph.function, source_manifest);
     bool address_operands_relocatable = true;
-    const auto input_count = pcode_storage_elided ? operation.inputs.size() : operation.low_pcode.inputs.size();
+    const auto input_count = pcode_storage_elided
+                                 ? operation.inputs.size()
+                                 : graph_pcode_input_storage_range(graph, operation).size();
     for (std::size_t ordinal = 0; ordinal < input_count; ++ordinal) {
         const auto storage = pcode_input_storage(graph, operation, ordinal, pcode_storage_elided);
         if (!storage)
@@ -6077,8 +6181,9 @@ template <typename Graph, typename Value>
             const auto& operation = graph.operations[operation_index];
             const bool storage_elided = operation_index < pcode_storage_elided_by_operation.size() &&
                                         pcode_storage_elided_by_operation[operation_index] != 0U;
-            const auto pcode_input_count = storage_elided ? operation.inputs.size()
-                                                          : operation.low_pcode.inputs.size();
+            const auto pcode_input_count = storage_elided
+                                               ? operation.inputs.size()
+                                               : graph_pcode_input_storage_range(graph, operation).size();
             const auto use_count = std::min(operation.inputs.size(), pcode_input_count);
             for (std::size_t ordinal = 0; ordinal < use_count; ++ordinal) {
                 if (operation.inputs[ordinal] != value.id ||
@@ -11563,8 +11668,10 @@ public:
                 "class_recovery.identity_collision_index.graph_node_count",
                 bounded_handoff_count(
                     static_cast<std::uint64_t>(node_identity_collision_index.occurrence_indices().size())));
-            node_identity_order_span.attribute("class_recovery.identity_collision_index.handle_capacity_bytes",
-                                               bounded_handoff_count(node_identity_collision_index.capacity_bytes()));
+            const auto peak_identity_collision_capacity_bytes = node_identity_collision_index.capacity_bytes();
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.peak_capacity_bytes",
+                bounded_handoff_count(peak_identity_collision_capacity_bytes));
             node_identity_order_span.attribute(
                 "class_recovery.identity_collision_index.captured_anchor_prefix_count",
                 bounded_handoff_count(node_identity_sort_summary.captured_anchor_prefix_count));
@@ -11576,7 +11683,7 @@ public:
                                                    node_identity_sort_summary.prefix_scratch_capacity_bytes));
             node_identity_order_span.attribute(
                 "class_recovery.identity_collision_index.strategy",
-                "captured_64bit_digest_prefix_then_exact_stable_anchor_comparison");
+                "captured_32bit_digest_prefix_then_exact_stable_anchor_comparison");
             if (graph_node_identity_duplicate) {
                 const auto error = Error::make(
                     DiagnosticCode::conflict,
@@ -11589,13 +11696,23 @@ public:
                                           "validate_graph_node_identity", error);
                 return std::unexpected(error);
             }
+            // The exact graph-only duplicate audit is complete. The later cross-table merge needs only sorted handles,
+            // so release one 32-bit prefix per graph node before the remaining whole-program build stages.
+            node_identity_collision_index.release_anchor_prefix_scratch();
+            const auto retained_handle_capacity_bytes = node_identity_collision_index.capacity_bytes();
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.prefix_scratch_released_bytes",
+                bounded_handoff_count(node_identity_sort_summary.prefix_scratch_capacity_bytes));
+            node_identity_order_span.attribute(
+                "class_recovery.identity_collision_index.retained_handle_capacity_bytes",
+                bounded_handoff_count(retained_handle_capacity_bytes));
             node_identity_order_span.result("unique");
             telemetry::log_required(
                 telemetry::Severity::info, "class_recovery", "Sorted compact graph-node identity audit handles",
                 std::array{telemetry::Field{"node_count", bounded_handoff_count(static_cast<std::uint64_t>(
                               node_identity_collision_index.occurrence_indices().size()))},
-                           telemetry::Field{"handle_capacity_bytes",
-                                            bounded_handoff_count(node_identity_collision_index.capacity_bytes())},
+                           telemetry::Field{"peak_capacity_bytes",
+                                            bounded_handoff_count(peak_identity_collision_capacity_bytes)},
                            telemetry::Field{"captured_anchor_prefix_count",
                                             bounded_handoff_count(node_identity_sort_summary.captured_anchor_prefix_count)},
                            telemetry::Field{"exact_anchor_prefix_tie_comparison_count",
@@ -11604,8 +11721,13 @@ public:
                            telemetry::Field{"prefix_scratch_peak_bytes",
                                             bounded_handoff_count(node_identity_sort_summary
                                                                       .prefix_scratch_capacity_bytes)},
+                           telemetry::Field{"prefix_scratch_released_bytes",
+                                            bounded_handoff_count(node_identity_sort_summary
+                                                                      .prefix_scratch_capacity_bytes)},
+                           telemetry::Field{"retained_handle_capacity_bytes",
+                                            bounded_handoff_count(retained_handle_capacity_bytes)},
                            telemetry::Field{"strategy",
-                                            "captured_64bit_digest_prefix_then_exact_stable_anchor_comparison"}});
+                                            "captured_32bit_digest_prefix_then_exact_stable_anchor_comparison"}});
         }
 
         // Persist exact CFG edge identities separately from block-local edge numbers; outgoing ordinals distinguish
@@ -14187,8 +14309,9 @@ public:
                 const bool pcode_storage_elided =
                     operation_index < owner.pcode_storage_elided_by_operation.size() &&
                     owner.pcode_storage_elided_by_operation[operation_index] != 0U;
-                const auto pcode_input_count = pcode_storage_elided ? operation->inputs.size()
-                                                                    : operation->low_pcode.inputs.size();
+                const auto pcode_input_count = pcode_storage_elided
+                                                   ? operation->inputs.size()
+                                                   : graph_pcode_input_storage_range(*owner.graph, *operation).size();
                 const auto first_pcode_input_storage =
                     pcode_input_storage(*owner.graph, *operation, 0U, pcode_storage_elided);
                 if ((operation->low_pcode.opcode == PcodeOpcode::copy ||
@@ -18662,7 +18785,7 @@ public:
             "class_recovery.identity_collision_index.entry_port_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(implicit_entry_port_occurrences.size())));
         identity_cross_table_span->attribute(
-            "class_recovery.identity_collision_index.handle_capacity_bytes",
+            "class_recovery.identity_collision_index.retained_handle_capacity_bytes",
             bounded_telemetry_count(node_identity_collision_index.capacity_bytes()));
         identity_cross_table_span->attribute(
             "class_recovery.identity_collision_index.cross_table_comparisons",
@@ -18691,7 +18814,7 @@ public:
                                         bounded_telemetry_count(graph_identity_count)},
                        telemetry::Field{"entry_port_count", bounded_telemetry_count(
                             static_cast<std::uint64_t>(implicit_entry_port_occurrences.size()))},
-                       telemetry::Field{"handle_capacity_bytes",
+                       telemetry::Field{"retained_handle_capacity_bytes",
                                         bounded_telemetry_count(identity_collision_index_capacity_bytes)},
                        telemetry::Field{"remaining_handle_capacity_bytes",
                                         bounded_telemetry_count(node_identity_collision_index.capacity_bytes())}});
