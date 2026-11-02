@@ -7,7 +7,7 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-tail-adjustor-matched-continuation` |
-| Model identity | `psm-model-sha256-v24-ece9d9354ff277ce30ca6e87997166991034cc210f1df66ac4b4914afe63052a` |
+| Model identity | `psm-model-sha256-v24-ab5366eae5d4f30cc79a9f0ba455669c2018040b46c53032fc3bbb9f3cddc46b` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -264,14 +264,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O26 (tail_adjustor_method / V11)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (tail_adjustor_method / op5)` |
 | `O19 (tail_adjustor_method / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O12 (tail_adjustor_method / op5)` |
 | `O19 (tail_adjustor_method / V4)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O12 (tail_adjustor_method / op5)` |
-| `O7 (tail_adjustor_thunk / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (tail_adjustor_thunk / op3)` |
 | `O21 (tail_adjustor_method / V6)` | integer | 64 bits | lower alternative | none | must | - | `O13 (tail_adjustor_method / op6)` |
 | `O17 (tail_adjustor_method / V2)` | integer | 64 bits | upper requirement | none | must | - | `O13 (tail_adjustor_method / op6)` |
 | `O20 (tail_adjustor_method / V5)` | integer | 64 bits | upper requirement | none | must | - | `O13 (tail_adjustor_method / op6)` |
-| `O16 (tail_adjustor_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (tail_adjustor_method / op2)` |
-| `O19 (tail_adjustor_method / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O12 (tail_adjustor_method / op5)` |
 | `O38 (tail_adjustor_caller / V4)` | integer | 64 bits | lower alternative | none | must | - | `O32 (tail_adjustor_caller / op4)` |
 | `O35 (tail_adjustor_caller / V1)` | integer | 64 bits | upper requirement | none | must | - | `O32 (tail_adjustor_caller / op4)` |
+| `O7 (tail_adjustor_thunk / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (tail_adjustor_thunk / op3)` |
+| `O16 (tail_adjustor_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (tail_adjustor_method / op2)` |
+| `O19 (tail_adjustor_method / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O12 (tail_adjustor_method / op5)` |
 | `O42 (tail_adjustor_caller / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O31 (tail_adjustor_caller / op3)` |
 | `O4 (tail_adjustor_thunk / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O2 (tail_adjustor_thunk / op3)` |
 | `O18 (tail_adjustor_method / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O10 (tail_adjustor_method / op3)` |
@@ -287,8 +287,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O5 (tail_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O2 (tail_adjustor_thunk / op3)` |
 | `O45 (tail_adjustor_caller / V9223372036854775853)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && (true)` | `O31 (tail_adjustor_caller / op3)` |
 | `O22 (tail_adjustor_method / V7)` | integer | 64 bits | lower alternative | none | must | - | `O14 (tail_adjustor_method / op7)` |
-| `O39 (tail_adjustor_caller / V5)` | integer | 64 bits | lower alternative | none | must | - | `O33 (tail_adjustor_caller / op5)` |
 | `O22 (tail_adjustor_method / V7)` | integer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
+| `O39 (tail_adjustor_caller / V5)` | integer | 64 bits | lower alternative | none | must | - | `O33 (tail_adjustor_caller / op5)` |
 | `O35 (tail_adjustor_caller / V1)` | integer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
 | `O21 (tail_adjustor_method / V6)` | integer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O14 (tail_adjustor_method / op7)` |
 

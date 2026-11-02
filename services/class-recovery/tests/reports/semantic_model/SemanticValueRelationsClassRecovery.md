@@ -7,7 +7,7 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Item | Value |
 |---|---|
 | Program identity | `automatic-value-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-29a298ea041e00c9abe3dacf91541bfa68f8bb07e40032fa5d8efb477b491957` |
+| Model identity | `psm-model-sha256-v24-712cf189b7c9e590a9dd69d76cb68b04da5a2523e48f5458edd13827665dff5a` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -122,8 +122,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 |---|---|---:|---|---|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 | `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | none | must | - | `O0 (counter_update / op1)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 
 ## Typed guard atoms
 

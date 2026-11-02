@@ -7,7 +7,7 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Item | Value |
 |---|---|
 | Program identity | `S1.12_packed_wire_and_overlap_views_v1` |
-| Model identity | `psm-model-sha256-v24-c0a56d2525788fa5ba217ee280f58c56f49c71141d2c2a7e7c0a3f01ec73b81f` |
+| Model identity | `psm-model-sha256-v24-4bf7cae3003773f870bfcfa42956f46e0e2d1d5db24d857bb6489c21b93077c5` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -311,11 +311,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O41 (fx_packed_read / V20)` | integer | 64 bits | lower alternative | none | must | - | `O19 (fx_packed_read / op20)` |
 | `O33 (fx_packed_read / V12)` | integer | 64 bits | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
 | `O40 (fx_packed_read / V19)` | integer | 64 bits | upper requirement | none | must | - | `O19 (fx_packed_read / op20)` |
-| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
-| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
-| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
-| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
-| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
 | `O65 (fx_union_views / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O50 (fx_union_views / op1)` |
 | `O77 (fx_union_views / V13)` | integer | 64 bits | upper requirement | none | must | - | `O50 (fx_union_views / op1)` |
 | `O65 (fx_union_views / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O51 (fx_union_views / op2)` |
@@ -326,6 +321,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O70 (fx_union_views / V6)` | integer | 32 bits | upper requirement | none | must | - | `O57 (fx_union_views / op8)` |
 | `O75 (fx_union_views / V11)` | floating point | 64 bits | lower alternative | none | must | - | `O62 (fx_union_views / op13)` |
 | `O74 (fx_union_views / V10)` | floating point | 64 bits | upper requirement | none | must | - | `O62 (fx_union_views / op13)` |
+| `O22 (fx_packed_read / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_packed_read / op2)` |
+| `O24 (fx_packed_read / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_packed_read / op4)` |
+| `O26 (fx_packed_read / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (fx_packed_read / op6)` |
+| `O30 (fx_packed_read / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (fx_packed_read / op10)` |
+| `O32 (fx_packed_read / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (fx_packed_read / op12)` |
 | `O66 (fx_union_views / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O53 (fx_union_views / op4)` |
 | `O68 (fx_union_views / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O55 (fx_union_views / op6)` |
 | `O73 (fx_union_views / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O61 (fx_union_views / op12)` |

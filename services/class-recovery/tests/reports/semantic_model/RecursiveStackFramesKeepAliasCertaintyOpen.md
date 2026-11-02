@@ -7,7 +7,7 @@ A self-recursive function and a mutually recursive pair each access function-rel
 | Item | Value |
 |---|---|
 | Program identity | `recursive-stack-alias-certainty-v1` |
-| Model identity | `psm-model-sha256-v24-d42aaf48fad7b8d2b7b285efc9d331321d3bdf3144d2daf8097bec175f4263c2` |
+| Model identity | `psm-model-sha256-v24-2e0eebda7e38eb576a6e515e24f9dc525168261e5edeb1da486249aa392ba4af` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -388,22 +388,22 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |
 | `O16 (mutual_stack_B / V8)` | integer | 64 bits | lower alternative | none | must | - | `O7 (mutual_stack_B / op8)` |
 | `O9 (mutual_stack_B / V1)` | integer | 64 bits | upper requirement | none | must | - | `O7 (mutual_stack_B / op8)` |
+| `O40 (mutual_stack_A / V8)` | integer | 64 bits | lower alternative | none | must | - | `O31 (mutual_stack_A / op8)` |
+| `O33 (mutual_stack_A / V1)` | integer | 64 bits | upper requirement | none | must | - | `O31 (mutual_stack_A / op8)` |
+| `O64 (acyclic_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O55 (acyclic_stack / op8)` |
+| `O87 (self_recursive_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O78 (self_recursive_stack / op8)` |
+| `O80 (self_recursive_stack / V1)` | integer | 64 bits | upper requirement | none | must | - | `O78 (self_recursive_stack / op8)` |
 | `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (mutual_stack_B / op3)` |
 | `O11 (mutual_stack_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (mutual_stack_B / op5)` |
 | `O14 (mutual_stack_B / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (mutual_stack_B / op7)` |
 | `O21 (mutual_stack_B / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O3 (mutual_stack_B / op4)` |
-| `O40 (mutual_stack_A / V8)` | integer | 64 bits | lower alternative | none | must | - | `O31 (mutual_stack_A / op8)` |
-| `O33 (mutual_stack_A / V1)` | integer | 64 bits | upper requirement | none | must | - | `O31 (mutual_stack_A / op8)` |
 | `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (mutual_stack_A / op3)` |
 | `O35 (mutual_stack_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O28 (mutual_stack_A / op5)` |
 | `O38 (mutual_stack_A / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (mutual_stack_A / op7)` |
 | `O45 (mutual_stack_A / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (mutual_stack_A / op4)` |
-| `O64 (acyclic_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O55 (acyclic_stack / op8)` |
 | `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O50 (acyclic_stack / op3)` |
 | `O58 (acyclic_stack / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O52 (acyclic_stack / op5)` |
 | `O62 (acyclic_stack / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O54 (acyclic_stack / op7)` |
-| `O87 (self_recursive_stack / V8)` | integer | 64 bits | lower alternative | none | must | - | `O78 (self_recursive_stack / op8)` |
-| `O80 (self_recursive_stack / V1)` | integer | 64 bits | upper requirement | none | must | - | `O78 (self_recursive_stack / op8)` |
 | `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O73 (self_recursive_stack / op3)` |
 | `O82 (self_recursive_stack / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O75 (self_recursive_stack / op5)` |
 | `O85 (self_recursive_stack / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O77 (self_recursive_stack / op7)` |

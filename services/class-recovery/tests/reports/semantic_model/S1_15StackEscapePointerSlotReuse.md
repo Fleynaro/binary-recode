@@ -7,7 +7,7 @@ An RSP-relative slot is reused after an unknown-effect call, a local object's ad
 | Item | Value |
 |---|---|
 | Program identity | `s1-15-stack-origin-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v24-b94958105abe4bb32fdde8a5d64514bfe4900404d2d6bedd3dfa52409714afae` |
+| Model identity | `psm-model-sha256-v24-e28843e2b3505fb6b663c346dd1264ec5569490709fec9ce11ae446ec745f8a9` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -351,17 +351,17 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
 | `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
 | `O13 (receiver_spill_and_object_field / V6)` | integer | 64 bits | lower alternative | none | must | - | `O6 (receiver_spill_and_object_field / op7)` |
+| `O43 (stack_slot_reuse_after_unknown_effect / V5)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
+| `O39 (stack_slot_reuse_after_unknown_effect / V1)` | integer | 64 bits | upper requirement | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
+| `O61 (stack_address_escape_publisher / V4)` | integer | 64 bits | lower alternative | none | must | - | `O56 (stack_address_escape_publisher / op6)` |
 | `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
 | `O9 (receiver_spill_and_object_field / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
 | `O11 (receiver_spill_and_object_field / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (receiver_spill_and_object_field / op6)` |
 | `O25 (stack_address_escape_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O22 (stack_address_escape_reader / op3)` |
-| `O43 (stack_slot_reuse_after_unknown_effect / V5)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
-| `O39 (stack_slot_reuse_after_unknown_effect / V1)` | integer | 64 bits | upper requirement | none | must | - | `O37 (stack_slot_reuse_after_unknown_effect / op7)` |
 | `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O33 (stack_slot_reuse_after_unknown_effect / op3)` |
 | `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O35 (stack_slot_reuse_after_unknown_effect / op5)` |
 | `O41 (stack_slot_reuse_after_unknown_effect / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O36 (stack_slot_reuse_after_unknown_effect / op6)` |
 | `O48 (stack_slot_reuse_after_unknown_effect / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O34 (stack_slot_reuse_after_unknown_effect / op4)` |
-| `O61 (stack_address_escape_publisher / V4)` | integer | 64 bits | lower alternative | none | must | - | `O56 (stack_address_escape_publisher / op6)` |
 | `O60 (stack_address_escape_publisher / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `true` | `O54 (stack_address_escape_publisher / op4)` |
 | `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
 | `O8 (receiver_spill_and_object_field / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |

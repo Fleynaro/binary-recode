@@ -7,7 +7,7 @@ Withhold a whole-image-set identity until the provider attests that every module
 | Item | Value |
 |---|---|
 | Program identity | `module-completeness-attestation-v1` |
-| Model identity | `psm-model-sha256-v24-618f11699d6fd7a2b73d44c3930549a10fe07ac1b5f26240a7bc1ccee7b58e22` |
+| Model identity | `psm-model-sha256-v24-24437b013a7119b2cac36e6f9b7578477192753600fc68007c6ae2393d56180f` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -176,8 +176,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 |---|---|---:|---|---|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 | `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | none | must | - | `O0 (counter_update / op1)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 
 ## Typed guard atoms
 

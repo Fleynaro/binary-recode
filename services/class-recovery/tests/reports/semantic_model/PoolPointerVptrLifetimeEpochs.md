@@ -7,7 +7,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-7830c7ab7622fd98a1a3725113947ad8fd25c03ba81f9ce6a2c6a84ad0f4513a` |
+| Model identity | `psm-model-sha256-v24-aa9b5acb44cf8b7c3220116aa59edfe44b637a1361835002bba5ad4876b05e5b` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -444,10 +444,10 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
 | `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
 | `O62 (vehicle_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
-| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
 | `O45 (pool_slot_lifetime_dispatcher / V14)` | integer | 32 bits | lower alternative | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
 | `O38 (pool_slot_lifetime_dispatcher / V7)` | integer | 32 bits | upper requirement | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
 | `O44 (pool_slot_lifetime_dispatcher / V13)` | integer | 32 bits | upper requirement | none | must | - | `O29 (pool_slot_lifetime_dispatcher / op19)` |
+| `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (ped_pool_slot_reader / op2)` |
 | `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O12 (pool_slot_lifetime_dispatcher / op2)` |
 | `O32 (pool_slot_lifetime_dispatcher / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (pool_slot_lifetime_dispatcher / op3)` |
 | `O34 (pool_slot_lifetime_dispatcher / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (pool_slot_lifetime_dispatcher / op5)` |

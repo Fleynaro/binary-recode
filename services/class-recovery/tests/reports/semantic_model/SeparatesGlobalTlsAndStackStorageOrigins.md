@@ -7,7 +7,7 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v24-3d808e99b4e059a6581e1d0745f9eb30550709fb06e5c8104ed24f91bde5b0cd` |
+| Model identity | `psm-model-sha256-v24-6aabe8bbd067c7170e9b85935e187feb73c81d85ecd462436af3c742c8192f19` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -448,9 +448,9 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | lower alternative | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O13 (stack_frame_flags_writer / V3)` | integer | 64 bits | lower alternative | none | must | - | `O9 (stack_frame_flags_writer / op4)` |
+| `O42 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_frame_flags_reader / op4)` |
 | `O12 (stack_frame_flags_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |
 | `O24 (tls_template_call_reader / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O20 (tls_template_call_reader / op1)` |
-| `O42 (stack_frame_flags_reader / V4)` | integer | 64 bits | lower alternative | none | must | - | `O37 (stack_frame_flags_reader / op4)` |
 | `O40 (stack_frame_flags_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O36 (stack_frame_flags_reader / op3)` |
 | `O64 (dynamically_realigned_stack_reader / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O58 (dynamically_realigned_stack_reader / op5)` |
 | `O11 (stack_frame_flags_writer / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O8 (stack_frame_flags_writer / op3)` |

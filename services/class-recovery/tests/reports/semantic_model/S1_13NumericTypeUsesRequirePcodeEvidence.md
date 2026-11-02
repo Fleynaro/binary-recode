@@ -7,7 +7,7 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Item | Value |
 |---|---|
 | Program identity | `S1.13_scalar_type_uses_v1` |
-| Model identity | `psm-model-sha256-v24-7a7cc2fcac545162834820f3c1396ae12777d9fd35efe1e64068fe0a79f1749d` |
+| Model identity | `psm-model-sha256-v24-4e4d57b7e770b1220d6a7baf5e847328b516945c766702c719a77aa74ca3700a` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -340,21 +340,21 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O33 (fx_numeric_uses / V14)` | boolean | 8 bits | upper requirement | none | must | - | `O14 (fx_numeric_uses / op15)` |
 | `O36 (fx_numeric_uses / V17)` | integer | 32 bits | lower alternative | none | must | - | `O18 (fx_numeric_uses / op19)` |
 | `O35 (fx_numeric_uses / V16)` | integer | 32 bits | upper requirement | none | must | - | `O18 (fx_numeric_uses / op19)` |
+| `O64 (fx_numeric_simd / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O55 (fx_numeric_simd / op7)` |
+| `O62 (fx_numeric_simd / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O55 (fx_numeric_simd / op7)` |
+| `O65 (fx_numeric_simd / V8)` | integer | 32 bits | lower alternative | none | must | - | `O56 (fx_numeric_simd / op8)` |
+| `O63 (fx_numeric_simd / V6)` | integer | 32 bits | upper requirement | none | must | - | `O56 (fx_numeric_simd / op8)` |
+| `O86 (fx_vector_source / V5)` | floating point | 32 bits | lower alternative | none | must | - | `O78 (fx_vector_source / op5)` |
+| `O84 (fx_vector_source / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O78 (fx_vector_source / op5)` |
+| `O87 (fx_vector_source / V6)` | integer | 32 bits | lower alternative | none | must | - | `O79 (fx_vector_source / op6)` |
+| `O85 (fx_vector_source / V4)` | integer | 32 bits | upper requirement | none | must | - | `O79 (fx_vector_source / op6)` |
 | `O20 (fx_numeric_uses / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_numeric_uses / op2)` |
 | `O22 (fx_numeric_uses / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (fx_numeric_uses / op4)` |
 | `O24 (fx_numeric_uses / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O5 (fx_numeric_uses / op6)` |
 | `O26 (fx_numeric_uses / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O7 (fx_numeric_uses / op8)` |
 | `O34 (fx_numeric_uses / V15)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v8[unique:slot7:8] != const:0:8)` | `O17 (fx_numeric_uses / op18)` |
-| `O64 (fx_numeric_simd / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O55 (fx_numeric_simd / op7)` |
-| `O62 (fx_numeric_simd / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O55 (fx_numeric_simd / op7)` |
-| `O65 (fx_numeric_simd / V8)` | integer | 32 bits | lower alternative | none | must | - | `O56 (fx_numeric_simd / op8)` |
-| `O63 (fx_numeric_simd / V6)` | integer | 32 bits | upper requirement | none | must | - | `O56 (fx_numeric_simd / op8)` |
 | `O59 (fx_numeric_simd / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O50 (fx_numeric_simd / op2)` |
 | `O69 (fx_numeric_simd / V12)` | code pointer | unspecified | upper requirement | none | must | - | `O51 (fx_numeric_simd / op3)` |
-| `O86 (fx_vector_source / V5)` | floating point | 32 bits | lower alternative | none | must | - | `O78 (fx_vector_source / op5)` |
-| `O84 (fx_vector_source / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O78 (fx_vector_source / op5)` |
-| `O87 (fx_vector_source / V6)` | integer | 32 bits | lower alternative | none | must | - | `O79 (fx_vector_source / op6)` |
-| `O85 (fx_vector_source / V4)` | integer | 32 bits | upper requirement | none | must | - | `O79 (fx_vector_source / op6)` |
 | `O82 (fx_vector_source / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O75 (fx_vector_source / op2)` |
 | `O88 (fx_vector_source / V7)` | vector value | 128 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O51 (fx_numeric_simd / op3)` |
 | `O58 (fx_numeric_simd / V1)` | vector value | 128 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O51 (fx_numeric_simd / op3)` |
@@ -366,10 +366,10 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O89 (fx_vector_source / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O75 (fx_vector_source / op2)` |
 | `O82 (fx_vector_source / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `true` | `O75 (fx_vector_source / op2)` |
 | `O66 (fx_numeric_simd / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` | `O51 (fx_numeric_simd / op3)` |
-| `O58 (fx_numeric_simd / V1)` | vector value | 128 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O51 (fx_numeric_simd / op3)` |
 | `O88 (fx_vector_source / V7)` | vector value | 128 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O51 (fx_numeric_simd / op3)` |
-| `O61 (fx_numeric_simd / V4)` | vector value | 128 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O52 (fx_numeric_simd / op4)` |
+| `O58 (fx_numeric_simd / V1)` | vector value | 128 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O51 (fx_numeric_simd / op3)` |
 | `O83 (fx_vector_source / V2)` | vector value | 128 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O80 (fx_vector_source / op7)` |
+| `O61 (fx_numeric_simd / V4)` | vector value | 128 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O52 (fx_numeric_simd / op4)` |
 | `O34 (fx_numeric_uses / V15)` | data pointer | 64 bits | lower alternative | none | must | C11 / `(true && value:v8[unique:slot7:8] != const:0:8)` | `O16 (fx_numeric_uses / op17)` |
 | `O27 (fx_numeric_uses / V8)` | data pointer | 64 bits | upper requirement | none | must | C11 / `(true && value:v8[unique:slot7:8] != const:0:8)` | `O16 (fx_numeric_uses / op17)` |
 | `O59 (fx_numeric_simd / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` | `O49 (fx_numeric_simd / op1)` |

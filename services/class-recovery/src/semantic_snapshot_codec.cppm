@@ -4421,15 +4421,21 @@ template <std::unsigned_integral Integer>
 /// @param destination Whole-program model whose rows remain in serialized table order.
 /// @param source Temporary model produced from exactly one bounded JSON row batch.
 /// @param table_index Stable table descriptor selected by the parser callback.
-/// @return No value; vector tables move their rows while semantic compact tables preserve their typed flat segments.
+/// @return No value; compact external-effect rows are re-encoded into the destination text arena.
 void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSemanticModel& source,
                                    std::size_t table_index) {
     const auto append = []<typename Row>(std::vector<Row>& output, std::vector<Row>& input) {
         output.insert(output.end(), std::make_move_iterator(input.begin()), std::make_move_iterator(input.end()));
     };
     switch (table_index) {
-    case 0U: append(destination.external_lifetime_effect_contracts, source.external_lifetime_effect_contracts); break;
-    case 1U: append(destination.external_memory_no_write_contracts, source.external_memory_no_write_contracts); break;
+    case 0U:
+        for (const auto& row : source.external_lifetime_effect_contracts)
+            destination.external_lifetime_effect_contracts.push_back(row);
+        break;
+    case 1U:
+        for (const auto& row : source.external_memory_no_write_contracts)
+            destination.external_memory_no_write_contracts.push_back(row);
+        break;
     case 2U:
         destination.functions.append_from(source.functions);
         destination.source_body_ranges.append_from(source.source_body_ranges);

@@ -7,7 +7,7 @@ The fixture reads an inline Transform field through (owner+0x08)+0x10+0x04, read
 | Item | Value |
 |---|---|
 | Program identity | `s1-9-embedded-versus-pointer-v1` |
-| Model identity | `psm-model-sha256-v24-5304475966ddadee81fd1441dbfe38be26ebdc75a6c75cee7252f3c104970b28` |
+| Model identity | `psm-model-sha256-v24-1d4f6f8ca909f76e91ce744d992f2c12c8549abeee3f26898ba74a51a826d29b` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -267,13 +267,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O37 (s1_9_embedded_pointer_reader / V6)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
 | `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
 | `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |
-| `O8 (s1_9_call_embedded_transform / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (s1_9_call_embedded_transform / op3)` |
 | `O16 (s1_9_transform_reader / V3)` | floating point | 32 bits | lower alternative | none | must | - | `O12 (s1_9_transform_reader / op3)` |
 | `O15 (s1_9_transform_reader / V2)` | floating point | 32 bits | upper requirement | none | must | - | `O12 (s1_9_transform_reader / op3)` |
-| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
 | `O41 (s1_9_embedded_pointer_reader / V10)` | floating point | 32 bits | lower alternative | none | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
 | `O35 (s1_9_embedded_pointer_reader / V4)` | floating point | 32 bits | upper requirement | none | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
 | `O40 (s1_9_embedded_pointer_reader / V9)` | floating point | 32 bits | upper requirement | none | must | - | `O30 (s1_9_embedded_pointer_reader / op10)` |
+| `O8 (s1_9_call_embedded_transform / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (s1_9_call_embedded_transform / op3)` |
+| `O14 (s1_9_transform_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O11 (s1_9_transform_reader / op2)` |
 | `O34 (s1_9_embedded_pointer_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (s1_9_embedded_pointer_reader / op4)` |
 | `O36 (s1_9_embedded_pointer_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (s1_9_embedded_pointer_reader / op6)` |
 | `O39 (s1_9_embedded_pointer_reader / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O29 (s1_9_embedded_pointer_reader / op9)` |

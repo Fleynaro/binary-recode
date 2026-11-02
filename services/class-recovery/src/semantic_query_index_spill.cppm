@@ -134,6 +134,8 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for virtual-table ABI labels, explanations, address-space names, and digests.
     /// Returned facts own copied text so page eviction cannot invalidate their strings.
     bool page_back_virtual_table_metadata_text{true};
+    /// Enables bounded page backing for external lifetime and no-write contract rows and their compact text.
+    bool page_back_external_effect_contracts{true};
     /// Payload size of one immutable page loaded from a fact spill file.
     std::size_t page_size_bytes{64U * 1024U};
     /// Hard per-model payload budget for cached fact pages; allocator metadata is additional bounded overhead.
@@ -167,7 +169,8 @@ inline constexpr std::uint64_t query_index_process_page_cache_byte_limit{64ULL *
         options.page_back_semantic_tag_assignments || options.page_back_observed_layout_shape_rows ||
         options.page_back_observed_layout_shape_payloads || options.page_back_object_group_rows ||
         options.page_back_object_group_memberships || options.page_back_object_group_origin_text ||
-        options.page_back_virtual_table_metadata || options.page_back_virtual_table_metadata_text;
+        options.page_back_virtual_table_metadata || options.page_back_virtual_table_metadata_text ||
+        options.page_back_external_effect_contracts;
 }
 
 /// Tracks mapped bytes across independent analyzer instances so per-model limits cannot multiply without bound.
@@ -1084,9 +1087,9 @@ private:
 } // namespace detail
 
 /// Moves sorted postings and authoritative fixed-layout type-use/role/exact-group/semantic-domain/points-to/escape/
-/// deferred-work, frontier, dispatch, image-read, and abstract-region facts into one temporary map when their combined
-/// capacity exceeds the resident budget. Opted-in type-use, role, and pending-dependency rows instead share a bounded
-/// page file and cache; other fact rows remain in the temporary mapping. Fact rows are not rebuildable accelerators.
+/// deferred-work, frontier, dispatch, image-read, abstract-region, and external-effect facts into one temporary map
+/// when their combined capacity exceeds the resident budget. Opted-in fact rows and payloads share a bounded page
+/// file and cache; other fact rows remain in the temporary mapping. Fact rows are not rebuildable accelerators.
 /// @param index Query postings already sorted by their canonical keys.
 /// @param type_evidence Canonical scalar, pointer, vector, and aggregate use facts in model row order.
 /// @param use_observations Canonical operation, memory, control-flow, and boundary-role facts in model row order.
@@ -1118,6 +1121,8 @@ private:
 /// @param source_body_ranges Optional exact-byte function provenance in fixed range rows and a shared text arena.
 /// @param virtual_table_metadata Optional ABI table[-1] facts with flat call/read/text provenance segments.
 /// @param implicit_entry_ports Optional symbolic entry-input rows with exact storage ranges.
+/// @param external_lifetime_contracts Optional trusted lifetime effects with fixed rows and compact text.
+/// @param external_no_write_contracts Optional trusted exact-target no-write contracts with fixed rows and compact text.
 /// @return Aligned mapped bytes, or zero when all table families are within the resident threshold.
 /// @errors Returns invalid_argument for invalid limits or a throwing probe, cancelled on request, and
 ///         resource_unavailable when spill size or temporary storage cannot satisfy the configured limits.
@@ -1127,7 +1132,8 @@ private:
 ///              occurrence-identity/fact, machine-image-read, frontier, indirect-call target, and abstract-region rows and their flat
 ///              provenance segments, plus CFG-edge identity and semantic-tag rows with their shared text/dictionary
 ///              segments, observed-layout rows plus flat memberships/bit/stride/type-kind segments, and virtual-table
-///              metadata rows plus their call/read/text segments and implicit-entry-port rows become immutable
+///              metadata rows plus their call/read/text segments, implicit-entry-port rows, and external-effect contract
+///              rows plus their text arenas become immutable
 ///              backed segments and resident
 ///              capacities are freed. Snapshot encoding is
 ///              storage-independent.
@@ -1160,7 +1166,9 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     SemanticRowTable<SemanticImplicitEntryPortFact>* implicit_entry_ports = nullptr,
     SemanticFunctionManifestTable* function_manifests = nullptr,
     SemanticProgramDataManifest* program_data_manifest = nullptr,
-    SemanticImplicitEntryPortAddressSpaceTable* implicit_entry_port_address_spaces = nullptr) {
+    SemanticImplicitEntryPortAddressSpaceTable* implicit_entry_port_address_spaces = nullptr,
+    SemanticExternalEffectContractTable<SemanticExternalLifetimeEffectContract>* external_lifetime_contracts = nullptr,
+    SemanticExternalEffectContractTable<SemanticExternalMemoryNoWriteContract>* external_no_write_contracts = nullptr) {
     telemetry::Span span{"class_recovery.query_index.spill", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     // Reserve the bounded family summary before any per-family attributes consume the test capture budget.
@@ -1243,6 +1251,12 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.page_backed_indirect_call_target_bytes", std::int64_t{0});
     span.attribute("class_recovery.query_index_spill.page_backed_implicit_entry_ports", false);
     span.attribute("class_recovery.query_index_spill.page_backed_implicit_entry_port_bytes", std::int64_t{0});
+    span.attribute("class_recovery.query_index_spill.page_backed_external_lifetime_contracts", false);
+    span.attribute("class_recovery.query_index_spill.page_backed_external_lifetime_contract_bytes",
+                   std::int64_t{0});
+    span.attribute("class_recovery.query_index_spill.page_backed_external_no_write_contracts", false);
+    span.attribute("class_recovery.query_index_spill.page_backed_external_no_write_contract_bytes",
+                   std::int64_t{0});
     // Reserve the bounded aggregate category early; late attributes may not fit in the test capture's fixed budget.
     span.attribute("class_recovery.query_index_spill.backing", "temporary_file_mapping_os_paged");
     span.attribute("class_recovery.query_index_spill.page_size_bytes",
@@ -1338,8 +1352,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::array<std::size_t, 4U> virtual_table_metadata_page_file_offsets{};
     std::array<std::size_t, 2U> function_manifest_page_file_offsets{};
     std::array<std::size_t, 6U> program_data_manifest_page_file_offsets{};
+    std::array<std::size_t, 2U> external_lifetime_contract_page_file_offsets{};
+    std::array<std::size_t, 2U> external_no_write_contract_page_file_offsets{};
     std::array<std::size_t, 17U> query_posting_page_file_offsets{};
-    std::array<std::size_t, 103U> table_offsets{};
+    std::array<std::size_t, 107U> table_offsets{};
     bool size_overflow{};
     const auto include_table = [&]<typename Table>(std::size_t slot, const Table& table) {
         using Row = typename Table::value_type;
@@ -1437,6 +1453,30 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool program_data_manifest_need_backing = program_data_manifest &&
         (!program_data_manifest->regions.is_backed() || !program_data_manifest->relocations.is_backed() ||
          !program_data_manifest->modules.is_backed() || program_data_manifest_use_page_file);
+    const auto contract_segment_needs_backing = [](const auto& table) {
+        return !table.empty() && !table.is_backed();
+    };
+    const auto contract_segment_uses_page_file = [&](const auto& table) {
+        return options.page_back_external_effect_contracts && !table.empty() && !table.is_paged_backed();
+    };
+    const bool external_lifetime_contracts_need_backing = external_lifetime_contracts &&
+        (contract_segment_needs_backing(external_lifetime_contracts->row_segment()) ||
+         contract_segment_needs_backing(external_lifetime_contracts->text_segment()) ||
+         contract_segment_uses_page_file(external_lifetime_contracts->row_segment()) ||
+         contract_segment_uses_page_file(external_lifetime_contracts->text_segment()));
+    const bool external_no_write_contracts_need_backing = external_no_write_contracts &&
+        (contract_segment_needs_backing(external_no_write_contracts->row_segment()) ||
+         contract_segment_needs_backing(external_no_write_contracts->text_segment()) ||
+         contract_segment_uses_page_file(external_no_write_contracts->row_segment()) ||
+         contract_segment_uses_page_file(external_no_write_contracts->text_segment()));
+    const bool external_lifetime_contract_rows_use_page_file = external_lifetime_contracts &&
+        contract_segment_uses_page_file(external_lifetime_contracts->row_segment());
+    const bool external_lifetime_contract_text_use_page_file = external_lifetime_contracts &&
+        contract_segment_uses_page_file(external_lifetime_contracts->text_segment());
+    const bool external_no_write_contract_rows_use_page_file = external_no_write_contracts &&
+        contract_segment_uses_page_file(external_no_write_contracts->row_segment());
+    const bool external_no_write_contract_text_use_page_file = external_no_write_contracts &&
+        contract_segment_uses_page_file(external_no_write_contracts->text_segment());
     const auto function_manifest_profile_index_bytes_released = function_manifests
         ? function_manifests->profile_interning_index_bytes() : 0U;
     if (function_manifests)
@@ -1618,6 +1658,30 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                 if (!modules.text_segment().is_backed()) include_table(100U, modules.text_segment());
             }
         }
+    }
+    if (external_lifetime_contracts_need_backing) {
+        const auto& rows = external_lifetime_contracts->row_segment();
+        const auto& text = external_lifetime_contracts->text_segment();
+        if (external_lifetime_contract_rows_use_page_file)
+            include_page_backed_fact_metrics(rows, external_lifetime_contract_page_file_offsets[0U]);
+        else if (!rows.is_backed())
+            include_table(103U, rows);
+        if (external_lifetime_contract_text_use_page_file)
+            include_page_backed_fact_metrics(text, external_lifetime_contract_page_file_offsets[1U]);
+        else if (!text.is_backed())
+            include_table(104U, text);
+    }
+    if (external_no_write_contracts_need_backing) {
+        const auto& rows = external_no_write_contracts->row_segment();
+        const auto& text = external_no_write_contracts->text_segment();
+        if (external_no_write_contract_rows_use_page_file)
+            include_page_backed_fact_metrics(rows, external_no_write_contract_page_file_offsets[0U]);
+        else if (!rows.is_backed())
+            include_table(105U, rows);
+        if (external_no_write_contract_text_use_page_file)
+            include_page_backed_fact_metrics(text, external_no_write_contract_page_file_offsets[1U]);
+        else if (!text.is_backed())
+            include_table(106U, text);
     }
     if (function_manifests) {
         const auto profile_bytes = function_manifests->profile_resident_bytes();
@@ -2349,6 +2413,16 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(function_manifests ? function_manifests->size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_function_manifest_payload_bytes",
                    detail::telemetry_count(function_manifests ? function_manifests->payload_bytes() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_external_lifetime_contract_count",
+                   detail::telemetry_count(external_lifetime_contracts ? external_lifetime_contracts->size() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_external_lifetime_contract_payload_bytes",
+                   detail::telemetry_count(external_lifetime_contracts ? external_lifetime_contracts->payload_bytes()
+                                                                       : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_external_no_write_contract_count",
+                   detail::telemetry_count(external_no_write_contracts ? external_no_write_contracts->size() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_external_no_write_contract_payload_bytes",
+                   detail::telemetry_count(external_no_write_contracts ? external_no_write_contracts->payload_bytes()
+                                                                       : 0U));
     span.attribute("class_recovery.query_index_spill.function_manifest_profile_resident_bytes",
                    detail::telemetry_count(function_manifests ? function_manifests->profile_resident_bytes() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_context_payload_bytes",
@@ -2609,6 +2683,18 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!program_data_manifest_need_backing || program_data_manifest_use_page_file ||
          program_data_manifest->modules.text_segment().is_backed() ||
          copy_table(100U, program_data_manifest->modules.text_segment())) &&
+        (!external_lifetime_contracts_need_backing || external_lifetime_contract_rows_use_page_file ||
+         external_lifetime_contracts->row_segment().is_backed() ||
+         copy_table(103U, external_lifetime_contracts->row_segment())) &&
+        (!external_lifetime_contracts_need_backing || external_lifetime_contract_text_use_page_file ||
+         external_lifetime_contracts->text_segment().is_backed() ||
+         copy_table(104U, external_lifetime_contracts->text_segment())) &&
+        (!external_no_write_contracts_need_backing || external_no_write_contract_rows_use_page_file ||
+         external_no_write_contracts->row_segment().is_backed() ||
+         copy_table(105U, external_no_write_contracts->row_segment())) &&
+        (!external_no_write_contracts_need_backing || external_no_write_contract_text_use_page_file ||
+         external_no_write_contracts->text_segment().is_backed() ||
+         copy_table(106U, external_no_write_contracts->text_segment())) &&
         (!type_evidence_needs_backing || type_evidence_uses_page_file || copy_table(17U, type_evidence)) &&
         (!use_observations_need_backing || use_observations_use_page_file ||
          copy_table(18U, use_observations)) &&
@@ -2894,6 +2980,12 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::optional<SemanticPagedRowView<SemanticIndirectCallAddressSpaceRow>>
         paged_indirect_call_address_spaces_view;
     std::optional<SemanticPagedRowView<char>> paged_indirect_call_address_space_text_view;
+    std::optional<SemanticPagedRowView<SemanticExternalEffectContractRow>>
+        paged_external_lifetime_contract_rows_view;
+    std::optional<SemanticPagedRowView<char>> paged_external_lifetime_contract_text_view;
+    std::optional<SemanticPagedRowView<SemanticExternalEffectContractRow>>
+        paged_external_no_write_contract_rows_view;
+    std::optional<SemanticPagedRowView<char>> paged_external_no_write_contract_text_view;
     if (page_backed_fact_file_bytes != 0U) {
         auto created_page_file = detail::TemporaryMappedIndexFile::create(
             options.temporary_directory, static_cast<std::size_t>(page_backed_fact_file_bytes),
@@ -3273,6 +3365,34 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                      "copy_program_data_module_text");
             if (!copied)
                 return fail(copied.error(), "cancelled_or_failed_program_data_module_text_page_copy");
+        }
+        if (external_lifetime_contract_rows_use_page_file) {
+            auto copied = copy_paged_fact(external_lifetime_contracts->row_segment(),
+                                          external_lifetime_contract_page_file_offsets[0U],
+                                          "copy_external_lifetime_contract_rows");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_external_lifetime_contract_row_copy");
+        }
+        if (external_lifetime_contract_text_use_page_file) {
+            auto copied = copy_paged_fact(external_lifetime_contracts->text_segment(),
+                                          external_lifetime_contract_page_file_offsets[1U],
+                                          "copy_external_lifetime_contract_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_external_lifetime_contract_text_copy");
+        }
+        if (external_no_write_contract_rows_use_page_file) {
+            auto copied = copy_paged_fact(external_no_write_contracts->row_segment(),
+                                          external_no_write_contract_page_file_offsets[0U],
+                                          "copy_external_no_write_contract_rows");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_external_no_write_contract_row_copy");
+        }
+        if (external_no_write_contract_text_use_page_file) {
+            auto copied = copy_paged_fact(external_no_write_contracts->text_segment(),
+                                          external_no_write_contract_page_file_offsets[1U],
+                                          "copy_external_no_write_contract_text");
+            if (!copied)
+                return fail(copied.error(), "cancelled_or_failed_external_no_write_contract_text_copy");
         }
         if (frontiers_use_page_file) {
             auto copied = copy_paged_fact(frontiers->row_segment(), frontier_page_file_offsets[0U],
@@ -3739,6 +3859,38 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             if (!module_text)
                 return fail(module_text.error(), "program_data_module_text_page_view_create");
             paged_program_data_module_text_view = std::move(*module_text);
+        }
+        if (external_lifetime_contract_rows_use_page_file) {
+            auto view = SemanticPagedRowView<SemanticExternalEffectContractRow>::create(
+                page_store, external_lifetime_contract_page_file_offsets[0U],
+                external_lifetime_contracts->row_segment().size());
+            if (!view)
+                return fail(view.error(), "external_lifetime_contract_row_page_view_create");
+            paged_external_lifetime_contract_rows_view = std::move(*view);
+        }
+        if (external_lifetime_contract_text_use_page_file) {
+            auto view = SemanticPagedRowView<char>::create(
+                page_store, external_lifetime_contract_page_file_offsets[1U],
+                external_lifetime_contracts->text_segment().size());
+            if (!view)
+                return fail(view.error(), "external_lifetime_contract_text_page_view_create");
+            paged_external_lifetime_contract_text_view = std::move(*view);
+        }
+        if (external_no_write_contract_rows_use_page_file) {
+            auto view = SemanticPagedRowView<SemanticExternalEffectContractRow>::create(
+                page_store, external_no_write_contract_page_file_offsets[0U],
+                external_no_write_contracts->row_segment().size());
+            if (!view)
+                return fail(view.error(), "external_no_write_contract_row_page_view_create");
+            paged_external_no_write_contract_rows_view = std::move(*view);
+        }
+        if (external_no_write_contract_text_use_page_file) {
+            auto view = SemanticPagedRowView<char>::create(
+                page_store, external_no_write_contract_page_file_offsets[1U],
+                external_no_write_contracts->text_segment().size());
+            if (!view)
+                return fail(view.error(), "external_no_write_contract_text_page_view_create");
+            paged_external_no_write_contract_text_view = std::move(*view);
         }
         if (use_observations_use_page_file) {
             auto view = SemanticPagedRowView<SemanticUseObservation>::create(
@@ -4368,6 +4520,54 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             address_space_text.release_empty_resident_capacity();
         }
     }
+    if (external_lifetime_contracts_need_backing) {
+        auto& rows = external_lifetime_contracts->row_segment();
+        auto& text = external_lifetime_contracts->text_segment();
+        if (external_lifetime_contract_rows_use_page_file && paged_external_lifetime_contract_rows_view)
+            rows.attach_paged_backing(std::move(*paged_external_lifetime_contract_rows_view));
+        else if (external_lifetime_contract_rows_use_page_file && !rows.empty())
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "External lifetime-contract row page view is missing"),
+                        "external_lifetime_contract_row_page_view_missing");
+        else if (!rows.empty() && !rows.is_backed())
+            bind_table(103U, rows);
+        else if (rows.empty())
+            rows.release_empty_resident_capacity();
+        if (external_lifetime_contract_text_use_page_file && paged_external_lifetime_contract_text_view)
+            text.attach_paged_backing(std::move(*paged_external_lifetime_contract_text_view));
+        else if (external_lifetime_contract_text_use_page_file && !text.empty())
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "External lifetime-contract text page view is missing"),
+                        "external_lifetime_contract_text_page_view_missing");
+        else if (!text.empty() && !text.is_backed())
+            bind_table(104U, text);
+        else if (text.empty())
+            text.release_empty_resident_capacity();
+    }
+    if (external_no_write_contracts_need_backing) {
+        auto& rows = external_no_write_contracts->row_segment();
+        auto& text = external_no_write_contracts->text_segment();
+        if (external_no_write_contract_rows_use_page_file && paged_external_no_write_contract_rows_view)
+            rows.attach_paged_backing(std::move(*paged_external_no_write_contract_rows_view));
+        else if (external_no_write_contract_rows_use_page_file && !rows.empty())
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "External no-write contract row page view is missing"),
+                        "external_no_write_contract_row_page_view_missing");
+        else if (!rows.empty() && !rows.is_backed())
+            bind_table(105U, rows);
+        else if (rows.empty())
+            rows.release_empty_resident_capacity();
+        if (external_no_write_contract_text_use_page_file && paged_external_no_write_contract_text_view)
+            text.attach_paged_backing(std::move(*paged_external_no_write_contract_text_view));
+        else if (external_no_write_contract_text_use_page_file && !text.empty())
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "External no-write contract text page view is missing"),
+                        "external_no_write_contract_text_page_view_missing");
+        else if (!text.empty() && !text.is_backed())
+            bind_table(106U, text);
+        else if (text.empty())
+            text.release_empty_resident_capacity();
+    }
     if (function_manifests_need_backing) {
         if (function_manifests_use_page_file && paged_function_manifest_rows_view &&
             paged_function_manifest_text_view) {
@@ -4984,6 +5184,32 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(use_observations_page_row_bytes));
     span.attribute("class_recovery.query_index_spill.page_backed_fact_file_bytes",
                    detail::telemetry_count(page_backed_fact_file_bytes));
+    const bool external_lifetime_contracts_page_backed = external_lifetime_contracts &&
+        !external_lifetime_contracts->empty() &&
+        external_lifetime_contracts->row_segment().is_paged_backed() &&
+        external_lifetime_contracts->text_segment().is_paged_backed();
+    const bool external_no_write_contracts_page_backed = external_no_write_contracts &&
+        !external_no_write_contracts->empty() &&
+        external_no_write_contracts->row_segment().is_paged_backed() &&
+        external_no_write_contracts->text_segment().is_paged_backed();
+    const auto external_lifetime_contract_backed_bytes = external_lifetime_contracts
+        ? external_lifetime_contracts->row_segment().backed_bytes() +
+              external_lifetime_contracts->text_segment().backed_bytes()
+        : 0U;
+    const auto external_no_write_contract_backed_bytes = external_no_write_contracts
+        ? external_no_write_contracts->row_segment().backed_bytes() +
+              external_no_write_contracts->text_segment().backed_bytes()
+        : 0U;
+    span.attribute("class_recovery.query_index_spill.page_backed_external_lifetime_contracts",
+                   external_lifetime_contracts_page_backed);
+    span.attribute("class_recovery.query_index_spill.page_backed_external_lifetime_contract_bytes",
+                   detail::telemetry_count(external_lifetime_contracts_page_backed
+                                               ? external_lifetime_contract_backed_bytes : 0U));
+    span.attribute("class_recovery.query_index_spill.page_backed_external_no_write_contracts",
+                   external_no_write_contracts_page_backed);
+    span.attribute("class_recovery.query_index_spill.page_backed_external_no_write_contract_bytes",
+                   detail::telemetry_count(external_no_write_contracts_page_backed
+                                               ? external_no_write_contract_backed_bytes : 0U));
     span.attribute("class_recovery.query_index_spill.page_backed_function_manifests",
                    function_manifests && function_manifests->is_paged_backed() &&
                        !function_manifests->empty());
@@ -5288,6 +5514,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (implicit_entry_port_address_spaces && !implicit_entry_port_address_spaces->empty());
     append_page_backed_family("implicit_entry_ports", implicit_entry_ports_page_backed &&
         has_implicit_entry_port_facts);
+    append_page_backed_family("external_lifetime_contracts", external_lifetime_contracts_page_backed);
+    append_page_backed_family("external_no_write_contracts", external_no_write_contracts_page_backed);
     span.attribute("class_recovery.query_index_spill.page_backed_implicit_entry_ports",
                    implicit_entry_ports_page_backed && has_implicit_entry_port_facts);
     const std::uint64_t implicit_entry_port_backed_bytes =
@@ -5510,6 +5738,28 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                                virtual_table_metadata_text_page_backed},
                               telemetry::Field{"page_backed_virtual_table_metadata_text_bytes",
                                                detail::telemetry_count(virtual_table_metadata_text_page_bytes)},
+                              telemetry::Field{"external_lifetime_contract_count",
+                                               detail::telemetry_count(external_lifetime_contracts
+                                                   ? external_lifetime_contracts->size() : 0U)},
+                              telemetry::Field{"external_lifetime_contract_payload_bytes",
+                                               detail::telemetry_count(external_lifetime_contracts
+                                                   ? external_lifetime_contracts->payload_bytes() : 0U)},
+                              telemetry::Field{"page_backed_external_lifetime_contracts",
+                                               external_lifetime_contracts_page_backed},
+                              telemetry::Field{"page_backed_external_lifetime_contract_bytes",
+                                               detail::telemetry_count(external_lifetime_contracts_page_backed
+                                                   ? external_lifetime_contract_backed_bytes : 0U)},
+                              telemetry::Field{"external_no_write_contract_count",
+                                               detail::telemetry_count(external_no_write_contracts
+                                                   ? external_no_write_contracts->size() : 0U)},
+                              telemetry::Field{"external_no_write_contract_payload_bytes",
+                                               detail::telemetry_count(external_no_write_contracts
+                                                   ? external_no_write_contracts->payload_bytes() : 0U)},
+                              telemetry::Field{"page_backed_external_no_write_contracts",
+                                               external_no_write_contracts_page_backed},
+                              telemetry::Field{"page_backed_external_no_write_contract_bytes",
+                                               detail::telemetry_count(external_no_write_contracts_page_backed
+                                                   ? external_no_write_contract_backed_bytes : 0U)},
                                telemetry::Field{"function_manifest_count",
                                                 detail::telemetry_count(function_manifests
                                                     ? function_manifests->size() : 0U)},

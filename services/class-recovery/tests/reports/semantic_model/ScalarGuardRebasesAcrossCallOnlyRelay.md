@@ -7,7 +7,7 @@ A guarded reader requires both an object discriminator and a scalar ABI selector
 | Item | Value |
 |---|---|
 | Program identity | `scalar-guard-exact-call-rebase-v1` |
-| Model identity | `psm-model-sha256-v24-faa42ad06b03d3d9063ceda99e76e7137cfcad30844dc53e737a64c0b6ca9d65` |
+| Model identity | `psm-model-sha256-v24-88437aa805401d607b4b3510bc1818f2d1e05adfa1ca135d11ec0f6ee78fdcd3` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -488,9 +488,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O17 (scalar_guard_changed_actual_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O6 (scalar_guard_changed_actual_caller / op7)` |
 | `O18 (scalar_guard_changed_actual_caller / V5)` | integer | 32 bits | lower alternative | none | must | - | `O8 (scalar_guard_changed_actual_caller / op9)` |
 | `O27 (scalar_guard_changed_actual_caller / V14)` | integer | 32 bits | upper requirement | none | must | - | `O8 (scalar_guard_changed_actual_caller / op9)` |
-| `O14 (scalar_guard_changed_actual_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (scalar_guard_changed_actual_caller / op2)` |
-| `O19 (scalar_guard_changed_actual_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O10 (scalar_guard_changed_actual_caller / op11)` |
-| `O32 (scalar_guard_changed_actual_caller / V19)` | code pointer | unspecified | upper requirement | none | must | - | `O12 (scalar_guard_changed_actual_caller / op13)` |
 | `O49 (scalar_guard_matching_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O35 (scalar_guard_matching_caller / op3)` |
 | `O48 (scalar_guard_matching_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O35 (scalar_guard_matching_caller / op3)` |
 | `O49 (scalar_guard_matching_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O36 (scalar_guard_matching_caller / op4)` |
@@ -499,17 +496,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O50 (scalar_guard_matching_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O39 (scalar_guard_matching_caller / op7)` |
 | `O51 (scalar_guard_matching_caller / V5)` | integer | 32 bits | lower alternative | none | must | - | `O41 (scalar_guard_matching_caller / op9)` |
 | `O60 (scalar_guard_matching_caller / V14)` | integer | 32 bits | upper requirement | none | must | - | `O41 (scalar_guard_matching_caller / op9)` |
-| `O47 (scalar_guard_matching_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O34 (scalar_guard_matching_caller / op2)` |
-| `O52 (scalar_guard_matching_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O43 (scalar_guard_matching_caller / op11)` |
-| `O64 (scalar_guard_matching_caller / V18)` | code pointer | unspecified | upper requirement | none | must | - | `O45 (scalar_guard_matching_caller / op13)` |
 | `O78 (scalar_guarded_payload_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O67 (scalar_guarded_payload_reader / op3)` |
 | `O77 (scalar_guarded_payload_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O67 (scalar_guarded_payload_reader / op3)` |
 | `O78 (scalar_guarded_payload_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O68 (scalar_guarded_payload_reader / op4)` |
 | `O79 (scalar_guarded_payload_reader / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O70 (scalar_guarded_payload_reader / op6)` |
 | `O88 (scalar_guarded_payload_reader / V13)` | integer | 32 bits | upper requirement | none | must | - | `O70 (scalar_guarded_payload_reader / op6)` |
 | `O79 (scalar_guarded_payload_reader / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O71 (scalar_guarded_payload_reader / op7)` |
-| `O76 (scalar_guarded_payload_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O66 (scalar_guarded_payload_reader / op2)` |
-| `O80 (scalar_guarded_payload_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O74 (scalar_guarded_payload_reader / op10)` |
 | `O110 (scalar_guard_computed_actual_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O94 (scalar_guard_computed_actual_caller / op3)` |
 | `O109 (scalar_guard_computed_actual_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O94 (scalar_guard_computed_actual_caller / op3)` |
 | `O110 (scalar_guard_computed_actual_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O95 (scalar_guard_computed_actual_caller / op4)` |
@@ -520,6 +512,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O123 (scalar_guard_computed_actual_caller / V16)` | integer | 32 bits | upper requirement | none | must | - | `O100 (scalar_guard_computed_actual_caller / op9)` |
 | `O116 (scalar_guard_computed_actual_caller / V9)` | integer | 32 bits | lower alternative | none | must | - | `O105 (scalar_guard_computed_actual_caller / op14)` |
 | `O115 (scalar_guard_computed_actual_caller / V8)` | integer | 8 bits | upper requirement | none | must | - | `O105 (scalar_guard_computed_actual_caller / op14)` |
+| `O14 (scalar_guard_changed_actual_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (scalar_guard_changed_actual_caller / op2)` |
+| `O19 (scalar_guard_changed_actual_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O10 (scalar_guard_changed_actual_caller / op11)` |
+| `O32 (scalar_guard_changed_actual_caller / V19)` | code pointer | unspecified | upper requirement | none | must | - | `O12 (scalar_guard_changed_actual_caller / op13)` |
+| `O47 (scalar_guard_matching_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O34 (scalar_guard_matching_caller / op2)` |
+| `O52 (scalar_guard_matching_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O43 (scalar_guard_matching_caller / op11)` |
+| `O64 (scalar_guard_matching_caller / V18)` | code pointer | unspecified | upper requirement | none | must | - | `O45 (scalar_guard_matching_caller / op13)` |
+| `O76 (scalar_guarded_payload_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O66 (scalar_guarded_payload_reader / op2)` |
+| `O80 (scalar_guarded_payload_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O74 (scalar_guarded_payload_reader / op10)` |
 | `O108 (scalar_guard_computed_actual_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O93 (scalar_guard_computed_actual_caller / op2)` |
 | `O113 (scalar_guard_computed_actual_caller / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C7 / `((true && value:v2[unique:slot1:4] == const:1:4) && register:16:4 == const:7:4)` | `O102 (scalar_guard_computed_actual_caller / op11)` |
 | `O127 (scalar_guard_computed_actual_caller / V20)` | code pointer | unspecified | upper requirement | none | must | - | `O106 (scalar_guard_computed_actual_caller / op15)` |

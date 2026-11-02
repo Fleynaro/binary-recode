@@ -4269,6 +4269,7 @@ TEST(ClassRecoveryDispatchIntegration, KeepsUnmappedVirtualBaseTableEntryUnresol
 /// possible lifetime-ending effect while keeping unknown memory effects outside this narrow contract.
 TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
     recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     constexpr std::uint64_t entry = 0xd54000U;
@@ -4302,6 +4303,42 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
     });
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
+
+    // The service must canonicalize contracts without cloning their owning strings into a staging vector.
+    // Reversing provider order must leave both compact table order and the durable model identity unchanged.
+    ClassRecoveryBuildPolicy contract_order_policy;
+    contract_order_policy.external_lifetime_effect_contracts = {
+        SemanticExternalLifetimeEffectContract{
+            "external.lifetime.later.v1", Address{AddressSpaceId{"ram"}, external_target + 0x10U}, true},
+        SemanticExternalLifetimeEffectContract{
+            "external.lifetime.earlier.v1", Address{AddressSpaceId{"ram"}, external_target}, false},
+    };
+    contract_order_policy.external_memory_no_write_contracts = {
+        SemanticExternalMemoryNoWriteContract{
+            "external.no_write.later.v1", Address{AddressSpaceId{"ram"}, external_target + 0x30U}},
+        SemanticExternalMemoryNoWriteContract{
+            "external.no_write.earlier.v1", Address{AddressSpaceId{"ram"}, external_target + 0x20U}},
+    };
+    const auto ordered_contract_model =
+        service->build(*global_dfg, "external-effect-contract-ordering", contract_order_policy);
+    ASSERT_TRUE(ordered_contract_model) << ordered_contract_model.error().message;
+    ASSERT_EQ((*ordered_contract_model)->external_lifetime_effect_contracts.size(), 2U);
+    ASSERT_EQ((*ordered_contract_model)->external_memory_no_write_contracts.size(), 2U);
+    EXPECT_EQ((*ordered_contract_model)->external_lifetime_effect_contracts.get(0U).contract_id,
+              "external.lifetime.earlier.v1");
+    EXPECT_EQ((*ordered_contract_model)->external_lifetime_effect_contracts.get(1U).contract_id,
+              "external.lifetime.later.v1");
+    EXPECT_EQ((*ordered_contract_model)->external_memory_no_write_contracts.get(0U).contract_id,
+              "external.no_write.earlier.v1");
+    EXPECT_EQ((*ordered_contract_model)->external_memory_no_write_contracts.get(1U).contract_id,
+              "external.no_write.later.v1");
+
+    std::ranges::reverse(contract_order_policy.external_lifetime_effect_contracts);
+    std::ranges::reverse(contract_order_policy.external_memory_no_write_contracts);
+    const auto reversed_contract_model =
+        service->build(*global_dfg, "external-effect-contract-ordering", contract_order_policy);
+    ASSERT_TRUE(reversed_contract_model) << reversed_contract_model.error().message;
+    EXPECT_EQ((*reversed_contract_model)->model_id, (*ordered_contract_model)->model_id);
 
     /// Returns the semantic field row created by one known Low P-code LOAD destination.
     /// @param model Model built from input using one external lifetime contract.
@@ -4378,19 +4415,114 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
     EXPECT_EQ((*decoded)->model_id, (*may_end_model)->model_id);
     EXPECT_NE((*no_end_model)->model_id, (*may_end_model)->model_id)
         << "Different trusted effect inputs must produce different durable model identities.";
-    const auto build_spans = std::ranges::count_if(spans.spans(), [](const auto& span) {
+    const auto captured_spans = spans.spans();
+    const auto build_spans = std::ranges::count_if(captured_spans, [](const auto& span) {
         return span.name == "class_recovery.build";
     });
-    EXPECT_EQ(build_spans, 2U);
-    EXPECT_TRUE(std::ranges::all_of(spans.spans(), [](const auto& span) {
+    EXPECT_EQ(build_spans, 4U);
+    EXPECT_TRUE(std::ranges::all_of(captured_spans, [](const auto& span) {
         if (span.name != "class_recovery.build")
             return true;
         return std::ranges::any_of(span.attributes, [](const auto& attribute) {
             return attribute.key == "class_recovery.external_lifetime_contract_count" &&
                    std::holds_alternative<std::int64_t>(attribute.value) &&
-                   std::get<std::int64_t>(attribute.value) == 1;
+                   (std::get<std::int64_t>(attribute.value) == 1 ||
+                    std::get<std::int64_t>(attribute.value) == 2);
         });
     })) << "The request span records the bounded count of explicitly supplied lifetime contracts.";
+    const auto contract_handoff_spans = std::ranges::count_if(captured_spans, [](const auto& span) {
+        return span.name == "class_recovery.external_effect_contract_handoff";
+    });
+    EXPECT_EQ(contract_handoff_spans, 4U);
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&ordered_contract_model](const auto& span) {
+        if (span.name != "class_recovery.external_effect_contract_handoff")
+            return false;
+        const auto has_integer = [&span](std::string_view key, std::int64_t expected) {
+            return std::ranges::any_of(span.attributes, [key, expected](const auto& attribute) {
+                const auto* value = std::get_if<std::int64_t>(&attribute.value);
+                return attribute.key == key && value && *value == expected;
+            });
+        };
+        const auto integer_value = [&span](std::string_view key) -> std::optional<std::int64_t> {
+            const auto attribute = std::ranges::find_if(span.attributes, [key](const auto& candidate) {
+                return candidate.key == key && std::holds_alternative<std::int64_t>(candidate.value);
+            });
+            return attribute == span.attributes.end()
+                ? std::nullopt : std::optional<std::int64_t>{std::get<std::int64_t>(attribute->value)};
+        };
+        const auto has_positive_integer = [&span](std::string_view key) {
+            return std::ranges::any_of(span.attributes, [key](const auto& attribute) {
+                const auto* value = std::get_if<std::int64_t>(&attribute.value);
+                return attribute.key == key && value && *value > 0;
+            });
+        };
+        const auto has_strategy = std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            const auto* value = std::get_if<std::string>(&attribute.value);
+            return attribute.key == "class_recovery.external_effect_contract_handoff.strategy" && value &&
+                   *value == "sorted_non_owning_source_ordinals";
+        });
+        const auto has_no_write_release_boundary = std::ranges::any_of(
+            span.attributes, [](const auto& attribute) {
+                const auto* value = std::get_if<std::string>(&attribute.value);
+                return attribute.key ==
+                           "class_recovery.external_effect_contract_handoff.no_write_last_consumer" &&
+                       value && *value == "compact_contract_row_handoff";
+            });
+        const auto lifetime_order_bytes = integer_value(
+            "class_recovery.external_effect_contract_handoff.lifetime_order_bytes");
+        const auto retained_lifetime_order_bytes = integer_value(
+            "class_recovery.external_effect_contract_handoff.lifetime_order_retained_bytes");
+        const auto no_write_order_bytes = integer_value(
+            "class_recovery.external_effect_contract_handoff.no_write_order_bytes");
+        const auto released_order_bytes = integer_value(
+            "class_recovery.external_effect_contract_handoff.released_order_bytes");
+        return has_integer("class_recovery.external_effect_contract_handoff.lifetime_contract_count", 2) &&
+            has_integer("class_recovery.external_effect_contract_handoff.no_write_contract_count", 2) &&
+            has_integer("class_recovery.external_effect_contract_handoff.lifetime_row_text_bytes",
+                        static_cast<std::int64_t>((*ordered_contract_model)->external_lifetime_effect_contracts
+                                                      .payload_bytes())) &&
+            has_integer("class_recovery.external_effect_contract_handoff.no_write_row_text_bytes",
+                        static_cast<std::int64_t>((*ordered_contract_model)->external_memory_no_write_contracts
+                                                      .payload_bytes())) &&
+            lifetime_order_bytes && retained_lifetime_order_bytes == lifetime_order_bytes &&
+            no_write_order_bytes && released_order_bytes == no_write_order_bytes &&
+            has_positive_integer("class_recovery.external_effect_contract_handoff.lifetime_order_bytes") &&
+            has_positive_integer("class_recovery.external_effect_contract_handoff.no_write_order_bytes") &&
+            has_strategy && has_no_write_release_boundary;
+    })) << "The contract handoff span reports canonical counts, compact payload sizes, and its non-owning strategy.";
+    const auto lifetime_lookup_release_spans = std::ranges::count_if(captured_spans, [](const auto& span) {
+        return span.name == "class_recovery.release_external_lifetime_contract_lookup_index";
+    });
+    EXPECT_EQ(lifetime_lookup_release_spans, 4U);
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const auto& span) {
+        if (span.name != "class_recovery.release_external_lifetime_contract_lookup_index")
+            return false;
+        const auto has_integer = [&span](std::string_view key, std::int64_t expected) {
+            return std::ranges::any_of(span.attributes, [key, expected](const auto& attribute) {
+                const auto* value = std::get_if<std::int64_t>(&attribute.value);
+                return attribute.key == key && value && *value == expected;
+            });
+        };
+        const auto has_string = [&span](std::string_view key, std::string_view expected) {
+            return std::ranges::any_of(span.attributes, [key, expected](const auto& attribute) {
+                const auto* value = std::get_if<std::string>(&attribute.value);
+                return attribute.key == key && value && *value == expected;
+            });
+        };
+        return has_integer("class_recovery.external_lifetime_contract_lookup_release.contract_count", 2) &&
+               has_integer("class_recovery.external_lifetime_contract_lookup_release.remaining_bytes", 0) &&
+               has_string("class_recovery.external_lifetime_contract_lookup_release.last_consumer",
+                          "per_operation_lifetime_epoch_assignment");
+    })) << "The exact-target lookup directory remains until its final call-boundary consumer, then reports release.";
+    const auto captured_logs = logs.logs();
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Built compact external effect contract rows" &&
+               std::ranges::any_of(record.fields, [](const auto& field) {
+                   return field.key == "strategy" && std::holds_alternative<std::string>(field.value) &&
+                       std::get<std::string>(field.value) == "sorted_non_owning_source_ordinals";
+               });
+    })) << "The compact contract handoff should also be visible in structured logs.";
 
     const std::vector<SemanticReportFunction> report_functions{{
         input, *graph,

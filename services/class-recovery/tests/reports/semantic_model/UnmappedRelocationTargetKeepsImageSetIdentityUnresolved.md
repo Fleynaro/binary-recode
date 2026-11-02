@@ -7,7 +7,7 @@ Keep a fully mapped module unresolved when a known absolute relocation points ou
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-relocation-target-v1` |
-| Model identity | `psm-model-sha256-v24-55326e2af5472f7818d0c94568dddce6d26e043ef2997b1388b96ae08cbba55e` |
+| Model identity | `psm-model-sha256-v24-696ab4ae582ee4ac4da32f6817503d0f61ed3d6e058fc43a16664375de3792ca` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -186,8 +186,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 |---|---|---:|---|---|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 | `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | none | must | - | `O0 (counter_update / op1)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 
 ## Typed guard atoms
 

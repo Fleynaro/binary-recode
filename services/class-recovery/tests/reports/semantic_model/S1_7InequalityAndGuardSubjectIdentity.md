@@ -7,7 +7,7 @@ The report contrasts a same-object `kind != 1` payload guard with a payload read
 | Item | Value |
 |---|---|
 | Program identity | `s1-7-guard-subjects-v1` |
-| Model identity | `psm-model-sha256-v24-190e299ec029e23e8a8dbfac54c8a250bbbb9b98876c93566ef4bbe355ecb49c` |
+| Model identity | `psm-model-sha256-v24-bc9e7e9b105cb0916eec98009e29102164e90b0159e0975a4d3974493b0ec7f7` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -222,11 +222,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
 | `O9 (s1_7_unrelated_guard_subject / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (s1_7_unrelated_guard_subject / op3)` |
 | `O10 (s1_7_unrelated_guard_subject / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (s1_7_unrelated_guard_subject / op4)` |
-| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
-| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
 | `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
 | `O31 (s1_7_not_equal_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O23 (s1_7_not_equal_guard / op3)` |
 | `O32 (s1_7_not_equal_guard / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O24 (s1_7_not_equal_guard / op4)` |
+| `O8 (s1_7_unrelated_guard_subject / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |
+| `O11 (s1_7_unrelated_guard_subject / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (s1_7_unrelated_guard_subject / op7)` |
 | `O30 (s1_7_not_equal_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O22 (s1_7_not_equal_guard / op2)` |
 | `O33 (s1_7_not_equal_guard / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O27 (s1_7_not_equal_guard / op7)` |
 | `O13 (s1_7_unrelated_guard_subject / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (s1_7_unrelated_guard_subject / op2)` |

@@ -7,7 +7,7 @@ One static handler forwards its RCX input unchanged to RAX. One thousand distinc
 | Item | Value |
 |---|---|
 | Program identity | `scale-hundred-thousand-callsite-fanin-v1` |
-| Model identity | `psm-model-sha256-v24-76e32162cd9f91e63867325bdc8934bfb5254697a2fca47edf25e62dfda48078` |
+| Model identity | `psm-model-sha256-v24-9b3723650afe57876f8dd45cd0879c45bea6411567819273ab3548ffda36b65b` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -649,17 +649,17 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 | Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
 |---|---|---:|---|---|---|---|---|
-| `O304 (F0 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (F0 / op3)` |
-| `O2446 (F7 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O2318 (F7 / op177)` |
-| `O4894 (F15 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O4740 (F15 / op151)` |
-| `O7342 (F23 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O7164 (F23 / op127)` |
-| `O9790 (F31 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O9586 (F31 / op101)` |
-| `O12238 (F39 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O12010 (F39 / op77)` |
-| `O14686 (F47 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O14432 (F47 / op51)` |
-| `O17134 (F55 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O16854 (F55 / op25)` |
-| `O19276 (F62 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O19172 (F62 / op201)` |
-| `O21724 (F70 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O21594 (F70 / op175)` |
-| `O24172 (F78 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O24018 (F78 / op151)` |
+| `O25403 (shared_pointer_handler / V1)` | integer | 64 bits | lower alternative | none | must | - | `O25398 (shared_pointer_handler / op1)` |
+| `O2446 (F7 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O2312 (F7 / op171)` |
+| `O4894 (F15 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O4734 (F15 / op145)` |
+| `O7342 (F23 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O7158 (F23 / op121)` |
+| `O9790 (F31 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O9580 (F31 / op95)` |
+| `O12238 (F39 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O12004 (F39 / op71)` |
+| `O14686 (F47 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O14426 (F47 / op45)` |
+| `O17134 (F55 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O16848 (F55 / op19)` |
+| `O19276 (F62 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O19166 (F62 / op195)` |
+| `O21724 (F70 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O21588 (F70 / op169)` |
+| `O24172 (F78 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O24012 (F78 / op145)` |
 | `O26633 (F87 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O26447 (F87 / op119)` |
 | `O29081 (F95 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O28871 (F95 / op95)` |
 | `O31529 (F103 / V103)` | code pointer | unspecified | upper requirement | none | must | - | `O31293 (F103 / op69)` |

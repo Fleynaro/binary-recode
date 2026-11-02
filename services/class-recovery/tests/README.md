@@ -40,7 +40,12 @@ documentation-only oracles and are never passed to the analyzer.
   authoritative fact. A sole-family case proves global-storage pages still honor a 16-byte page and one-frame budget
   when every other spill family is disabled. The implicit-entry case pages the address-space descriptors and UTF-8
   arena with symbolic port rows, verifies exact register/stack storage queries after eviction and snapshot reload,
-  and checks the mapped opt-out. All four cases check spill telemetry and temporary-file cleanup.
+  and checks the mapped opt-out. `ExternalEffectContractsUseBoundedFactPages` applies the same 16-byte/one-frame
+  constraint to compact lifetime and no-write contract rows plus their UTF-8 arenas, alternates reads across both
+  families to force eviction, verifies copied-out contract IDs, target addresses, and lifetime flags, checks the
+  contiguous-backed opt-out, and asserts per-family OTel page-byte attributes. All bounded-family cases check spill
+  telemetry and temporary-file cleanup; `ReclaimsPageFramesAcrossLiveProviders` independently checks the process
+  cache limit across simultaneously live models.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
   diagnostic JSON encoding, bounded table splitting, cancellation during large model validation and parser events,
   typed callback failures, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation
@@ -774,8 +779,12 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v51 persistence, checks span attributes, and emits paired semantic/raw
-  reports for both interpretations. Duplicate target summaries are rejected before analysis.
+  round-trips the contract through current schema-v53 persistence, checks span attributes, and emits paired semantic/raw
+  reports for both interpretations. It also reverses provider order for multiple lifetime/no-write contracts and checks
+  canonical compact-row ordering, stable model identity, and handoff span/log accounting. The handoff metrics
+  distinguish the no-write ordinal directory released after insertion from the lifetime lookup directory retained
+  through epoch assignment; its later release span verifies the last consumer and zero remaining bytes. Unit tests
+  reject duplicate IDs and duplicate exact targets in both contract families after ordinal sorting.
   `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
   callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
   applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,

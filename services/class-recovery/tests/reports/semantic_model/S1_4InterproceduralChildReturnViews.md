@@ -7,7 +7,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v24-2bb544265fd55fab1a486d26b8f3dd07ae2c5924cb2d0de8084d82d91b880073` |
+| Model identity | `psm-model-sha256-v24-90a98477ead643c00494ea08754927af4358bb055342cb45c8a59aadd77994f2` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -299,14 +299,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O57 (s1_4_choose_next_or_self / V9)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
 | `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
 | `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
+| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
+| `O54 (s1_4_choose_next_or_self / V6)` | integer | 32 bits | upper requirement | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
+| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (s1_4_choose_next_or_self / op2)` |
 | `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (s1_4_child_return_caller / op5)` |
 | `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O9 (s1_4_child_return_caller / op10)` |
 | `O25 (s1_4_child_return_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (s1_4_child_return_caller / op3)` |
 | `O28 (s1_4_child_return_caller / V18)` | code pointer | unspecified | upper requirement | none | must | - | `O7 (s1_4_child_return_caller / op8)` |
 | `O34 (s1_4_get_next / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (s1_4_get_next / op2)` |
-| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
-| `O54 (s1_4_choose_next_or_self / V6)` | integer | 32 bits | upper requirement | none | must | - | `O40 (s1_4_choose_next_or_self / op1)` |
-| `O49 (s1_4_choose_next_or_self / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (s1_4_choose_next_or_self / op2)` |
 | `O51 (s1_4_choose_next_or_self / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && register:16:4 == const:1:4)` | `O45 (s1_4_choose_next_or_self / op6)` |
 | `O36 (s1_4_get_next / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O2 (s1_4_child_return_caller / op3)` |
 | `O53 (s1_4_choose_next_or_self / V5)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O7 (s1_4_child_return_caller / op8)` |

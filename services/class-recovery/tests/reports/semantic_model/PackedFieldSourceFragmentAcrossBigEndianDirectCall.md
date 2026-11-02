@@ -7,7 +7,7 @@ A big-endian callee writes a qword at object+0x10. The caller reads the upper dw
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v24-a79f61162527930dc81822a4833199e6ecf17fe47165ffc62400d1637d8b0940` |
+| Model identity | `psm-model-sha256-v24-ad66d9f4afe88cff3e881a6c1d7b027466e3f913cb5388c2e9f633bcd00c948f` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -219,13 +219,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O18 (packed_interprocedural_memory_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
 | `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
 | `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
-| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
 | `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | lower alternative | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
 | `O21 (packed_interprocedural_memory_reader / V4)` | integer | 32 bits | upper requirement | none | must | - | `O13 (packed_interprocedural_memory_reader / op5)` |
 | `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | lower alternative | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
 | `O22 (packed_interprocedural_memory_reader / V5)` | integer | 32 bits | upper requirement | none | must | - | `O14 (packed_interprocedural_memory_reader / op6)` |
 | `O24 (packed_interprocedural_memory_reader / V7)` | integer | 32 bits | lower alternative | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
 | `O23 (packed_interprocedural_memory_reader / V6)` | integer | 32 bits | upper requirement | none | must | - | `O15 (packed_interprocedural_memory_reader / op7)` |
+| `O3 (packed_interprocedural_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (packed_interprocedural_memory_writer / op2)` |
 | `O20 (packed_interprocedural_memory_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (packed_interprocedural_memory_reader / op4)` |
 | `O27 (packed_interprocedural_memory_reader / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (packed_interprocedural_memory_reader / op2)` |
 | `O19 (packed_interprocedural_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-d8a07954606651d219bef0d23c920967bffaa6354329a736f08141b66e6e0507,op=2) && (true)` | `O10 (packed_interprocedural_memory_reader / op2)` |

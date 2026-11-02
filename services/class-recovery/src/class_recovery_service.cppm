@@ -9219,48 +9219,99 @@ public:
                                       "validate_program_source_manifest", error);
             return std::unexpected(error);
         }
-        std::map<Address, const SemanticExternalLifetimeEffectContract*> external_lifetime_contracts_by_target;
-        std::set<std::string, std::less<>> external_lifetime_contract_ids;
-        for (const auto& contract : policy.external_lifetime_effect_contracts) {
-            if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
-                contract.target_entry.space.name().empty() ||
-                !external_lifetime_contract_ids.insert(contract.contract_id).second ||
-                !external_lifetime_contracts_by_target.emplace(contract.target_entry, &contract).second) {
-                const auto error = Error::make(
-                    DiagnosticCode::invalid_argument,
-                    "External lifetime-effect contracts require unique IDs, exact addresses, and one row per target");
-                span.fail(error, "invalid_external_lifetime_contract");
-                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
-                                          "validate_external_lifetime_contracts", error);
-                return std::unexpected(error);
+        // Keep one sorted ordinal directory per provider-owned contract family. The same directories validate
+        // identity uniqueness, reject duplicate targets, answer exact lookups, and feed durable row handoff; no
+        // parallel tree nodes or copied address-space/contract-ID strings are retained during the build.
+        struct ExternalContractOrder final {
+            std::vector<std::size_t> ordinals;
+            bool fields_valid{true};
+            bool unique_ids{true};
+            bool unique_targets{true};
+        };
+        const auto validate_and_order_external_contracts = [](const auto& contracts) {
+            ExternalContractOrder result;
+            result.ordinals.resize(contracts.size());
+            std::iota(result.ordinals.begin(), result.ordinals.end(), std::size_t{0U});
+            for (const auto& contract : contracts) {
+                result.fields_valid = result.fields_valid && !contract.contract_id.empty() &&
+                                      contract.contract_id.size() <= 256U &&
+                                      !contract.target_entry.space.name().empty();
             }
+            std::ranges::sort(result.ordinals, [&contracts](std::size_t left_index, std::size_t right_index) {
+                return std::string_view{contracts[left_index].contract_id} <
+                       std::string_view{contracts[right_index].contract_id};
+            });
+            for (std::size_t index = 1U; index < result.ordinals.size(); ++index)
+                result.unique_ids = result.unique_ids &&
+                    contracts[result.ordinals[index - 1U]].contract_id !=
+                        contracts[result.ordinals[index]].contract_id;
+
+            // This order matches the prior map key followed by the canonical contract-ID tiebreaker.
+            std::ranges::sort(result.ordinals, [&contracts](std::size_t left_index, std::size_t right_index) {
+                const auto& left = contracts[left_index];
+                const auto& right = contracts[right_index];
+                return std::tuple{std::string_view{left.target_entry.space.name()}, left.target_entry.offset,
+                                  std::string_view{left.contract_id}} <
+                       std::tuple{std::string_view{right.target_entry.space.name()}, right.target_entry.offset,
+                                  std::string_view{right.contract_id}};
+            });
+            for (std::size_t index = 1U; index < result.ordinals.size(); ++index)
+                result.unique_targets = result.unique_targets &&
+                    contracts[result.ordinals[index - 1U]].target_entry !=
+                        contracts[result.ordinals[index]].target_entry;
+            return result;
+        };
+        const auto contract_order_capacity_bytes = [](std::size_t capacity) noexcept {
+            return capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(std::size_t)
+                       ? std::numeric_limits<std::uint64_t>::max()
+                       : static_cast<std::uint64_t>(capacity) * sizeof(std::size_t);
+        };
+        auto lifetime_contract_order =
+            validate_and_order_external_contracts(policy.external_lifetime_effect_contracts);
+        if (!lifetime_contract_order.fields_valid || !lifetime_contract_order.unique_ids ||
+            !lifetime_contract_order.unique_targets) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "External lifetime-effect contracts require unique IDs, exact addresses, and one row per target");
+            span.fail(error, "invalid_external_lifetime_contract");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_external_lifetime_contracts", error);
+            return std::unexpected(error);
         }
-        std::map<Address, const SemanticExternalMemoryNoWriteContract*> external_memory_no_write_contracts_by_target;
-        std::set<std::string, std::less<>> external_memory_no_write_contract_ids;
-        for (const auto& contract : policy.external_memory_no_write_contracts) {
-            if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
-                contract.target_entry.space.name().empty() ||
-                !external_memory_no_write_contract_ids.insert(contract.contract_id).second ||
-                !external_memory_no_write_contracts_by_target.emplace(contract.target_entry, &contract).second) {
-                const auto error = Error::make(
-                    DiagnosticCode::invalid_argument,
-                    "External memory no-write contracts require unique IDs, exact addresses, and one row per target");
-                span.fail(error, "invalid_external_memory_no_write_contract");
-                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
-                                          "validate_external_memory_no_write_contracts", error);
-                return std::unexpected(error);
-            }
+        auto no_write_contract_order =
+            validate_and_order_external_contracts(policy.external_memory_no_write_contracts);
+        if (!no_write_contract_order.fields_valid || !no_write_contract_order.unique_ids ||
+            !no_write_contract_order.unique_targets) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "External memory no-write contracts require unique IDs, exact addresses, and one row per target");
+            span.fail(error, "invalid_external_memory_no_write_contract");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_external_memory_no_write_contracts", error);
+            return std::unexpected(error);
         }
-        auto canonical_external_memory_no_write_contracts = policy.external_memory_no_write_contracts;
-        std::ranges::sort(canonical_external_memory_no_write_contracts, [](const auto& left, const auto& right) {
-            return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
-                   std::tuple{right.target_entry.space.name(), right.target_entry.offset, right.contract_id};
-        });
+        auto& canonical_external_memory_no_write_order = no_write_contract_order.ordinals;
+        const auto find_external_contract_ordinal_by_target = [](
+            const auto& contracts, const std::vector<std::size_t>& order,
+            const Address& target) -> std::optional<std::size_t> {
+            const auto target_key =
+                std::tuple{std::string_view{target.space.name()}, target.offset};
+            const auto found = std::lower_bound(
+                order.begin(), order.end(), target_key, [&contracts](std::size_t ordinal, const auto& key) {
+                    const auto& candidate = contracts[ordinal].target_entry;
+                    return std::tuple{std::string_view{candidate.space.name()}, candidate.offset} < key;
+                });
+            if (found == order.end() || contracts[*found].target_entry != target)
+                return std::nullopt;
+            return *found;
+        };
         if (policy.query.memory_region_overlay) {
             // A raw query overlay can carry effect facts that would otherwise disappear from the durable semantic
             // model identity. Require each such fact to have a typed PSM owner before it can influence analysis.
             const auto has_typed_owner = [&](const Address& target) {
-                return external_memory_no_write_contracts_by_target.contains(target);
+                return find_external_contract_ordinal_by_target(policy.external_memory_no_write_contracts,
+                                                                 canonical_external_memory_no_write_order,
+                                                                 target).has_value();
             };
             const auto unowned_target = std::ranges::find_if(
                 policy.query.memory_region_overlay->no_write_call_targets,
@@ -9675,7 +9726,7 @@ public:
         // view without rewriting a caller-owned region overlay or Global DFG's default target registry.
         std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> query_memory_overlay =
             policy.query.memory_region_overlay;
-        if (!canonical_external_memory_no_write_contracts.empty()) {
+        if (!canonical_external_memory_no_write_order.empty()) {
             auto composed_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
             if (policy.query.memory_region_overlay) {
                 *composed_overlay = *policy.query.memory_region_overlay;
@@ -9702,7 +9753,8 @@ public:
                 append_component(identity_material, policy.query.memory_region_overlay->session_identity);
                 append_integer(identity_material, policy.query.memory_region_overlay->epoch);
             }
-            for (const auto& contract : canonical_external_memory_no_write_contracts) {
+            for (const auto contract_index : canonical_external_memory_no_write_order) {
+                const auto& contract = policy.external_memory_no_write_contracts[contract_index];
                 composed_overlay->no_write_call_targets.push_back(contract.target_entry);
                 append_component(identity_material, contract.contract_id);
                 append_component(identity_material, contract.target_entry.space.name());
@@ -11377,12 +11429,75 @@ public:
                 "Canonical source manifest transfer did not preserve its module rows"));
         model->data_manifest = std::move(data_manifest);
         model->build_policy_manifest = make_build_policy_manifest(policy);
-        model->external_lifetime_effect_contracts = policy.external_lifetime_effect_contracts;
-        std::ranges::sort(model->external_lifetime_effect_contracts, [](const auto& left, const auto& right) {
-            return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
-                   std::tuple{right.target_entry.space.name(), right.target_entry.offset, right.contract_id};
-        });
-        model->external_memory_no_write_contracts = canonical_external_memory_no_write_contracts;
+        auto& canonical_external_lifetime_effect_order = lifetime_contract_order.ordinals;
+        std::uint64_t lifetime_contract_lookup_order_capacity_bytes{};
+        {
+            telemetry::Span contract_handoff_span{"class_recovery.external_effect_contract_handoff",
+                                                  telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                  "class_recovery"};
+            const auto lifetime_order_bytes =
+                contract_order_capacity_bytes(canonical_external_lifetime_effect_order.capacity());
+            lifetime_contract_lookup_order_capacity_bytes = lifetime_order_bytes;
+            const auto no_write_order_bytes =
+                contract_order_capacity_bytes(canonical_external_memory_no_write_order.capacity());
+            // The no-write directory has no consumers after model-row insertion. The lifetime directory must remain
+            // available to exact call-boundary lookups during both lifetime-summary passes below.
+            const auto released_order_bytes = no_write_order_bytes;
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.lifetime_contract_count",
+                                            manifest_handoff_telemetry_count(
+                                                canonical_external_lifetime_effect_order.size()));
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.no_write_contract_count",
+                                            manifest_handoff_telemetry_count(
+                                                canonical_external_memory_no_write_order.size()));
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.lifetime_order_bytes",
+                                            manifest_handoff_telemetry_count(lifetime_order_bytes));
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.no_write_order_bytes",
+                                            manifest_handoff_telemetry_count(no_write_order_bytes));
+            contract_handoff_span.attribute(
+                "class_recovery.external_effect_contract_handoff.lifetime_order_retained_bytes",
+                manifest_handoff_telemetry_count(lifetime_order_bytes));
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.strategy",
+                                            "sorted_non_owning_source_ordinals");
+            contract_handoff_span.attribute(
+                "class_recovery.external_effect_contract_handoff.no_write_last_consumer",
+                "compact_contract_row_handoff");
+            model->external_lifetime_effect_contracts.reserve(canonical_external_lifetime_effect_order.size());
+            for (const auto contract_index : canonical_external_lifetime_effect_order)
+                model->external_lifetime_effect_contracts.push_back(
+                    policy.external_lifetime_effect_contracts[contract_index]);
+            model->external_memory_no_write_contracts.reserve(canonical_external_memory_no_write_order.size());
+            for (const auto contract_index : canonical_external_memory_no_write_order)
+                model->external_memory_no_write_contracts.push_back(
+                    policy.external_memory_no_write_contracts[contract_index]);
+            contract_handoff_span.attribute(
+                "class_recovery.external_effect_contract_handoff.lifetime_row_text_bytes",
+                manifest_handoff_telemetry_count(model->external_lifetime_effect_contracts.payload_bytes()));
+            contract_handoff_span.attribute(
+                "class_recovery.external_effect_contract_handoff.no_write_row_text_bytes",
+                manifest_handoff_telemetry_count(model->external_memory_no_write_contracts.payload_bytes()));
+            std::vector<std::size_t>{}.swap(canonical_external_memory_no_write_order);
+            contract_handoff_span.attribute("class_recovery.external_effect_contract_handoff.released_order_bytes",
+                                            manifest_handoff_telemetry_count(released_order_bytes));
+            contract_handoff_span.result("compact_contract_rows_built");
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery", "Built compact external effect contract rows",
+                std::array{telemetry::Field{"lifetime_contract_count",
+                                            manifest_handoff_telemetry_count(
+                                                model->external_lifetime_effect_contracts.size())},
+                           telemetry::Field{"no_write_contract_count",
+                                            manifest_handoff_telemetry_count(
+                                                model->external_memory_no_write_contracts.size())},
+                           telemetry::Field{"lifetime_order_bytes",
+                                            manifest_handoff_telemetry_count(lifetime_order_bytes)},
+                           telemetry::Field{"lifetime_order_retained_bytes",
+                                            manifest_handoff_telemetry_count(lifetime_order_bytes)},
+                           telemetry::Field{"no_write_order_bytes",
+                                            manifest_handoff_telemetry_count(no_write_order_bytes)},
+                           telemetry::Field{"released_order_bytes",
+                                            manifest_handoff_telemetry_count(released_order_bytes)},
+                           telemetry::Field{"no_write_last_consumer", "compact_contract_row_handoff"},
+                           telemetry::Field{"strategy", "sorted_non_owning_source_ordinals"}});
+        }
         model->target_snapshot_version = inventory.target_snapshot_version;
         model->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
         // Start with a closed-world result; every omitted body, unresolved source, or bounded query clears this flag.
@@ -13432,12 +13547,14 @@ public:
                 // An exact contract can close only the lifetime-effect dimension of a missing external body; it does
                 // not resolve the target's other machine-state effects or make the Global DFG call non-opaque.
                 if (target == function_indexes_by_entry.end()) {
-                    const auto contract = external_lifetime_contracts_by_target.find(
+                    const auto contract_index = find_external_contract_ordinal_by_target(
+                        policy.external_lifetime_effect_contracts, canonical_external_lifetime_effect_order,
                         Address{item.graph->function.entry.space, *boundary.direct_target});
-                    if (contract != external_lifetime_contracts_by_target.end()) {
+                    if (contract_index) {
                         function_may_end_object_lifetime[item.function_index] =
                             function_may_end_object_lifetime[item.function_index] ||
-                            contract->second->may_end_any_object_lifetime;
+                            policy.external_lifetime_effect_contracts[*contract_index]
+                                .may_end_any_object_lifetime;
                         continue;
                     }
                 }
@@ -13710,10 +13827,11 @@ public:
                         may_end_object_lifetime = function_may_end_object_lifetime[target->second.front()];
                     } else if (target == function_indexes_by_entry.end()) {
                         // Use the same exact external summary as the transitive prepass; absent summaries remain open.
-                        const auto contract = external_lifetime_contracts_by_target.find(
+                        const auto contract_index = find_external_contract_ordinal_by_target(
+                            policy.external_lifetime_effect_contracts, canonical_external_lifetime_effect_order,
                             Address{graph.function.entry.space, *boundary.direct_target});
-                        may_end_object_lifetime = contract == external_lifetime_contracts_by_target.end()
-                            ? true : contract->second->may_end_any_object_lifetime;
+                        may_end_object_lifetime = !contract_index ||
+                            policy.external_lifetime_effect_contracts[*contract_index].may_end_any_object_lifetime;
                     } else {
                         may_end_object_lifetime = true;
                     }
@@ -14043,6 +14161,46 @@ public:
                 }
             }
             // Operations absent from block membership keep the implicit empty epoch and remain queryable.
+        }
+
+        const auto lifetime_contract_lookup_order_count =
+            static_cast<std::uint64_t>(canonical_external_lifetime_effect_order.size());
+        std::vector<std::size_t>{}.swap(canonical_external_lifetime_effect_order);
+        const auto remaining_lifetime_contract_lookup_order_bytes =
+            contract_order_capacity_bytes(canonical_external_lifetime_effect_order.capacity());
+        if (lifetime_contract_lookup_order_capacity_bytes != 0U) {
+            telemetry::Span lifetime_contract_lookup_release_span{
+                "class_recovery.release_external_lifetime_contract_lookup_index",
+                telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery"};
+            lifetime_contract_lookup_release_span.attribute(
+                "class_recovery.external_lifetime_contract_lookup_release.contract_count",
+                bounded_telemetry_count(lifetime_contract_lookup_order_count));
+            lifetime_contract_lookup_release_span.attribute(
+                "class_recovery.external_lifetime_contract_lookup_release.estimated_capacity_bytes",
+                bounded_telemetry_count(lifetime_contract_lookup_order_capacity_bytes));
+            lifetime_contract_lookup_release_span.attribute(
+                "class_recovery.external_lifetime_contract_lookup_release.remaining_bytes",
+                bounded_telemetry_count(remaining_lifetime_contract_lookup_order_bytes));
+            lifetime_contract_lookup_release_span.attribute(
+                "class_recovery.external_lifetime_contract_lookup_release.last_consumer",
+                "per_operation_lifetime_epoch_assignment");
+            lifetime_contract_lookup_release_span.attribute(
+                "class_recovery.external_lifetime_contract_lookup_release.strategy",
+                "release_after_last_exact_target_lookup");
+            lifetime_contract_lookup_release_span.result("released");
+            telemetry::log_required(
+                telemetry::Severity::info, "class_recovery",
+                "Released consumed external lifetime contract lookup ordinals",
+                std::array{telemetry::Field{"contract_count",
+                                            bounded_telemetry_count(lifetime_contract_lookup_order_count)},
+                           telemetry::Field{"estimated_capacity_bytes",
+                                            bounded_telemetry_count(
+                                                lifetime_contract_lookup_order_capacity_bytes)},
+                           telemetry::Field{"remaining_bytes",
+                                            bounded_telemetry_count(
+                                                remaining_lifetime_contract_lookup_order_bytes)},
+                           telemetry::Field{"last_consumer", "per_operation_lifetime_epoch_assignment"},
+                           telemetry::Field{"strategy", "release_after_last_exact_target_lookup"}});
         }
 
         // Root IDs are transferred into each function's address worklist above and have no later consumers. Reclaim
@@ -24605,7 +24763,8 @@ public:
             &model->global_storage_identities, &model->cfg_edge_identities, &model->tag_assignments,
             &model->observed_layout_shapes, &model->object_groups, &model->source_body_ranges,
             &model->virtual_table_metadata, &model->implicit_entry_ports, &model->functions, &model->data_manifest,
-            &model->implicit_entry_port_address_spaces);
+            &model->implicit_entry_port_address_spaces, &model->external_lifetime_effect_contracts,
+            &model->external_memory_no_write_contracts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -24668,8 +24827,10 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->use_observations);
         add_saturated(semantic_model_outer_vector_capacity_bytes, model->contexts.resident_capacity_bytes());
         add_saturated(semantic_model_outer_vector_capacity_bytes, model->frontiers.resident_capacity_bytes());
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_lifetime_effect_contracts);
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_memory_no_write_contracts);
+        add_saturated(semantic_model_outer_vector_capacity_bytes,
+                      model->external_lifetime_effect_contracts.resident_capacity_bytes());
+        add_saturated(semantic_model_outer_vector_capacity_bytes,
+                      model->external_memory_no_write_contracts.resident_capacity_bytes());
         add_vector_capacity(semantic_model_query_index_capacity_bytes,
                             model->query_index.relations_by_occurrence);
         add_vector_capacity(semantic_model_query_index_capacity_bytes,
@@ -25326,7 +25487,8 @@ public:
                 &resumed->cfg_edge_identities, &resumed->tag_assignments, &resumed->observed_layout_shapes,
                 &resumed->object_groups, &resumed->source_body_ranges, &resumed->virtual_table_metadata,
                 &resumed->implicit_entry_ports, &resumed->functions, &resumed->data_manifest,
-                &resumed->implicit_entry_port_address_spaces);
+                &resumed->implicit_entry_port_address_spaces, &resumed->external_lifetime_effect_contracts,
+                &resumed->external_memory_no_write_contracts);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -26094,7 +26256,8 @@ public:
             &resumed->cfg_edge_identities, &resumed->tag_assignments, &resumed->observed_layout_shapes,
             &resumed->object_groups, &resumed->source_body_ranges, &resumed->virtual_table_metadata,
             &resumed->implicit_entry_ports, &resumed->functions, &resumed->data_manifest,
-            &resumed->implicit_entry_port_address_spaces);
+            &resumed->implicit_entry_port_address_spaces, &resumed->external_lifetime_effect_contracts,
+            &resumed->external_memory_no_write_contracts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -26307,7 +26470,8 @@ public:
             &projected->cfg_edge_identities, &projected->tag_assignments, &projected->observed_layout_shapes,
             &projected->object_groups, &projected->source_body_ranges, &projected->virtual_table_metadata,
             &projected->implicit_entry_ports, &projected->functions, &projected->data_manifest,
-            &projected->implicit_entry_port_address_spaces);
+            &projected->implicit_entry_port_address_spaces, &projected->external_lifetime_effect_contracts,
+            &projected->external_memory_no_write_contracts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -28664,7 +28828,8 @@ public:
             &indexed_model->observed_layout_shapes, &indexed_model->object_groups,
              &indexed_model->source_body_ranges, &indexed_model->virtual_table_metadata,
              &indexed_model->implicit_entry_ports, &indexed_model->functions, &indexed_model->data_manifest,
-             &indexed_model->implicit_entry_port_address_spaces);
+             &indexed_model->implicit_entry_port_address_spaces, &indexed_model->external_lifetime_effect_contracts,
+             &indexed_model->external_memory_no_write_contracts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

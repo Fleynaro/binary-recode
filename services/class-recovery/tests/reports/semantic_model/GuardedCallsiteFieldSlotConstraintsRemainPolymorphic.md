@@ -7,7 +7,7 @@ Two guarded callers write differently interpreted values to the same owner-relat
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-field-slots-v1` |
-| Model identity | `psm-model-sha256-v24-9e29a5f595ecc7be35665fbcb75556556e67ef17bbc3cc9e46e6ca29c7a99319` |
+| Model identity | `psm-model-sha256-v24-0fcd0561a8364d214d4f455004a93387c95b6e6191e9122b1b441392e705b990` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -303,15 +303,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (guarded_integer_field_writer / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (guarded_integer_field_writer / op4)` |
 | `O17 (guarded_integer_field_writer / V6)` | integer | 32 bits | lower alternative | none | must | - | `O7 (guarded_integer_field_writer / op8)` |
 | `O16 (guarded_integer_field_writer / V5)` | integer | 32 bits | upper requirement | none | must | - | `O7 (guarded_integer_field_writer / op8)` |
-| `O12 (guarded_integer_field_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_integer_field_writer / op2)` |
-| `O15 (guarded_integer_field_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O6 (guarded_integer_field_writer / op7)` |
-| `O18 (guarded_integer_field_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O9 (guarded_integer_field_writer / op10)` |
-| `O28 (guarded_integer_field_writer / V17)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (guarded_integer_field_writer / op11)` |
 | `O43 (guarded_float_field_writer / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O31 (guarded_float_field_writer / op3)` |
 | `O42 (guarded_float_field_writer / V2)` | integer | 32 bits | upper requirement | none | must | - | `O31 (guarded_float_field_writer / op3)` |
 | `O43 (guarded_float_field_writer / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O32 (guarded_float_field_writer / op4)` |
 | `O46 (guarded_float_field_writer / V6)` | floating point | 32 bits | lower alternative | none | must | - | `O36 (guarded_float_field_writer / op8)` |
 | `O45 (guarded_float_field_writer / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O36 (guarded_float_field_writer / op8)` |
+| `O12 (guarded_integer_field_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_integer_field_writer / op2)` |
+| `O15 (guarded_integer_field_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O6 (guarded_integer_field_writer / op7)` |
+| `O18 (guarded_integer_field_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O9 (guarded_integer_field_writer / op10)` |
+| `O28 (guarded_integer_field_writer / V17)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (guarded_integer_field_writer / op11)` |
 | `O41 (guarded_float_field_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O30 (guarded_float_field_writer / op2)` |
 | `O44 (guarded_float_field_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O35 (guarded_float_field_writer / op7)` |
 | `O47 (guarded_float_field_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (guarded_float_field_writer / op10)` |

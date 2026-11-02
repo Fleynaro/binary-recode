@@ -7,7 +7,7 @@ Two functions call one shared callee with the same object argument under distinc
 | Item | Value |
 |---|---|
 | Program identity | `distinct-caller-guards-shared-callee-v1` |
-| Model identity | `psm-model-sha256-v24-ba967dc1725378d7a678d7fe1fe296b7d46c41de2432e8635e4fa00d4900dba8` |
+| Model identity | `psm-model-sha256-v24-79fcd0839a0aa3c7b2f99ebb35fe188035f620671b9e70d5b6bb174eab0c9aca` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -259,11 +259,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
 | `O8 (guarded_pedestrian_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (guarded_pedestrian_caller / op3)` |
 | `O9 (guarded_pedestrian_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (guarded_pedestrian_caller / op4)` |
-| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
-| `O16 (guarded_pedestrian_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guarded_pedestrian_caller / op6)` |
 | `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
 | `O25 (guarded_vehicle_caller / V2)` | integer | 32 bits | upper requirement | none | must | - | `O19 (guarded_vehicle_caller / op3)` |
 | `O26 (guarded_vehicle_caller / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O20 (guarded_vehicle_caller / op4)` |
+| `O7 (guarded_pedestrian_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_pedestrian_caller / op2)` |
+| `O16 (guarded_pedestrian_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guarded_pedestrian_caller / op6)` |
 | `O24 (guarded_vehicle_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_vehicle_caller / op2)` |
 | `O33 (guarded_vehicle_caller / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (guarded_vehicle_caller / op6)` |
 | `O37 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O35 (shared_guard_projection_callee / op2)` |

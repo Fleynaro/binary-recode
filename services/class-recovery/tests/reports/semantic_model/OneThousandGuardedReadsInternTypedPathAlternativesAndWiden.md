@@ -7,7 +7,7 @@ One thousand independent two-way guarded reads retain one context per function; 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l9-guard-alternative-interning-v1` |
-| Model identity | `psm-model-sha256-v24-3787a51a07e2ce485f93c53439d2a9c24e6081a980c78013fdf68b4af80524d8` |
+| Model identity | `psm-model-sha256-v24-f275c28ca56444d46f8ddec8912d9d46456afddf200fee5edf383987b91d8701` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -3291,17 +3291,17 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O21964 (F778 / V7)` | data pointer | 64 bits | lower alternative | none | must | C1556 / `true` | `O21949 (F778 / op2)` |
 | `O24621 (F884 / V14)` | data pointer | 64 bits | lower alternative | none | must | C1769 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O24606 (F884 / op9)` |
 | `O27262 (F990 / V5)` | data pointer | 64 bits | upper requirement | none | must | C1981 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O27256 (F990 / op9)` |
-| `O2037 (F71 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C142 / `true` | `O2028 (F71 / op2)` |
-| `O4714 (F178 / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O4705 (F178 / op4)` |
-| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C443 / `unknown(join_budget)` | `O6226 (sixty_four_way_discriminator_guard / op450)` |
-| `O8585 (F243 / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O8575 (F243 / op3)` |
-| `O11234 (F349 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O11227 (F349 / op5)` |
-| `O13910 (F456 / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O13900 (F456 / op3)` |
-| `O16561 (F562 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O16552 (F562 / op5)` |
-| `O19212 (F668 / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1337 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O19206 (F668 / op9)` |
-| `O21886 (F775 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O21877 (F775 / op5)` |
-| `O24537 (F881 / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1763 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O24531 (F881 / op9)` |
-| `O27210 (F988 / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O27201 (F988 / op4)` |
+| `O2638 (F95 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2631 (F95 / op5)` |
+| `O6911 (sixty_four_way_discriminator_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O5845 (sixty_four_way_discriminator_guard / op69)` |
+| `O11209 (F348 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O11202 (F348 / op5)` |
+| `O14761 (F490 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O14752 (F490 / op5)` |
+| `O18311 (F632 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O18302 (F632 / op5)` |
+| `O21861 (F774 / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O21852 (F774 / op5)` |
+| `O25410 (F916 / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O25401 (F916 / op4)` |
+| `O4487 (F169 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C338 / `true` | `O4478 (F169 / op2)` |
+| `O6976 (sixty_four_way_discriminator_guard / V67)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C443 / `unknown(join_budget)` | `O6656 (sixty_four_way_discriminator_guard / op880)` |
+| `O15537 (F521 / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1043 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O15531 (F521 / op9)` |
+| `O26183 (F947 / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1894 / `true` | `O26174 (F947 / op2)` |
 | `O11814 (F372 / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C744 / `true` | `O11799 (F372 / op2)` |
 | `O22464 (F798 / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C1596 / `true` | `O22449 (F798 / op2)` |
 | `O8096 (F223 / V14)` | data pointer | 64 bits | upper requirement | none | must | C4800 / `(((true && value:v2[unique:slot1:4] != const:0:4) && value:v2[unique:slot1:4] == const:1:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:0:4))` | `O8080 (F223 / op8)` |

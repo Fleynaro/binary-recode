@@ -99,6 +99,52 @@ namespace telemetry = recode::runtime::telemetry;
         nullptr, nullptr, &model.implicit_entry_port_address_spaces);
 }
 
+/// Runs the shared spill path with only the provider-owned external effect contracts populated.
+[[nodiscard]] recode::core::Result<std::uint64_t> spill_external_effect_contracts(
+    ProgramSemanticModel& model, const SemanticQueryIndexSpillOptions& options) {
+    SemanticModelQueryIndex index;
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+    return spill_semantic_model_tables(
+        index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+        semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+        points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &model.external_lifetime_effect_contracts, &model.external_memory_no_write_contracts);
+}
+
+/// Creates long provider contract strings so tiny pages exercise both row and text-range eviction.
+[[nodiscard]] std::pair<std::array<SemanticExternalLifetimeEffectContract, 2U>,
+                        std::array<SemanticExternalMemoryNoWriteContract, 2U>>
+make_external_effect_contract_fixtures() {
+    return {{
+                SemanticExternalLifetimeEffectContract{
+                    "provider-lifetime-contract-with-a-long-versioned-identity-001",
+                    Address{AddressSpaceId{"external-code-space-with-a-long-name-alpha"}, 0x1200U}, false},
+                SemanticExternalLifetimeEffectContract{
+                    "provider-lifetime-contract-with-a-long-versioned-identity-002",
+                    Address{AddressSpaceId{"external-code-space-with-a-long-name-beta"}, 0x3400U}, true},
+            },
+            {
+                SemanticExternalMemoryNoWriteContract{
+                    "provider-no-write-contract-with-a-long-versioned-identity-001",
+                    Address{AddressSpaceId{"external-no-write-space-with-a-long-name-alpha"}, 0x5600U}},
+                SemanticExternalMemoryNoWriteContract{
+                    "provider-no-write-contract-with-a-long-versioned-identity-002",
+                    Address{AddressSpaceId{"external-no-write-space-with-a-long-name-beta"}, 0x7800U}},
+            }};
+}
+
 /// Builds candidate addresses that exercise long, shared, and distinct interned address-space labels.
 /// @return One indirect-call target fact suitable for page-boundary and deduplication checks.
 [[nodiscard]] SemanticIndirectCallTargetFact make_indirect_target_fact() {
@@ -512,6 +558,134 @@ TEST(ClassRecoveryQueryIndexSpillTest, ImplicitEntryAddressSpaceDictionaryUsesBo
                    std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) > 0;
         });
     })) << "The P10 summary includes the implicit-entry name descriptors and text arena.";
+}
+
+/// Verifies trusted external effect contracts use compact rows and bounded text pages without changing their meaning.
+/// @return No value; paged and contiguous-backed models retain exact contract order, identity, and lifetime effect.
+TEST(ClassRecoveryQueryIndexSpillTest, ExternalEffectContractsUseBoundedFactPages) {
+    telemetry::SpanCaptureScope spans;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-external-effect-contract-pages-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(temporary_directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error);
+    const auto [lifetime_expected, no_write_expected] = make_external_effect_contract_fixtures();
+
+    {
+        ProgramSemanticModel model;
+        model.external_lifetime_effect_contracts.reserve(lifetime_expected.size());
+        model.external_memory_no_write_contracts.reserve(no_write_expected.size());
+        for (const auto& contract : lifetime_expected)
+            model.external_lifetime_effect_contracts.push_back(contract);
+        for (const auto& contract : no_write_expected)
+            model.external_memory_no_write_contracts.push_back(contract);
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.temporary_directory = temporary_directory;
+        options.page_size_bytes = 16U;
+        options.maximum_page_cache_bytes = 16U;
+
+        const auto spilled = spill_external_effect_contracts(model, options);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_TRUE(model.external_lifetime_effect_contracts.is_backed());
+        ASSERT_TRUE(model.external_memory_no_write_contracts.is_backed());
+        EXPECT_TRUE(model.external_lifetime_effect_contracts.row_segment().is_paged_backed());
+        EXPECT_TRUE(model.external_lifetime_effect_contracts.text_segment().is_paged_backed());
+        EXPECT_TRUE(model.external_memory_no_write_contracts.row_segment().is_paged_backed());
+        EXPECT_TRUE(model.external_memory_no_write_contracts.text_segment().is_paged_backed());
+        EXPECT_EQ(model.external_lifetime_effect_contracts.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(model.external_memory_no_write_contracts.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(model.external_lifetime_effect_contracts.payload_bytes(),
+                  2U * sizeof(SemanticExternalEffectContractRow) +
+                      lifetime_expected[0].contract_id.size() + lifetime_expected[0].target_entry.space.name().size() +
+                      lifetime_expected[1].contract_id.size() + lifetime_expected[1].target_entry.space.name().size());
+        EXPECT_EQ(model.external_memory_no_write_contracts.payload_bytes(),
+                  2U * sizeof(SemanticExternalEffectContractRow) +
+                      no_write_expected[0].contract_id.size() + no_write_expected[0].target_entry.space.name().size() +
+                      no_write_expected[1].contract_id.size() + no_write_expected[1].target_entry.space.name().size());
+
+        // Alternate reads across rows and text pages to force eviction, then confirm copy-out values remain stable.
+        EXPECT_EQ(model.external_lifetime_effect_contracts.get(1U), lifetime_expected[1]);
+        EXPECT_EQ(model.external_memory_no_write_contracts.get(1U), no_write_expected[1]);
+        EXPECT_EQ(model.external_lifetime_effect_contracts.get(0U), lifetime_expected[0]);
+        EXPECT_EQ(model.external_memory_no_write_contracts.get(0U), no_write_expected[0]);
+        const auto lifetime_row_statistics =
+            model.external_lifetime_effect_contracts.row_segment().page_store_statistics();
+        const auto lifetime_text_statistics =
+            model.external_lifetime_effect_contracts.text_segment().page_store_statistics();
+        const auto no_write_row_statistics =
+            model.external_memory_no_write_contracts.row_segment().page_store_statistics();
+        const auto no_write_text_statistics =
+            model.external_memory_no_write_contracts.text_segment().page_store_statistics();
+        ASSERT_TRUE(lifetime_row_statistics.has_value());
+        ASSERT_TRUE(lifetime_text_statistics.has_value());
+        ASSERT_TRUE(no_write_row_statistics.has_value());
+        ASSERT_TRUE(no_write_text_statistics.has_value());
+        EXPECT_GT(lifetime_row_statistics->page_evictions + lifetime_text_statistics->page_evictions, 0U);
+        EXPECT_GT(no_write_row_statistics->page_evictions + no_write_text_statistics->page_evictions, 0U);
+        EXPECT_LE(lifetime_row_statistics->peak_resident_pages + lifetime_text_statistics->peak_resident_pages, 2U);
+        EXPECT_LE(no_write_row_statistics->peak_resident_pages + no_write_text_statistics->peak_resident_pages, 2U);
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error));
+    EXPECT_FALSE(filesystem_error);
+
+    {
+        ProgramSemanticModel mapped_model;
+        mapped_model.external_lifetime_effect_contracts.reserve(lifetime_expected.size());
+        mapped_model.external_memory_no_write_contracts.reserve(no_write_expected.size());
+        for (const auto& contract : lifetime_expected)
+            mapped_model.external_lifetime_effect_contracts.push_back(contract);
+        for (const auto& contract : no_write_expected)
+            mapped_model.external_memory_no_write_contracts.push_back(contract);
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.temporary_directory = temporary_directory;
+        options.page_size_bytes = 16U;
+        options.maximum_page_cache_bytes = 16U;
+        options.page_back_external_effect_contracts = false;
+
+        const auto spilled = spill_external_effect_contracts(mapped_model, options);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        ASSERT_TRUE(mapped_model.external_lifetime_effect_contracts.is_backed());
+        ASSERT_TRUE(mapped_model.external_memory_no_write_contracts.is_backed());
+        EXPECT_FALSE(mapped_model.external_lifetime_effect_contracts.row_segment().is_paged_backed());
+        EXPECT_FALSE(mapped_model.external_lifetime_effect_contracts.text_segment().is_paged_backed());
+        EXPECT_FALSE(mapped_model.external_memory_no_write_contracts.row_segment().is_paged_backed());
+        EXPECT_FALSE(mapped_model.external_memory_no_write_contracts.text_segment().is_paged_backed());
+        EXPECT_EQ(mapped_model.external_lifetime_effect_contracts.get(1U), lifetime_expected[1]);
+        EXPECT_EQ(mapped_model.external_memory_no_write_contracts.get(1U), no_write_expected[1]);
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error));
+    EXPECT_FALSE(filesystem_error);
+    std::filesystem::remove(temporary_directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error);
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.query_index.spill")
+            return false;
+        const auto has_positive_integer = [&span](std::string_view key) {
+            return std::ranges::any_of(span.attributes, [key](const telemetry::Field& field) {
+                const auto* value = std::get_if<std::int64_t>(&field.value);
+                return field.key == key && value && *value > 0;
+            });
+        };
+        const auto has_boolean = [&span](std::string_view key, bool expected) {
+            return std::ranges::any_of(span.attributes, [key, expected](const telemetry::Field& field) {
+                const auto* value = std::get_if<bool>(&field.value);
+                return field.key == key && value && *value == expected;
+            });
+        };
+        return has_boolean("class_recovery.query_index_spill.page_backed_external_lifetime_contracts", true) &&
+            has_boolean("class_recovery.query_index_spill.page_backed_external_no_write_contracts", true) &&
+            has_positive_integer("class_recovery.query_index_spill.page_backed_external_lifetime_contract_bytes") &&
+            has_positive_integer("class_recovery.query_index_spill.page_backed_external_no_write_contract_bytes");
+    })) << "The spill span must expose bounded backing for both contract families.";
 }
 
 /// Verifies process-wide page pressure evicts unpinned frames across live semantic spill providers.

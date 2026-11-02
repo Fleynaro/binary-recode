@@ -7,7 +7,7 @@ A type==1 writer calls a type==1 guarded relay and may constrain the leaf reader
 | Item | Value |
 |---|---|
 | Program identity | `guarded-intermediate-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-2c7bb9954cd1d56ba2908e0d5b2c7a0fe09a88887d148f0f54906d014b2b8bdd` |
+| Model identity | `psm-model-sha256-v24-9718dbb50f774f4cdb520a9b2cf320388a3567b670915f2377ebcf726873c525` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
@@ -371,23 +371,23 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O9 (guarded_field_slot_relay / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (guarded_field_slot_relay / op3)` |
 | `O8 (guarded_field_slot_relay / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (guarded_field_slot_relay / op3)` |
 | `O9 (guarded_field_slot_relay / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (guarded_field_slot_relay / op4)` |
-| `O7 (guarded_field_slot_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_field_slot_relay / op2)` |
-| `O16 (guarded_field_slot_relay / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guarded_field_slot_relay / op6)` |
 | `O31 (guarded_field_slot_writer / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O19 (guarded_field_slot_writer / op3)` |
 | `O30 (guarded_field_slot_writer / V2)` | integer | 32 bits | upper requirement | none | must | - | `O19 (guarded_field_slot_writer / op3)` |
 | `O31 (guarded_field_slot_writer / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O20 (guarded_field_slot_writer / op4)` |
 | `O34 (guarded_field_slot_writer / V6)` | floating point | 32 bits | lower alternative | none | must | - | `O24 (guarded_field_slot_writer / op8)` |
 | `O33 (guarded_field_slot_writer / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O24 (guarded_field_slot_writer / op8)` |
-| `O29 (guarded_field_slot_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_field_slot_writer / op2)` |
-| `O32 (guarded_field_slot_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O23 (guarded_field_slot_writer / op7)` |
-| `O35 (guarded_field_slot_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O26 (guarded_field_slot_writer / op10)` |
-| `O45 (guarded_field_slot_writer / V17)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (guarded_field_slot_writer / op11)` |
-| `O49 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O47 (shared_guard_projection_callee / op2)` |
 | `O68 (mismatched_guard_field_slot_writer / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O56 (mismatched_guard_field_slot_writer / op3)` |
 | `O67 (mismatched_guard_field_slot_writer / V2)` | integer | 32 bits | upper requirement | none | must | - | `O56 (mismatched_guard_field_slot_writer / op3)` |
 | `O68 (mismatched_guard_field_slot_writer / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O57 (mismatched_guard_field_slot_writer / op4)` |
 | `O71 (mismatched_guard_field_slot_writer / V6)` | floating point | 32 bits | lower alternative | none | must | - | `O61 (mismatched_guard_field_slot_writer / op8)` |
 | `O70 (mismatched_guard_field_slot_writer / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O61 (mismatched_guard_field_slot_writer / op8)` |
+| `O7 (guarded_field_slot_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (guarded_field_slot_relay / op2)` |
+| `O16 (guarded_field_slot_relay / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (guarded_field_slot_relay / op6)` |
+| `O29 (guarded_field_slot_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O18 (guarded_field_slot_writer / op2)` |
+| `O32 (guarded_field_slot_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O23 (guarded_field_slot_writer / op7)` |
+| `O35 (guarded_field_slot_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O26 (guarded_field_slot_writer / op10)` |
+| `O45 (guarded_field_slot_writer / V17)` | code pointer | unspecified | upper requirement | none | must | - | `O27 (guarded_field_slot_writer / op11)` |
+| `O49 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O47 (shared_guard_projection_callee / op2)` |
 | `O66 (mismatched_guard_field_slot_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O55 (mismatched_guard_field_slot_writer / op2)` |
 | `O69 (mismatched_guard_field_slot_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O60 (mismatched_guard_field_slot_writer / op7)` |
 | `O72 (mismatched_guard_field_slot_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C5 / `(true && value:v2[unique:slot1:4] == const:2:4)` | `O63 (mismatched_guard_field_slot_writer / op10)` |

@@ -71,6 +71,11 @@ incremental: remaining text and semantic payloads, earlier
 whole-build staging, solver workspaces, allocator overhead, and the operating-system file cache are not covered by one
 hard whole-process RSS limit, so it does not close P10.
 
+`SemanticExternalEffectContractTable` stores trusted external lifetime and memory-no-write summaries as compact
+fixed-width rows with 32-bit ranges into a per-family UTF-8 arena. Checked `get()` and iteration materialize only the
+selected owning contract, so page eviction cannot invalidate returned names. Both row and text segments use the same
+bounded spill cache by default; snapshots keep the established contract JSON shape and do not expose storage handles.
+
 `SemanticGlobalStorageIdentityTable` in [class_recovery.cppm](class_recovery.cppm) stores canonical static-range identity
 rows, interned address-space/module labels, shared digest/collision text, and flat access-operation provenance. It names
 ranges and their source accesses; it does not duplicate memory contents or Global DFG operations. Fixed rows,

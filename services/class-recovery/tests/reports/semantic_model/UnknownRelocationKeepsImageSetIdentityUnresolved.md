@@ -7,7 +7,7 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Item | Value |
 |---|---|
 | Program identity | `unknown-relocation-image-set-v1` |
-| Model identity | `psm-model-sha256-v24-61a923394fa5206119dfb94bc23a7bc6556293833360ab4791dc1ee50ad8a6f4` |
+| Model identity | `psm-model-sha256-v24-d8d87a9092f52ecb9604d4e49bd5685082c61005bf7806734dfc9fb3bee1ce6c` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -186,8 +186,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 |---|---|---:|---|---|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | lower alternative | none | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | upper requirement | none | must | - | `O1 (counter_update / op2)` |
-| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 | `O6 (counter_update / V4)` | integer | 32 bits | upper requirement | none | must | - | `O0 (counter_update / op1)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (counter_update / op3)` |
 
 ## Typed guard atoms
 

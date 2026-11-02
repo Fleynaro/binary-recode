@@ -7,7 +7,7 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Item | Value |
 |---|---|
 | Program identity | `s1-10-nullable-recursive-links-v1` |
-| Model identity | `psm-model-sha256-v24-7522616b9252c8317846347fa018cc57548a78e03407bc859148302ce01f5aad` |
+| Model identity | `psm-model-sha256-v24-bc203ef653538dfbe042bcc82e972bb3f3b326b5d59442c30a1e5dee0cd410cb` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -359,9 +359,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O87 (s1_10_link_world_walk / V36)` | data pointer | 64 bits | upper requirement | none | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
 | `O70 (s1_10_link_world_walk / V19)` | data pointer | 64 bits | lower alternative | none | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
 | `O70 (s1_10_link_world_walk / V19)` | data pointer | 64 bits | upper requirement | none | unknown | C4 / `unknown(cfg_path)` | `O49 (s1_10_link_world_walk / op27)` |
-| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
-| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
-| `O21 (s1_10_link_self_splice / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O15 (s1_10_link_self_splice / op4)` |
 | `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O30 (s1_10_link_world_walk / op8)` |
 | `O58 (s1_10_link_world_walk / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O31 (s1_10_link_world_walk / op9)` |
 | `O59 (s1_10_link_world_walk / V8)` | boolean | 8 bits | lower alternative | none | must | - | `O32 (s1_10_link_world_walk / op10)` |
@@ -373,6 +370,9 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O85 (s1_10_link_world_walk / V34)` | integer | 32 bits | upper requirement | none | must | - | `O44 (s1_10_link_world_walk / op22)` |
 | `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | lower alternative | none | must | - | `O46 (s1_10_link_world_walk / op24)` |
 | `O69 (s1_10_link_world_walk / V18)` | boolean | 8 bits | upper requirement | none | must | - | `O47 (s1_10_link_world_walk / op25)` |
+| `O5 (s1_10_link_splice / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (s1_10_link_splice / op2)` |
+| `O6 (s1_10_link_splice / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (s1_10_link_splice / op4)` |
+| `O21 (s1_10_link_self_splice / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O15 (s1_10_link_self_splice / op4)` |
 | `O52 (s1_10_link_world_walk / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O24 (s1_10_link_world_walk / op2)` |
 | `O54 (s1_10_link_world_walk / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (s1_10_link_world_walk / op4)` |
 | `O60 (s1_10_link_world_walk / V9)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C2 / `unknown(cfg_path)` | `O35 (s1_10_link_world_walk / op13)` |

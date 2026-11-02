@@ -7,7 +7,7 @@ Mutually exclusive caller branches invoke the same relay and writer, which store
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-memory-routes-v1` |
-| Model identity | `psm-model-sha256-v24-27760f824798897e65109798577fc1439eced9cc040fe3a4da716cc7a702cbdf` |
+| Model identity | `psm-model-sha256-v24-02431215884da5ec9be74e98ccf489ca6adc20646b6b952e3b760911b7caa812` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
@@ -290,12 +290,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
 | `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
 | `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | upper requirement | none | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
-| `O5 (guarded_shared_writer_leaf / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (guarded_shared_writer_leaf / op2)` |
-| `O6 (guarded_shared_writer_leaf / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (guarded_shared_writer_leaf / op4)` |
-| `O16 (guarded_shared_writer_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (guarded_shared_writer_relay / op1)` |
 | `O36 (guarded_shared_writer_caller / V6)` | boolean | 8 bits | lower alternative | none | must | - | `O21 (guarded_shared_writer_caller / op4)` |
 | `O35 (guarded_shared_writer_caller / V5)` | integer | 32 bits | upper requirement | none | must | - | `O21 (guarded_shared_writer_caller / op4)` |
 | `O36 (guarded_shared_writer_caller / V6)` | boolean | 8 bits | upper requirement | none | must | - | `O22 (guarded_shared_writer_caller / op5)` |
+| `O5 (guarded_shared_writer_leaf / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (guarded_shared_writer_leaf / op2)` |
+| `O6 (guarded_shared_writer_leaf / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (guarded_shared_writer_leaf / op4)` |
+| `O16 (guarded_shared_writer_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (guarded_shared_writer_relay / op1)` |
 | `O34 (guarded_shared_writer_caller / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O20 (guarded_shared_writer_caller / op3)` |
 | `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
 | `O45 (guarded_shared_writer_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (guarded_shared_writer_caller / op6)` |

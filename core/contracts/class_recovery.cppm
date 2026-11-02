@@ -11173,6 +11173,187 @@ struct SemanticExternalMemoryNoWriteContract final {
                            const SemanticExternalMemoryNoWriteContract&) = default;
 };
 
+/// Fixed row for one compact external effect contract; string ranges are stored in a sibling text arena.
+export struct SemanticExternalEffectContractRow final {
+    /// UTF-8 contract-ID range in the shared text segment.
+    std::uint32_t contract_id_offset{};
+    std::uint32_t contract_id_size{};
+    /// UTF-8 target-space range in the shared text segment.
+    std::uint32_t address_space_offset{};
+    std::uint32_t address_space_size{};
+    /// Exact offset in the named code address space.
+    std::uint64_t target_offset{};
+    /// Nonzero only for a lifetime contract that may end an object lifetime.
+    std::uint8_t may_end_any_object_lifetime{};
+};
+static_assert(std::is_trivially_copyable_v<SemanticExternalEffectContractRow>);
+static_assert(sizeof(SemanticExternalEffectContractRow) <= 32U,
+              "External effect contract rows should remain substantially smaller than owning strings and addresses");
+
+/// Stores trusted external effect contracts as compact fixed rows and one copy-out text arena.
+/// @tparam Contract A lifetime-effect or exact memory-no-write contract value.
+export template <typename Contract>
+class SemanticExternalEffectContractTable final {
+    static_assert(std::is_same_v<Contract, SemanticExternalLifetimeEffectContract> ||
+                  std::is_same_v<Contract, SemanticExternalMemoryNoWriteContract>);
+
+public:
+    /// Owning contract value materialized by this typed table.
+    using value_type = Contract;
+    /// Fixed-width row representation consumed by the spill owner.
+    using storage_row_type = SemanticExternalEffectContractRow;
+
+    /// Returns the dense contract count.
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+    /// Reports whether this contract table is empty.
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+    /// Reports whether all populated segments use immutable external backing.
+    [[nodiscard]] bool is_backed() const noexcept {
+        return (rows_.empty() || rows_.is_backed()) && (text_.empty() || text_.is_backed());
+    }
+    /// Returns resident capacity for fixed rows and UTF-8 bytes.
+    [[nodiscard]] std::size_t resident_capacity_bytes() const noexcept {
+        const auto max = std::numeric_limits<std::size_t>::max();
+        const auto row_bytes = rows_.capacity() > max / sizeof(storage_row_type)
+                                   ? max : rows_.capacity() * sizeof(storage_row_type);
+        return text_.capacity() > max - row_bytes ? max : row_bytes + text_.capacity();
+    }
+    /// Returns compact row and text payload bytes independent of their backing.
+    [[nodiscard]] std::size_t payload_bytes() const noexcept {
+        if (rows_.size() > std::numeric_limits<std::size_t>::max() / sizeof(storage_row_type))
+            return std::numeric_limits<std::size_t>::max();
+        const auto row_bytes = rows_.size() * sizeof(storage_row_type);
+        return text_.size() > std::numeric_limits<std::size_t>::max() - row_bytes
+                   ? std::numeric_limits<std::size_t>::max() : row_bytes + text_.size();
+    }
+    /// Reserves a known number of fixed contract rows.
+    void reserve(std::size_t capacity) {
+        rows_.reserve_for_append(capacity > size() ? capacity - size() : 0U);
+    }
+
+    /// Materializes one owning contract, copying only its selected text ranges from paged backing.
+    /// @param index Dense row ordinal.
+    /// @return Independent provider contract value.
+    /// @errors Throws std::out_of_range, std::logic_error for malformed ranges, or std::runtime_error for page errors.
+    [[nodiscard]] Contract get(std::size_t index) const {
+        const auto row_result = rows_.read(index);
+        if (!row_result)
+            throw std::runtime_error{"External effect contract row read failed: " + row_result.error().message};
+        const auto& row = *row_result;
+        auto id = copy_text(row.contract_id_offset, row.contract_id_size);
+        auto space = copy_text(row.address_space_offset, row.address_space_size);
+        if (space.empty())
+            throw std::logic_error{"External effect contract has an empty address-space name"};
+        if constexpr (std::is_same_v<Contract, SemanticExternalLifetimeEffectContract>) {
+            if (row.may_end_any_object_lifetime > 1U)
+                throw std::logic_error{"External lifetime contract has an invalid effect flag"};
+            return Contract{std::move(id), Address{AddressSpaceId{std::move(space)}, row.target_offset},
+                            row.may_end_any_object_lifetime != 0U};
+        } else {
+            if (row.may_end_any_object_lifetime != 0U)
+                throw std::logic_error{"External no-write contract has a lifetime-effect flag"};
+            return Contract{std::move(id), Address{AddressSpaceId{std::move(space)}, row.target_offset}};
+        }
+    }
+    /// Provides indexed owning-value compatibility access.
+    [[nodiscard]] Contract operator[](std::size_t index) const { return get(index); }
+    /// Materializes the first row for compatibility callers.
+    [[nodiscard]] Contract front() const { return get(0U); }
+
+    /// Encodes one provider contract without retaining its string allocations.
+    /// @param contract Provider-authored contract to store.
+    /// @errors Throws std::length_error when compact 32-bit text coordinates cannot represent the new row.
+    void push_back(const Contract& contract) {
+        const auto& id = contract.contract_id;
+        const auto& space = contract.target_entry.space.name();
+        const auto max = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        if (id.size() > max || space.size() > max || text_.size() > max - id.size() ||
+            text_.size() + id.size() > max - space.size())
+            throw std::length_error{"External effect contract text exceeds compact coordinates"};
+        storage_row_type row{};
+        row.contract_id_offset = static_cast<std::uint32_t>(text_.size());
+        row.contract_id_size = static_cast<std::uint32_t>(id.size());
+        const auto appended_text_size = id.size() + space.size();
+        // Reserve both segments first so a later allocation failure cannot leave a half-encoded contract behind.
+        rows_.reserve_for_append(1U);
+        text_.reserve_for_append(appended_text_size);
+        text_.append_range(id.begin(), id.end());
+        row.address_space_offset = static_cast<std::uint32_t>(text_.size());
+        row.address_space_size = static_cast<std::uint32_t>(space.size());
+        text_.append_range(space.begin(), space.end());
+        row.target_offset = contract.target_entry.offset;
+        if constexpr (std::is_same_v<Contract, SemanticExternalLifetimeEffectContract>)
+            row.may_end_any_object_lifetime = static_cast<std::uint8_t>(contract.may_end_any_object_lifetime);
+        rows_.push_back(row);
+    }
+    /// Encodes a temporary decoded value into independent compact storage.
+    void push_back(Contract&& contract) { push_back(static_cast<const Contract&>(contract)); }
+
+    /// Iterator that keeps one materialized row alive while the caller inspects it.
+    class const_iterator final {
+    public:
+        using value_type = Contract;
+        using difference_type = std::ptrdiff_t;
+        using reference = const Contract&;
+        using pointer = const Contract*;
+        using iterator_category = std::forward_iterator_tag;
+        using iterator_concept = std::forward_iterator_tag;
+        const_iterator() = default;
+        const_iterator(const SemanticExternalEffectContractTable* table, std::size_t index) noexcept
+            : table_{table}, index_{index} {}
+        [[nodiscard]] reference operator*() const {
+            if (!table_ || index_ >= table_->size())
+                throw std::out_of_range{"External effect contract iterator is not dereferenceable"};
+            if (!cached_)
+                cached_ = table_->get(index_);
+            return *cached_;
+        }
+        [[nodiscard]] pointer operator->() const { return std::addressof(operator*()); }
+        const_iterator& operator++() {
+            if (!table_ || index_ >= table_->size())
+                throw std::out_of_range{"External effect contract iterator cannot advance past its end"};
+            ++index_;
+            cached_.reset();
+            return *this;
+        }
+        const_iterator operator++(int) { auto prior = *this; ++(*this); return prior; }
+        friend bool operator==(const const_iterator& left, const const_iterator& right) noexcept {
+            return left.table_ == right.table_ && left.index_ == right.index_;
+        }
+    private:
+        const SemanticExternalEffectContractTable* table_{};
+        std::size_t index_{};
+        mutable std::optional<Contract> cached_;
+    };
+    /// Returns an iterator to the first contract.
+    [[nodiscard]] const_iterator begin() const noexcept { return {this, 0U}; }
+    /// Returns the one-past-end iterator.
+    [[nodiscard]] const_iterator end() const noexcept { return {this, size()}; }
+
+    /// Exposes fixed rows to the shared spill owner.
+    [[nodiscard]] SemanticRowTable<storage_row_type>& row_segment() noexcept { return rows_; }
+    /// Exposes immutable fixed rows to storage inspection.
+    [[nodiscard]] const SemanticRowTable<storage_row_type>& row_segment() const noexcept { return rows_; }
+    /// Exposes compact contract strings to the shared spill owner.
+    [[nodiscard]] SemanticRowTable<char>& text_segment() noexcept { return text_; }
+    /// Exposes immutable compact strings to storage inspection.
+    [[nodiscard]] const SemanticRowTable<char>& text_segment() const noexcept { return text_; }
+
+private:
+    /// Copies a checked string range without retaining an evictable page lease.
+    [[nodiscard]] std::string copy_text(std::uint32_t offset, std::uint32_t size) const {
+        if (offset > text_.size() || size > text_.size() - offset)
+            throw std::logic_error{"External effect contract text range exceeds its arena"};
+        const auto bytes = text_.read_range(offset, size);
+        if (!bytes)
+            throw std::runtime_error{"External effect contract text read failed: " + bytes.error().message};
+        return {bytes->begin(), bytes->end()};
+    }
+
+    SemanticRowTable<storage_row_type> rows_;
+    SemanticRowTable<char> text_;
+};
+
 /// Installs one narrowly scoped environment relation across opaque registration and event-dispatch calls.
 /// Registration does not imply that the callback runs synchronously. This contract only relates one selected
 /// registration's callback/context ABI inputs and one selected dispatch's event input to the callback's ABI entries;
@@ -11361,9 +11542,9 @@ struct ProgramSemanticModel final {
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
     std::string rule_set_version{"program-semantic-model.rules.v45"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
-    std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
+    SemanticExternalEffectContractTable<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.
-    std::vector<SemanticExternalMemoryNoWriteContract> external_memory_no_write_contracts;
+    SemanticExternalEffectContractTable<SemanticExternalMemoryNoWriteContract> external_memory_no_write_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
     std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 

@@ -7,7 +7,7 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Item | Value |
 |---|---|
 | Program identity | `p4-loop-carried-callee-memory-state-v1` |
-| Model identity | `psm-model-sha256-v24-89958f370ace21eba4a6b7857bfb0fbb120050ce054fe0efef9b26fb1a19ce5f` |
+| Model identity | `psm-model-sha256-v24-6c3ab25d5b8b950ccc26fc691329c0bff3663ced4cab589aa9a363463a1cca67` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -264,11 +264,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
 | `O24 (counted_loop_memory_driver / V8)` | integer | 64 bits | upper requirement | none | must | - | `O10 (counted_loop_memory_driver / op11)` |
 | `O25 (counted_loop_memory_driver / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O11 (counted_loop_memory_driver / op12)` |
+| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | lower alternative | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
+| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | upper requirement | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
 | `O21 (counted_loop_memory_driver / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (counted_loop_memory_driver / op4)` |
 | `O26 (counted_loop_memory_driver / V10)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C1 / `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | `O14 (counted_loop_memory_driver / op15)` |
 | `O38 (counted_loop_memory_driver / V22)` | code pointer | unspecified | upper requirement | none | must | - | `O8 (counted_loop_memory_driver / op9)` |
-| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | lower alternative | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
-| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | upper requirement | none | must | - | `O42 (counted_loop_memory_increment / op3)` |
 | `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
 | `O45 (counted_loop_memory_increment / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O43 (counted_loop_memory_increment / op4)` |
 | `O19 (counted_loop_memory_driver / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
@@ -278,8 +278,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
 | `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
 | `O30 (counted_loop_memory_driver / V14)` | integer | 64 bits | upper requirement | none | must | - | `O1 (counted_loop_memory_driver / op2)` |
-| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | lower alternative | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
 | `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | upper requirement | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
+| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | lower alternative | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
 
 ## Invocation-context field views
 

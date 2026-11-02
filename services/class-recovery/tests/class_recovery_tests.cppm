@@ -5454,6 +5454,59 @@ TEST(ClassRecoveryServiceTest, RejectsDuplicateExternalLifetimeEffectTargets) {
     EXPECT_NE(model.error().message.find("unique IDs, exact addresses"), std::string::npos);
 }
 
+/// Rejects reused provider contract identities even when their target addresses differ.
+/// ID uniqueness is global within each family and remains independent of address lookup ordering.
+TEST(ClassRecoveryServiceTest, RejectsDuplicateExternalEffectContractIds) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+
+    ClassRecoveryBuildPolicy lifetime_policy;
+    lifetime_policy.external_lifetime_effect_contracts = {
+        SemanticExternalLifetimeEffectContract{
+            "external.effect.duplicate.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15100U}, false},
+        SemanticExternalLifetimeEffectContract{
+            "external.effect.duplicate.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15200U}, true}};
+    const auto duplicate_lifetime_id =
+        service->build(*global_dfg, "duplicate-lifetime-contract-id-v1", lifetime_policy);
+    ASSERT_FALSE(duplicate_lifetime_id);
+    EXPECT_EQ(duplicate_lifetime_id.error().code, recode::core::DiagnosticCode::invalid_argument);
+
+    ClassRecoveryBuildPolicy no_write_policy;
+    no_write_policy.external_memory_no_write_contracts = {
+        SemanticExternalMemoryNoWriteContract{
+            "external.effect.duplicate.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15300U}},
+        SemanticExternalMemoryNoWriteContract{
+            "external.effect.duplicate.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15400U}}};
+    const auto duplicate_no_write_id =
+        service->build(*global_dfg, "duplicate-no-write-contract-id-v1", no_write_policy);
+    ASSERT_FALSE(duplicate_no_write_id);
+    EXPECT_EQ(duplicate_no_write_id.error().code, recode::core::DiagnosticCode::invalid_argument);
+}
+
+/// Rejects conflicting no-write statements for the same exact external entry address.
+/// Sorting non-owning ordinals must preserve the former address-map uniqueness invariant.
+TEST(ClassRecoveryServiceTest, RejectsDuplicateExternalMemoryNoWriteTargets) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    ClassRecoveryBuildPolicy policy;
+    policy.external_memory_no_write_contracts = {
+        SemanticExternalMemoryNoWriteContract{
+            "external.no_write.first.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15500U}},
+        SemanticExternalMemoryNoWriteContract{
+            "external.no_write.second.v1",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, 0xf15500U}}};
+
+    const auto model = service->build(*global_dfg, "duplicate-no-write-contract-target-v1", policy);
+    ASSERT_FALSE(model);
+    EXPECT_EQ(model.error().code, recode::core::DiagnosticCode::invalid_argument);
+    EXPECT_NE(model.error().message.find("unique IDs, exact addresses"), std::string::npos);
+}
+
 /// Verifies client SameType and field-layout hypotheses are reversible projections over immutable machine facts.
 /// Stable graph references remain valid, hypotheses stay explicitly non-proven, and removing the complete input set
 /// restores the original model identity and field table instead of retaining generated projection rows.
@@ -19024,7 +19077,8 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsReturnedChildPointerSeparateF
         {"The parent pointer slot and the returned pointee are separate object views; connectivity does not prove "
          "SameObject.",
          "The conditional self-return does not collapse the child-return path into the same object."},
-        flow_origins);
+        // Preserve this reviewed raw-report baseline's single terminal newline.
+        flow_origins, {}, {}, std::numeric_limits<std::size_t>::max(), GlobalDfgValueFlowPolicy{}, true);
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "global_dfg.query.resolve_call_output";

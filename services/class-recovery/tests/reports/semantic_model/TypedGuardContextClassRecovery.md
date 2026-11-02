@@ -7,7 +7,7 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-2944ce5fcaf076b3e5dc612a48e0c1974239aeee093a7deff58752a6a3223ae7` |
+| Model identity | `psm-model-sha256-v24-636d4fd40731f96546b37ac91c7138bbd6059c6edb8d1cc9301dab62bd963e6d` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -240,11 +240,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O11 (typed_guard_first / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (typed_guard_first / op3)` |
 | `O10 (typed_guard_first / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (typed_guard_first / op3)` |
 | `O11 (typed_guard_first / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (typed_guard_first / op4)` |
-| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
-| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
 | `O33 (typed_guard_second / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O24 (typed_guard_second / op3)` |
 | `O32 (typed_guard_second / V2)` | integer | 32 bits | upper requirement | none | must | - | `O24 (typed_guard_second / op3)` |
 | `O33 (typed_guard_second / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O25 (typed_guard_second / op4)` |
+| `O9 (typed_guard_first / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (typed_guard_first / op2)` |
+| `O12 (typed_guard_first / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O6 (typed_guard_first / op7)` |
 | `O31 (typed_guard_second / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (typed_guard_second / op2)` |
 | `O34 (typed_guard_second / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (typed_guard_second / op7)` |
 | `O15 (typed_guard_first / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (typed_guard_first / op2)` |

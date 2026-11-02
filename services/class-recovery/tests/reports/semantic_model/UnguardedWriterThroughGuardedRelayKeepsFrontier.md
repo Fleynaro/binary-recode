@@ -7,7 +7,7 @@ A guarded field reader is reached through an intermediate relay, but the outer c
 | Item | Value |
 |---|---|
 | Program identity | `unguarded-writer-guarded-relay-v1` |
-| Model identity | `psm-model-sha256-v24-bd1607462f70ab3769b42311fbe3ed89c52beb660935c4043474cd0a003a8367` |
+| Model identity | `psm-model-sha256-v24-d1d1e2c840e9fbda4e46313b2dd6aa7755d5f59665c9b45bdc444d6ad712e1c2` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -262,13 +262,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O33 (guarded_field_slot_relay_to_reader / V4)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (guarded_field_slot_relay_to_reader / op2)` |
 | `O30 (guarded_field_slot_relay_to_reader / V1)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O24 (guarded_field_slot_relay_to_reader / op2)` |
 | `O30 (guarded_field_slot_relay_to_reader / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O24 (guarded_field_slot_relay_to_reader / op2)` |
+| `O32 (guarded_field_slot_relay_to_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O25 (guarded_field_slot_relay_to_reader / op3)` |
+| `O31 (guarded_field_slot_relay_to_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O25 (guarded_field_slot_relay_to_reader / op3)` |
+| `O32 (guarded_field_slot_relay_to_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O26 (guarded_field_slot_relay_to_reader / op4)` |
 | `O6 (unguarded_writer_through_guarded_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unguarded_writer_through_guarded_relay / op2)` |
 | `O8 (unguarded_writer_through_guarded_relay / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O3 (unguarded_writer_through_guarded_relay / op4)` |
 | `O13 (unguarded_writer_through_guarded_relay / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (unguarded_writer_through_guarded_relay / op5)` |
 | `O18 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (shared_guard_projection_callee / op2)` |
-| `O32 (guarded_field_slot_relay_to_reader / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O25 (guarded_field_slot_relay_to_reader / op3)` |
-| `O31 (guarded_field_slot_relay_to_reader / V2)` | integer | 32 bits | upper requirement | none | must | - | `O25 (guarded_field_slot_relay_to_reader / op3)` |
-| `O32 (guarded_field_slot_relay_to_reader / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O26 (guarded_field_slot_relay_to_reader / op4)` |
 | `O30 (guarded_field_slot_relay_to_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O24 (guarded_field_slot_relay_to_reader / op2)` |
 | `O39 (guarded_field_slot_relay_to_reader / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O28 (guarded_field_slot_relay_to_reader / op6)` |
 | `O33 (guarded_field_slot_relay_to_reader / V4)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-c4276c3cf65f9b3f065d8b97f7beef9ab5752350b9439b8f4354fdf4a80a7125,op=5) && (true)` | `O4 (unguarded_writer_through_guarded_relay / op5)` |

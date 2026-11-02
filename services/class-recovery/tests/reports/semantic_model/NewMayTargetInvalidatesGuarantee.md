@@ -7,7 +7,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v24-63fdf694a9cadde441eca60c08444f161ae6d67e410ff014c6be669116eaa51c` |
+| Model identity | `psm-model-sha256-v24-fa69ced8697137d5c8f639b29a422402bf29f54b5475fb06d27638ec878c3e1f` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -365,7 +365,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O60 (late_may_target_driver / V24)` | data pointer | 64 bits | upper requirement | none | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
 | `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | lower alternative | none | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
 | `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | upper requirement | none | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |
-| `O3 (late_may_target_mutator_B / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
 | `O40 (late_may_target_driver / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O17 (late_may_target_driver / op4)` |
 | `O39 (late_may_target_driver / V3)` | integer | 32 bits | upper requirement | none | must | - | `O17 (late_may_target_driver / op4)` |
 | `O40 (late_may_target_driver / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O18 (late_may_target_driver / op5)` |
@@ -374,6 +373,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O46 (late_may_target_driver / V10)` | integer | 64 bits | lower alternative | none | must | - | `O28 (late_may_target_driver / op15)` |
 | `O37 (late_may_target_driver / V1)` | integer | 64 bits | upper requirement | none | must | - | `O28 (late_may_target_driver / op15)` |
 | `O45 (late_may_target_driver / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O30 (late_may_target_driver / op17)` |
+| `O3 (late_may_target_mutator_B / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (late_may_target_mutator_B / op2)` |
 | `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O15 (late_may_target_driver / op2)` |
 | `O38 (late_may_target_driver / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O16 (late_may_target_driver / op3)` |
 | `O49 (late_may_target_driver / V13)` | data pointer | 64 bits | upper requirement | read pointee | unknown | C4 / `unknown(cfg_path)` | `O33 (late_may_target_driver / op20)` |

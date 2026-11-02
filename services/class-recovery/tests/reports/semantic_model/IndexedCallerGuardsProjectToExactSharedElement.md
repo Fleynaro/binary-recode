@@ -7,7 +7,7 @@ Two independent callers widen an index, add one without bit-vector wrap, guard t
 | Item | Value |
 |---|---|
 | Program identity | `indexed-caller-guards-shared-callee-v1` |
-| Model identity | `psm-model-sha256-v24-9d95452baea6c12949085c0e74817ded0d8514ac00955daf35897c5e8bd37306` |
+| Model identity | `psm-model-sha256-v24-f73e2b80bdfc5b7d821bbc02326e91a16487d7bc72eb65fd4130fb84c18223a9` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -275,12 +275,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O16 (guarded_pedestrian_array_element / V6)` | boolean | 8 bits | lower alternative | none | must | - | `O5 (guarded_pedestrian_array_element / op6)` |
 | `O15 (guarded_pedestrian_array_element / V5)` | integer | 32 bits | upper requirement | none | must | - | `O5 (guarded_pedestrian_array_element / op6)` |
 | `O16 (guarded_pedestrian_array_element / V6)` | boolean | 8 bits | upper requirement | none | must | - | `O6 (guarded_pedestrian_array_element / op7)` |
-| `O14 (guarded_pedestrian_array_element / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (guarded_pedestrian_array_element / op5)` |
-| `O26 (guarded_pedestrian_array_element / V16)` | code pointer | unspecified | upper requirement | none | must | - | `O9 (guarded_pedestrian_array_element / op10)` |
-| `O30 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O28 (shared_guard_projection_callee / op2)` |
 | `O51 (guarded_vehicle_array_element / V6)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (guarded_vehicle_array_element / op6)` |
 | `O50 (guarded_vehicle_array_element / V5)` | integer | 32 bits | upper requirement | none | must | - | `O40 (guarded_vehicle_array_element / op6)` |
 | `O51 (guarded_vehicle_array_element / V6)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (guarded_vehicle_array_element / op7)` |
+| `O14 (guarded_pedestrian_array_element / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (guarded_pedestrian_array_element / op5)` |
+| `O26 (guarded_pedestrian_array_element / V16)` | code pointer | unspecified | upper requirement | none | must | - | `O9 (guarded_pedestrian_array_element / op10)` |
+| `O30 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O28 (shared_guard_projection_callee / op2)` |
 | `O49 (guarded_vehicle_array_element / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O39 (guarded_vehicle_array_element / op5)` |
 | `O61 (guarded_vehicle_array_element / V16)` | code pointer | unspecified | upper requirement | none | must | - | `O44 (guarded_vehicle_array_element / op10)` |
 | `O13 (guarded_pedestrian_array_element / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (guarded_pedestrian_array_element / op5)` |

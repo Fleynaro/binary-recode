@@ -7,7 +7,7 @@ Two independent caller functions pass unadjusted object pointers to one helper. 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-helper-type-views-v1` |
-| Model identity | `psm-model-sha256-v24-478560f40535641dee0a1f236c83c53d7cb1f6f94668683b8721dcdac52fc67a` |
+| Model identity | `psm-model-sha256-v24-6f5fb40176f3a37894264ad1eb17910cc58deb6f111939e6b7db3714df1a6eef` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -276,15 +276,15 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O37 (guarded_shared_helper / V5)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O30 (guarded_shared_helper / op9)` |
 | `O38 (guarded_shared_helper / V6)` | data pointer | 64 bits | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O30 (guarded_shared_helper / op9)` |
 | `O38 (guarded_shared_helper / V6)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O30 (guarded_shared_helper / op9)` |
-| `O4 (second_guarded_helper_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (second_guarded_helper_caller / op2)` |
-| `O9 (second_guarded_helper_caller / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (second_guarded_helper_caller / op3)` |
-| `O15 (first_guarded_helper_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (first_guarded_helper_caller / op2)` |
-| `O20 (first_guarded_helper_caller / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O13 (first_guarded_helper_caller / op3)` |
 | `O35 (guarded_shared_helper / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O24 (guarded_shared_helper / op3)` |
 | `O34 (guarded_shared_helper / V2)` | integer | 32 bits | upper requirement | none | must | - | `O24 (guarded_shared_helper / op3)` |
 | `O35 (guarded_shared_helper / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O25 (guarded_shared_helper / op4)` |
 | `O40 (guarded_shared_helper / V8)` | integer | 32 bits | lower alternative | none | must | - | `O31 (guarded_shared_helper / op10)` |
 | `O39 (guarded_shared_helper / V7)` | integer | 32 bits | upper requirement | none | must | - | `O31 (guarded_shared_helper / op10)` |
+| `O4 (second_guarded_helper_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (second_guarded_helper_caller / op2)` |
+| `O9 (second_guarded_helper_caller / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (second_guarded_helper_caller / op3)` |
+| `O15 (first_guarded_helper_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (first_guarded_helper_caller / op2)` |
+| `O20 (first_guarded_helper_caller / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O13 (first_guarded_helper_caller / op3)` |
 | `O33 (guarded_shared_helper / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (guarded_shared_helper / op2)` |
 | `O36 (guarded_shared_helper / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (guarded_shared_helper / op7)` |
 | `O38 (guarded_shared_helper / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O30 (guarded_shared_helper / op9)` |
@@ -565,8 +565,8 @@ graph TD
   G0 -->|owns| F0
   V34["contents occurrence O34 / function F2 / local V2"]
   F0 -->|contents| V34
-  TE25["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
-  V34 -.->|type-use evidence| TE25
+  TE21["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
+  V34 -.->|type-use evidence| TE21
   F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C5 / unknown<br/>callee source context C16"]
   G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]
@@ -619,8 +619,8 @@ graph TD
   G0 -->|owns| F0
   V34["contents occurrence O34 / function F2 / local V2"]
   F0 -->|contents| V34
-  TE25["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
-  V34 -.->|type-use evidence| TE25
+  TE21["machine type-use evidence, not a source declaration<br/>integer use / 32 bits<br/>upper requirement / no pointee effect / must<br/>provenance occurrence O24 / function F2 / local O3 / context any"]
+  V34 -.->|type-use evidence| TE21
   F1["field +16 B / 8 B access<br/>READ / occurrence O28 / function F2 / local O7<br/>context C4 / unknown<br/>callee source context C16"]
   G0 -->|owns| F1
   V37["contents occurrence O37 / function F2 / local V5"]

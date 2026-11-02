@@ -7,7 +7,7 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Item | Value |
 |---|---|
 | Program identity | `signed-unsigned-ordering-guards-v1` |
-| Model identity | `psm-model-sha256-v24-b4070d0d5534e1bd39e7f25fd3936537dcd001c328c166ddf8b57223bd257cb0` |
+| Model identity | `psm-model-sha256-v24-3957eadf80921810045f2146497f605f0ef36bb6964b6f1b8ec1e614fc27fbd6` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -221,11 +221,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
 | `O10 (unsigned_fallthrough_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O2 (unsigned_fallthrough_guard / op3)` |
 | `O11 (unsigned_fallthrough_guard / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O3 (unsigned_fallthrough_guard / op4)` |
-| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
-| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
 | `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O24 (signed_ordering_guard / op3)` |
 | `O32 (signed_ordering_guard / V2)` | integer | 32 bits | upper requirement | none | must | - | `O24 (signed_ordering_guard / op3)` |
 | `O33 (signed_ordering_guard / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O25 (signed_ordering_guard / op4)` |
+| `O9 (unsigned_fallthrough_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |
+| `O12 (unsigned_fallthrough_guard / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] >=u const:5:4)` | `O5 (unsigned_fallthrough_guard / op6)` |
 | `O31 (signed_ordering_guard / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O23 (signed_ordering_guard / op2)` |
 | `O34 (signed_ordering_guard / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] <s const:0:4)` | `O28 (signed_ordering_guard / op7)` |
 | `O15 (unsigned_fallthrough_guard / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unsigned_fallthrough_guard / op2)` |

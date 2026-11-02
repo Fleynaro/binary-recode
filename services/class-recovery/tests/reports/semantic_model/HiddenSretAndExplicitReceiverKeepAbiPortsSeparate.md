@@ -7,7 +7,7 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v24-7051caa7dac0661293d5342aaf5277befdd7545ccdb05b80d7ce3735bdc19e96` |
+| Model identity | `psm-model-sha256-v24-8653dfb91fad22678339c68a35727043d0f383f837d445e2e63ec7a75449190f` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -247,11 +247,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O36 (hidden_sret_receiver_caller / V10)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
 | `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
 | `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | none | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
-| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
-| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
 | `O34 (hidden_sret_receiver_caller / V8)` | integer | 64 bits | lower alternative | none | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
 | `O33 (hidden_sret_receiver_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O24 (hidden_sret_receiver_caller / op8)` |
 | `O35 (hidden_sret_receiver_caller / V9)` | integer | 64 bits | lower alternative | none | must | - | `O25 (hidden_sret_receiver_caller / op9)` |
+| `O6 (hidden_sret_receiver_callee / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (hidden_sret_receiver_callee / op2)` |
+| `O7 (hidden_sret_receiver_callee / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O3 (hidden_sret_receiver_callee / op4)` |
 | `O32 (hidden_sret_receiver_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `true` | `O23 (hidden_sret_receiver_caller / op7)` |
 | `O40 (hidden_sret_receiver_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (hidden_sret_receiver_caller / op5)` |
 | `O9 (hidden_sret_receiver_callee / V4)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O4 (hidden_sret_receiver_callee / op5)` |

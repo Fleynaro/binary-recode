@@ -7,7 +7,7 @@ One outside caller grounds a receiver at the head of a 2,000-function recursive 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l5-recursive-support-v1` |
-| Model identity | `psm-model-sha256-v24-8c2f83f4879672a1a2550a0c7198d8aa9e54d0679658c69f2c39aa29b8b5c617` |
+| Model identity | `psm-model-sha256-v24-ffe9f4dd3a18c1fe67dbf095bae9b357d5c8bd337066a5ef9ff67e57da877ce6` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -325,17 +325,17 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
 |---|---|---:|---|---|---|---|---|
 | `O7 (F0 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (F0 / op3)` |
-| `O2312 (F177 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O2304 (F177 / op4)` |
-| `O4621 (F355 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O4617 (F355 / op3)` |
-| `O6935 (F533 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O6931 (F533 / op3)` |
-| `O9250 (F711 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O9245 (F711 / op3)` |
-| `O11555 (F888 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O11547 (F888 / op4)` |
+| `O3464 (F266 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O3460 (F266 / op3)` |
+| `O6936 (F533 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O6931 (F533 / op3)` |
+| `O10407 (F800 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O10402 (F800 / op3)` |
 | `O13871 (F1067 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O13867 (F1067 / op3)` |
-| `O16186 (F1245 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O16181 (F1245 / op3)` |
-| `O18491 (F1422 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O18483 (F1422 / op4)` |
-| `O20805 (F1600 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O20797 (F1600 / op4)` |
-| `O23114 (F1778 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O23110 (F1778 / op3)` |
-| `O25429 (F1956 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O25424 (F1956 / op3)` |
+| `O17343 (F1334 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O17338 (F1334 / op3)` |
+| `O20814 (F1601 / V3)` | integer | 32 bits | lower alternative | none | must | - | `O20809 (F1601 / op3)` |
+| `O24271 (F1867 / V2)` | integer | 32 bits | upper requirement | none | must | - | `O24267 (F1867 / op3)` |
+| `O3469 (F266 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O3461 (F266 / op4)` |
+| `O10411 (F800 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O10403 (F800 / op4)` |
+| `O17334 (F1333 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O17326 (F1333 / op4)` |
+| `O24263 (F1866 / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O24255 (F1866 / op4)` |
 | `O5196 (F399 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O5188 (F399 / op2)` |
 | `O12132 (F933 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O12124 (F933 / op2)` |
 | `O19061 (F1466 / V5)` | integer | 32 bits | upper requirement | none | must | - | `O19053 (F1466 / op2)` |

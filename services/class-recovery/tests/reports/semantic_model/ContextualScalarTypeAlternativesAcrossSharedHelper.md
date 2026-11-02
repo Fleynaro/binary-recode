@@ -7,7 +7,7 @@ Two callers transfer integer and floating-point bit patterns through one helper 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-scalar-type-alternatives-v1` |
-| Model identity | `psm-model-sha256-v24-b58e21fb50907d33e3e4281433ea04b51dd34ca8f704204bee69bdbc07db60c5` |
+| Model identity | `psm-model-sha256-v24-282e69081cf69caccee6b4d9da31a26c1370b41761b902e721f24d85be61fdfa` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -216,11 +216,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 |---|---|---:|---|---|---|---|---|
 | `O3 (integer_type_caller / V1)` | integer | 64 bits | lower alternative | none | must | - | `O0 (integer_type_caller / op1)` |
 | `O5 (integer_type_caller / V3)` | integer | 64 bits | upper requirement | none | must | - | `O0 (integer_type_caller / op1)` |
-| `O7 (integer_type_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (integer_type_caller / op3)` |
 | `O11 (typed_requirement_relay / V2)` | integer | 64 bits | lower alternative | none | must | - | `O9 (typed_requirement_relay / op2)` |
 | `O12 (typed_requirement_relay / V3)` | integer | 64 bits | upper requirement | none | must | - | `O9 (typed_requirement_relay / op2)` |
 | `O17 (floating_type_caller / V1)` | floating point | 64 bits | lower alternative | none | must | - | `O14 (floating_type_caller / op1)` |
 | `O19 (floating_type_caller / V3)` | floating point | 64 bits | upper requirement | none | must | - | `O14 (floating_type_caller / op1)` |
+| `O7 (integer_type_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (integer_type_caller / op3)` |
 | `O20 (floating_type_caller / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O16 (floating_type_caller / op3)` |
 | `O4 (integer_type_caller / V2)` | integer | 64 bits | lower alternative | none | must | - | `O1 (integer_type_caller / op2)` |
 | `O4 (integer_type_caller / V2)` | integer | 64 bits | upper requirement | none | may | C0 / `callsite(psm-function-sha256-v1-184a0832ac5fb06d76c2aff01dcc9a422a357dc9baf85bacff44b61c5d50a0a1,op=3) && (true)` | `O2 (integer_type_caller / op3)` |

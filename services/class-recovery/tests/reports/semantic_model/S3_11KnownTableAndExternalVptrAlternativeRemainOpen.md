@@ -7,7 +7,7 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v24-591f69990a7f4d1e016ba7b3828a4080eca81e15f14d6d41ec4650aa0175bab9` |
+| Model identity | `psm-model-sha256-v24-c7c20cb9d8d260d9800d5350509cfbbdc17cb9ecf0068e776f8fcd9ab1cbca0c` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -288,10 +288,10 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
 | `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | lower alternative | none | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
 | `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | upper requirement | none | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
-| `O3 (fx_known_vehicle_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
 | `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
 | `O24 (fx_known_or_external_vptr_dispatch / V5)` | integer | 64 bits | upper requirement | none | must | - | `O9 (fx_known_or_external_vptr_dispatch / op1)` |
 | `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O10 (fx_known_or_external_vptr_dispatch / op2)` |
+| `O3 (fx_known_vehicle_method / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
 | `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
 | `O23 (fx_known_or_external_vptr_dispatch / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
 | `O33 (fx_known_or_external_vptr_dispatch / V9223372036854775841)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` | `O18 (fx_known_or_external_vptr_dispatch / op10)` |

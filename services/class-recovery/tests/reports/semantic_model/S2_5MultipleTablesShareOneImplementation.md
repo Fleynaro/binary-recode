@@ -7,7 +7,7 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v24-4513e3d840a377bd908eccbceb2b9176d3476cd58032cf70e2f70c49a5e3095f` |
+| Model identity | `psm-model-sha256-v24-134ffe8d474c4c672fc687e19e7773b6b8cd076393167e3acbd411fc7ea9e865` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -362,13 +362,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O36 (dispatch_view_a / V1)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
 | `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | lower alternative | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
 | `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | upper requirement | none | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
-| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
-| `O8 (dispatch_view_b / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (dispatch_view_b / op5)` |
 | `O22 (shared_table_update / V3)` | integer | 64 bits | lower alternative | none | must | - | `O16 (shared_table_update / op3)` |
 | `O28 (shared_table_update / V9)` | integer | 32 bits | upper requirement | none | must | - | `O16 (shared_table_update / op3)` |
 | `O23 (shared_table_update / V4)` | integer | 64 bits | lower alternative | none | must | - | `O17 (shared_table_update / op4)` |
 | `O21 (shared_table_update / V2)` | integer | 64 bits | upper requirement | none | must | - | `O17 (shared_table_update / op4)` |
 | `O22 (shared_table_update / V3)` | integer | 64 bits | upper requirement | none | must | - | `O17 (shared_table_update / op4)` |
+| `O7 (dispatch_view_b / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (dispatch_view_b / op3)` |
+| `O8 (dispatch_view_b / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (dispatch_view_b / op5)` |
 | `O20 (shared_table_update / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O15 (shared_table_update / op2)` |
 | `O37 (dispatch_view_a / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O32 (dispatch_view_a / op3)` |
 | `O38 (dispatch_view_a / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O34 (dispatch_view_a / op5)` |

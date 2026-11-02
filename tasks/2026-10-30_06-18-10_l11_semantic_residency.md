@@ -954,3 +954,154 @@ complete P2/P10/L11. L11 remains deferred until a stable commit margin can cover
 #### Final Outcome
 
 The pointer-to-index refactor and corresponding test/documentation updates pass the focused density+ABI VERIFY and identity-collision tests. The 96-byte row result is measured for this build, but no whole-build residency bound is claimed. A task-only checkpoint commit containing the reviewed source, tests, plan, and execution report was created in the requested worktree. Do not treat P2, P10, L11, or the overall PSM implementation objective as complete.
+
+### P10 external effect contract storage continuation (2026-11-02)
+
+#### Execution Timeline
+
+- 2026-11-02: Continued only in `C:\RE\wt\global-isolated-dfg\re` on `re/global-isolated-dfg`. Replaced the two model-owned vectors of external lifetime/no-write contract objects with fixed-width rows and compact UTF-8 text arenas; connected both families to the shared spill/cache path and snapshot copy-in.
+- 2026-11-02: Added `ExternalEffectContractsUseBoundedFactPages`, covering 16-byte pages, a one-frame cache, eviction-safe owning reads, contiguous-backed opt-out, per-family span attributes, and temporary-file cleanup. Tightened append behavior to reserve the row and text segments before writing either, and added a fixed-row size bound plus overflow-safe payload accounting.
+- 2026-11-02: Updated Core and service navigation docs, the spill-test catalog, and the P10 design history. Rebuilt and re-ran the focused spill suite and existing lifetime/no-write contract integration cases.
+
+#### Implementation Details
+
+- [class_recovery.cppm](../core/contracts/class_recovery.cppm) defines `SemanticExternalEffectContractTable<Contract>` with a trivially copyable row, two checked 32-bit text ranges, selected-value reads, and a copy-out forward iterator. Each row is at most 32 bytes; the canonical snapshot representation remains an array of contract objects.
+- [semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm) adds the default-on `page_back_external_effect_contracts` policy. It pages both row and text segments for lifetime and no-write contracts, keeps the contiguous mapping opt-out, and emits separate authoritative row/payload and page-backed byte metrics in spans and structured summary logs.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) canonicalizes provider inputs before compact insertion and includes contract-table resident capacity in model accounting. [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm) re-encodes decoded contract values into the compact arenas without changing the portable schema.
+- [class_recovery_query_index_spill_indirect_tests.cppm](../services/class-recovery/tests/class_recovery_query_index_spill_indirect_tests.cppm) checks paging/eviction, exact content reconstruction, mapped storage, telemetry, and cleanup. Existing `AppliesExternalLifetimeEffectContracts` and `ExternalMemoryNoWriteContractPreservesAndExportsCurrentState` additionally cover both effect types through service behavior and snapshot round-trip.
+- [Core contract README](../core/contracts/README.md), [service source README](../services/class-recovery/src/README.md), [test README](../services/class-recovery/tests/README.md), and [design plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) now describe this family.
+
+#### Problems and Resolutions
+
+- The first direct execution targeted `class_recovery_tests.exe`, which does not contain the standalone spill suite; it correctly reported zero matching tests. CTest inventory identified the separate `class_recovery_query_index_spill_tests.exe`; the new case was then run directly and through its registered target.
+- A direct `cmake --build` invocation lacked the Visual Studio developer environment and failed to find the standard header `cstddef`. The repository `build.bat class_recovery_spill` wrapper initialized MSVC correctly and compiled/passed the target.
+- One wrapper configure/build emitted CMake module-location disagreement diagnostics for generated `.ifc`/synthetic `.bmi` aliases, but Ninja continued, linked the target, and CTest passed. The subsequent focused rebuild and no-op verification did not reproduce the diagnostic. No source failure remains identified from that message.
+- The first class-recovery build mode intentionally omits the standalone spill executable. Validation was corrected to run the dedicated `class_recovery_spill` mode, and the exact GoogleTest invocation was confirmed to run one test rather than zero.
+
+#### Validation
+
+- `git diff --check` passed; Git reported only its existing LF-to-CRLF working-copy notices.
+- `build.bat class_recovery_spill --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.ExternalEffectContractsUseBoundedFactPages --snapshot-mode=VERIFY` passed 1/1 CTest target after the final table implementation. Direct execution of the same executable reported 1 GoogleTest passed.
+- `build.bat class_recovery_spill --test --snapshot-mode=VERIFY` passed the entire standalone spill target (all six test cases in that executable) after the final code changes.
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts:ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState --snapshot-mode=VERIFY` passed 2/2 registered CTest targets; direct execution confirmed both selected GoogleTests passed against the rebuilt executable. These cases cover the two compact contract families and their service/snapshot behavior.
+- The initial broad rebuild caused by the exported Core table type took about 7 minutes 20 seconds. The final focused spill rebuild took about 69 seconds and the final class-recovery test relink took about 2 minutes 50 seconds; no full-suite or 200k L11 run was attempted for this storage-family change.
+
+#### Performance and Process Reflection
+
+- This continuation took approximately 18 minutes wall-clock. Estimated active time: about 4 minutes inspecting call sites, spill policy and build target selection; about 3 minutes implementing and documenting the change; and about 11 minutes compiling/running focused checks. The first Core-interface rebuild took roughly 7 minutes 20 seconds; the later focused rebuilds took about 69 and 170 seconds; all test execution itself was under two seconds per selected target. Two small failed attempts (wrong executable selection and direct CMake without MSVC setup) together cost under one second and were immediately corrected. The CMake module-alias diagnostic appeared once in a successful wrapper run and did not recur. No agent, worktree, merge, or rebase conflicts occurred.
+- The decision to rebuild separate `class_recovery_spill` and `class_recovery` modes was driven by the repository's separate CTest executables. A faster workflow would have checked the CMake target inventory before the first wrapper run; the initial command unnecessarily rebuilt the aggregate class-recovery tests before the spill-specific target was selected.
+
+#### Final Outcome
+
+External lifetime and exact no-write contracts now use compact, pageable model storage and retain their existing serialized/API values at owning read boundaries. Focused spill, service, memory-state, and snapshot checks pass. This work does not establish whole-model memory bounds, deduplicate identical address-space strings across contract rows, close the broader P10 fact-family matrix, or complete the 200k L11 gate; the overall PSM objective remains active.
+
+### 2026-11-02 P10 external-contract canonicalization staging
+
+#### Execution Timeline
+
+- 2026-11-02: Reconfirmed the active checkout is `C:\RE\wt\global-isolated-dfg\re`, branch `re/global-isolated-dfg`; no primary-checkout files were used.
+- 2026-11-02: Replaced owning contract-vector copies used for canonical sorting with sorted ordinals into the immutable build-policy vectors. Added a scoped handoff span/log and an integration assertion for provider-order independence, canonical model rows, stable model identity, and metrics.
+- 2026-11-02: Focused VERIFY passed after one test-only capture error was corrected. The existing paired report snapshots stayed unchanged and verified.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) defines one generic comparator over lifetime/no-write policy contracts and uses non-owning `size_t` ordinals for overlay identity ordering and compact model-row insertion. It releases the ordinal capacity immediately after insertion. The scoped `class_recovery.external_effect_contract_handoff` span and required lifecycle log report both family counts, ordinal capacity, compact row/text payload, release bytes, and the selected strategy.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) supplies two deliberately out-of-order contracts per family, reverses both input vectors, verifies canonical reads and stable model identity, and checks the handoff span and log.
+- [service README](../services/class-recovery/src/README.md), [test README](../services/class-recovery/tests/README.md), and [design plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) record the behavior and the still-open whole-model P10/L11 gates.
+
+#### Problems and Resolutions
+
+- The first focused build failed while compiling the new telemetry assertion: its predicate read `ordered_contract_model` without capturing it. The production service module had compiled successfully. Added the explicit reference capture and reran the focused build twice, including after strengthening byte-metric assertions; both runs passed.
+- The first failed build took about 186 seconds while Ninja completed unrelated dependent objects before stopping. This was a test source error, not an environment or build-tool failure.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts --snapshot-mode=VERIFY` was run three times: first run failed at test compilation because of the missing lambda capture; the second passed 2/2 registered CTest targets (9.66 seconds reported total test time); the final run passed 2/2 (0.27 seconds). Snapshot VERIFY included the paired-report validator.
+- `build\\services\\class-recovery\\tests\\class_recovery_tests.exe --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts` was run twice; each run executed exactly one GoogleTest and passed (85 ms, then 49 ms).
+- `git diff --check` passed. Git printed only the repository's existing LF-to-CRLF working-copy notices.
+- No full Class Recovery suite or 200k L11 run was made: this change is localized to contract ordering/handoff, and the focused integration verifies both contract families, snapshot/report verification, and telemetry without repeating the multi-minute broad suite. L11's memory/disk preflight remains a separate release gate.
+
+#### Performance and Process Reflection
+
+- This continuation took approximately 12 minutes wall-clock by estimate. About 5 minutes were spent inspecting the call sites and editing code/tests/docs; about 5 minutes were spent waiting on three wrapper builds (approximately 186, 78, and 37 seconds); direct GoogleTest execution and diff checks took under 2 seconds. The first test build failure consumed the first 186-second build; the compiler diagnostic immediately identified the omitted capture. No retries due to setup, worktree conflicts, or external services occurred. Checking lambda captures before the first wrapper build would have avoided that one failed build; the remaining focused rerun was needed after the final metric assertions.
+
+#### Final Outcome
+
+- The build no longer retains a second full set of string-owning lifetime/no-write contracts solely to sort rows. Temporary canonicalization uses O(N) ordinal storage and O(N log N) comparisons, rather than duplicating each full contract/string payload. Canonical order, model identity, snapshot/report behavior, and telemetry assertions pass.
+- P10 whole-build peak residency, full fact-family working-set control, source-body eviction equivalence, and L11's guarded 200k representative-density run remain open; the overall Program Semantic Model objective is not complete.
+
+### 2026-11-02 P10 external-contract lookup-directory residency
+
+#### Execution Timeline
+
+- 2026-11-02: Confirmed the active worktree and branch are `C:\RE\wt\global-isolated-dfg\re` / `re/global-isolated-dfg`; no primary-checkout files were touched.
+- 2026-11-02: Replaced copied-address maps and copied-ID sets for external lifetime/no-write contracts with sorted provider ordinals. Reused these directories for unique-ID validation, exact-target uniqueness, no-write overlay ownership, canonical row insertion, and lifetime-effect lookup.
+- 2026-11-02: Kept lifetime ordinals alive through both lifetime-effect lookup passes after identifying that those passes occur later than compact-row handoff. Released no-write ordinals after row insertion and lifetime ordinals after per-operation CFG epoch assignment; added telemetry and lifecycle logs with each directory's last consumer.
+- 2026-11-02: Added duplicate-ID coverage for both contract families, duplicate no-write-target coverage, and assertions for handoff/last-consumer telemetry. Updated module docs and the P10 design history.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) sorts each provider vector's ordinals by contract ID to validate uniqueness, then by `(address-space name, target offset, contract ID)` to validate target uniqueness and establish canonical order. Exact-target lookups use `std::lower_bound` over the same sorted ordinals. This removes `std::map<Address, ...>`/`std::set<std::string>` copies and their tree-node allocations while keeping lifetime lookup available through its actual final consumer.
+- [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm) adds checks for duplicate IDs in both families and duplicate no-write target addresses. [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) checks that no-write ordinals are released at handoff, lifetime ordinals remain until the epoch pass, and the later release reports its consumer and zero remaining bytes.
+- [Service README](../services/class-recovery/src/README.md), [test README](../services/class-recovery/tests/README.md), and [design plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) now explain validation ordering and release timing.
+
+#### Problems and Resolutions
+
+- The first focused build failed after about 22 seconds because MSVC's `std::ranges::lower_bound` concept required a comparator valid in both directions for a tuple and an ordinal, while the heterogeneous lookup only needs element-to-key ordering. Replaced it with iterator-based `std::lower_bound`; the production module and all dependent modules then built successfully.
+- During code review, found that the previous immediate handoff release point precedes later lifetime-effect lookup passes. Kept the lifetime ordinal vector until the last per-operation epoch assignment rather than using a freed directory; no-write ordinals have no later consumers and still release at handoff.
+- A combined final status/timestamp command used `Get-Date -AsUTC`, which this PowerShell version does not support. The Git status portion completed; UTC time was read from the clock tool instead. This was a tooling-command error and did not affect source or validation.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts:ClassRecoveryServiceTest.RejectsDuplicateExternalLifetimeEffectTargets:ClassRecoveryServiceTest.RejectsDuplicateExternalEffectContractIds:ClassRecoveryServiceTest.RejectsDuplicateExternalMemoryNoWriteTargets --snapshot-mode=VERIFY` was run three times: the first run stopped during production compilation with the ranges-concept error; the corrected run completed its incremental build in about 197 seconds; after adding the no-write release-boundary assertion, a final rebuild completed in about 203 seconds. Both successful CTest runs passed 2/2 registered targets and verified the integration's paired report snapshots.
+- Directly ran the same GoogleTest filter twice using `build\services\class-recovery\tests\class_recovery_tests.exe`; all four GoogleTests passed in 69 ms and 78 ms. The final invocation printed one OpenTelemetry OTLP SDK exporter warning while captured spans/log assertions still passed; this is recorded as an environment-level exporter diagnostic, not a test failure.
+- Directly ran `ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState`; its exact no-write contract/overlay integration passed in 29 ms.
+- `git diff --check` passed; Git emitted only the repository's existing LF-to-CRLF notices. The broad class-recovery suite and guarded L11 200k workload were not run because this change is localized to contract directories and L11 remains gated by system resources.
+
+#### Performance and Process Reflection
+
+- This continuation took approximately 17 minutes wall-clock by estimate. Around 6 minutes went to source/test inspection and edits; roughly 7 minutes were spent waiting on the three wrapper invocations (about 22 seconds for the failed compile, 197 seconds for the first successful build, and 203 seconds for the final telemetry-assertion rebuild); direct tests, diff validation, and the unsupported timestamp command took under one second. Each wrapper invocation was started once; the command runner required several 30-second output windows per long build. No worktree conflicts, rebases, or parallel-agent activity occurred. A small compiler probe for the standard-library overload before the first module build would have prevented the single failed compile.
+
+#### Final Outcome
+
+- Contract validation, target search, overlay ownership, and canonical handoff now share compact non-owning ordinal directories. The no-write directory is released after handoff; the lifetime directory is released after its last exact lookup, with explicit span/log accounting. Duplicate and behavior regressions pass.
+- This optimization closes only one contract-staging residency issue. P2 whole-build residency, the broader P10 family and page-working-set gates, source-body eviction equivalence, and L11's guarded 200k density validation remain open; the active Program Semantic Model goal is incomplete.
+
+### 2026-11-02 broad VERIFY snapshot review
+
+#### Execution Timeline
+
+- 2026-11-02: Reconfirmed that all work is in `C:\RE\wt\global-isolated-dfg\re` on `re/global-isolated-dfg`.
+- 2026-11-02: Audited the broad Class Recovery VERIFY failure. The executable ran 303 GoogleTests; 247 passed, one explicitly skipped test remained skipped, and 55 failed only at paired Markdown snapshot comparisons. The registered Mermaid report validator passed.
+- 2026-11-02: Compared generated artifacts against the corresponding source reports, reviewed the remaining sampled-content changes, refreshed 127 snapshots from the reports generated by the current test run, and verified that all three representative report-producing tests pass.
+- 2026-11-02: Fixed the one report's extra terminal blank line by enabling the report helper's existing trim option; the focused wrapper rebuilt the test module and passed.
+
+#### Implementation Details
+
+- Refreshed 127 paired Global DFG and semantic-model report snapshots from the current VERIFY-generated artifacts. The changes reflect the current model identity and deterministic type-evidence ordering, updated bounded samples, and a final-newline correction. The full generated Mermaid report set had already passed `class_recovery_mermaid_validation` during the broad run.
+- The broad report comparison initially found 109 mismatching source snapshots among 297 artifacts from the early run window. A normalized review showed that 105 of those differed only by model identity and type-evidence row order; the four residual files were inspected individually and contained bounded-report sample changes or a terminal blank-line difference, rather than malformed diagrams or failed model assertions. Later reports from that same test run and focused reruns accounted for the remaining snapshot changes.
+- No analyzer source was changed in response to this snapshot-only failure. The generated reports are now the checked-in baselines for the already-executed current implementation.
+
+#### Problems and Resolutions
+
+- The full VERIFY command returned nonzero because stale report snapshots no longer matched generated model IDs and report row order. Its logged test failures were snapshot comparisons, not failing DFG/class-recovery assertions. Updated snapshots only after comparing generated content and confirming the report parser result.
+- The first representative post-update run still failed one test because the PartialTagOverlap snapshots had been generated by a later focused rerun and fell outside the first report timestamp window. Copied the latest generated pair and reran the same three-test filter; all three then passed.
+- The generated report directory also contains 12 older or auxiliary outputs without matching source snapshots. They were not treated as missing baselines or copied into the repository.
+
+#### Validation
+
+- `build.bat class_recovery --test --snapshot-mode=VERIFY` (run once before refreshing snapshots): failed after 941.86 seconds total CTest time. `class_recovery_tests` reported 303 tests, 247 passed, 55 snapshot-only failures, and one intentional skip; the report Mermaid validator passed in 64.51 seconds. The class test executable's reported duration was 877.31 seconds.
+- Directly reran the 2,000-function recursive fixture twice before snapshot refresh to verify deterministic generated outputs; both produced byte-identical report files. These runs failed only on stale snapshots; the fixture's graph/model assertions completed.
+- An initial 3-test verification after the first snapshot batch took 20.19 seconds and still found the later PartialTag pair stale. After copying that pair, the same filter passed all 3 tests in 18.79 seconds: `ClassRecoveryStress.PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen`, `ClassRecoveryRegularTypeGraph.ProjectsGuardedSharedHelperFieldsWithSeparateContexts`, and `ClassRecoveryScale.TwoThousandMutuallyRecursiveFunctionsConvergeAndRetractFinalGroundedInput`.
+- A final generated-report comparison found 378 build-tree report files, zero differences among existing snapshot pairs, and 12 auxiliary files without snapshots. `git diff --check` passed; only existing LF-to-CRLF working-copy notices were printed.
+- The legacy `S1_4ReturnedChildPointerRemainsDistinct` raw report intentionally keeps one terminal newline: its test now opts into the existing renderer trim flag, and the snapshot no longer carries an extra blank line. `build.bat class_recovery --test --gtest_filter=ClassRecoveryInterproceduralIntegration.KeepsReturnedChildPointerSeparateFromItsParentObject --snapshot-mode=VERIFY` rebuilt the affected test modules and passed both registered CTest targets (the filtered class test and loader-identity target).
+
+#### Performance and Process Reflection
+
+- This follow-up took about 29 minutes wall-clock by estimate. Roughly 8 minutes went to worktree/log and source inspection, 7 minutes to report comparison/review and snapshot refresh, about 4 minutes to focused test executions, and about 2 minutes to rebuild the report-producing test modules after enabling the terminal-line trim. The prior broad VERIFY run itself consumed 941.86 seconds; it was run once because it was the milestone test for the ongoing work. Four direct 2,000-function executions used roughly 18 seconds each; three were needed to establish stable output and then verify the refreshed snapshots. One initial patch application missed its context and was immediately retried after reading the exact call site (<1 second); no build retry was needed.
+- A more efficient approach would have recorded test-output timestamps and failure artifact paths in a small machine-readable summary on the first broad run. That would have avoided the initial timestamp-window omission and one focused rerun.
+
+#### Final Outcome
+
+- Representative report-producing tests pass against refreshed snapshots, and every existing generated-report/snapshot pair currently present in the build tree matches byte-for-byte after line-ending normalization. DFG and Mermaid syntax checks were green in the broad run.
+- The earlier broad test command has not yet been rerun in full after snapshot refresh; representative report tests and the terminal-newline case were rerun successfully. The broad VERIFY result therefore remains unconfirmed after this snapshot-only update. The active Program Semantic Model goal and its P2/P4/P5/P8/P10/P11/P12 plan gates remain incomplete.

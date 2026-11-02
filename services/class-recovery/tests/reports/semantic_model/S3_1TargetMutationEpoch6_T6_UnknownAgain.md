@@ -7,7 +7,7 @@ S3.1 stage T6_UnknownAgain: T6 retracts every candidate and reopens the residual
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-263193fea43e71bcc0b3a086abf5f0793ef71d7f6122de9f1e6078d10f10bd01` |
+| Model identity | `psm-model-sha256-v24-16d924df379b6b2e2b8d639985c9914d89d198cec2196e6f56c46f987158a123` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -343,12 +343,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O53 (fx_action_B / V3)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O49 (fx_action_B / op2)` |
 | `O51 (fx_action_B / V1)` | data pointer | 64 bits | lower alternative | none | must | C4 / `true` | `O49 (fx_action_B / op2)` |
 | `O51 (fx_action_B / V1)` | data pointer | 64 bits | upper requirement | none | must | C4 / `true` | `O49 (fx_action_B / op2)` |
-| `O3 (fx_action_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_action_A / op2)` |
-| `O14 (fx_action_C / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (fx_action_C / op2)` |
-| `O15 (fx_action_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (fx_action_C / op4)` |
 | `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | lower alternative | none | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
 | `O37 (fx_dynamic_action_dispatch / V4)` | integer | 32 bits | upper requirement | none | must | - | `O27 (fx_dynamic_action_dispatch / op5)` |
 | `O38 (fx_dynamic_action_dispatch / V5)` | boolean | 8 bits | upper requirement | none | must | - | `O28 (fx_dynamic_action_dispatch / op6)` |
+| `O3 (fx_action_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_action_A / op2)` |
+| `O14 (fx_action_C / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O10 (fx_action_C / op2)` |
+| `O15 (fx_action_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (fx_action_C / op4)` |
 | `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O25 (fx_dynamic_action_dispatch / op3)` |
 | `O36 (fx_dynamic_action_dispatch / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O26 (fx_dynamic_action_dispatch / op4)` |
 | `O39 (fx_dynamic_action_dispatch / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v4[unique:slot1:4] == const:3:4)` | `O32 (fx_dynamic_action_dispatch / op10)` |

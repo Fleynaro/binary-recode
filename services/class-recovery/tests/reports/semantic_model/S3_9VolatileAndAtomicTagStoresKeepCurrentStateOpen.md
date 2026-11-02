@@ -7,7 +7,7 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v24-8d7ef98b0d43ec2b92cc6b9474dbd8c1c543c80741e79a8630282a9c571c6c32` |
+| Model identity | `psm-model-sha256-v24-4081c31aadf24529ade4cf79672b2e7afb2bd3795d19da70cfcd5e7ab1d72f40` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -290,17 +290,17 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O21 (atomic_tag_store / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O9 (atomic_tag_store / op10)` |
 | `O20 (atomic_tag_store / V6)` | integer | 32 bits | upper requirement | none | must | - | `O9 (atomic_tag_store / op10)` |
 | `O21 (atomic_tag_store / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O10 (atomic_tag_store / op11)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
-| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
-| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
-| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
 | `O50 (volatile_tag_store / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O35 (volatile_tag_store / op3)` |
 | `O49 (volatile_tag_store / V2)` | integer | 32 bits | upper requirement | none | must | - | `O35 (volatile_tag_store / op3)` |
 | `O50 (volatile_tag_store / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O36 (volatile_tag_store / op4)` |
 | `O54 (volatile_tag_store / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O42 (volatile_tag_store / op10)` |
 | `O53 (volatile_tag_store / V6)` | integer | 32 bits | upper requirement | none | must | - | `O42 (volatile_tag_store / op10)` |
 | `O54 (volatile_tag_store / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O43 (volatile_tag_store / op11)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (atomic_tag_store / op2)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O5 (atomic_tag_store / op6)` |
+| `O18 (atomic_tag_store / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O7 (atomic_tag_store / op8)` |
+| `O15 (atomic_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O8 (atomic_tag_store / op9)` |
+| `O22 (atomic_tag_store / V8)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v2[unique:slot1:4] == const:1:4) && value:v6[unique:slot5:4] == const:2:4)` | `O13 (atomic_tag_store / op14)` |
 | `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O34 (volatile_tag_store / op2)` |
 | `O48 (volatile_tag_store / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O38 (volatile_tag_store / op6)` |
 | `O51 (volatile_tag_store / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O40 (volatile_tag_store / op8)` |

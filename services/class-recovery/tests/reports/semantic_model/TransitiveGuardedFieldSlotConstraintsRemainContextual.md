@@ -7,7 +7,7 @@ One guarded writer reaches a field reader through an unguarded relay. The field-
 | Item | Value |
 |---|---|
 | Program identity | `guarded-two-hop-field-slot-v1` |
-| Model identity | `psm-model-sha256-v24-b22442fe320c9d0b18fff76671ff9b0b4370a0060cda6a8ab7fa873ee974b075` |
+| Model identity | `psm-model-sha256-v24-773e863e613842689653e1893acc24568c377def77639b3c2f195e3ed00c52ce` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -273,14 +273,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O38 (guarded_transitive_field_writer / V8)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (guarded_transitive_field_writer / op10)` |
 | `O37 (guarded_transitive_field_writer / V7)` | data pointer | 64 bits | lower alternative | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (guarded_transitive_field_writer / op10)` |
 | `O37 (guarded_transitive_field_writer / V7)` | data pointer | 64 bits | upper requirement | none | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (guarded_transitive_field_writer / op10)` |
-| `O4 (field_slot_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (field_slot_relay / op2)` |
-| `O9 (field_slot_relay / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (field_slot_relay / op3)` |
-| `O14 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (shared_guard_projection_callee / op2)` |
 | `O33 (guarded_transitive_field_writer / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O21 (guarded_transitive_field_writer / op3)` |
 | `O32 (guarded_transitive_field_writer / V2)` | integer | 32 bits | upper requirement | none | must | - | `O21 (guarded_transitive_field_writer / op3)` |
 | `O33 (guarded_transitive_field_writer / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O22 (guarded_transitive_field_writer / op4)` |
 | `O36 (guarded_transitive_field_writer / V6)` | floating point | 32 bits | lower alternative | none | must | - | `O26 (guarded_transitive_field_writer / op8)` |
 | `O35 (guarded_transitive_field_writer / V5)` | floating point | 32 bits | upper requirement | none | must | - | `O26 (guarded_transitive_field_writer / op8)` |
+| `O4 (field_slot_relay / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (field_slot_relay / op2)` |
+| `O9 (field_slot_relay / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O2 (field_slot_relay / op3)` |
+| `O14 (shared_guard_projection_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O12 (shared_guard_projection_callee / op2)` |
 | `O31 (guarded_transitive_field_writer / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O20 (guarded_transitive_field_writer / op2)` |
 | `O34 (guarded_transitive_field_writer / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O25 (guarded_transitive_field_writer / op7)` |
 | `O37 (guarded_transitive_field_writer / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C3 / `(true && value:v2[unique:slot1:4] == const:1:4)` | `O28 (guarded_transitive_field_writer / op10)` |

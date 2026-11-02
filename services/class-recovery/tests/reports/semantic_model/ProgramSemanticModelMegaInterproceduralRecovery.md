@@ -7,7 +7,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v24-146af770d1e35452bdddca7ce692eedcd055657e867964eb750d62120f2c56ae` |
+| Model identity | `psm-model-sha256-v24-7e3108380a61d2fc91b23d5894087355f7d4982a8f93930fe834656bccaf0443` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 18 |
 | Global DFG machine-data epoch | 0 |
@@ -1268,21 +1268,48 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O335 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
 | `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | lower alternative | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
 | `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | none | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
-| `O5 (psm_unknown_guard_caller / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (psm_unknown_guard_caller / op2)` |
-| `O13 (psm_stack_pointer_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | - | `O8 (psm_stack_pointer_callee / op2)` |
-| `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
-| `O28 (psm_shared_object_relay / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O24 (psm_shared_object_relay / op2)` |
 | `O43 (psm_vehicle_relay_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O32 (psm_vehicle_relay_guarded_caller / op3)` |
 | `O42 (psm_vehicle_relay_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O32 (psm_vehicle_relay_guarded_caller / op3)` |
 | `O43 (psm_vehicle_relay_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O33 (psm_vehicle_relay_guarded_caller / op4)` |
 | `O46 (psm_vehicle_relay_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O38 (psm_vehicle_relay_guarded_caller / op9)` |
 | `O45 (psm_vehicle_relay_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O38 (psm_vehicle_relay_guarded_caller / op9)` |
-| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
-| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
-| `O53 (psm_vehicle_relay_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
 | `O65 (psm_recursive_A / V3)` | boolean | 8 bits | lower alternative | none | must | - | `O57 (psm_recursive_A / op3)` |
 | `O64 (psm_recursive_A / V2)` | integer | 32 bits | upper requirement | none | must | - | `O57 (psm_recursive_A / op3)` |
 | `O65 (psm_recursive_A / V3)` | boolean | 8 bits | upper requirement | none | must | - | `O58 (psm_recursive_A / op4)` |
+| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
+| `O131 (psm_weapon_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
+| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O122 (psm_weapon_guarded_caller / op4)` |
+| `O135 (psm_weapon_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
+| `O134 (psm_weapon_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
+| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
+| `O156 (psm_ped_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
+| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O147 (psm_ped_guarded_caller / op4)` |
+| `O160 (psm_ped_guarded_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
+| `O159 (psm_ped_guarded_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
+| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
+| `O195 (psm_ped_adjusted_relay_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
+| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O186 (psm_ped_adjusted_relay_caller / op4)` |
+| `O199 (psm_ped_adjusted_relay_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
+| `O198 (psm_ped_adjusted_relay_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
+| `O275 (psm_packed_lane_transform / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
+| `O274 (psm_packed_lane_transform / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
+| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
+| `O312 (psm_vehicle_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
+| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O303 (psm_vehicle_guarded_caller / op4)` |
+| `O316 (psm_vehicle_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
+| `O315 (psm_vehicle_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
+| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
+| `O337 (psm_tool_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
+| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O328 (psm_tool_guarded_caller / op4)` |
+| `O341 (psm_tool_guarded_caller / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
+| `O340 (psm_tool_guarded_caller / V6)` | floating point | 32 bits | upper requirement | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
+| `O5 (psm_unknown_guard_caller / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (psm_unknown_guard_caller / op2)` |
+| `O13 (psm_stack_pointer_callee / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | - | `O8 (psm_stack_pointer_callee / op2)` |
+| `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
+| `O28 (psm_shared_object_relay / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O24 (psm_shared_object_relay / op2)` |
+| `O41 (psm_vehicle_relay_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O31 (psm_vehicle_relay_guarded_caller / op2)` |
+| `O44 (psm_vehicle_relay_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O37 (psm_vehicle_relay_guarded_caller / op8)` |
+| `O53 (psm_vehicle_relay_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (psm_vehicle_relay_guarded_caller / op6)` |
 | `O63 (psm_recursive_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O56 (psm_recursive_A / op2)` |
 | `O72 (psm_recursive_A / V10)` | code pointer | unspecified | upper requirement | none | must | - | `O59 (psm_recursive_A / op5)` |
 | `O82 (psm_shared_device_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C4 / `true` | `O75 (psm_shared_device_reader / op2)` |
@@ -1291,29 +1318,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O103 (psm_adjusted_object_relay / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O97 (psm_adjusted_object_relay / op3)` |
 | `O111 (psm_recursive_C / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `true` | `O106 (psm_recursive_C / op2)` |
 | `O117 (psm_recursive_C / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O107 (psm_recursive_C / op3)` |
-| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
-| `O131 (psm_weapon_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O121 (psm_weapon_guarded_caller / op3)` |
-| `O132 (psm_weapon_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O122 (psm_weapon_guarded_caller / op4)` |
-| `O135 (psm_weapon_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
-| `O134 (psm_weapon_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O127 (psm_weapon_guarded_caller / op9)` |
 | `O130 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `true` | `O120 (psm_weapon_guarded_caller / op2)` |
 | `O133 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O126 (psm_weapon_guarded_caller / op8)` |
 | `O142 (psm_weapon_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O124 (psm_weapon_guarded_caller / op6)` |
-| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
-| `O156 (psm_ped_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O146 (psm_ped_guarded_caller / op3)` |
-| `O157 (psm_ped_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O147 (psm_ped_guarded_caller / op4)` |
-| `O160 (psm_ped_guarded_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
-| `O159 (psm_ped_guarded_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O152 (psm_ped_guarded_caller / op9)` |
 | `O155 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `true` | `O145 (psm_ped_guarded_caller / op2)` |
 | `O158 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_ped_guarded_caller / op8)` |
 | `O167 (psm_ped_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O149 (psm_ped_guarded_caller / op6)` |
 | `O176 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C10 / `true` | `O172 (psm_stack_pointer_caller / op3)` |
 | `O181 (psm_stack_pointer_caller / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O173 (psm_stack_pointer_caller / op4)` |
-| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
-| `O195 (psm_ped_adjusted_relay_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O185 (psm_ped_adjusted_relay_caller / op3)` |
-| `O196 (psm_ped_adjusted_relay_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O186 (psm_ped_adjusted_relay_caller / op4)` |
-| `O199 (psm_ped_adjusted_relay_caller / V7)` | integer | 32 bits | lower alternative | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
-| `O198 (psm_ped_adjusted_relay_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O191 (psm_ped_adjusted_relay_caller / op9)` |
 | `O194 (psm_ped_adjusted_relay_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C11 / `true` | `O184 (psm_ped_adjusted_relay_caller / op2)` |
 | `O197 (psm_ped_adjusted_relay_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O190 (psm_ped_adjusted_relay_caller / op8)` |
 | `O206 (psm_ped_adjusted_relay_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O188 (psm_ped_adjusted_relay_caller / op6)` |
@@ -1324,25 +1336,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O235 (psm_shared_object_reader / V12)` | data pointer | 64 bits | upper requirement | read pointee | must | C13 / `true` | `O221 (psm_shared_object_reader / op13)` |
 | `O255 (psm_recursive_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C14 / `true` | `O250 (psm_recursive_B / op2)` |
 | `O261 (psm_recursive_B / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O251 (psm_recursive_B / op3)` |
-| `O275 (psm_packed_lane_transform / V4)` | floating point | 32 bits | lower alternative | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
-| `O274 (psm_packed_lane_transform / V3)` | floating point | 32 bits | upper requirement | none | must | - | `O266 (psm_packed_lane_transform / op4)` |
 | `O272 (psm_packed_lane_transform / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C15 / `true` | `O264 (psm_packed_lane_transform / op2)` |
 | `O277 (psm_packed_lane_transform / V6)` | data pointer | 64 bits | upper requirement | write pointee | must | C15 / `true` | `O269 (psm_packed_lane_transform / op7)` |
 | `O292 (psm_standalone_configuration / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C16 / `true` | `O288 (psm_standalone_configuration / op2)` |
 | `O294 (psm_standalone_configuration / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C16 / `true` | `O290 (psm_standalone_configuration / op4)` |
-| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
-| `O312 (psm_vehicle_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O302 (psm_vehicle_guarded_caller / op3)` |
-| `O313 (psm_vehicle_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O303 (psm_vehicle_guarded_caller / op4)` |
-| `O316 (psm_vehicle_guarded_caller / V7)` | integer | 64 bits | lower alternative | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
-| `O315 (psm_vehicle_guarded_caller / V6)` | integer | 64 bits | upper requirement | none | must | - | `O308 (psm_vehicle_guarded_caller / op9)` |
 | `O311 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C17 / `true` | `O301 (psm_vehicle_guarded_caller / op2)` |
 | `O314 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C18 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O307 (psm_vehicle_guarded_caller / op8)` |
 | `O323 (psm_vehicle_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O305 (psm_vehicle_guarded_caller / op6)` |
-| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
-| `O337 (psm_tool_guarded_caller / V3)` | integer | 32 bits | upper requirement | none | must | - | `O327 (psm_tool_guarded_caller / op3)` |
-| `O338 (psm_tool_guarded_caller / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O328 (psm_tool_guarded_caller / op4)` |
-| `O341 (psm_tool_guarded_caller / V7)` | floating point | 32 bits | lower alternative | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
-| `O340 (psm_tool_guarded_caller / V6)` | floating point | 32 bits | upper requirement | none | must | - | `O333 (psm_tool_guarded_caller / op9)` |
 | `O336 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C19 / `true` | `O326 (psm_tool_guarded_caller / op2)` |
 | `O339 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C20 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O332 (psm_tool_guarded_caller / op8)` |
 | `O348 (psm_tool_guarded_caller / V14)` | code pointer | unspecified | upper requirement | none | must | - | `O330 (psm_tool_guarded_caller / op6)` |

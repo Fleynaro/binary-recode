@@ -7,7 +7,7 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v24-adadf4bb2ded8e038145a9dc6602d30b15ff3adfb2e07934278e6aeb415c8dfa` |
+| Model identity | `psm-model-sha256-v24-7ebf8de3847bc69217d5ac26eb826da9713e0902eeded3067446a9cdeb1d3784` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -512,12 +512,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O48 (image_method_A / V4)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
 | `O45 (image_method_A / V1)` | data pointer | 64 bits | lower alternative | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
 | `O45 (image_method_A / V1)` | data pointer | 64 bits | upper requirement | none | must | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O35 (image_method_B / V3)` | integer | 64 bits | lower alternative | none | must | - | `O30 (image_method_B / op3)` |
+| `O34 (image_method_B / V2)` | integer | 32 bits | upper requirement | none | must | - | `O30 (image_method_B / op3)` |
 | `O7 (image_callsite_A / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (image_callsite_A / op3)` |
 | `O8 (image_callsite_A / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (image_callsite_A / op5)` |
 | `O21 (image_callsite_B / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O16 (image_callsite_B / op3)` |
 | `O22 (image_callsite_B / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O18 (image_callsite_B / op5)` |
-| `O35 (image_method_B / V3)` | integer | 64 bits | lower alternative | none | must | - | `O30 (image_method_B / op3)` |
-| `O34 (image_method_B / V2)` | integer | 32 bits | upper requirement | none | must | - | `O30 (image_method_B / op3)` |
 | `O33 (image_method_B / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O29 (image_method_B / op2)` |
 | `O45 (image_method_A / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O42 (image_method_A / op2)` |
 | `O23 (image_callsite_B / V4)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O18 (image_callsite_B / op5)` |

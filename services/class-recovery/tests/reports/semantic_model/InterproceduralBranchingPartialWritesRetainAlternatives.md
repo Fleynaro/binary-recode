@@ -7,7 +7,7 @@ The caller stores `0x11223344`, then invokes a callee that writes `0x88` to byte
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-branch-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v24-afb06ad66751c6980881c5b7a22edc485d68abb8e4fe027ce82996fc8dadd090` |
+| Model identity | `psm-model-sha256-v24-962baa621a55f6672d7758948a753565e6e22976664251121048f5782cd1df44` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -249,12 +249,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O39 (branching_partial_memory_writer / V7)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O30 (branching_partial_memory_writer / op7)` |
 | `O35 (branching_partial_memory_writer / V3)` | data pointer | 64 bits | lower alternative | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O30 (branching_partial_memory_writer / op7)` |
 | `O35 (branching_partial_memory_writer / V3)` | data pointer | 64 bits | upper requirement | none | must | C2 / `(true && register:16:8 != const:0:8)` | `O30 (branching_partial_memory_writer / op7)` |
-| `O11 (branching_partial_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (branching_partial_memory_reader / op3)` |
-| `O13 (branching_partial_memory_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (branching_partial_memory_reader / op7)` |
-| `O21 (branching_partial_memory_reader / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (branching_partial_memory_reader / op5)` |
 | `O33 (branching_partial_memory_writer / V1)` | boolean | 8 bits | lower alternative | none | must | - | `O24 (branching_partial_memory_writer / op1)` |
 | `O36 (branching_partial_memory_writer / V4)` | integer | 64 bits | upper requirement | none | must | - | `O24 (branching_partial_memory_writer / op1)` |
 | `O33 (branching_partial_memory_writer / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O25 (branching_partial_memory_writer / op2)` |
+| `O11 (branching_partial_memory_reader / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (branching_partial_memory_reader / op3)` |
+| `O13 (branching_partial_memory_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O6 (branching_partial_memory_reader / op7)` |
+| `O21 (branching_partial_memory_reader / V13)` | code pointer | unspecified | upper requirement | none | must | - | `O4 (branching_partial_memory_reader / op5)` |
 | `O34 (branching_partial_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && register:16:8 == const:0:8)` | `O27 (branching_partial_memory_writer / op4)` |
 | `O35 (branching_partial_memory_writer / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `(true && register:16:8 != const:0:8)` | `O30 (branching_partial_memory_writer / op7)` |
 | `O10 (branching_partial_memory_reader / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-04740eed8906cc62f1afb10ca23ef817e32c3b0bf2ccd72f2d1c96ffca503aa8,op=5) && (true)` | `O4 (branching_partial_memory_reader / op5)` |

@@ -7,7 +7,7 @@ Two separate helpers access the same exact unguarded field through one caller-ow
 | Item | Value |
 |---|---|
 | Program identity | `shared-cross-function-field-type-v1` |
-| Model identity | `psm-model-sha256-v24-a5067bba985de07dec85c7660a33b69bb82f8f8d32945e3d72bbc31253cd79f2` |
+| Model identity | `psm-model-sha256-v24-530fa5c7249fe1c1eb4e007ac75fadac2f4e3f3bc2483546f6645dc853a716e1` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -248,11 +248,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O34 (read_shared_float_field / V5)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
 | `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
 | `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | none | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
+| `O32 (read_shared_float_field / V3)` | floating point | 32 bits | lower alternative | none | must | - | `O27 (read_shared_float_field / op3)` |
+| `O31 (read_shared_float_field / V2)` | floating point | 32 bits | upper requirement | none | must | - | `O27 (read_shared_float_field / op3)` |
 | `O3 (write_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (write_shared_float_field / op2)` |
 | `O21 (use_shared_float_field / V6)` | code pointer | unspecified | upper requirement | none | must | - | `O11 (use_shared_float_field / op3)` |
 | `O23 (use_shared_float_field / V8)` | code pointer | unspecified | upper requirement | none | must | - | `O14 (use_shared_float_field / op6)` |
-| `O32 (read_shared_float_field / V3)` | floating point | 32 bits | lower alternative | none | must | - | `O27 (read_shared_float_field / op3)` |
-| `O31 (read_shared_float_field / V2)` | floating point | 32 bits | upper requirement | none | must | - | `O27 (read_shared_float_field / op3)` |
 | `O30 (read_shared_float_field / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O26 (read_shared_float_field / op2)` |
 | `O18 (use_shared_float_field / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=6) && (true)` | `O14 (use_shared_float_field / op6)` |
 | `O17 (use_shared_float_field / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-ab4681aa8f56d6eb4c4646b7d81cce399b147b732f521c6b2337076fa286a4c9,op=3) && (true)` | `O11 (use_shared_float_field / op3)` |

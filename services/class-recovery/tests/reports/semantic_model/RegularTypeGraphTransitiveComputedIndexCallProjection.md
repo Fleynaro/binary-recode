@@ -7,7 +7,7 @@ A relay widens its 16-bit index and computes `index + 1` before calling a leaf t
 | Item | Value |
 |---|---|
 | Program identity | `transitive-computed-index-call-projection-v1` |
-| Model identity | `psm-model-sha256-v24-df51278981e073bf5bce8cf4b0efe8ff5ba439acbb894b80018809330d11f334` |
+| Model identity | `psm-model-sha256-v24-e624d2d7b1bbdc87b1a628c177797c9920c645c2a74bb17abd8324127cc5e5f5` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -260,10 +260,10 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O25 (transitive_affine_index_caller / op2)` |
 | `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
 | `O19 (affine_scalar_index_field_reader / V4)` | data pointer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
-| `O33 (transitive_affine_index_caller / V4)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
 | `O7 (transitive_affine_index_relay / V3)` | integer | 32 bits | lower alternative | none | must | - | `O2 (transitive_affine_index_relay / op3)` |
-| `O32 (transitive_affine_index_caller / V3)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O27 (transitive_affine_index_caller / op4)` |
+| `O33 (transitive_affine_index_caller / V4)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O28 (transitive_affine_index_caller / op5)` |
 | `O20 (affine_scalar_index_field_reader / V5)` | integer | 32 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-5819d1b376cb02268ad5f19470b423eb5a09a670e16d69dacd32953eae026f57,op=4) && (true)` | `O3 (transitive_affine_index_relay / op4)` |
+| `O32 (transitive_affine_index_caller / V3)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O27 (transitive_affine_index_caller / op4)` |
 | `O37 (transitive_affine_index_caller / V8)` | integer | 16 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O26 (transitive_affine_index_caller / op3)` |
 | `O30 (transitive_affine_index_caller / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |
 | `O34 (transitive_affine_index_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-be053ccbc11d0726e87f6d2ce85f8ed85fa19371076da55428e66ff7489e3950,op=5) && (true)` | `O24 (transitive_affine_index_caller / op1)` |

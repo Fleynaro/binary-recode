@@ -7,7 +7,7 @@ The same two-byte packed reader is analyzed once with explicit big-endian metada
 | Item | Value |
 |---|---|
 | Program identity | `packed-endian-projection-v1` |
-| Model identity | `psm-model-sha256-v24-e943a3a512353911402772cf51d06acaca3d84fa6b1d16c0c0299c34cb3be95b` |
+| Model identity | `psm-model-sha256-v24-ba53b79852046d858be08c79ffe3426ad307d4a6402775fc49f047c86825bb38` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -226,7 +226,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (big_endian_packed_reader / V4)` | integer | 8 bits | upper requirement | none | must | - | `O7 (big_endian_packed_reader / op8)` |
 | `O19 (big_endian_packed_reader / V9)` | integer | 16 bits | lower alternative | none | must | - | `O8 (big_endian_packed_reader / op9)` |
 | `O16 (big_endian_packed_reader / V6)` | integer | 16 bits | upper requirement | none | must | - | `O8 (big_endian_packed_reader / op9)` |
-| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
 | `O44 (unknown_endian_packed_reader / V5)` | integer | 16 bits | lower alternative | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
 | `O41 (unknown_endian_packed_reader / V2)` | integer | 16 bits | upper requirement | none | must | - | `O33 (unknown_endian_packed_reader / op5)` |
 | `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | lower alternative | none | must | - | `O34 (unknown_endian_packed_reader / op6)` |
@@ -237,6 +236,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O43 (unknown_endian_packed_reader / V4)` | integer | 8 bits | upper requirement | none | must | - | `O36 (unknown_endian_packed_reader / op8)` |
 | `O48 (unknown_endian_packed_reader / V9)` | integer | 16 bits | lower alternative | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
 | `O45 (unknown_endian_packed_reader / V6)` | integer | 16 bits | upper requirement | none | must | - | `O37 (unknown_endian_packed_reader / op9)` |
+| `O11 (big_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
 | `O40 (unknown_endian_packed_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |
 | `O21 (big_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_packed_reader / op2)` |
 | `O50 (unknown_endian_packed_reader / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O30 (unknown_endian_packed_reader / op2)` |

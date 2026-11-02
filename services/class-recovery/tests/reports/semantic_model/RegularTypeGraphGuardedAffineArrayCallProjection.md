@@ -7,7 +7,7 @@ The caller guards and writes element i, then invokes one helper with i and anoth
 | Item | Value |
 |---|---|
 | Program identity | `guarded-affine-array-call-projection-v1` |
-| Model identity | `psm-model-sha256-v24-ebd733387b6f35416b013e4c239bb88a8830c8ee47e5b3b00a535ff1c99bf431` |
+| Model identity | `psm-model-sha256-v24-bcc7c7b14096729e7e467621f5c689e03f983a5ded42884423d3fb4c5103563f` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -258,13 +258,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O21 (guarded_affine_array_projection_caller / V7)` | boolean | 8 bits | lower alternative | none | must | - | `O5 (guarded_affine_array_projection_caller / op6)` |
 | `O20 (guarded_affine_array_projection_caller / V6)` | integer | 32 bits | upper requirement | none | must | - | `O5 (guarded_affine_array_projection_caller / op6)` |
 | `O21 (guarded_affine_array_projection_caller / V7)` | boolean | 8 bits | upper requirement | none | must | - | `O6 (guarded_affine_array_projection_caller / op7)` |
+| `O49 (guarded_affine_array_payload_reader / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (guarded_affine_array_payload_reader / op4)` |
+| `O48 (guarded_affine_array_payload_reader / V3)` | integer | 32 bits | upper requirement | none | must | - | `O40 (guarded_affine_array_payload_reader / op4)` |
+| `O49 (guarded_affine_array_payload_reader / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (guarded_affine_array_payload_reader / op5)` |
 | `O19 (guarded_affine_array_projection_caller / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O4 (guarded_affine_array_projection_caller / op5)` |
 | `O22 (guarded_affine_array_projection_caller / V8)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && value:v6[unique:slot3:4] == const:1:4)` | `O9 (guarded_affine_array_projection_caller / op10)` |
 | `O36 (guarded_affine_array_projection_caller / V22)` | code pointer | unspecified | upper requirement | none | must | - | `O10 (guarded_affine_array_projection_caller / op11)` |
 | `O36 (guarded_affine_array_projection_caller / V22)` | code pointer | unspecified | upper requirement | none | must | - | `O13 (guarded_affine_array_projection_caller / op14)` |
-| `O49 (guarded_affine_array_payload_reader / V4)` | boolean | 8 bits | lower alternative | none | must | - | `O40 (guarded_affine_array_payload_reader / op4)` |
-| `O48 (guarded_affine_array_payload_reader / V3)` | integer | 32 bits | upper requirement | none | must | - | `O40 (guarded_affine_array_payload_reader / op4)` |
-| `O49 (guarded_affine_array_payload_reader / V4)` | boolean | 8 bits | upper requirement | none | must | - | `O41 (guarded_affine_array_payload_reader / op5)` |
 | `O47 (guarded_affine_array_payload_reader / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O39 (guarded_affine_array_payload_reader / op3)` |
 | `O50 (guarded_affine_array_payload_reader / V5)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `(true && value:v3[unique:slot2:4] == const:1:4)` | `O44 (guarded_affine_array_payload_reader / op8)` |
 | `O16 (guarded_affine_array_projection_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (guarded_affine_array_projection_caller / op1)` |

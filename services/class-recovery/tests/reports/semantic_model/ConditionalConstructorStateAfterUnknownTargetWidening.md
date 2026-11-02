@@ -7,7 +7,7 @@ A separate CALLIND caller uses an unconstrained incoming target after the same c
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-open-target-state-v1` |
-| Model identity | `psm-model-sha256-v24-b0d98428a324e1164631826db1f59e8a0a6bc5186c511ea366cbf1a33d4084bc` |
+| Model identity | `psm-model-sha256-v24-31112ee4b66d7a4a25512cdd9f0a23003ac0e1245f24bb888e269eec2a9721eb` |
 | Rule set | `program-semantic-model.rules.v45` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -471,6 +471,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O36 (conditional_constructor_unknown_caller / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O12 (conditional_constructor_unknown_caller / op13)` |
 | `O34 (conditional_constructor_unknown_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O12 (conditional_constructor_unknown_caller / op13)` |
 | `O36 (conditional_constructor_unknown_caller / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O13 (conditional_constructor_unknown_caller / op14)` |
+| `O118 (conditional_constructor_direct_caller / V23)` | boolean | 8 bits | upper requirement | none | must | - | `O71 (conditional_constructor_direct_caller / op4)` |
+| `O103 (conditional_constructor_direct_caller / V8)` | boolean | 8 bits | lower alternative | none | must | - | `O78 (conditional_constructor_direct_caller / op11)` |
+| `O102 (conditional_constructor_direct_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O78 (conditional_constructor_direct_caller / op11)` |
+| `O103 (conditional_constructor_direct_caller / V8)` | boolean | 8 bits | upper requirement | none | must | - | `O79 (conditional_constructor_direct_caller / op12)` |
+| `O104 (conditional_constructor_direct_caller / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O80 (conditional_constructor_direct_caller / op13)` |
+| `O102 (conditional_constructor_direct_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O80 (conditional_constructor_direct_caller / op13)` |
+| `O104 (conditional_constructor_direct_caller / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O81 (conditional_constructor_direct_caller / op14)` |
 | `O31 (conditional_constructor_unknown_caller / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O2 (conditional_constructor_unknown_caller / op3)` |
 | `O32 (conditional_constructor_unknown_caller / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `(true && register:144:1 != 0)` | `O6 (conditional_constructor_unknown_caller / op7)` |
 | `O33 (conditional_constructor_unknown_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0))` | `O9 (conditional_constructor_unknown_caller / op10)` |
@@ -479,13 +486,6 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O43 (conditional_constructor_unknown_caller / V16)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(((((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] != const:1:4) && value:v7[register:16:4] == const:2:4) &#124;&#124; (((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0)) && value:v7[register:16:4] == const:1:4))` | `O26 (conditional_constructor_unknown_caller / op27)` |
 | `O57 (conditional_constructor_unknown_caller / V30)` | code pointer | unspecified | upper requirement | none | must | - | `O16 (conditional_constructor_unknown_caller / op17)` |
 | `O57 (conditional_constructor_unknown_caller / V30)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (conditional_constructor_unknown_caller / op22)` |
-| `O118 (conditional_constructor_direct_caller / V23)` | boolean | 8 bits | upper requirement | none | must | - | `O71 (conditional_constructor_direct_caller / op4)` |
-| `O103 (conditional_constructor_direct_caller / V8)` | boolean | 8 bits | lower alternative | none | must | - | `O78 (conditional_constructor_direct_caller / op11)` |
-| `O102 (conditional_constructor_direct_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O78 (conditional_constructor_direct_caller / op11)` |
-| `O103 (conditional_constructor_direct_caller / V8)` | boolean | 8 bits | upper requirement | none | must | - | `O79 (conditional_constructor_direct_caller / op12)` |
-| `O104 (conditional_constructor_direct_caller / V9)` | boolean | 8 bits | lower alternative | none | must | - | `O80 (conditional_constructor_direct_caller / op13)` |
-| `O102 (conditional_constructor_direct_caller / V7)` | integer | 32 bits | upper requirement | none | must | - | `O80 (conditional_constructor_direct_caller / op13)` |
-| `O104 (conditional_constructor_direct_caller / V9)` | boolean | 8 bits | upper requirement | none | must | - | `O81 (conditional_constructor_direct_caller / op14)` |
 | `O99 (conditional_constructor_direct_caller / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C6 / `true` | `O70 (conditional_constructor_direct_caller / op3)` |
 | `O100 (conditional_constructor_direct_caller / V5)` | data pointer | 64 bits | upper requirement | write pointee | must | C7 / `(true && register:144:1 != 0)` | `O74 (conditional_constructor_direct_caller / op7)` |
 | `O101 (conditional_constructor_direct_caller / V6)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `((true && register:144:1 != 0) &#124;&#124; (true && register:144:1 == 0))` | `O77 (conditional_constructor_direct_caller / op10)` |

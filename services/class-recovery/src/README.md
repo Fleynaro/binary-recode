@@ -660,8 +660,8 @@ not themselves the semantic evidence or the authority for a recovered type.
   `page_back_global_storage_identities`, `page_back_observed_layout_shape_rows`,
   `page_back_observed_layout_shape_payloads`, `page_back_object_group_rows`,
   `page_back_object_group_memberships`, `page_back_object_group_origin_text`, `page_back_virtual_table_metadata`,
-  `page_back_virtual_table_metadata_text`, `page_back_implicit_entry_ports`, `page_back_function_manifests`, and
-  `page_back_program_data_manifest` policies place their
+  `page_back_virtual_table_metadata_text`, `page_back_implicit_entry_ports`, `page_back_external_effect_contracts`,
+  `page_back_function_manifests`, and `page_back_program_data_manifest` policies place their
   selected rows and numeric packed/proof payloads in one temporary
   fact-page file once spill starts. CFG-edge identities page their stable-anchor and canonical-identity text with
   their rows; page-backed identity views copy only the selected strings so cache eviction cannot invalidate them.
@@ -747,6 +747,15 @@ not themselves the semantic evidence or the authority for a recovered type.
   independent default-on page policy as the twenty-third selected family; exact register/stack slices survive cache
   eviction while the small deduplicated address-space dictionary remains generation-owned. P10 adds object-group
   origin address-space descriptors/text under an independent switch; returned origins own the selected name.
+  Trusted external lifetime and no-write summaries use `SemanticExternalEffectContractTable`: each family has
+  fixed-width contract rows and one compact UTF-8 arena, and both segments use the default-on shared page cache.
+  Checked owning reads copy only the selected contract strings, while JSON/CBOR snapshots retain their existing
+  contract shape. The lifetime and no-write summaries expose separate counts, payload, and page-backed byte metrics,
+  bringing the explicitly counted page-backed row families to twenty-five. Build validation sorts one non-owning
+  ordinal directory per family to check unique IDs and exact targets; the same directories power binary-search target
+  lookup and canonical row handoff, avoiding copied owning contract strings and map/set tree nodes. The no-write
+  directory is released after row insertion, while lifetime ordinals remain until per-operation epoch assignment has
+  made its final exact-target lookup. Both release points report their retained/released capacity and last consumer.
   The observed-layout flat slots, memberships, packed mappings, strides, and type kinds remain mapped so returned
   spans and strings keep stable storage;
   broader whole-model residency gates remain open.
