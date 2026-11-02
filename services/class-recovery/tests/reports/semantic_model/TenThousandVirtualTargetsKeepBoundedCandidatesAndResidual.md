@@ -7,8 +7,8 @@ One indirect dispatcher receives 10,000 installed virtual-target candidates plus
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-virtual-targets-v1` |
-| Model identity | `psm-model-sha256-v24-abafc3f4c5e4c260180d70bc7675cec236cee8082a889b0d3e2b4326f4dfb07a` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-5a8bbe54c0fc4c1a05c555f663463988340b53386cb7441e2fd1faa6b395c3f8` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

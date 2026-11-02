@@ -7,8 +7,8 @@ Two independent reader bodies are replaced in opposite orders. One replacement r
 | Item | Value |
 |---|---|
 | Program identity | `independent-mutation-order-v1` |
-| Model identity | `psm-model-sha256-v24-19c59bab130c7da241fe042315221f1aada9e1771380711eb45d1af5aa6959d9` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-b47d4453da3a00200743ddccecd11201ed3ae40b0f9ee632500deecac9ed389e` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ One outside caller grounds a receiver at the head of a 2,000-function recursive 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l5-recursive-support-v1` |
-| Model identity | `psm-model-sha256-v24-c7b6895c6b85c1833e0011720f18613e23997eeef407ce48bbd0935017d6e50a` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-037ce63541a047d8f8f4bfdc24f47435a76c75e7d38b9b494d71c4967329425e` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

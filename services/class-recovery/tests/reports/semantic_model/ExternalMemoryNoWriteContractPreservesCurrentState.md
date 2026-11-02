@@ -7,8 +7,8 @@ A function stores 0x5a6b7c8d to receiver field +0x10, calls an unavailable exact
 | Item | Value |
 |---|---|
 | Program identity | `external-memory-no-write-model-v1` |
-| Model identity | `psm-model-sha256-v24-89e8c2487897a113d23457de57c403ebda768d745a229fedad09537f585e88f7` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-ba2eb8716cf1a50e06e735f92bf0927e49c0003a30e7c1d100b6941cb1450122` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

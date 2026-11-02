@@ -142,10 +142,14 @@ not themselves the semantic evidence or the authority for a recovered type.
   reach a local value. Rule set v46 additionally normalizes only same-width `INT_ADD`/`INT_SUB` chains with one
   constant operand when comparing an equality/inequality guard against an ordinary bit-vector constant. The bounded
   chain is interpreted modulo its exact P-code width; each computed operation and source occurrence is retained as
-  MAY-relation provenance, and arithmetic results never join an exact-value group. Comparisons with masks, order
-  predicates, width-changing conversions, mapped-address constants, ambiguous inputs, cycles, and over-budget chains
-  remain opaque. Snapshots from v45 and older retain their historical compatibility interpretation, while new models
-  and reports identify the v46 guard semantics.
+  MAY-relation provenance, and arithmetic results never join an exact-value group. Rule set v47 adds a sufficient
+  no-wrap subset for unsigned ordered guards: `x + d <[=] c` rebases to `x <[=] c - d`, while `x - d >[=] c`
+  rebases to `x >[=] c + d`, only when the adjusted bound is representable. Ordinary unsigned scalar literals use
+  width-qualified numeric keys, so a rebased bound matches the same literal in the caller's guard. The opposite
+  directions and wrapped alternatives stay opaque. Operand masks, signed ordering, width-changing conversions,
+  mapped-address constants, ambiguous inputs, cycles, and over-budget chains remain unsupported. Snapshots from v46
+  and older retain their historical compatibility interpretation; new models and reports identify the v47 guard
+  semantics.
   `find_node_views` uses the same separation when reconstructing a caller-to-callee invocation route: when the route
   reaches an already indexed caller object root, incoming `address_expression` and `computed_dependency` relations
   tagged as address calculations explain how the pointer was formed, but are not competing pointer aliases. The route

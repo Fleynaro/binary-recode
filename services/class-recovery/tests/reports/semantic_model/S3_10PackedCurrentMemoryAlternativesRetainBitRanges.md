@@ -7,8 +7,8 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v24-0d124f446d0dfb2617a4eb3ab352fb2e7444894f2d5ed190b004a36ae6bbc1d1` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-5249c8ce0f8047719c7a1e8aea3af3a9f85a7624a68cdf0559a40a097a0b6eea` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

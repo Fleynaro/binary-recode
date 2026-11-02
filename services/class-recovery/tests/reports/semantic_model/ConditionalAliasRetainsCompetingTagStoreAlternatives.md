@@ -7,8 +7,8 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v24-590e33106c0e85e545977748c00f361e95eb9e19af6a5ac7388ff39634285127` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-8f0b3a7f7ba71772d2e6922165173d5bb7accf9dd809d8837e5aa6078ee81ee0` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

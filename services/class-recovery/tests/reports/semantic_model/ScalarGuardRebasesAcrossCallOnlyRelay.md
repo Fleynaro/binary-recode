@@ -7,8 +7,8 @@ A guarded reader requires both an object discriminator and a scalar ABI selector
 | Item | Value |
 |---|---|
 | Program identity | `scalar-guard-exact-call-rebase-v1` |
-| Model identity | `psm-model-sha256-v24-29a63c7a316d31d7dac600b02f6d62068633a47f0ef09ac49a472f2a4244a561` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-18b4a9560e7a10baf486f4a5752a44d971a582301c725e569f28884c90a640e4` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

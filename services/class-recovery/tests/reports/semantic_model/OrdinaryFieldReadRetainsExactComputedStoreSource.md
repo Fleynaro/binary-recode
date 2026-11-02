@@ -7,8 +7,8 @@ Two mutually exclusive branches store different computed dwords to the same ordi
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-current-memory-source-v1` |
-| Model identity | `psm-model-sha256-v24-b6beb62d9d8eb1b8979b883f6f88f5507c6a20ad46b7d90a8851546557726840` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-04c8dfb3898ff2670fda633202d9749aebe52b7e13ea331bdc9c772924d027cf` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

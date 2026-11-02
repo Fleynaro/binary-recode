@@ -4115,12 +4115,17 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         "\"rule_set_version\":\"program-semantic-model.rules.v31\""};
     constexpr std::string_view latest_rules_marker_v43{
         "\"rule_set_version\":\"program-semantic-model.rules.v43\""};
+    constexpr std::string_view latest_rules_marker_v47{
+        "\"rule_set_version\":\"program-semantic-model.rules.v47\""};
     constexpr std::string_view latest_rules_marker_v46{
         "\"rule_set_version\":\"program-semantic-model.rules.v46\""};
     constexpr std::string_view latest_rules_marker_v45{
         "\"rule_set_version\":\"program-semantic-model.rules.v45\""};
     constexpr std::string_view latest_rules_marker_v44{
         "\"rule_set_version\":\"program-semantic-model.rules.v44\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v47); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v47.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v46\"");
     if (const auto rules_marker = snapshot.find(latest_rules_marker_v46); rules_marker != std::string::npos)
         snapshot.replace(rules_marker, latest_rules_marker_v46.size(),
                          "\"rule_set_version\":\"program-semantic-model.rules.v45\"");
@@ -5419,10 +5424,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v46\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v47\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v46\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v47\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -13872,10 +13877,10 @@ TEST(ClassRecoverySnapshotTest, RoundTripsRelationProofPremisesAndMigratesLegacy
         R"(\{[^{}]*"occurrences":(\[[0-9,]*\])[^{}]*\})"};
     legacy_v46 = std::regex_replace(legacy_v46, derivation_object, "$1");
     const auto current_rules_position_for_v46 =
-        legacy_v46.find("\"rule_set_version\":\"program-semantic-model.rules.v46\"");
+        legacy_v46.find("\"rule_set_version\":\"program-semantic-model.rules.v47\"");
     ASSERT_NE(current_rules_position_for_v46, std::string::npos);
     legacy_v46.replace(current_rules_position_for_v46,
-                       std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v46\""}.size(),
+                       std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v47\""}.size(),
                        "\"rule_set_version\":\"program-semantic-model.rules.v26\"");
     const auto current_schema_position_for_v46 = legacy_v46.find("\"schema\":48");
     ASSERT_NE(current_schema_position_for_v46, std::string::npos);

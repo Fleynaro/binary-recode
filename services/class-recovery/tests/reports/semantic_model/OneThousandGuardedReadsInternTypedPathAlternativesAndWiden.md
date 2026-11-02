@@ -7,8 +7,8 @@ One thousand independent two-way guarded reads retain one context per function; 
 | Item | Value |
 |---|---|
 | Program identity | `scale-l9-guard-alternative-interning-v1` |
-| Model identity | `psm-model-sha256-v24-c1397033b3e36425f28fa7c871efc5b4693aaa227db1a6163ceb80669d28d82a` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-0d35fc803ed19b24a0df9635770920e37198d2035140f411ffe3d346dcf17df6` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

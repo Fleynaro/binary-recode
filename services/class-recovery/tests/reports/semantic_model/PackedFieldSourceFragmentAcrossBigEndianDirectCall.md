@@ -7,8 +7,8 @@ A big-endian callee writes a qword at object+0x10. The caller reads the upper dw
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-interprocedural-fragment-v1` |
-| Model identity | `psm-model-sha256-v24-5760a24d396c996575a22b3e48a0295b04405aa08a648f1823d821944ca58109` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-51611aba51a44b842a82ec47992ef6d9a01765f5ba75226cfd70065a4d62510f` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

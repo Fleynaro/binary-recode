@@ -7,8 +7,8 @@ Keep a fully mapped module unresolved when a known absolute relocation points ou
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-relocation-target-v1` |
-| Model identity | `psm-model-sha256-v24-e043bece7a8e648bf688c37508afbe285ac935997434ae6ce3d62497e032ca12` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-d01361c2425bdda43bb8753502bd53febba5c4dd6cc56a8e1eb036ca08da9b08` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

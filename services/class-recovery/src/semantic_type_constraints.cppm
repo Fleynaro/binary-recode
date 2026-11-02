@@ -187,6 +187,8 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t scalar_guard_affine_expression_step_count{};
     /// Maximum affine arithmetic depth used by one normalized guard operand.
     std::uint64_t scalar_guard_affine_expression_max_depth{};
+    /// Unsigned ordered predicates normalized through a sufficient no-wrap affine guard subset.
+    std::uint64_t scalar_guard_ordered_affine_predicate_rebase_count{};
     /// True when the bounded relation scan or call-binding lookup omitted possible routes.
     bool call_binding_index_truncated{};
     /// True when the candidate or relation bound left unprocessed slots.
@@ -1525,6 +1527,58 @@ void seed_pointer_access_requirements(
                     }
                 }
 
+                // Ordered modular arithmetic is not globally equivalent to shifting a bound: wrapping values may
+                // satisfy the original predicate on a disjoint interval. Rebase only the side that yields a
+                // sufficient no-wrap subset. A caller guard such as x < (c - d) proves x + d < c; likewise,
+                // x > (c + d) proves x - d > c. The opposite directions could admit wrapped values and stay opaque.
+                const bool unsigned_order_predicate =
+                    predicate.predicate == GlobalDfgPredicateOperator::unsigned_less ||
+                    predicate.predicate == GlobalDfgPredicateOperator::unsigned_less_equal ||
+                    predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater ||
+                    predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater_equal;
+                if (!equality_predicate && unsigned_order_predicate && !predicate.left_operand_mask &&
+                    !predicate.right_operand_mask && right_operand &&
+                    left_operand->kind == NormalizedGuardOperand::Kind::scalar &&
+                    right_operand->kind == NormalizedGuardOperand::Kind::constant &&
+                    right_operand->adjustable_constant && left_operand->bit_width != 0U &&
+                    left_operand->bit_width <= 64U &&
+                    left_operand->bit_width == right_operand->bit_width) {
+                    const auto width = left_operand->bit_width;
+                    const auto bit_mask = width == 64U
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : (std::uint64_t{1U} << width) - 1U;
+                    const auto delta = left_operand->affine_delta & bit_mask;
+                    const auto sign_bit = std::uint64_t{1U} << (width - 1U);
+                    std::optional<std::uint64_t> adjusted_bound;
+                    const bool less_predicate = predicate.predicate == GlobalDfgPredicateOperator::unsigned_less ||
+                        predicate.predicate == GlobalDfgPredicateOperator::unsigned_less_equal;
+                    const bool greater_predicate =
+                        predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater ||
+                        predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater_equal;
+                    if (delta != 0U && (delta & sign_bit) == 0U && less_predicate &&
+                        right_operand->constant_bits >= delta) {
+                        // x + delta <[=] c implies x <[=] c - delta without wrap.
+                        adjusted_bound = right_operand->constant_bits - delta;
+                    } else if (delta != 0U && (delta & sign_bit) != 0U && greater_predicate) {
+                        // Interpret the modular displacement as x - magnitude. The adjusted lower bound must not wrap.
+                        const auto magnitude = (std::uint64_t{0U} - delta) & bit_mask;
+                        if (right_operand->constant_bits <= bit_mask - magnitude)
+                            adjusted_bound = right_operand->constant_bits + magnitude;
+                    }
+                    if (adjusted_bound) {
+                        left_operand->key = left_operand->scalar_root_key;
+                        right_operand->constant_bits = *adjusted_bound;
+                        ++summary.scalar_guard_ordered_affine_predicate_rebase_count;
+                    }
+                    // Rebased literals must compare equal to ordinary caller literals with the same bit pattern.
+                    // Canonicalize both as width-qualified values instead of mixing adjusted and identity keys.
+                    right_operand->key.clear();
+                    if (!append_guard_token(right_operand->key, 6U) ||
+                        !append_guard_token(right_operand->key, right_operand->bit_width) ||
+                        !append_guard_token(right_operand->key, right_operand->constant_bits))
+                        return std::nullopt;
+                }
+
                 const auto append_normalized_operand = [&](const NormalizedGuardOperand& operand) {
                     atom.insert(atom.end(), operand.key.begin(), operand.key.end());
                     return true;
@@ -1968,6 +2022,8 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(summary.scalar_guard_affine_expression_step_count));
     span.attribute("class_recovery.field_slot_type_scalar_guard_affine_expression_max_depth",
                    static_cast<std::int64_t>(summary.scalar_guard_affine_expression_max_depth));
+    span.attribute("class_recovery.field_slot_type_scalar_guard_ordered_affine_predicate_rebase_count",
+                   static_cast<std::int64_t>(summary.scalar_guard_ordered_affine_predicate_rebase_count));
     span.attribute("class_recovery.field_slot_type_guard_projection_support_occurrence_count",
                    static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count));
     span.attribute("class_recovery.field_slot_type_call_binding_index_truncated",
@@ -2056,6 +2112,9 @@ void seed_pointer_access_requirements(
                        telemetry::Field{"scalar_guard_affine_expression_max_depth",
                                         static_cast<std::int64_t>(
                                             summary.scalar_guard_affine_expression_max_depth)},
+                       telemetry::Field{"scalar_guard_ordered_affine_predicate_rebase_count",
+                                        static_cast<std::int64_t>(
+                                            summary.scalar_guard_ordered_affine_predicate_rebase_count)},
                        telemetry::Field{"guard_projection_support_occurrence_count",
                                         static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count)},
                        telemetry::Field{"call_binding_index_truncated",

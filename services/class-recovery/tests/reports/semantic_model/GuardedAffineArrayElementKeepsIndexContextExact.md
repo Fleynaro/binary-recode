@@ -7,8 +7,8 @@ The Low P-code reads Element[i].type, branches on type == 1, then reads payload 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-affine-array-element-v1` |
-| Model identity | `psm-model-sha256-v24-e6eda801243dce0b6ccd56b6876d650ddf890d848da2c9fde87f828a7e22a827` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-b3a20adff9165997e3d3d5f40a52d6d0865351b8d028efdf7d89f430facba6fc` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

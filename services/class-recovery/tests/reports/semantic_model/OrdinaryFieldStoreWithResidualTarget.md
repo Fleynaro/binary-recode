@@ -7,8 +7,8 @@ A caller reads a field after a call with one known writer and one unresolved tar
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-call-field-residual-v1` |
-| Model identity | `psm-model-sha256-v24-0f05674b61531564392fa88259d17dd1d408610b924584168aa4d831918bd764` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-4275fc76e4fa18e31e80d2e78b013c50100997c5a3bfa100d6d84dd93dcf38af` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

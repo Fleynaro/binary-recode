@@ -3286,4 +3286,663 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
         {}, selector_traversal_origins);
 }
 
+/// Rebases a narrow unsigned order predicate only when the caller's range proves the affine value cannot wrap.
+/// The positive path passes selector + 1 under selector < 6 to a leaf guarded by selector < 7. A weaker caller
+/// bound and a wrapping caller remain unresolved; all accepted evidence stays MAY and retains arithmetic provenance.
+TEST(ClassRecoveryTypeCapabilityIntegration, RebasesNoWrapUnsignedRangeGuardAcrossCallOnlyRelay) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t reader_entry = 0x848100U;
+    constexpr std::uint64_t relay_entry = 0x848200U;
+    constexpr std::uint64_t bounded_caller_entry = 0x848300U;
+    constexpr std::uint64_t weak_bound_caller_entry = 0x848400U;
+    constexpr std::uint64_t wrapping_caller_entry = 0x848500U;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    /// Creates the leaf that reads +0x14 only beneath both the object and unsigned-selector guards.
+    const auto make_reader = [&] {
+        const std::string name{"range_guard_reader"};
+        const auto receiver = storage("register", 0x08U, 8U);
+        const auto selector = storage("register", 0x10U, 4U);
+        const auto tag_address = storage("unique", reader_entry + 0x100U, 8U);
+        const auto tag = storage("unique", reader_entry + 0x108U, 4U);
+        const auto tag_condition = storage("unique", reader_entry + 0x110U, 1U);
+        const auto range_condition = storage("unique", reader_entry + 0x118U, 1U);
+        const auto payload_address = storage("unique", reader_entry + 0x120U, 8U);
+        const auto payload = storage("unique", reader_entry + 0x128U, 4U);
+        auto input = function_input(name, "ram", reader_entry, {
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry}, {
+                operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0x08U, 8U)}),
+                operation(PcodeOpcode::load, tag,
+                          {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+                operation(PcodeOpcode::int_equal, tag_condition, {tag, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", reader_entry + 2U, 8U), tag_condition}),
+            }, conditional_flow("ram", reader_entry + 2U)),
+            one_operation_instruction(name, "ram", reader_entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry + 2U}, {
+                operation(PcodeOpcode::int_less, range_condition, {selector, storage("const", 7U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", reader_entry + 4U, 8U), range_condition}),
+            }, conditional_flow("ram", reader_entry + 4U)),
+            one_operation_instruction(name, "ram", reader_entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry + 4U}, {
+                operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x14U, 8U)}),
+                operation(PcodeOpcode::load, payload,
+                          {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+                operation(PcodeOpcode::return_op, std::nullopt, {payload}),
+            }, return_flow()),
+        });
+        input.memory_big_endian = false;
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    /// The relay forwards the ABI selector unchanged so rebasing crosses two exact call-argument boundaries.
+    const auto make_relay = [&] {
+        const std::string name{"range_guard_relay"};
+        auto input = function_input(name, "ram", relay_entry, {
+            one_operation_instruction(name, "ram", relay_entry,
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", reader_entry, 8U)})),
+            one_operation_instruction(name, "ram", relay_entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    enum class RangeCaller : std::uint8_t { bounded_plus_one, weak_plus_two, wrapping_plus_one };
+    /// Creates a caller with a tag guard, a scalar range predicate, a local STORE, and its computed call actual.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, RangeCaller kind) {
+        const auto receiver = storage("register", 0x08U, 8U);
+        const auto selector = storage("register", 0x10U, 4U);
+        const auto tag_address = storage("unique", entry + 0x100U, 8U);
+        const auto tag = storage("unique", entry + 0x108U, 4U);
+        const auto tag_condition = storage("unique", entry + 0x110U, 1U);
+        const auto range_condition = storage("unique", entry + 0x118U, 1U);
+        const bool wrapping = kind == RangeCaller::wrapping_plus_one;
+        const auto range_left = wrapping ? storage("const", 0xffff'fffdU, 4U) : selector;
+        const auto range_right = wrapping ? selector : storage("const", kind == RangeCaller::bounded_plus_one ? 6U : 7U, 4U);
+        const auto increment = kind == RangeCaller::weak_plus_two ? 2U : 1U;
+        const auto payload_address = storage("unique", entry + 0x120U, 8U);
+        const auto call_selector = storage("register", 0x10U, 4U);
+        const auto computed_selector = storage("unique", entry + 0x128U, 4U);
+        auto input = function_input(name, "ram", entry, {
+            instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+                operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0x08U, 8U)}),
+                operation(PcodeOpcode::load, tag,
+                          {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+                operation(PcodeOpcode::int_equal, tag_condition, {tag, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", entry + 2U, 8U), tag_condition}),
+            }, conditional_flow("ram", entry + 2U)),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+                operation(PcodeOpcode::int_less, range_condition, {range_left, range_right}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", entry + 4U, 8U), range_condition}),
+            }, conditional_flow("ram", entry + 4U)),
+            one_operation_instruction(name, "ram", entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+                operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x14U, 8U)}),
+                operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), payload_address, selector}, memory_space("ram")),
+                // The result is written directly to RDX so the scalar guard resolver can retain this operation.
+                operation(PcodeOpcode::int_add, call_selector, {selector, storage("const", increment, 4U)}),
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)}),
+            }),
+            one_operation_instruction(name, "ram", entry + 5U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    auto reader = make_reader();
+    auto relay = make_relay();
+    auto bounded_caller = make_caller("range_bounded_affine_caller", bounded_caller_entry,
+                                      RangeCaller::bounded_plus_one);
+    auto weak_bound_caller = make_caller("range_weak_affine_caller", weak_bound_caller_entry,
+                                         RangeCaller::weak_plus_two);
+    auto wrapping_caller = make_caller("range_wrapping_affine_caller", wrapping_caller_entry,
+                                       RangeCaller::wrapping_plus_one);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{
+        reader, relay, bounded_caller, weak_bound_caller, wrapping_caller};
+    const auto graphs_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graphs_result) << graphs_result.error().message;
+    ASSERT_EQ(graphs_result->size(), inputs.size());
+    const auto model_result = semantic_service->build(*global_dfg, "scalar-guard-unsigned-range-rebase-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto found = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return found == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(found - model.functions.begin());
+    };
+    const auto graph_for = [&](const auto& key) {
+        const auto found = std::ranges::find_if(*graphs_result, [&](const auto& graph) {
+            return graph->function == key;
+        });
+        return found == graphs_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *found;
+    };
+    const auto reader_function = function_index_for(reader.function.key);
+    const auto relay_function = function_index_for(relay.function.key);
+    const auto bounded_function = function_index_for(bounded_caller.function.key);
+    const auto weak_function = function_index_for(weak_bound_caller.function.key);
+    const auto wrapping_function = function_index_for(wrapping_caller.function.key);
+    ASSERT_NE(reader_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(relay_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(bounded_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(weak_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(wrapping_function, std::numeric_limits<std::uint32_t>::max());
+
+    const auto field_for = [&](std::uint32_t function_index, bool is_write) {
+        return std::ranges::find_if(model.fields, [&](const auto& field) {
+            return !field.projection_source_field && field.is_write == is_write && field.byte_offset == 0x14 &&
+                field.access_width_bytes == 4U && field.content_occurrence &&
+                field.operation_occurrence < model.occurrences.size() &&
+                model.occurrences[field.operation_occurrence].function_index == function_index;
+        });
+    };
+    const auto reader_field = field_for(reader_function, false);
+    const auto bounded_store = field_for(bounded_function, true);
+    const auto weak_store = field_for(weak_function, true);
+    const auto wrapping_store = field_for(wrapping_function, true);
+    ASSERT_NE(reader_field, model.fields.end());
+    ASSERT_NE(bounded_store, model.fields.end());
+    ASSERT_NE(weak_store, model.fields.end());
+    ASSERT_NE(wrapping_store, model.fields.end());
+    const auto type_relation = [&](std::uint32_t source, std::uint32_t destination) {
+        return std::ranges::find_if(model.relations, [&](const auto& relation) {
+            return relation.kind == SemanticRelationKind::type_assignability &&
+                relation.source_occurrence == source && relation.destination_occurrence == destination &&
+                relation.strength == SemanticEvidenceStrength::may;
+        });
+    };
+    const auto bounded_relation = type_relation(*bounded_store->content_occurrence,
+                                                *reader_field->content_occurrence);
+    const auto bounded_context_debug = [&](std::uint32_t context_id) {
+        const auto context = model.contexts.view(context_id);
+        std::string details{"context=" + std::to_string(context_id) + "{"};
+        for (std::size_t route_index = 0U; route_index < context.guard_routes.size(); ++route_index) {
+            const auto route = context.guard_alternative(route_index);
+            if (route_index != 0U)
+                details += ";";
+            details += "route=" + std::to_string(route_index) + "[";
+            for (const auto& predicate : route.predicates) {
+                details += std::to_string(std::to_underlying(predicate.predicate)) + ":L" +
+                    std::to_string(predicate.left_occurrence) + ":R" +
+                    std::to_string(predicate.right_occurrence.value_or(
+                        std::numeric_limits<std::uint32_t>::max())) + ",";
+            }
+            details += "]";
+        }
+        details += "}";
+        return details;
+    };
+    const auto range_guard_debug_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints";
+    });
+    std::int64_t ordered_rebase_debug_count{-1};
+    if (range_guard_debug_span != spans.spans().end()) {
+        const auto attribute = std::ranges::find_if(range_guard_debug_span->attributes, [](const auto& value) {
+            return value.key ==
+                "class_recovery.field_slot_type_scalar_guard_ordered_affine_predicate_rebase_count";
+        });
+        if (attribute != range_guard_debug_span->attributes.end())
+            if (const auto* number = std::get_if<std::int64_t>(&attribute->value))
+                ordered_rebase_debug_count = *number;
+    }
+    ASSERT_NE(bounded_relation, model.relations.end())
+        << "selector < 6 proves selector + 1 < 7 at the shared leaf after two call hops; rebases="
+        << ordered_rebase_debug_count << "; store=" << bounded_store->guard << "/"
+        << bounded_context_debug(bounded_store->context_id) << "; reader=" << reader_field->guard << "/"
+        << bounded_context_debug(reader_field->context_id);
+    EXPECT_EQ(type_relation(*weak_store->content_occurrence, *reader_field->content_occurrence),
+              model.relations.end())
+        << "selector < 7 does not imply selector + 2 < 7 for every caller execution.";
+    EXPECT_EQ(type_relation(*wrapping_store->content_occurrence, *reader_field->content_occurrence),
+              model.relations.end())
+        << "The wrapped selector + 1 case is outside the sufficient no-wrap guard subset.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const auto& frontier) {
+        return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
+            frontier.occurrence == *reader_field->content_occurrence;
+    })) << "Rejected order and wrap alternatives keep an explicit aggregate frontier.";
+
+    const auto bounded_graph = graph_for(bounded_caller.function.key);
+    ASSERT_TRUE(bounded_graph);
+    const auto actual_definition = std::ranges::find_if(bounded_graph->operations, [&](const auto& operation) {
+        if (operation.low_pcode.opcode != PcodeOpcode::int_add || !operation.output)
+            return false;
+        const auto output = std::ranges::find(bounded_graph->values, *operation.output, &GlobalDfgValue::id);
+        return output != bounded_graph->values.end() && output->storage &&
+            *output->storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(actual_definition, bounded_graph->operations.end());
+    const auto actual_operation_occurrence = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index == bounded_function && occurrence.kind == SemanticNodeKind::operation &&
+            occurrence.local_id == actual_definition->id;
+    });
+    ASSERT_NE(actual_operation_occurrence, model.occurrences.end());
+    const auto actual_operation_index = static_cast<std::uint32_t>(
+        actual_operation_occurrence - model.occurrences.begin());
+    EXPECT_TRUE(std::ranges::contains(bounded_relation->support_occurrences, actual_operation_index))
+        << "The ordered guard proof must retain the source INT_ADD occurrence.";
+
+    const auto reader_field_index = static_cast<std::uint32_t>(reader_field - model.fields.begin());
+    const auto relay_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{reader_field_index} &&
+            field.projection_call_occurrence &&
+            model.occurrences[*field.projection_call_occurrence].function_index == relay_function;
+    });
+    ASSERT_NE(relay_field, model.fields.end());
+    const auto relay_field_index = static_cast<std::uint32_t>(relay_field - model.fields.begin());
+    const auto bounded_projection = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{relay_field_index} &&
+            field.projection_call_occurrence &&
+            model.occurrences[*field.projection_call_occurrence].function_index == bounded_function;
+    });
+    ASSERT_NE(bounded_projection, model.fields.end());
+    ASSERT_TRUE(bounded_projection->projection_call_occurrence);
+    EXPECT_TRUE(std::ranges::contains(bounded_relation->support_occurrences,
+                                      *bounded_projection->projection_call_occurrence))
+        << "The MAY relation must retain the second callsite in its two-hop projection.";
+
+    const auto range_guard_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints";
+    });
+    ASSERT_NE(range_guard_span, spans.spans().end());
+    const auto ordered_rebase_count = std::ranges::find_if(
+        range_guard_span->attributes, [](const auto& attribute) {
+            return attribute.key ==
+                "class_recovery.field_slot_type_scalar_guard_ordered_affine_predicate_rebase_count";
+        });
+    ASSERT_NE(ordered_rebase_count, range_guard_span->attributes.end());
+    const auto* ordered_rebase_value = std::get_if<std::int64_t>(&ordered_rebase_count->value);
+    ASSERT_NE(ordered_rebase_value, nullptr);
+    EXPECT_GT(*ordered_rebase_value, 0);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+            record.message == "Derived context-safe type constraints for shared memory field slots" &&
+            std::ranges::any_of(record.fields, [](const auto& field) {
+                return field.key == "scalar_guard_ordered_affine_predicate_rebase_count" &&
+                    std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) > 0;
+            });
+    })) << "The aggregate lifecycle log must report safe ordered affine rebases.";
+
+    const auto local_selector_origin = [&](const auto& input) -> std::optional<GlobalDfgSliceOrigin> {
+        const auto graph = graph_for(input.function.key);
+        if (!graph)
+            return std::nullopt;
+        const auto entry = std::ranges::find_if(graph->values, [](const auto& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                *value.storage == storage("register", 0x10U, 4U);
+        });
+        if (entry == graph->values.end())
+            return std::nullopt;
+        return GlobalDfgSliceOrigin{input.function.key, entry->id, false, graph->graph_version};
+    };
+    const auto reader_origin = local_selector_origin(reader);
+    const auto bounded_origin = local_selector_origin(bounded_caller);
+    const auto weak_origin = local_selector_origin(weak_bound_caller);
+    const auto wrapping_origin = local_selector_origin(wrapping_caller);
+    ASSERT_TRUE(reader_origin);
+    ASSERT_TRUE(bounded_origin);
+    ASSERT_TRUE(weak_origin);
+    ASSERT_TRUE(wrapping_origin);
+
+    std::vector<SemanticReportFunction> report_functions{
+        {reader, graph_for(reader.function.key),
+         "struct RangeRecord { unsigned long long id; unsigned int tag; unsigned int reserved_0c; "
+         "unsigned int reserved_10; unsigned int range_value_14; };\n"
+         "unsigned int range_reader(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag == 1 && selector < 7) return p->range_value_14;\n"
+         "    return 0;\n"
+         "}"},
+        {relay, graph_for(relay.function.key),
+         "unsigned int range_reader(RangeRecord *, unsigned int);\n"
+         "unsigned int range_relay(RangeRecord *p, unsigned int selector) {\n"
+         "    return range_reader(p, selector);\n"
+         "}"},
+        {bounded_caller, graph_for(bounded_caller.function.key),
+         "void bounded_range_caller(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag == 1 && selector < 6) {\n"
+         "        p->range_value_14 = selector;\n"
+         "        range_relay(p, selector + 1);\n"
+         "    }\n"
+         "}"},
+        {weak_bound_caller, graph_for(weak_bound_caller.function.key),
+         "void weak_bound_range_caller(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag == 1 && selector < 7) {\n"
+         "        p->range_value_14 = selector;\n"
+         "        range_relay(p, selector + 2);\n"
+         "    }\n"
+         "}"},
+        {wrapping_caller, graph_for(wrapping_caller.function.key),
+         "void wrapping_range_caller(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag == 1 && selector > 0xfffffffdu) {\n"
+         "        p->range_value_14 = selector;\n"
+         "        range_relay(p, selector + 1);\n"
+         "    }\n"
+         "}"},
+    };
+    ASSERT_TRUE(std::ranges::all_of(report_functions, [](const auto& function) {
+        return static_cast<bool>(function.graph);
+    }));
+    verify_semantic_reports(
+        *global_dfg, "ScalarGuardUnsignedRangeRebasesAcrossCallOnlyRelay",
+        "The reader uses the unsigned selector range [0,7) to qualify a field load. A caller with selector < 6 "
+        "passes selector + 1 through a call-only relay, so its range proves the leaf guard without modular wrap. "
+        "A weaker selector < 7 caller passing selector + 2 and a near-UINT32_MAX caller passing selector + 1 "
+        "remain unresolved. Only the proven route receives a MAY field type relation, with both call hops and the "
+        "INT_ADD retained as provenance.",
+        report_functions, model,
+        {"selector < 6 implies selector + 1 < 7 over the entire caller path; the normalized source guard is a "
+         "sufficient no-wrap subset, not a claim that modular comparisons are globally equivalent.",
+         "The positive field-slot relation is MAY and carries the computed operation and both callsite projections.",
+         "The range analyzer does not rewrite computed values into exact aliases or SAME_TYPE facts."},
+        {"selector < 7 does not imply selector + 2 < 7, so the weak-bound caller has no field-slot relation.",
+         "The near-UINT32_MAX route may wrap selector + 1; this bounded rule declines that disjunction."},
+        {"The unsupported alternatives retain an aggregate guarded-projection frontier."},
+        {}, {*reader_origin, *bounded_origin, *weak_origin, *wrapping_origin});
+}
+
+/// Rebases an unsigned lower-bound predicate through a subtractive call actual only on its no-underflow subset.
+/// The matching selector >= 6 caller passes selector - 1 to a reader that requires >= 5; selector >= 5 is too weak.
+TEST(ClassRecoveryTypeCapabilityIntegration, RebasesNoUnderflowUnsignedLowerBoundAcrossCallOnlyRelay) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t reader_entry = 0x849100U;
+    constexpr std::uint64_t relay_entry = 0x849200U;
+    constexpr std::uint64_t bounded_caller_entry = 0x849300U;
+    constexpr std::uint64_t weak_caller_entry = 0x849400U;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    /// The reader reaches its payload only when the unsigned selector is at least five.
+    const auto make_reader = [&] {
+        const std::string name{"subtract_range_reader"};
+        const auto receiver = storage("register", 0x08U, 8U);
+        const auto selector = storage("register", 0x10U, 4U);
+        const auto tag_address = storage("unique", reader_entry + 0x100U, 8U);
+        const auto tag = storage("unique", reader_entry + 0x108U, 4U);
+        const auto tag_condition = storage("unique", reader_entry + 0x110U, 1U);
+        const auto range_condition = storage("unique", reader_entry + 0x118U, 1U);
+        const auto payload_address = storage("unique", reader_entry + 0x120U, 8U);
+        const auto payload = storage("unique", reader_entry + 0x128U, 4U);
+        auto input = function_input(name, "ram", reader_entry, {
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry}, {
+                operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0x08U, 8U)}),
+                operation(PcodeOpcode::load, tag,
+                          {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+                operation(PcodeOpcode::int_equal, tag_condition, {tag, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", reader_entry + 2U, 8U), tag_condition}),
+            }, conditional_flow("ram", reader_entry + 2U)),
+            one_operation_instruction(name, "ram", reader_entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry + 2U}, {
+                operation(PcodeOpcode::int_less, range_condition, {selector, storage("const", 5U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", reader_entry + 4U, 8U), range_condition}),
+            }, conditional_flow("ram", reader_entry + 4U)),
+            instruction(name, Address{AddressSpaceId{"ram"}, reader_entry + 3U}, {
+                operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x14U, 8U)}),
+                operation(PcodeOpcode::load, payload,
+                          {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+                operation(PcodeOpcode::return_op, std::nullopt, {payload}),
+            }, return_flow()),
+            one_operation_instruction(name, "ram", reader_entry + 4U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        });
+        input.memory_big_endian = false;
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    /// The call-only relay preserves both ABI argument registers for the reader.
+    const auto make_relay = [&] {
+        const std::string name{"subtract_range_relay"};
+        auto input = function_input(name, "ram", relay_entry, {
+            one_operation_instruction(name, "ram", relay_entry,
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", reader_entry, 8U)})),
+            one_operation_instruction(name, "ram", relay_entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    /// A false edge from selector < bound reaches the STORE and forwards selector - 1 in RDX.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, std::uint32_t bound) {
+        const auto receiver = storage("register", 0x08U, 8U);
+        const auto selector = storage("register", 0x10U, 4U);
+        const auto tag_address = storage("unique", entry + 0x100U, 8U);
+        const auto tag = storage("unique", entry + 0x108U, 4U);
+        const auto tag_condition = storage("unique", entry + 0x110U, 1U);
+        const auto range_condition = storage("unique", entry + 0x118U, 1U);
+        const auto payload_address = storage("unique", entry + 0x120U, 8U);
+        const auto call_selector = storage("register", 0x10U, 4U);
+        auto input = function_input(name, "ram", entry, {
+            instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+                operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0x08U, 8U)}),
+                operation(PcodeOpcode::load, tag,
+                          {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+                operation(PcodeOpcode::int_equal, tag_condition, {tag, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", entry + 2U, 8U), tag_condition}),
+            }, conditional_flow("ram", entry + 2U)),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+                operation(PcodeOpcode::int_less, range_condition, {selector, storage("const", bound, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", entry + 4U, 8U), range_condition}),
+            }, conditional_flow("ram", entry + 4U)),
+            instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+                operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x14U, 8U)}),
+                operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), payload_address, selector}, memory_space("ram")),
+                operation(PcodeOpcode::int_sub, call_selector, {selector, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", relay_entry, 8U)}),
+            }),
+            one_operation_instruction(name, "ram", entry + 4U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    auto reader = make_reader();
+    auto relay = make_relay();
+    auto bounded_caller = make_caller("bounded_subtractive_range_caller", bounded_caller_entry, 6U);
+    auto weak_caller = make_caller("weak_subtractive_range_caller", weak_caller_entry, 5U);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{reader, relay, bounded_caller, weak_caller};
+    const auto graphs_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graphs_result) << graphs_result.error().message;
+    ASSERT_EQ(graphs_result->size(), inputs.size());
+    const auto model_result = semantic_service->build(*global_dfg, "scalar-guard-subtractive-range-rebase-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_index_for = [&](const auto& key) {
+        const auto found = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return found == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(found - model.functions.begin());
+    };
+    const auto graph_for = [&](const auto& key) {
+        const auto found = std::ranges::find_if(*graphs_result, [&](const auto& graph) {
+            return graph->function == key;
+        });
+        return found == graphs_result->end() ? std::shared_ptr<const GlobalDfgLocalGraph>{} : *found;
+    };
+    const auto reader_function = function_index_for(reader.function.key);
+    const auto relay_function = function_index_for(relay.function.key);
+    const auto bounded_function = function_index_for(bounded_caller.function.key);
+    const auto weak_function = function_index_for(weak_caller.function.key);
+    ASSERT_NE(reader_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(relay_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(bounded_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(weak_function, std::numeric_limits<std::uint32_t>::max());
+
+    const auto field_for = [&](std::uint32_t function_index, bool is_write) {
+        return std::ranges::find_if(model.fields, [&](const auto& field) {
+            return !field.projection_source_field && field.is_write == is_write && field.byte_offset == 0x14 &&
+                field.access_width_bytes == 4U && field.content_occurrence &&
+                field.operation_occurrence < model.occurrences.size() &&
+                model.occurrences[field.operation_occurrence].function_index == function_index;
+        });
+    };
+    const auto reader_field = field_for(reader_function, false);
+    const auto bounded_store = field_for(bounded_function, true);
+    const auto weak_store = field_for(weak_function, true);
+    ASSERT_NE(reader_field, model.fields.end());
+    ASSERT_NE(bounded_store, model.fields.end());
+    ASSERT_NE(weak_store, model.fields.end());
+    const auto type_relation = [&](std::uint32_t source, std::uint32_t destination) {
+        return std::ranges::find_if(model.relations, [&](const auto& relation) {
+            return relation.kind == SemanticRelationKind::type_assignability &&
+                relation.source_occurrence == source && relation.destination_occurrence == destination &&
+                relation.strength == SemanticEvidenceStrength::may;
+        });
+    };
+    const auto bounded_relation = type_relation(*bounded_store->content_occurrence,
+                                                *reader_field->content_occurrence);
+    ASSERT_NE(bounded_relation, model.relations.end())
+        << "selector >= 6 proves selector - 1 >= 5 without unsigned underflow.";
+    EXPECT_EQ(type_relation(*weak_store->content_occurrence, *reader_field->content_occurrence),
+              model.relations.end())
+        << "selector >= 5 includes selector == 5, whose subtractive call actual does not satisfy the reader guard.";
+
+    const auto bounded_graph = graph_for(bounded_caller.function.key);
+    ASSERT_TRUE(bounded_graph);
+    const auto subtractive_definition = std::ranges::find_if(bounded_graph->operations, [&](const auto& operation) {
+        if (operation.low_pcode.opcode != PcodeOpcode::int_sub || !operation.output)
+            return false;
+        const auto output = std::ranges::find(bounded_graph->values, *operation.output, &GlobalDfgValue::id);
+        return output != bounded_graph->values.end() && output->storage &&
+            *output->storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(subtractive_definition, bounded_graph->operations.end());
+    const auto subtractive_occurrence = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index == bounded_function && occurrence.kind == SemanticNodeKind::operation &&
+            occurrence.local_id == subtractive_definition->id;
+    });
+    ASSERT_NE(subtractive_occurrence, model.occurrences.end());
+    EXPECT_TRUE(std::ranges::contains(bounded_relation->support_occurrences,
+        static_cast<std::uint32_t>(subtractive_occurrence - model.occurrences.begin())))
+        << "The MAY relation must retain the selector - 1 INT_SUB as proof provenance.";
+
+    const auto reader_field_index = static_cast<std::uint32_t>(reader_field - model.fields.begin());
+    const auto relay_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{reader_field_index} &&
+            field.projection_call_occurrence &&
+            model.occurrences[*field.projection_call_occurrence].function_index == relay_function;
+    });
+    ASSERT_NE(relay_field, model.fields.end());
+    const auto relay_field_index = static_cast<std::uint32_t>(relay_field - model.fields.begin());
+    const auto bounded_projection = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{relay_field_index} &&
+            field.projection_call_occurrence &&
+            model.occurrences[*field.projection_call_occurrence].function_index == bounded_function;
+    });
+    ASSERT_NE(bounded_projection, model.fields.end());
+    ASSERT_TRUE(bounded_projection->projection_call_occurrence);
+    EXPECT_TRUE(std::ranges::contains(bounded_relation->support_occurrences,
+                                      *bounded_projection->projection_call_occurrence));
+
+    const auto range_guard_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints";
+    });
+    ASSERT_NE(range_guard_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(range_guard_span->attributes, [](const auto& attribute) {
+        return attribute.key ==
+                "class_recovery.field_slot_type_scalar_guard_ordered_affine_predicate_rebase_count" &&
+            std::get_if<std::int64_t>(&attribute.value) && *std::get_if<std::int64_t>(&attribute.value) > 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+            record.message == "Derived context-safe type constraints for shared memory field slots" &&
+            std::ranges::any_of(record.fields, [](const auto& field) {
+                return field.key == "scalar_guard_ordered_affine_predicate_rebase_count" &&
+                    std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) > 0;
+            });
+    }));
+
+    const auto local_selector_origin = [&](const auto& input) -> std::optional<GlobalDfgSliceOrigin> {
+        const auto graph = graph_for(input.function.key);
+        if (!graph)
+            return std::nullopt;
+        const auto entry = std::ranges::find_if(graph->values, [](const auto& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                *value.storage == storage("register", 0x10U, 4U);
+        });
+        if (entry == graph->values.end())
+            return std::nullopt;
+        return GlobalDfgSliceOrigin{input.function.key, entry->id, false, graph->graph_version};
+    };
+    const auto reader_origin = local_selector_origin(reader);
+    const auto bounded_origin = local_selector_origin(bounded_caller);
+    const auto weak_origin = local_selector_origin(weak_caller);
+    ASSERT_TRUE(reader_origin);
+    ASSERT_TRUE(bounded_origin);
+    ASSERT_TRUE(weak_origin);
+
+    std::vector<SemanticReportFunction> report_functions{
+        {reader, graph_for(reader.function.key),
+         "struct RangeRecord { unsigned long long id; unsigned int tag; unsigned int reserved_0c; "
+         "unsigned int reserved_10; unsigned int range_value_14; };\n"
+         "unsigned int subtract_reader(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag != 1 || selector < 5) return 0;\n"
+         "    return p->range_value_14;\n"
+         "}"},
+        {relay, graph_for(relay.function.key),
+         "unsigned int subtract_reader(RangeRecord *, unsigned int);\n"
+         "unsigned int subtract_relay(RangeRecord *p, unsigned int selector) {\n"
+         "    return subtract_reader(p, selector);\n"
+         "}"},
+        {bounded_caller, graph_for(bounded_caller.function.key),
+         "void bounded_subtractive_caller(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag != 1 || selector < 6) return;\n"
+         "    p->range_value_14 = selector;\n"
+         "    subtract_relay(p, selector - 1);\n"
+         "}"},
+        {weak_caller, graph_for(weak_caller.function.key),
+         "void weak_subtractive_caller(RangeRecord *p, unsigned int selector) {\n"
+         "    if (p->tag != 1 || selector < 5) return;\n"
+         "    p->range_value_14 = selector;\n"
+         "    subtract_relay(p, selector - 1);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "SubtractiveScalarGuardNoUnderflowRebasesAcrossCallOnlyRelay",
+        "The reader requires an unsigned selector >= 5. A caller guarded by selector >= 6 passes selector - 1 "
+        "through a call-only relay, proving the reader guard on a no-underflow subset. The weaker selector >= 5 "
+        "caller remains unresolved. Only the bounded route receives a MAY field type relation, and the computed "
+        "INT_SUB plus both call hops remain in provenance.",
+        report_functions, model,
+        {"selector >= 6 implies selector - 1 >= 5 without unsigned underflow.",
+         "The field-slot relation is MAY and retains the subtractive operation and both call-boundary projections.",
+         "The computed selector stays distinct from its source value; no ExactBits or SameType fact is created."},
+        {"selector >= 5 includes the boundary value 5, which becomes 4 at the reader, so no guarded relation is inferred."},
+        {"The unsupported weak lower-bound route retains an aggregate guarded-projection frontier."},
+        {}, {*reader_origin, *bounded_origin, *weak_origin});
+}
+
 } // namespace recode::services::class_recovery::type_capability_tests

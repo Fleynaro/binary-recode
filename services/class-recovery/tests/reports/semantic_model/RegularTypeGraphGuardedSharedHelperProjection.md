@@ -7,8 +7,8 @@ Two independent caller functions pass unadjusted object pointers to one helper. 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-helper-type-views-v1` |
-| Model identity | `psm-model-sha256-v24-d5732b8449eb2834e54ef518f7d7a83f301beb6e448ff1f7ecddd31f450b93ce` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-e5a06cd4dbd0aba30a7ec8090c71f94ad833bff1a6d2eb9a424e391dd54ba0cd` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

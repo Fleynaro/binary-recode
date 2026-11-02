@@ -7,8 +7,8 @@
 | Item | Value |
 |---|---|
 | Program identity | `repeated-shape-loads-one-thousand-v1` |
-| Model identity | `psm-model-sha256-v24-2627b95961560d149ae3e7345165568d716fd65a3e31d3757b1c300d39c37f8c` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-ee4e25095d999306af25f47ea56b46cf98e4adb544668c7ec384403e126c20ef` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

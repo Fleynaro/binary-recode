@@ -7,8 +7,8 @@ A four-byte value is stored to a receiver field, read back from the same current
 | Item | Value |
 |---|---|
 | Program identity | `local-memory-type-flow-v1` |
-| Model identity | `psm-model-sha256-v24-60a574fdb0d0f3eabdd791995b6e3420255601d068bcb91632dab637810f4448` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-6b7eccb9d6234812eb71bc9d1120955476b7cee6d4a77137530e2500759511a3` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

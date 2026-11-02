@@ -4553,6 +4553,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             return dependency.transfer_ordinal.has_value();
         });
     const bool uses_fragmented_memory_state_rules =
+        model.rule_set_version == "program-semantic-model.rules.v47" ||
         model.rule_set_version == "program-semantic-model.rules.v46" ||
         model.rule_set_version == "program-semantic-model.rules.v45" ||
         model.rule_set_version == "program-semantic-model.rules.v44" ||
@@ -4615,6 +4616,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             return !function.source_body_manifest_id.empty();
         });
     const bool has_implicit_entry_port_contract =
+        model.rule_set_version == "program-semantic-model.rules.v47" ||
         model.rule_set_version == "program-semantic-model.rules.v46" ||
         model.rule_set_version == "program-semantic-model.rules.v45" ||
         model.rule_set_version == "program-semantic-model.rules.v44" ||

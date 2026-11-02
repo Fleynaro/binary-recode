@@ -7,8 +7,8 @@ Two independent callers widen an index, add one without bit-vector wrap, guard t
 | Item | Value |
 |---|---|
 | Program identity | `indexed-caller-guards-shared-callee-v1` |
-| Model identity | `psm-model-sha256-v24-2872a3c13eaa396128a8abbb6a210ca258c81b8583a4c6de22c127015dd8a21a` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-d149a311da0379d5f52e85d83444583e22996983f3eae40560d6486b0489244b` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

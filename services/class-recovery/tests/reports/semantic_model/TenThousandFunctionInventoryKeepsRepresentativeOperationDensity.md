@@ -7,8 +7,8 @@ Ten thousand independent functions each contain fifty ordered Low P-code operati
 | Item | Value |
 |---|---|
 | Program identity | `dense-ten-thousand-function-inventory-v1` |
-| Model identity | `psm-model-sha256-v24-cb13e0167943f5fe04ccb52c50e826472e2472e5e30b5ce299cb9dc51530ae87` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-6218e01a7a052b5c3876df1c2bfb2e44ddcc7bfc55e3b2ec9cdc50d47492ce5e` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 40 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

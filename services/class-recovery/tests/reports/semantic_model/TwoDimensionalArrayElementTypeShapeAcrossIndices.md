@@ -7,8 +7,8 @@ Two Low P-code loads select the same scalar element type through independent two
 | Item | Value |
 |---|---|
 | Program identity | `two-dimensional-array-element-type-v1` |
-| Model identity | `psm-model-sha256-v24-068928dc733526e4c6e702b337f85d7a515024fc8f622802ecf09fa55a3f7d5d` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-269f4fd661b35b436a182bb39b97bd081638e1de874d50c122c5d99cc2899a9b` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

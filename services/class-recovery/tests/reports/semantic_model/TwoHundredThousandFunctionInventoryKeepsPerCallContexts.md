@@ -7,8 +7,8 @@ A 200,000-function program contains 199,999 callers that pass an untouched RCX i
 | Item | Value |
 |---|---|
 | Program identity | `scale-two-hundred-thousand-function-fanin-v2` |
-| Model identity | `psm-model-sha256-v24-4c8bffb840391bcfe0886aa308bf4955cbf2674d1ba90e3ce5437b8a40a405e3` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-c0d8c1739ff33a6b118b74b50742fbba9524729ef6239fc529c761ac50960dc5` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 50 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

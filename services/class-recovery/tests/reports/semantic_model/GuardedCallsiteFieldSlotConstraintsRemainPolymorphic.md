@@ -7,8 +7,8 @@ Two guarded callers write differently interpreted values to the same owner-relat
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-field-slots-v1` |
-| Model identity | `psm-model-sha256-v24-f570595af5c13ea63bc06efa19aca3546eba4e236515706e3df34b97cdd4dede` |
-| Rule set | `program-semantic-model.rules.v46` |
+| Model identity | `psm-model-sha256-v24-8a87a87c229445fc5ec0f39a5a3261b608b00cf21fb6333796eb8cff0f2b69d0` |
+| Rule set | `program-semantic-model.rules.v47` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
