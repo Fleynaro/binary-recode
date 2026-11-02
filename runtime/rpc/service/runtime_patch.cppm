@@ -39,8 +39,14 @@ struct RuntimePatchFunctionSource final {
     std::string function_stem;
     /// Header include path relative to the generated ReCode source root.
     std::string canonical_header_relative_path;
+    /// Canonical generated implementation path relative to the generated ReCode source root.
+    std::string canonical_source_relative_path;
     /// Complete generated C++ source used as the initial implementation.
     std::string canonical_source;
+    /// Isolated generated declaration for this function, used for its writable build-local header.
+    std::string canonical_header_source;
+    /// Project-relative directory beneath `recode/` for the editable function pair, ending in `build`.
+    std::string editable_relative_directory;
     /// Preferred-image virtual address of this function's entry.
     std::uint64_t entry_address{};
     /// Preferred-image base used to produce stable RVAs.
@@ -92,13 +98,13 @@ public:
         }
     }
 
-    /// Inspects or creates an editable function source without overwriting existing user work.
+    /// Inspects or creates an isolated editable function/header pair without overwriting existing user work.
     /// @param function Backend-derived canonical source, signature, and image identity.
     /// @param project_root Active workspace root that owns the generated ReCode directory.
     /// @param sdk_source_root Patch SDK source tree compiled with the selected backend.
     /// @param implementation Optional first-use choice; absent requests that the UI ask the user.
     /// @param failure_stage Optional caller-owned diagnostic slot updated with bounded stage names before each phase.
-    /// @return Status plus the backend-derived editable source path.
+    /// @return Status plus the backend-derived editable source and header paths.
     /// @throws RpcError when identity, SDK, filesystem, or generated-path validation fails.
     [[nodiscard]] static JsonValue edit_function(const RuntimePatchFunctionSource& function,
                                                  const std::filesystem::path& project_root,
@@ -108,10 +114,16 @@ public:
         set_failure_stage(failure_stage, "validate_function_identity");
         validate_function(function);
         const auto recode_root = project_root / "recode";
-        const auto source_path =
-            recode_root / "functions" / function.function_stem / "build" / (function.function_stem + ".cpp");
+        const auto build_directory = function.editable_relative_directory.empty()
+                                         ? std::filesystem::path{"functions"} / function.function_stem / "build"
+                                         : std::filesystem::path{function.editable_relative_directory};
+        const auto source_path = recode_root / build_directory / (function.function_stem + ".cpp");
+        const auto header_path = recode_root / build_directory / (function.function_stem + ".h");
+        const auto canonical_source_path = recode_root / function.canonical_source_relative_path;
+        const auto canonical_header_path = recode_root / function.canonical_header_relative_path;
         set_failure_stage(failure_stage, "validate_editable_source_path");
         reject_symlink_components(recode_root, source_path);
+        reject_symlink_components(recode_root, header_path);
         set_failure_stage(failure_stage, "inspect_editable_source");
         std::error_code error;
         const auto source_status = std::filesystem::status(source_path, error);
@@ -123,34 +135,69 @@ public:
         }
         if (error)
             throw RpcError{-32001, "Unable to inspect the editable function source: " + error.message()};
-        if (source_exists && std::filesystem::is_regular_file(source_status)) {
-            set_failure_stage(failure_stage, "complete");
-            return object({{"status", "existing"}, {"sourcePath", source_path.string()}, {"createdSource", false}});
-        }
-        if (source_exists)
+        if (source_exists && !std::filesystem::is_regular_file(source_status))
             throw RpcError{-32001,
                            "The editable function path exists but is not a regular file: " + source_path.string()};
+        if (source_exists)
+            set_failure_stage(failure_stage, "inspect_editable_header");
+        const auto header_status = std::filesystem::status(header_path, error);
+        bool header_exists = !error && std::filesystem::exists(header_status);
+        if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory) {
+            error.clear();
+            header_exists = false;
+        }
+        if (error)
+            throw RpcError{-32001, "Unable to inspect the editable function header: " + error.message()};
+        if (header_exists && !std::filesystem::is_regular_file(header_status))
+            throw RpcError{-32001,
+                           "The editable function header path exists but is not a regular file: " + header_path.string()};
+        if (source_exists && header_exists) {
+            set_failure_stage(failure_stage, "complete");
+            return object({{"status", "existing"}, {"sourcePath", source_path.string()},
+                           {"headerPath", header_path.string()},
+                           {"canonicalSourcePath", canonical_source_path.string()},
+                           {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", false},
+                           {"createdHeader", false}});
+        }
         if (!implementation) {
             set_failure_stage(failure_stage, "complete");
             return object({{"status", "implementation-required"},
                            {"sourcePath", source_path.string()},
-                           {"createdSource", false}});
+                           {"headerPath", header_path.string()},
+                           {"canonicalSourcePath", canonical_source_path.string()},
+                           {"canonicalHeaderPath", canonical_header_path.string()},
+                           {"createdSource", false},
+                           {"createdHeader", false}});
         }
 
         prepare_sdk(recode_root, sdk_source_root, failure_stage);
         set_failure_stage(failure_stage, "render_editable_source");
         const auto rendered = transform_function(function, *implementation);
-        set_failure_stage(failure_stage, "create_editable_source_directory");
-        std::filesystem::create_directories(source_path.parent_path(), error);
+        if (function.canonical_header_source.empty())
+            throw RpcError{-32001, "The isolated generated function declaration is unavailable."};
+        set_failure_stage(failure_stage, "create_editable_pair_directory");
+        std::filesystem::create_directories(build_directory.empty() ? source_path.parent_path()
+                                                                    : (recode_root / build_directory), error);
         if (error)
             throw RpcError{-32001, "Unable to create the editable function directory: " + error.message()};
+        set_failure_stage(failure_stage, "publish_editable_header");
+        const bool created_header = write_new_file(header_path, function.canonical_header_source, failure_stage);
         set_failure_stage(failure_stage, "publish_editable_source");
-        if (!write_new_file(source_path, rendered, failure_stage)) {
+        const bool created_source = source_exists ? false : write_new_file(source_path, rendered, failure_stage);
+        if (!created_source) {
             set_failure_stage(failure_stage, "complete");
-            return object({{"status", "existing"}, {"sourcePath", source_path.string()}, {"createdSource", false}});
+            return object({{"status", "existing"}, {"sourcePath", source_path.string()},
+                           {"headerPath", header_path.string()},
+                           {"canonicalSourcePath", canonical_source_path.string()},
+                           {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", false},
+                           {"createdHeader", created_header}});
         }
         set_failure_stage(failure_stage, "complete");
-        return object({{"status", "created"}, {"sourcePath", source_path.string()}, {"createdSource", true}});
+        return object({{"status", "created"}, {"sourcePath", source_path.string()},
+                       {"headerPath", header_path.string()},
+                       {"canonicalSourcePath", canonical_source_path.string()},
+                       {"canonicalHeaderPath", canonical_header_path.string()}, {"createdSource", true},
+                       {"createdHeader", created_header}});
     }
 
     /// Creates the replacement source, test adapter, and snapshots directory for one function.
@@ -625,9 +672,25 @@ private:
         if (function.module_name.empty() || function.prototype_fingerprint.empty())
             throw RpcError{-32602, "The backend did not provide stable snapshot function identity metadata."};
         const auto header = std::filesystem::path{function.canonical_header_relative_path};
+        const auto canonical_source = std::filesystem::path{function.canonical_source_relative_path};
+        const auto editable_directory = std::filesystem::path{function.editable_relative_directory};
         if (header.empty() || header.is_absolute() || header.generic_string().starts_with("../") ||
             header.generic_string().find("/../") != std::string::npos)
             throw RpcError{-32602, "The canonical generated header path is not a safe project-relative include."};
+        if (!function.canonical_source_relative_path.empty() &&
+            (canonical_source.is_absolute() || canonical_source.generic_string().starts_with("../") ||
+             canonical_source.generic_string().find("/../") != std::string::npos ||
+             canonical_source.extension() != ".cpp"))
+            throw RpcError{-32602, "The canonical generated implementation path is not a safe project-relative source."};
+        if (!function.editable_relative_directory.empty() &&
+            (editable_directory.is_absolute() || editable_directory.generic_string().starts_with("../") ||
+             editable_directory.generic_string().find("/../") != std::string::npos ||
+             editable_directory.generic_string().find('\\') != std::string::npos ||
+             !editable_directory.generic_string().ends_with("/build")))
+            throw RpcError{-32602, "The editable function directory is not a safe generated build path."};
+        if (function.canonical_header_source.find(function.function_name) == std::string::npos &&
+            !function.canonical_header_source.empty())
+            throw RpcError{-32602, "The isolated generated header does not declare the selected function."};
         for (std::size_t index = 0; index < function.parameter_names.size(); ++index) {
             const auto& parameter = function.parameter_names[index];
             if (!std::regex_match(parameter, std::regex{"[A-Za-z_][A-Za-z0-9_]*"}))

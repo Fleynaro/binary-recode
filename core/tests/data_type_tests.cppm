@@ -83,6 +83,70 @@ TEST(CoreDataTypeTest, TypeFilePayloadPreservesOrderedMembers) {
     EXPECT_EQ(fields.at("readonly"), "1");
 }
 
+/// Verifies a generated file owns mixed entity membership and deterministic manual layout metadata.
+TEST(CoreGeneratedSourceTest, FileLayoutKeepsMixedMembersAndOrderPolicy) {
+    GeneratedSourceFile file;
+    file.id = "source-file.module-header";
+    file.relative_path = "modules/player.h";
+    file.kind = GeneratedSourceFileKind::header;
+    file.order_mode = GeneratedSourceOrderMode::manual;
+    file.sort_key = "name";
+    file.group_by_namespace = true;
+    file.namespace_order = {"game", "game::detail"};
+    file.members = {
+        {GeneratedSourceEntityKind::function, "function.open", GeneratedSourceEntityRole::declaration},
+        {GeneratedSourceEntityKind::data_type, "type.player", GeneratedSourceEntityRole::definition},
+        {GeneratedSourceEntityKind::function, "function.close", GeneratedSourceEntityRole::declaration},
+        {GeneratedSourceEntityKind::global, "global.count", GeneratedSourceEntityRole::declaration},
+    };
+
+    EXPECT_FALSE(validate_generated_source_file(file).has_value());
+    const auto draft = events::generated_source_file_state_changed(
+        ProjectId{"project"}, file, CorrelationId{"correlation"}, true);
+    const auto fields = events::decode_fields(draft.payload);
+    EXPECT_EQ(draft.event_type, "GeneratedSourceFileStateChanged");
+    EXPECT_EQ(fields.at("relative_path"), "modules/player.h");
+    EXPECT_EQ(fields.at("order_mode"), "manual");
+    EXPECT_EQ(fields.at("namespace.0"), "game");
+    EXPECT_EQ(fields.at("member_count"), "4");
+    EXPECT_EQ(fields.at("member.1.kind"), "type");
+    EXPECT_EQ(fields.at("member.2.id"), "function.close");
+    EXPECT_EQ(fields.at("member.3.role"), "declaration");
+}
+
+/// Verifies adding or moving a generated-source member persists only one indexed owner row.
+TEST(CoreGeneratedSourceTest, MemberAssignmentEventsAreIncrementalAndValidated) {
+    const GeneratedSourceFileMember member{
+        GeneratedSourceEntityKind::global, "global.score", GeneratedSourceEntityRole::declaration};
+    const auto assigned = events::generated_source_member_state_changed(
+        ProjectId{"project"}, "global-shard-0001", member, 3U, CorrelationId{"move"});
+    const auto assigned_fields = events::decode_fields(assigned.payload);
+    EXPECT_EQ(assigned.event_type, "GeneratedSourceMemberStateChanged");
+    EXPECT_TRUE(events::has_supported_generated_source_member_state_fields_v1(assigned_fields));
+    EXPECT_EQ(assigned_fields.at("entity_id"), "global.score");
+    EXPECT_EQ(assigned_fields.at("ordinal"), "3");
+
+    const auto removed = events::generated_source_member_removed(
+        ProjectId{"project"}, "global-shard-0000", member, CorrelationId{"move"});
+    const auto removed_fields = events::decode_fields(removed.payload);
+    EXPECT_EQ(removed.event_type, "GeneratedSourceMemberRemoved");
+    EXPECT_TRUE(events::has_supported_generated_source_member_removed_fields_v1(removed_fields));
+}
+
+/// Rejects generated-source paths and function role/extension mismatches before event persistence.
+TEST(CoreGeneratedSourceTest, FileLayoutRejectsEscapesAndInvalidFunctionRoles) {
+    GeneratedSourceFile file;
+    file.id = "source-file.bad";
+    file.relative_path = "../outside.cpp";
+    file.kind = GeneratedSourceFileKind::implementation;
+    EXPECT_TRUE(validate_generated_source_file(file).has_value());
+
+    file.relative_path = "functions/f.h";
+    file.kind = GeneratedSourceFileKind::header;
+    file.members = {{GeneratedSourceEntityKind::function, "function.f", GeneratedSourceEntityRole::definition}};
+    ASSERT_TRUE(validate_generated_source_file(file).has_value());
+}
+
 /// Verifies that structure fields cannot overlap or extend beyond an explicitly declared size.
 TEST(CoreDataTypeTest, CompositeLayoutRejectsOverlapsAndOutOfBoundsFields) {
     DataTypeDescriptor type;

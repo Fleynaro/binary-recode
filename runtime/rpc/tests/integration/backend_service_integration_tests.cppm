@@ -843,11 +843,12 @@ protected:
         throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
     }
 
-    /// Resolves one function's generated test folder from the stable entry-based source naming contract.
+    /// Resolves one function's generated test folder from the stable entry-based prefix-tree naming contract.
     /// @param function_id Stable function identity returned by the active workspace.
     /// @return `build/tests` beneath the function's generated source directory.
     /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
     /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
+    /// The default tree remains flat through 1,000 functions, then uses the same prefix hierarchy as publication.
     /// @throws std::invalid_argument If the ID does not use the project's stable numeric function identity format.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
         constexpr std::string_view identity_prefix{"function-"};
@@ -858,7 +859,16 @@ protected:
         const auto [parsed_end, parse_error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), entry);
         if (parse_error != std::errc{} || parsed_end != ordinal.data() + ordinal.size())
             throw std::invalid_argument("Snapshot test function identity has a malformed address suffix");
-        return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
+        const auto stem = std::format("FUN_{:X}", entry);
+        const auto function_count = static_cast<std::size_t>(
+            service().handle("workspace/load", object({})).at("functionCount").integer());
+        auto directory = project_root_ / "recode" / "functions";
+        if (function_count > 1000U) {
+            const std::string_view address{stem.data() + 4U, stem.size() - 4U};
+            for (std::size_t length = 2U; length < address.size(); length += 2U)
+                directory /= "FUN_" + std::string{address.substr(0U, length)};
+        }
+        return directory / stem / "build" / "tests";
     }
 
     /// Returns the cached PDB index for the fixture currently selected by this test case.

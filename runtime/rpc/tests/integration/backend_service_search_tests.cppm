@@ -39,28 +39,43 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEn
     // Keep snapshots opened by prior background source work out of this per-request pin-count assertion.
     wait_for_background_decompilation_to_drain();
     telemetry::SpanCaptureScope captured_spans;
+    const auto search_operation_id = telemetry::make_operation_id();
+    const auto search_context = telemetry::create_root_context(search_operation_id);
+    telemetry::ContextScope search_operation_scope{search_context};
     const auto response = service().handle(
         "search/global", object({{"query", ""}, {"filter", "functions"}, {"requestId", "rpc-pinned-search"}}));
 
     ASSERT_FALSE(response.at("results").array().empty());
-    const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
-        return span.name == "storage.sqlite_projection.query_snapshot";
+    const auto search_span = std::ranges::find(
+        captured_spans.spans(), "rpc.search.global", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(search_span, captured_spans.spans().end());
+    ASSERT_FALSE(search_span->operation_id.empty());
+    const auto belongs_to_search = [&](const auto& span) { return span.operation_id == search_span->operation_id; };
+    const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
+        return belongs_to_search(span) && span.name == "storage.sqlite_projection.query_snapshot";
     });
     // SQLite ranks matching functions on the request's one current-event index and hydrates one bounded page.
-    EXPECT_EQ(snapshot_count, 1U);
-    const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
-        return span.name == "storage.sqlite_entity_query.function_text_search";
+    std::string snapshot_diagnostic;
+    for (const auto& span : captured_spans.spans())
+        if (span.name == "storage.sqlite_projection.query_snapshot")
+            snapshot_diagnostic += " [operation=" + span.operation_id + ", belongs=" +
+                                   (belongs_to_search(span) ? "true" : "false") + "]";
+    EXPECT_EQ(snapshot_count, 1U) << "search operation=" << search_span->operation_id
+                                 << "; captured snapshots=" << snapshot_diagnostic;
+    const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
+        return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.function_text_search";
     });
     EXPECT_EQ(function_search_count, 1U);
     // Imports and exports share the function result group, but SQLite still selects them without enumerating symbols.
-    const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
-        return span.name == "storage.sqlite_entity_query.symbol_text_search";
+    const auto symbol_search_count = std::ranges::count_if(captured_spans.spans(), [&](const auto& span) {
+        return belongs_to_search(span) && span.name == "storage.sqlite_entity_query.symbol_text_search";
     });
     EXPECT_EQ(symbol_search_count, 1U);
     const auto function_search = std::ranges::find(captured_spans.spans(),
                                                    "storage.sqlite_entity_query.function_text_search",
                                                    &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(function_search, captured_spans.spans().end());
+    ASSERT_TRUE(belongs_to_search(*function_search));
     const auto internal_page_size = std::ranges::count_if(response.at("results").array(), [](const auto& result) {
         return result.at("category").string() == "internal";
     });
@@ -288,6 +303,22 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
     EXPECT_EQ(global_snapshot_count, 1U);
+
+    // Initialize the default generated-source file bindings before exercising the file-scoped name projection.
+    static_cast<void>(service().handle("source/tree", object({})));
+    const auto engine_state = service().handle(
+        "global/get", object({{"globalId", engine_state_result->at("id").string()}}));
+    ASSERT_EQ(engine_state.at("name").string(), "engine_state");
+    ASSERT_FALSE(engine_state.at("relativePath").string().empty());
+    const auto global_layout = service().handle(
+        "source/file/get", object({{"relativePath", engine_state.at("relativePath").string()}}));
+    const auto engine_state_member = std::ranges::find_if(
+        global_layout.at("members").array(), [&](const auto& member) {
+            return member.at("entityKind").string() == "global" &&
+                   member.at("entityId").string() == engine_state.at("id").string();
+        });
+    ASSERT_NE(engine_state_member, global_layout.at("members").array().end());
+    EXPECT_EQ(engine_state_member->at("displayName").string(), "engine_state");
 
     // Search a middle fragment from a fixture function so the test proves indexed substring matching.
     const auto internal_function_id = function_id_for_pdb_name("recursive_score");

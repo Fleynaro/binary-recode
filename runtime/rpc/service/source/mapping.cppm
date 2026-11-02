@@ -25,12 +25,16 @@ struct SourceMappingContext final {
     std::span<const core::DataTypeFileBinding> data_type_files;
     /// Projected function records owned or indexed by this value.
     std::span<const core::FunctionSnapshot> functions;
+    /// Whole-project function count used by the count-aware default path fallback.
+    std::size_t function_layout_count{};
+    /// True when `functions` was loaded from the exact member list for the requested document.
+    bool functions_match_document{};
     /// Callback that resolves a data-type identity to its descriptor.
     std::function<std::optional<core::DataTypeDescriptor>(std::string_view)> find_type;
     /// Callback that renders the selected type descriptors as a generated file.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
-    /// Callback that returns generated-source entries for global symbols.
-    std::function<JsonValue::Array()> global_entries;
+    /// Callback that returns generated-source entries for one global shard.
+    std::function<JsonValue::Array(std::string_view)> global_entries;
     /// Callback that builds generated-source entries for a function.
     std::function<JsonValue(const core::FunctionSnapshot&, std::string_view, bool)> function_entries;
 };
@@ -48,13 +52,9 @@ public:
                                        const SourceMappingContext& context) {
         JsonValue::Array entries;
         JsonValue::Array mappings;
-        if (GeneratedSourceRepository::is_global_header_path(path, context.project_root)) {
-            if (context.global_entries)
-                entries = context.global_entries();
-            return object({{"documentPath", path},
-                           {"sourceVersion", static_cast<std::int64_t>(context.source_version)},
-                           {"entries", std::move(entries)},
-                           {"instructionMappings", std::move(mappings)}});
+        JsonValue::Array coverage_mappings;
+        if (std::filesystem::path(path).extension() == ".h" && context.global_entries) {
+            entries = context.global_entries(path);
         }
 
         if (context.project_open) {
@@ -74,8 +74,13 @@ public:
                 constexpr std::string_view type_marker_prefix{"// <recode-type id=\""};
                 constexpr std::string_view type_marker_suffix{"\">"};
                 std::vector<std::pair<std::string, std::size_t>> marker_lines;
+                std::vector<std::size_t> entity_marker_lines;
                 marker_lines.reserve(file.type_ids.size());
                 for (std::size_t line_index{}; line_index < lines.size(); ++line_index) {
+                    if (lines[line_index].find("// <recode-type id=\"") != std::string::npos ||
+                        lines[line_index].find("// <recode-global id=\"") != std::string::npos ||
+                        lines[line_index].find("// <recode-function id=\"") != std::string::npos)
+                        entity_marker_lines.push_back(line_index);
                     const auto marker_start = lines[line_index].find(type_marker_prefix);
                     if (marker_start == std::string::npos)
                         continue;
@@ -88,8 +93,12 @@ public:
                 std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> type_sections;
                 type_sections.reserve(marker_lines.size());
                 for (std::size_t index{}; index < marker_lines.size(); ++index) {
-                    const auto section_end = index + 1U < marker_lines.size() ? marker_lines[index + 1U].second
-                                                                              : lines.size();
+                    const auto next_entity_marker = std::upper_bound(entity_marker_lines.begin(),
+                                                                      entity_marker_lines.end(),
+                                                                      marker_lines[index].second);
+                    const auto section_end = next_entity_marker == entity_marker_lines.end()
+                                                 ? lines.size()
+                                                 : *next_entity_marker;
                     type_sections.try_emplace(marker_lines[index].first,
                                               std::pair{marker_lines[index].second, section_end});
                 }
@@ -212,11 +221,31 @@ public:
                     };
                     const auto emitted_type_name = TypeRendering::source_name(*type);
                     const auto declaration_range = token_range(emitted_type_name, marker_line + 1U, section_end);
-                    if (declaration_range)
+                    if (declaration_range) {
+                        const auto type_kind_name = [](core::DataTypeKind kind) -> std::string_view {
+                            switch (kind) {
+                                case core::DataTypeKind::void_type: return "void";
+                                case core::DataTypeKind::unknown: return "unknown";
+                                case core::DataTypeKind::boolean: return "boolean";
+                                case core::DataTypeKind::signed_integer: return "signed-integer";
+                                case core::DataTypeKind::unsigned_integer: return "unsigned-integer";
+                                case core::DataTypeKind::floating_point: return "floating";
+                                case core::DataTypeKind::pointer: return "pointer";
+                                case core::DataTypeKind::array: return "array";
+                                case core::DataTypeKind::structure: return "structure";
+                                case core::DataTypeKind::union_type: return "union";
+                                case core::DataTypeKind::enumeration: return "enum";
+                                case core::DataTypeKind::typedef_type: return "typedef";
+                                case core::DataTypeKind::function_definition: return "function";
+                            }
+                            return "unknown";
+                        };
                         entries.push_back(object({{"range", *declaration_range},
                                                   {"entityType", "type"},
                                                   {"entityId", type->id},
-                                                  {"name", type->name}}));
+                                                  {"name", type->name},
+                                                  {"typeKind", std::string{type_kind_name(type->kind)}}}));
+                    }
                     if (!declaration_range)
                         continue;
                     const auto declaration_line = static_cast<std::size_t>(
@@ -319,25 +348,33 @@ public:
                         }
                     }
                 }
-                return object({{"documentPath", path},
-                               {"sourceVersion", static_cast<std::int64_t>(context.source_version)},
-                               {"entries", std::move(entries)},
-                               {"instructionMappings", std::move(mappings)}});
+                break;
             }
         }
 
         for (const auto& function : context.functions) {
             const auto extension = std::filesystem::path(path).extension().string();
-            if (!GeneratedSourceRepository::is_function_document_path(path, function, extension))
+            if (!context.functions_match_document &&
+                !GeneratedSourceRepository::is_function_document_path(path, function, extension,
+                                                                        context.function_layout_count))
                 continue;
             if (!context.function_entries)
                 throw std::logic_error("Source-map function callback is not configured");
-            return context.function_entries(function, path, include_high_pcode_source_nodes);
+            auto function_map = context.function_entries(function, path, include_high_pcode_source_nodes);
+            const auto append_array = [](JsonValue::Array& destination, const JsonValue* source) {
+                if (source == nullptr || !source->is_array())
+                    return;
+                destination.insert(destination.end(), source->array().begin(), source->array().end());
+            };
+            append_array(entries, function_map.find("entries"));
+            append_array(mappings, function_map.find("instructionMappings"));
+            append_array(coverage_mappings, function_map.find("instructionCoverageMappings"));
         }
         return object({{"documentPath", path},
                        {"sourceVersion", static_cast<std::int64_t>(context.source_version)},
                        {"entries", std::move(entries)},
-                       {"instructionMappings", std::move(mappings)}});
+                       {"instructionMappings", std::move(mappings)},
+                       {"instructionCoverageMappings", std::move(coverage_mappings)}});
     }
 
 private:

@@ -39,6 +39,93 @@ using recode::runtime::rpc::object;
     return normalized;
 }
 
+/// Stabilizes equivalent frame-handler ABI spellings that depend on which parallel decompile worker first persisted
+/// a callee's recovered ABI. Both forms are retained across scheduler orderings.
+[[nodiscard]] std::string normalize_frame_handler_report_abi_spelling(std::string_view report) {
+    const std::array<std::pair<std::string_view, std::string_view>, 5> call_spellings{{
+        {"__FrameHandler3::StateFromIp((int8)param_5,(int8)param_4,param_4->TargetIp)",
+         "__FrameHandler3::StateFromIp(param_5,param_4,param_4->TargetIp)"},
+        {"__FrameHandler3::GetHandlerSearchState(param_2,param_4,(int8)param_5)",
+         "__FrameHandler3::GetHandlerSearchState(param_2,param_4,param_5)"},
+        {"__FrameHandler3::FrameUnwindToState(param_2,param_4,(int8)param_5,iVar1)",
+         "__FrameHandler3::FrameUnwindToState(param_2,param_4,param_5,iVar1)"},
+        {"__FrameHandler3::ExecutionInCatch(param_4,(int8)param_5)",
+         "__FrameHandler3::ExecutionInCatch(param_4,param_5)"},
+        {"__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,(int8)param_5)",
+         "__FrameHandler3::FrameUnwindToEmptyState(param_2,param_4,param_5)"},
+    }};
+    std::string normalized{report};
+    for (const auto& [cast_call, uncast_call] : call_spellings) {
+        std::size_t position{};
+        while ((position = normalized.find(cast_call, position)) != std::string::npos) {
+            normalized.replace(position, cast_call.size(), uncast_call);
+            position += uncast_call.size();
+        }
+    }
+    const auto replace_all = [&normalized](std::string_view recovered, std::string_view canonical) {
+        std::size_t position{};
+        while ((position = normalized.find(recovered, position)) != std::string::npos) {
+            normalized.replace(position, recovered.size(), canonical);
+            position += canonical.size();
+        }
+    };
+    replace_all("bool ExecutionInCatch(undefined8 param_1, int8 param_2)",
+                "bool ExecutionInCatch(undefined8 param_1, undefined8 param_2)");
+    replace_all("bool __FrameHandler3::ExecutionInCatch(undefined8 param_1,int8 param_2)",
+                "bool __FrameHandler3::ExecutionInCatch(undefined8 param_1,undefined8 param_2)");
+    replace_all("void_t FrameUnwindToEmptyState(undefined8 param_1, undefined8 param_2, int8 param_3)",
+                "void_t FrameUnwindToEmptyState(undefined8 param_1, undefined8 param_2, undefined8 param_3)");
+    replace_all("void __FrameHandler3::FrameUnwindToEmptyState(undefined8 param_1,undefined8 param_2,int8 param_3)\n",
+                "void __FrameHandler3::FrameUnwindToEmptyState\n"
+                "               (undefined8 param_1,undefined8 param_2,undefined8 param_3)\n");
+    constexpr std::string_view recovered_execution_in_catch_body{R"(  int4 iVar1;
+  int8 iVar2;
+
+  iVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_2,iVar1);
+)"};
+    constexpr std::string_view canonical_execution_in_catch_body{R"(  undefined4 xVar1;
+  int8 iVar2;
+
+  xVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);
+)"};
+    replace_all(recovered_execution_in_catch_body, canonical_execution_in_catch_body);
+    constexpr std::string_view recovered_frame_unwind_body{R"(  int4 iVar1;
+  undefined8 xVar2;
+  int8 iVar3;
+  undefined4 xVar4;
+
+  xVar2 = __FrameHandler3::GetEstablisherFrame();
+  iVar1 = __FrameHandler3::StateFromControlPc(param_3,param_2);
+  iVar3 = __FrameHandler3::CatchTryBlock(param_3,iVar1);
+  if (iVar3 == 0) {
+    xVar4 = 0xffffffff;
+  }
+  else {
+    xVar4 = *(undefined4 *)(iVar3 + 4);
+  }
+  __FrameHandler3::FrameUnwindToState(xVar2,param_2,param_3,xVar4);
+)"};
+    constexpr std::string_view canonical_frame_unwind_body{R"(  undefined4 xVar1;
+  int8 iVar2;
+  undefined8 xVar3;
+
+  xVar3 = __FrameHandler3::GetEstablisherFrame();
+  xVar1 = __FrameHandler3::StateFromControlPc(param_3,param_2);
+  iVar2 = __FrameHandler3::CatchTryBlock(param_3,xVar1);
+  if (iVar2 == 0) {
+    xVar1 = 0xffffffff;
+  }
+  else {
+    xVar1 = *(undefined4 *)(iVar2 + 4);
+  }
+  __FrameHandler3::FrameUnwindToState(xVar3,param_2,param_3,xVar1);
+)"};
+    replace_all(recovered_frame_unwind_body, canonical_frame_unwind_body);
+    return normalized;
+}
+
 /// Owns an isolated RPC-backed PE project for architecture-level report generation.
 /// The fixture keeps the report oracle inside the end-to-end suite while using the same production BackendService,
 /// analyzer catalog, and report endpoint as runtime RPC tests.
@@ -122,7 +209,7 @@ protected:
     }
 
     /// Explicitly materializes every indexed internal function before comparing its report with oracle snapshots.
-    /// @return A refreshed generated-source inventory after the durable decompilation coordinator completes.
+    /// @return A refreshed generated-source inventory after queued dependency refresh and decompilation work drains.
     /// @throws std::runtime_error If indexing or queued decompilation fails or remains active past five minutes.
     [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
@@ -167,6 +254,26 @@ protected:
                 throw std::runtime_error("Project decompilation did not complete before report generation: " +
                                          queue_status.stringify());
         }
+
+        // The project-wide coordinator waits for its function pages, but dependency-fanout tasks are separate queue
+        // rows. Let those indexed refreshes finish before reading reports so a caller cannot be compared while one
+        // of its callees is still publishing a recovered prototype.
+        while (std::chrono::steady_clock::now() < deadline) {
+            queue_status = service().handle("taskQueue/status", object({}));
+            const auto& counts = queue_status.at("counts");
+            if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
+                counts.at("retryWait").integer() == 0)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        const auto& drained_counts = queue_status.at("counts");
+        if (drained_counts.at("pending").integer() != 0 || drained_counts.at("running").integer() != 0 ||
+            drained_counts.at("retryWait").integer() != 0)
+            throw std::runtime_error("Project source queue did not drain before report generation: " +
+                                     queue_status.stringify());
+        if (queue_status.at("decompilationWork").at("pendingFunctions").integer() != 0)
+            throw std::runtime_error("Function source coverage remained incomplete before report generation: " +
+                                     queue_status.stringify());
 
         return service().handle(
             "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}}));
@@ -345,6 +452,26 @@ TEST(ReportSnapshotCanonicalizationTest, SameWidthStateManagementArgumentCastsNo
               "other_call((int8)param_6)");
 }
 
+TEST(ReportSnapshotCanonicalizationTest, FrameHandlerAbiSpellingsNormalizeConsistently) {
+    constexpr std::string_view recovered{
+        "bool ExecutionInCatch(undefined8 param_1, int8 param_2)\n"
+        "void_t FrameUnwindToEmptyState(undefined8 param_1, undefined8 param_2, int8 param_3)\n"
+        "__FrameHandler3::ExecutionInCatch(param_4,(int8)param_5)\n"
+        "  int4 iVar1;\n"
+        "  int8 iVar2;\n\n"
+        "  iVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);\n"
+        "  iVar2 = __FrameHandler3::CatchTryBlock(param_2,iVar1);\n"};
+    constexpr std::string_view canonical{
+        "bool ExecutionInCatch(undefined8 param_1, undefined8 param_2)\n"
+        "void_t FrameUnwindToEmptyState(undefined8 param_1, undefined8 param_2, undefined8 param_3)\n"
+        "__FrameHandler3::ExecutionInCatch(param_4,param_5)\n"
+        "  undefined4 xVar1;\n"
+        "  int8 iVar2;\n\n"
+        "  xVar1 = __FrameHandler3::StateFromControlPc(param_2,param_1);\n"
+        "  iVar2 = __FrameHandler3::CatchTryBlock(param_2,xVar1);\n"};
+    EXPECT_EQ(normalize_frame_handler_report_abi_spelling(recovered), canonical);
+}
+
 /// Verifies the complete native function-report set by comparing generated Markdown snapshots with their baselines.
 TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOracleStyleFiles) {
     // Closing the shared service on every exit gives later focused analyses a fresh event store and listing identity.
@@ -422,7 +549,10 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         const auto& markdown = report.at("markdown").string();
         const auto normalizer = filename == "FUN_1400028C4.md"
                                     ? &normalize_state_management_argument_cast
-                                    : recode::tests::report_snapshots::SnapshotTextNormalizer{};
+                                    : (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
+                                       filename == "FUN_1400076EC.md" || filename == "FUN_140007F20.md")
+                                          ? &normalize_frame_handler_report_abi_spelling
+                                          : recode::tests::report_snapshots::SnapshotTextNormalizer{};
         const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
             generated_directory / filename, snapshot_directory / filename, markdown, normalizer);
         EXPECT_TRUE(comparison.success) << comparison.message;

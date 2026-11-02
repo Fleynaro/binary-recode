@@ -223,6 +223,134 @@ TEST(RuntimeRpcTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlobals) {
     EXPECT_EQ(source::TypeRendering::source_namespace_name(""), "");
 }
 
+/// Adjacent same-namespace declarations share one block; the automatic grouping option never overrides manual order.
+TEST(RuntimeRpcTypeRendering, GroupsAdjacentTypeNamespacesAndPreservesManualMemberOrder) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    const auto add_type = [&](std::string id, std::string name, std::string name_space) {
+        core::DataTypeDescriptor type;
+        type.id = std::move(id);
+        type.name = std::move(name);
+        type.namespace_name = std::move(name_space);
+        type.kind = core::DataTypeKind::structure;
+        type.size = 1U;
+        type.alignment = 1U;
+        types.emplace(type.id, std::move(type));
+    };
+    add_type("type.engine_alpha", "Alpha", "engine");
+    add_type("type.engine_beta", "Beta", "engine");
+    add_type("type.render_other", "Other", "render");
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array automatic_types{types.at("type.render_other"), types.at("type.engine_beta"),
+                                     types.at("type.engine_alpha")};
+    core::GeneratedSourceFile layout;
+    layout.id = "type-layout-adjacent";
+    layout.relative_path = "types/engine.h";
+    layout.kind = core::GeneratedSourceFileKind::header;
+    layout.order_mode = core::GeneratedSourceOrderMode::automatic;
+    for (const auto& type : automatic_types)
+        layout.members.push_back({core::GeneratedSourceEntityKind::data_type, type.id,
+                                  core::GeneratedSourceEntityRole::declaration});
+
+    const auto automatic = source::GeneratedSourceTextBuilder::render_type_file(
+        automatic_types, layout.relative_path, context, &layout);
+    const auto count_openings = [](std::string_view source_text, std::string_view opening) {
+        std::size_t count{};
+        std::size_t position{};
+        while ((position = source_text.find(opening, position)) != std::string_view::npos) {
+            ++count;
+            position += opening.size();
+        }
+        return count;
+    };
+    EXPECT_EQ(count_openings(automatic, "namespace engine {"), 2U) << automatic;
+    const auto definition_namespace = automatic.rfind("namespace engine {");
+    ASSERT_NE(definition_namespace, std::string::npos) << automatic;
+    EXPECT_LT(automatic.find("Alpha {", definition_namespace),
+              automatic.find("Beta {", definition_namespace)) << automatic;
+
+    layout.order_mode = core::GeneratedSourceOrderMode::manual;
+    layout.group_by_namespace = true; // Simulates a stale setting submitted by an older UI client.
+    layout.members = {
+        {core::GeneratedSourceEntityKind::data_type, "type.engine_beta",
+         core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type.render_other",
+         core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::data_type, "type.engine_alpha",
+         core::GeneratedSourceEntityRole::declaration},
+    };
+    const auto manual = source::GeneratedSourceTextBuilder::render_type_file(
+        automatic_types, layout.relative_path, context, &layout);
+    const auto beta = manual.find("// <recode-type id=\"type.engine_beta\">");
+    const auto other = manual.find("// <recode-type id=\"type.render_other\">");
+    const auto alpha = manual.find("// <recode-type id=\"type.engine_alpha\">");
+    ASSERT_NE(beta, std::string::npos) << manual;
+    ASSERT_NE(other, std::string::npos) << manual;
+    ASSERT_NE(alpha, std::string::npos) << manual;
+    EXPECT_LT(beta, other) << manual;
+    EXPECT_LT(other, alpha) << manual;
+    EXPECT_EQ(count_openings(manual, "namespace engine {"), 3U) << manual;
+}
+
+/// Nested namespaces retain a shared outer scope across adjacent declarations in both emitted phases.
+TEST(RuntimeRpcTypeRendering, SharesCommonPrefixesForAdjacentNestedNamespaces) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    for (const auto& [id, name] : std::array{
+             std::pair{"type.engine_entity", "Entity"},
+             std::pair{"type.engine_ped", "Ped"},
+             std::pair{"type.engine_vehicle", "Vehicle"},
+         }) {
+        core::DataTypeDescriptor type;
+        type.id = id;
+        type.name = name;
+        type.namespace_name = std::string{"engine::"} + name;
+        type.kind = core::DataTypeKind::structure;
+        type.size = 1U;
+        type.alignment = 1U;
+        types.emplace(type.id, std::move(type));
+    }
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        },
+    };
+    const std::array nested_types{types.at("type.engine_entity"), types.at("type.engine_ped"),
+                                  types.at("type.engine_vehicle")};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        nested_types, "types/engine.h", context);
+    const auto count_openings = [](std::string_view source_text, std::string_view opening) {
+        std::size_t count{};
+        std::size_t position{};
+        while ((position = source_text.find(opening, position)) != std::string_view::npos) {
+            ++count;
+            position += opening.size();
+        }
+        return count;
+    };
+
+    // One `engine` scope contains all three nested forward declarations and one contains all definitions.
+    EXPECT_EQ(count_openings(header, "namespace engine {"), 2U) << header;
+}
+
 /// Verifies generated declarations use the imported type and global names without identity-derived suffixes.
 TEST(RuntimeRpcTypeRendering, RendersImportedTypeAndGlobalNamesDirectly) {
     core::DataTypeDescriptor state_type;
@@ -1180,6 +1308,74 @@ TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedField
         << fclose_header;
     EXPECT_NE(fclose_header.find(source::TypeRendering::source_name(host) + "* param_2"), std::string::npos)
         << fclose_header;
+}
+/// Verifies automatic and manual global order plus namespace grouping are owned by the physical generated file.
+TEST(RuntimeRpcTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAndNamespaceGrouping) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.uint4";
+    integer.name = "uint4";
+    integer.kind = core::DataTypeKind::unsigned_integer;
+    integer.size = 4U;
+    integer.file_id = "type-file.primitives";
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer}};
+    const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U}};
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .find_type = find_type,
+        .source_type_spelling = [&find_type](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, find_type);
+        },
+        .source_type_declaration = [&find_type](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), find_type);
+        }};
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("global.alpha", source::GeneratedGlobalSymbol{"global.alpha", "alpha", integer.id,
+                                                                   "ram", 0x1000U, 4U, "my_ns"});
+    symbols.emplace("global.beta", source::GeneratedGlobalSymbol{"global.beta", "beta", integer.id,
+                                                                  "ram", 0x2000U, 4U, "my_ns"});
+    symbols.emplace("global.zeta", source::GeneratedGlobalSymbol{"global.zeta", "zeta", integer.id,
+                                                                  "ram", 0x3000U, 4U, "other_ns"});
+    core::GeneratedSourceFile layout;
+    layout.id = "global-layout";
+    layout.relative_path = "globals/custom.h";
+    layout.kind = core::GeneratedSourceFileKind::header;
+    layout.order_mode = core::GeneratedSourceOrderMode::automatic;
+    layout.group_by_namespace = true;
+    for (const auto& [id, unused] : symbols) {
+        static_cast<void>(unused);
+        layout.members.push_back({core::GeneratedSourceEntityKind::global, id,
+                                  core::GeneratedSourceEntityRole::declaration});
+    }
+
+    const auto automatic = source::GeneratedSourceTextBuilder::render_global_file(symbols, context, {}, {}, {},
+                                                                                   &layout);
+    EXPECT_NE(automatic.find("namespace my_ns {"), std::string::npos);
+    EXPECT_EQ(automatic.find("namespace my_ns {"), automatic.rfind("namespace my_ns {"));
+    EXPECT_LT(automatic.find("global id=\"global.alpha\""), automatic.find("global id=\"global.beta\""));
+    EXPECT_LT(automatic.find("global id=\"global.beta\""), automatic.find("global id=\"global.zeta\""));
+    EXPECT_NE(automatic.find("namespace other_ns {"), std::string::npos);
+
+    layout.group_by_namespace = false;
+    const auto adjacent_grouped = source::GeneratedSourceTextBuilder::render_global_file(
+        symbols, context, {}, {}, {}, &layout);
+    EXPECT_EQ(adjacent_grouped.find("namespace my_ns {"), adjacent_grouped.rfind("namespace my_ns {"))
+        << adjacent_grouped;
+
+    layout.order_mode = core::GeneratedSourceOrderMode::manual;
+    layout.members = {
+        {core::GeneratedSourceEntityKind::global, "global.beta", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global.zeta", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global.alpha", core::GeneratedSourceEntityRole::declaration},
+    };
+    layout.group_by_namespace = true; // A stale Manual grouping option must not reorder declarations.
+    const auto manual = source::GeneratedSourceTextBuilder::render_global_file(symbols, context, {}, {}, {}, &layout);
+    EXPECT_LT(manual.find("global id=\"global.beta\""), manual.find("global id=\"global.alpha\""));
+    EXPECT_LT(manual.find("global id=\"global.zeta\""), manual.find("global id=\"global.alpha\""));
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

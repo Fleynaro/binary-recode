@@ -36,8 +36,20 @@ inline constexpr std::size_t synchronous_workspace_function_inventory_limit{4'09
 struct SourceTreeTypeFile final {
     /// Canonical identity, project-relative path, and order for this generated header.
     core::DataTypeFileBinding binding;
-    /// Resolved descriptors that will be rendered; an empty list causes its old header to be removed.
+    /// Resolved descriptors that will be rendered; an empty list can still be a live mixed header.
     std::vector<core::DataTypeDescriptor> types;
+    /// Generic per-file membership and ordering, when this path is shared with other generated entities.
+    std::optional<core::GeneratedSourceFile> generated_layout;
+};
+
+/// One project-relative global header shard prepared for a synchronous source-tree publication.
+struct SourceTreeGlobalFile final {
+    /// Stable generic generated-source file identity used by layout and ownership controls.
+    std::string file_id;
+    /// Managed `.h` path rendered for one bounded global-member set.
+    std::string relative_path;
+    /// Complete source text for that header or the default umbrella header.
+    std::string source;
 };
 
 /// Reports one function whose source artifact could not be materialized in the current background pass.
@@ -69,10 +81,16 @@ struct SourceTreeContext final {
     std::uint64_t source_version{};
     /// True when the current type model and every readonly header's filesystem fingerprint match the last publish.
     bool type_files_are_current{};
+    /// True when the small global-shard manifest and every shard's filesystem identity match this source revision.
+    bool global_files_are_current{};
     /// Type-file inputs whose span remains valid for this publication call.
     std::span<const SourceTreeTypeFile> type_files;
     /// Canonical functions whose span remains valid for this publication call.
     std::span<const core::FunctionSnapshot> functions;
+    /// Whole-project function count used to keep default folder-depth decisions consistent across bounded pages.
+    std::size_t function_layout_count{};
+    /// Resolves one function's current definition/header paths by indexed role ownership.
+    std::function<std::pair<std::string, std::string>(const core::FunctionSnapshot&)> function_source_paths;
     /// True while missing function sources are produced outside the RPC request path.
     bool function_materialization_pending{};
     /// True when a persisted manifest proves these source files match this revision.
@@ -80,6 +98,8 @@ struct SourceTreeContext final {
     /// True only when the function span represents the complete project inventory.
     /// Partial pages may be published, but must never delete files or replace a whole-project manifest.
     bool function_inventory_complete{true};
+    /// Returns all indexed generated-file paths below `functions/`, or no value when the bounded cap is exceeded.
+    std::function<std::optional<std::vector<std::string>>()> managed_function_file_paths;
     /// Number of valid process-local function artifacts present before this publication can materialize missing ones.
     std::size_t cached_function_artifact_count{};
     /// Number of function source/header pairs already known to be materialized before publication.
@@ -88,14 +108,14 @@ struct SourceTreeContext final {
     std::size_t generation_candidate_count{};
     /// Progress snapshot returned with the generated file inventory.
     SourceTreeGenerationStatus function_generation;
-    /// Renders one type file from its bound canonical descriptor sequence.
-    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
+    /// Renders one type file or a mixed header from its indexed file layout.
+    std::function<std::string(const SourceTreeTypeFile&)> render_type_file;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
     std::function<bool(const core::FunctionSnapshot&)> function_artifact_available;
     /// Reports whether the function source and header pair was already published to disk.
     std::function<bool(const core::FunctionSnapshot&)> function_files_materialized;
-    /// Refreshes the backend's derived global-symbol cache and returns generated header text.
-    std::function<std::string()> prepare_global_source;
+    /// Refreshes the derived global-symbol cache and returns bounded global header shards.
+    std::function<std::vector<SourceTreeGlobalFile>()> prepare_global_sources;
 };
 
 /// Publishes the generated source tree, removes stale files, and serializes its stable editor-facing inventory.
@@ -141,7 +161,7 @@ public:
             }
         } outcome_guard{span, failure_stage};
         if (!context.render_type_file || !context.function_artifact_available ||
-            !context.function_files_materialized || !context.prepare_global_source)
+            !context.function_files_materialized || !context.prepare_global_sources)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
         const auto root = context.project_root / "recode";
@@ -170,13 +190,22 @@ public:
         failure_stage = "type_files";
         for (const auto& file : context.type_files) {
             type_count += file.types.size();
-            if (!file.types.empty() && !active_type_paths.insert(file.binding.relative_path).second)
+            const bool has_non_type_members = file.generated_layout &&
+                std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
+                    return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                });
+            if ((!file.types.empty() || has_non_type_members) &&
+                !active_type_paths.insert(file.binding.relative_path).second)
                 type_output_paths_unique = false;
         }
         std::size_t type_render_worker_count{};
         std::int64_t type_render_wall_elapsed_us{};
         for (const auto& file : context.type_files) {
-            if (file.types.empty()) {
+            const bool has_non_type_members = file.generated_layout &&
+                std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
+                    return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                });
+            if (file.types.empty() && !has_non_type_members) {
                 if (GeneratedSourceRepository::remove_generated_file(root / file.binding.relative_path))
                     removed_files.emplace_back(file.binding.relative_path);
                 continue;
@@ -185,13 +214,25 @@ public:
             for (const auto& type : file.types)
                 type_ids.emplace_back(type.id);
             const auto source_path = root / file.binding.relative_path;
+            const auto& layout = file.generated_layout;
+            const auto kind = layout && std::ranges::any_of(layout->members, [](const auto& member) {
+                                  return member.entity_kind == core::GeneratedSourceEntityKind::function;
+                              })
+                                  ? "function-header"
+                                  : layout && std::ranges::any_of(layout->members, [](const auto& member) {
+                                        return member.entity_kind == core::GeneratedSourceEntityKind::global;
+                                    })
+                                        ? "global-header"
+                                        : "type-header";
             files.push_back(object({{"relativePath", file.binding.relative_path},
                                     {"absolutePath", source_path.generic_string()},
-                                    {"kind", "type-header"},
+                                    {"kind", kind},
                                     {"materialized", true},
-                                    {"entityId", file.binding.id},
+                                    {"entityId", layout && !layout->members.empty()
+                                                     ? layout->members.front().entity_id
+                                                     : file.binding.id},
                                     {"entityName", std::filesystem::path(file.binding.relative_path).stem().string()},
-                                    {"fileId", file.binding.id},
+                                    {"fileId", layout ? layout->id : file.binding.id},
                                     {"typeIds", std::move(type_ids)},
                                     {"language", "cpp"}}));
         }
@@ -203,8 +244,13 @@ public:
             constexpr std::size_t type_render_worker_limit{4U};
             constexpr std::size_t parallel_type_render_minimum_files{8U};
             std::size_t nonempty_file_count{};
-            for (const auto& file : context.type_files)
-                nonempty_file_count += file.types.empty() ? 0U : 1U;
+            for (const auto& file : context.type_files) {
+                const bool has_non_type_members = file.generated_layout &&
+                    std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
+                        return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                    });
+                nonempty_file_count += file.types.empty() && !has_non_type_members ? 0U : 1U;
+            }
             const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
             type_render_worker_count = nonempty_file_count == 0U
                                            ? 0U
@@ -229,11 +275,15 @@ public:
                     if (index >= context.type_files.size())
                         return;
                     const auto& file = context.type_files[index];
-                    if (file.types.empty())
+                    const bool has_non_type_members = file.generated_layout &&
+                        std::ranges::any_of(file.generated_layout->members, [](const auto& member) {
+                            return member.entity_kind != core::GeneratedSourceEntityKind::data_type;
+                        });
+                    if (file.types.empty() && !has_non_type_members)
                         continue;
                     try {
                         const auto render_started_at = std::chrono::steady_clock::now();
-                        auto source_text = context.render_type_file(file.types, file.binding.relative_path);
+                        auto source_text = context.render_type_file(file);
                         metrics.render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
                                                          std::chrono::steady_clock::now() - render_started_at)
                                                          .count();
@@ -293,9 +343,8 @@ public:
             }
         }
 
-        constexpr std::array<std::string_view, 1> type_extensions{".h"};
-        append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
-                                          root, root / "types", type_extensions, active_type_paths, true));
+        // Entity moves clean their old file synchronously. A broad tree refresh must not delete custom mixed headers
+        // merely because their path is not currently named by a legacy type binding.
         span.attribute("recode.source_tree.type_count", static_cast<std::int64_t>(type_count));
         span.attribute("recode.source_tree.type_render_worker_count", static_cast<std::int64_t>(type_render_worker_count));
         span.attribute("recode.source_tree.type_render_wall_elapsed_us", type_render_wall_elapsed_us);
@@ -312,25 +361,72 @@ public:
         if (error)
             throw RpcError{-32001, "Unable to create generated global source directory: " + error.message()};
         constexpr std::array<std::string_view, 1> global_extensions{".h"};
-        const std::set<std::string> active_global_paths{
-            GeneratedSourceRepository::global_header_relative_path().generic_string()};
-        append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
-                                          root, globals_root, global_extensions, active_global_paths, false));
-
-        const auto global_relative_path = GeneratedSourceRepository::global_header_relative_path();
-        const auto global_source_path = root / global_relative_path;
-        const bool current_global_file =
-            context.function_files_are_current && std::filesystem::is_regular_file(global_source_path);
-        span.attribute("recode.source_tree.global_header_reused", current_global_file);
-        if (!current_global_file)
-            GeneratedSourceRepository::write_generated(global_source_path, context.prepare_global_source(), error);
-        files.push_back(object({{"relativePath", global_relative_path.generic_string()},
-                                {"absolutePath", global_source_path.generic_string()},
-                                {"kind", "global-header"},
-                                {"materialized", true},
-                                {"entityId", "global-file.default"},
-                                {"entityName", "default"},
-                                {"language", "cpp"}}));
+        auto global_files = context.prepare_global_sources();
+        std::set<std::string> active_global_paths;
+        std::set<std::string> unique_global_paths;
+        for (const auto& file : global_files) {
+            const std::filesystem::path relative{file.relative_path};
+            if (file.file_id.empty() || !file.relative_path.starts_with("globals/") ||
+                !file.relative_path.ends_with(".h") ||
+                relative.is_absolute() || relative.lexically_normal().generic_string() != file.relative_path ||
+                !unique_global_paths.emplace(file.relative_path).second)
+                throw RpcError{-32001, "Global source preparation returned an invalid or duplicate shard path"};
+            active_global_paths.emplace(file.relative_path);
+        }
+        if (!active_global_paths.contains(GeneratedSourceRepository::global_header_relative_path().generic_string()))
+            throw RpcError{-32001, "Global source preparation omitted the default global-header path"};
+        // Reconcile only reserved default-shard names. Custom headers in `globals/` are owned by generic file layout
+        // records and may share declarations with types/functions; directory-wide cleanup could delete those files.
+        std::filesystem::directory_iterator global_iterator{globals_root, error};
+        if (error)
+            throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
+        for (const std::filesystem::directory_iterator end; global_iterator != end;
+             global_iterator.increment(error)) {
+            if (error)
+                throw RpcError{-32001, "Unable to scan generated global shard directory: " + error.message()};
+            const auto path = global_iterator->path();
+            const bool regular_file = global_iterator->is_regular_file(error);
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated global source: " + path.string()};
+            if (!regular_file || std::ranges::find(global_extensions, path.extension().string()) ==
+                                     global_extensions.end())
+                continue;
+            const auto relative_path = std::filesystem::relative(path, root, error).generic_string();
+            if (error)
+                throw RpcError{-32001, "Unable to resolve generated global source path: " + path.string()};
+            if (!GeneratedSourceRepository::global_shard_index_from_path(relative_path, {}) ||
+                active_global_paths.contains(relative_path))
+                continue;
+            if (GeneratedSourceRepository::remove_generated_file(path))
+                removed_files.emplace_back(relative_path);
+        }
+        bool default_global_file_reused{};
+        for (std::size_t index = 0U; index < global_files.size(); ++index) {
+            const auto& file = global_files[index];
+            const auto global_path = root / file.relative_path;
+            const bool existed = std::filesystem::is_regular_file(global_path, error);
+            if (error == std::errc::no_such_file_or_directory)
+                error.clear();
+            if (error)
+                throw RpcError{-32001, "Unable to inspect generated global source: " + error.message()};
+            if (index == 0U && file.relative_path ==
+                                   GeneratedSourceRepository::global_header_relative_path().generic_string())
+                default_global_file_reused = context.global_files_are_current && existed;
+            if (!context.global_files_are_current || !existed) {
+                GeneratedSourceRepository::write_generated(global_path, file.source, error);
+                if (error)
+                    throw RpcError{-32001, "Unable to publish generated global source: " + error.message()};
+            }
+            files.push_back(object({{"relativePath", file.relative_path},
+                                    {"absolutePath", global_path.generic_string()},
+                                    {"kind", "global-header"},
+                                    {"materialized", true},
+                                    {"entityId", file.file_id},
+                                    {"fileId", file.file_id},
+                                    {"entityName", std::filesystem::path{file.relative_path}.stem().string()},
+                                    {"language", "cpp"}}));
+        }
+        span.attribute("recode.source_tree.global_header_reused", default_global_file_reused);
         const auto global_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                  std::chrono::steady_clock::now() - global_stage_started_at)
                                                  .count();
@@ -340,24 +436,47 @@ public:
         std::size_t function_artifacts_materialized{};
         std::size_t function_artifacts_pending{};
         for (const auto& function : context.functions) {
-            active_function_paths.insert(
-                GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string());
-            active_function_paths.insert(
-                GeneratedSourceRepository::function_source_relative_path(function, ".h").generic_string());
+            const auto paths = context.function_source_paths
+                                   ? context.function_source_paths(function)
+                                   : std::pair{GeneratedSourceRepository::function_source_relative_path(
+                                                   function, ".cpp", context.function_layout_count).generic_string(),
+                                               GeneratedSourceRepository::function_source_relative_path(
+                                                   function, ".h", context.function_layout_count).generic_string()};
+            active_function_paths.insert(paths.first);
+            active_function_paths.insert(paths.second);
         }
         constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
         const auto function_stage_started_at = std::chrono::steady_clock::now();
         failure_stage = "function_files";
         if (context.function_inventory_complete && !context.function_materialization_pending &&
-            context.function_generation.errors.empty())
-            append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
-                                              root, root / "functions", function_extensions, active_function_paths,
-                                              true, user_owned_function_directories));
+            context.function_generation.errors.empty()) {
+            bool can_reconcile_stale_function_files = true;
+            if (context.managed_function_file_paths) {
+                const auto managed_paths = context.managed_function_file_paths();
+                if (managed_paths) {
+                    active_function_paths.insert(managed_paths->begin(), managed_paths->end());
+                } else {
+                    // A user can place non-function headers below `functions/`; leave files alone if the indexed
+                    // ownership inventory is too large to gather within the synchronous cleanup bound.
+                    can_reconcile_stale_function_files = false;
+                }
+            }
+            if (can_reconcile_stale_function_files)
+                append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
+                                                  root, root / "functions", function_extensions,
+                                                  active_function_paths, true, user_owned_function_directories));
+        }
 
         for (const auto& function : context.functions) {
-            const auto relative_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-            const auto relative_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
+            const auto paths = context.function_source_paths
+                                   ? context.function_source_paths(function)
+                                   : std::pair{GeneratedSourceRepository::function_source_relative_path(
+                                                   function, ".cpp", context.function_layout_count).generic_string(),
+                                               GeneratedSourceRepository::function_source_relative_path(
+                                                   function, ".h", context.function_layout_count).generic_string()};
+            const std::filesystem::path relative_source{paths.first};
+            const std::filesystem::path relative_header{paths.second};
             const auto source_path = root / relative_source;
             const auto header_path = root / relative_header;
             std::error_code source_status_error;
@@ -408,7 +527,8 @@ public:
         if (context.function_inventory_complete && !context.function_materialization_pending &&
             context.function_generation.errors.empty()) {
             failure_stage = "manifest";
-            GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions);
+            GeneratedSourceRepository::write_function_manifest(root, context.source_version, context.functions,
+                                                               context.function_layout_count);
         }
         const auto manifest_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                    std::chrono::steady_clock::now() - manifest_stage_started_at)

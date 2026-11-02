@@ -868,7 +868,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
 
     EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
     EXPECT_EQ(header_signature.find("default"), std::string::npos) << header_signature;
-    EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
+    const auto callee_name = source.find("snapshot_eight_argument_callee");
+    ASSERT_NE(callee_name, std::string::npos) << source;
+    const auto callee_call_start = source.find_first_not_of(" \t\r\n", callee_name +
+                                                                      std::string_view{"snapshot_eight_argument_callee"}.size());
+    ASSERT_NE(callee_call_start, std::string::npos) << source;
+    EXPECT_EQ(source[callee_call_start], '(') << source;
 }
 
 /// Verifies a global type overlay leaves the canonical Listing model intact without materializing all instructions.
@@ -1029,6 +1034,246 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
     ASSERT_NE(restored_global_type, restored_global_map.at("entries").array().end());
     EXPECT_EQ(restored_global_type->at("typeId").string(), "type.uint4");
 
+}
+
+/// Verifies moving a global republishes only its indexed function users with the new include path.
+TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImplementationIncludes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/tree", object({})));
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto materialized_tree = wait_for_function_source_files(function_id);
+    const auto function_file = std::ranges::find_if(materialized_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_file, materialized_tree.at("files").array().end());
+
+    const auto global_id = global_id_for_export("engine_state");
+    const auto global_dependents = service().handle(
+        "function/dependents",
+        object({{"entityKind", "globalSymbol"}, {"entityId", global_id}, {"limit", std::int64_t{500}}}));
+    EXPECT_TRUE(std::ranges::any_of(global_dependents.at("functions").array(), [&](const auto& id) {
+        return id.string() == function_id;
+    })) << global_dependents.stringify();
+    const auto global_before = service().handle("global/get", object({{"globalId", global_id}}));
+    const auto original_path = global_before.at("relativePath").string();
+    ASSERT_FALSE(original_path.empty());
+    const std::string moved_path{"globals/custom/engine_state.h"};
+    const auto location_params = [&](std::string_view path) {
+        return object({{"entityKind", "global"}, {"entityId", global_id}, {"role", "declaration"},
+                       {"relativePath", std::string{path}}});
+    };
+    struct GlobalLocationRestore final {
+        std::function<void()> restore;
+        ~GlobalLocationRestore() {
+            restore();
+        }
+    } restore_global_location{[&] {
+        try {
+            static_cast<void>(service().handle("source/entity/location/set", location_params(original_path)));
+        } catch (...) {
+        }
+    }};
+
+    const auto moved = service().handle("source/entity/location/set", location_params(moved_path));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
+              moved_path) << moved.stringify();
+    const auto new_global_file = project_root_ / "recode" / std::filesystem::path{moved_path};
+    const auto old_global_file = project_root_ / "recode" / std::filesystem::path{original_path};
+    std::ifstream new_global_input{new_global_file, std::ios::binary};
+    ASSERT_TRUE(new_global_input) << new_global_file.string();
+    const std::string new_global_text{std::istreambuf_iterator<char>{new_global_input},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(new_global_text.find("// <recode-global id=\"" + global_id + "\">"), std::string::npos);
+    new_global_input.close();
+    std::ifstream old_global_input{old_global_file, std::ios::binary};
+    ASSERT_TRUE(old_global_input) << old_global_file.string();
+    const std::string old_global_text{std::istreambuf_iterator<char>{old_global_input},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(old_global_text.find("// <recode-global id=\"" + global_id + "\">"), std::string::npos);
+    old_global_input.close();
+
+    std::ifstream function_source{function_file->at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(function_source);
+    const std::string function_text{std::istreambuf_iterator<char>{function_source},
+                                    std::istreambuf_iterator<char>{}};
+    function_source.close();
+    EXPECT_NE(function_text.find("#include \"" + moved_path + "\""), std::string::npos) << function_text;
+    const auto& changed_files = moved.at("changedFiles").array();
+    EXPECT_TRUE(std::ranges::any_of(changed_files, [&](const auto& file) {
+        return file.is_string() && file.string() == function_file->at("relativePath").string();
+    })) << moved.stringify();
+
+    const auto restored = service().handle("source/entity/location/set", location_params(original_path));
+    EXPECT_EQ(service().handle("global/get", object({{"globalId", global_id}})).at("relativePath").string(),
+              original_path);
+    EXPECT_TRUE(std::ranges::any_of(restored.at("changedFiles").array(), [&](const auto& file) {
+        return file.is_string() && file.string() == function_file->at("relativePath").string();
+    })) << restored.stringify();
+}
+
+/// Verifies an optional declaration binding remains absent after a targeted source refresh is queued.
+TEST_F(BackendServiceIntegrationTest, FunctionDeclarationCanBeDisabled) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    const auto clear_declaration = [&] {
+        return service().handle("source/entity/location/set",
+                                object({{"entityKind", "function"}, {"entityId", function_id},
+                                        {"role", "declaration"}, {"relativePath", ""}}));
+    };
+
+    expect_rpc_error(
+        [&] {
+            static_cast<void>(service().handle(
+                "source/entity/location/set",
+                object({{"entityKind", "function"}, {"entityId", function_id},
+                        {"role", "definition"}, {"relativePath", ""}})));
+        },
+        -32602, "definition path must not be empty");
+
+    const auto before = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto previous_header = before.at("sourceFiles").at("declarationPath").string();
+    const auto removed = clear_declaration();
+    EXPECT_TRUE(removed.at("fileId").string().empty());
+    const auto definition_only = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_TRUE(definition_only.at("sourceFiles").at("declarationPath").string().empty());
+    const auto definition_path = definition_only.at("sourceFiles").at("definitionPath").string();
+    ASSERT_FALSE(definition_path.empty());
+    const auto definition_file = project_root_ / "recode" / definition_path;
+    const auto read_definition = [&] {
+        std::ifstream input{definition_file, std::ios::binary};
+        EXPECT_TRUE(input) << definition_file.string();
+        return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    };
+    const auto no_declaration_include = [&](const std::string& source) {
+        return previous_header.empty() ||
+               source.find("#include \"" + previous_header + "\"") == std::string::npos;
+    };
+    EXPECT_TRUE(no_declaration_include(read_definition()));
+
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    const auto refreshed = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_TRUE(refreshed.at("sourceFiles").at("declarationPath").string().empty());
+    EXPECT_EQ(refreshed.at("sourceFiles").at("definitionPath").string(), definition_path);
+    EXPECT_TRUE(no_declaration_include(read_definition()));
+}
+
+/// Verifies a function move updates both role owners and refresh republishes only at those assigned paths.
+TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFiles) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/tree", object({})));
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto tree = wait_for_function_source_files(function_id);
+    const auto find_role_path = [&](std::string_view kind) {
+        const auto found = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == kind && file.at("entityId").string() == function_id;
+        });
+        return found == tree.at("files").array().end() ? std::string{} : found->at("relativePath").string();
+    };
+    const auto original_source = find_role_path("function-source");
+    const auto original_header = find_role_path("function-header");
+    ASSERT_FALSE(original_source.empty());
+    ASSERT_FALSE(original_header.empty());
+
+    constexpr std::string_view moved_source{"functions/custom/filler_engine_a.cpp"};
+    constexpr std::string_view moved_header{"functions/custom/filler_engine_a.h"};
+    const auto set_location = [&](std::string_view role, std::string_view path) {
+        return service().handle("source/entity/location/set",
+                                object({{"entityKind", "function"}, {"entityId", function_id},
+                                        {"role", std::string{role}}, {"relativePath", std::string{path}}}));
+    };
+    struct FunctionLocationRestore final {
+        std::function<void()> restore;
+        ~FunctionLocationRestore() {
+            restore();
+        }
+    } restore_function_locations{[&] {
+        try {
+            static_cast<void>(set_location("definition", original_source));
+            static_cast<void>(set_location("declaration", original_header));
+        } catch (...) {
+        }
+    }};
+
+    const auto generated_stem = std::filesystem::path{original_source}.stem().string();
+    ASSERT_TRUE(generated_stem.starts_with("FUN_"));
+    core::FunctionSnapshot legacy_function;
+    legacy_function.key.entry = core::Address{
+        core::AddressSpaceId{"ram"}, std::stoull(generated_stem.substr(4U), nullptr, 16)};
+    const auto legacy_source =
+        source::GeneratedSourceRepository::legacy_function_source_relative_path(legacy_function, ".cpp")
+            .generic_string();
+    const auto legacy_header =
+        source::GeneratedSourceRepository::legacy_function_source_relative_path(legacy_function, ".h")
+            .generic_string();
+    static_cast<void>(set_location("definition", legacy_source));
+    static_cast<void>(set_location("declaration", legacy_header));
+    const auto explicitly_assigned_tree = wait_for_function_source_files(function_id);
+    const auto assigned_source = std::ranges::find_if(
+        explicitly_assigned_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    const auto assigned_header = std::ranges::find_if(
+        explicitly_assigned_tree.at("files").array(), [&](const auto& file) {
+            return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(assigned_source, explicitly_assigned_tree.at("files").array().end());
+    ASSERT_NE(assigned_header, explicitly_assigned_tree.at("files").array().end());
+    EXPECT_EQ(assigned_source->at("relativePath").string(), legacy_source);
+    EXPECT_EQ(assigned_header->at("relativePath").string(), legacy_header);
+    EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / "recode" / legacy_source));
+    EXPECT_TRUE(std::filesystem::is_regular_file(project_root_ / "recode" / legacy_header));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_source));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_header));
+
+    static_cast<void>(set_location("definition", moved_source));
+    static_cast<void>(set_location("declaration", moved_header));
+    const auto moved_source_path = project_root_ / "recode" / moved_source;
+    const auto moved_header_path = project_root_ / "recode" / moved_header;
+    ASSERT_TRUE(std::filesystem::is_regular_file(moved_source_path));
+    ASSERT_TRUE(std::filesystem::is_regular_file(moved_header_path));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_source));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_header));
+
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto refreshed_tree = wait_for_function_source_files(function_id);
+    const auto moved_file = std::ranges::find_if(refreshed_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(moved_file, refreshed_tree.at("files").array().end());
+    EXPECT_EQ(moved_file->at("relativePath").string(), moved_source);
+    EXPECT_TRUE(std::filesystem::is_regular_file(moved_source_path));
+    EXPECT_FALSE(std::filesystem::exists(project_root_ / "recode" / original_source));
+
+    const auto declaration_removed = set_location("declaration", "");
+    const auto definition_only_metadata = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_TRUE(definition_only_metadata.at("sourceFiles").at("declarationPath").string().empty());
+    EXPECT_FALSE(std::filesystem::exists(moved_header_path));
+    EXPECT_TRUE(std::ranges::any_of(declaration_removed.at("removedFiles").array(), [&](const auto& path) {
+        return path.is_string() && path.string() == moved_header;
+    })) << declaration_removed.stringify();
+    const auto read_definition_only_source = [&] {
+        std::ifstream input{moved_source_path, std::ios::binary};
+        EXPECT_TRUE(input) << moved_source_path.string();
+        return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    };
+    EXPECT_EQ(read_definition_only_source().find("#include \"" + std::string{moved_header} + "\""),
+              std::string::npos);
+
+    // A durable re-decompilation publication must retain the explicit absence of a declaration header.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+    const auto definition_only_tree = service().handle("source/tree", object({}));
+    EXPECT_FALSE(std::ranges::any_of(definition_only_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    })) << definition_only_tree.stringify();
+    EXPECT_TRUE(service().handle("function/get", object({{"functionId", function_id}}))
+                    .at("sourceFiles").at("declarationPath").string().empty());
+    EXPECT_EQ(read_definition_only_source().find("#include \"" + std::string{moved_header} + "\""),
+              std::string::npos);
 }
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
@@ -1255,7 +1500,15 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const std::string renamed_global_contents((std::istreambuf_iterator<char>(renamed_global_header)),
                                               std::istreambuf_iterator<char>());
     EXPECT_NE(renamed_global_contents.find("extern uint8 lol"), std::string::npos) << renamed_global_contents;
-    EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
+    const auto renamed_global_marker = "// <recode-global id=\"" + global_id + "\">";
+    const auto renamed_global_begin = renamed_global_contents.find(renamed_global_marker);
+    ASSERT_NE(renamed_global_begin, std::string::npos) << renamed_global_contents;
+    const auto renamed_global_end = renamed_global_contents.find("// </recode-global>", renamed_global_begin);
+    ASSERT_NE(renamed_global_end, std::string::npos) << renamed_global_contents;
+    const auto selected_global_declaration = std::string_view{renamed_global_contents}.substr(
+        renamed_global_begin, renamed_global_end - renamed_global_begin);
+    EXPECT_EQ(selected_global_declaration.find(original_name), std::string_view::npos)
+        << selected_global_declaration;
     renamed_global_header.close();
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
@@ -1469,6 +1722,68 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(typedef_target_symbol.at("typeId").string(), "type.uint32");
     EXPECT_EQ(typedef_target_symbol.at("typeKind").string(), "typedef");
     EXPECT_EQ(typedef_target_symbol.at("ownerTypeId").string(), "type.player_id");
+}
+/// Verifies structure grouping moves the type declaration with pointer-first-parameter functions into one source pair.
+TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethodsIntoSharedFiles) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"update_entity_pointer"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+    auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    ASSERT_NE(function.find("prototype"), nullptr) << function.stringify();
+    auto prototype = function.at("prototype");
+    auto* parameters = prototype.find("parameters");
+    ASSERT_NE(parameters, nullptr);
+    ASSERT_TRUE(parameters->is_array());
+    ASSERT_FALSE(parameters->array().empty());
+    parameters->array().front().object()["typeId"] = "type.integration.entity_pointer";
+    parameters->array().front().object()["name"] = "entity";
+    static_cast<void>(service().handle(
+        "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    static_cast<void>(wait_for_function_source_files(function_id));
+    // This small core fixture needs a complete dependency index for an all-users operation. Materialize its remaining
+    // functions through the existing bounded task coordinator instead of weakening the RPC's completeness contract.
+    static_cast<void>(wait_for_generated_source_tree());
+
+    const auto grouped = service().handle("source/collectStructureMethods", object({{"typeId", "type.integration.entity"}}));
+    ASSERT_GE(grouped.at("functionCount").integer(), 1);
+    const auto& changed_files = grouped.at("changedFiles").array();
+    const auto header_path = std::ranges::find_if(changed_files, [](const auto& path) {
+        return path.is_string() && path.string().starts_with("functions/structures/") &&
+               std::filesystem::path(path.string()).extension() == ".h";
+    });
+    ASSERT_NE(header_path, changed_files.end()) << grouped.stringify();
+    auto implementation_path = header_path->string();
+    implementation_path.replace(implementation_path.size() - 2U, 2U, ".cpp");
+
+    const auto header_layout = service().handle("source/file/get", object({{"relativePath", header_path->string()}}));
+    const auto implementation_layout =
+        service().handle("source/file/get", object({{"relativePath", implementation_path}}));
+    const auto has_member = [](const JsonValue& layout, std::string_view kind, std::string_view id,
+                               std::string_view role) {
+        return std::ranges::any_of(layout.at("members").array(), [&](const auto& member) {
+            return member.at("entityKind").string() == kind && member.at("entityId").string() == id &&
+                   member.at("role").string() == role;
+        });
+    };
+    EXPECT_TRUE(has_member(header_layout, "type", "type.integration.entity", "declaration"));
+    EXPECT_TRUE(has_member(header_layout, "function", function_id, "declaration"));
+    EXPECT_TRUE(has_member(implementation_layout, "function", function_id, "definition"));
+
+    const auto read_generated_file = [](const std::string& path) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("Unable to read generated structure file: " + path);
+        return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    };
+    const auto header_text = read_generated_file(header_layout.at("absolutePath").string());
+    const auto implementation_text = read_generated_file(implementation_layout.at("absolutePath").string());
+    EXPECT_NE(header_text.find("// <recode-type id=\"type.integration.entity\">"), std::string::npos);
+    EXPECT_NE(header_text.find("update_entity_pointer("), std::string::npos);
+    EXPECT_NE(implementation_text.find("update_entity_pointer("), std::string::npos);
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

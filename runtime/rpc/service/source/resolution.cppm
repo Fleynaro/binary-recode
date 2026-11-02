@@ -25,6 +25,8 @@ struct SourceResolutionContext final {
     const std::vector<core::FunctionSnapshot>& functions;
     /// Root directory that contains the project files and generated sources.
     std::string project_root;
+    /// Whole-project function count used by the count-aware default path fallback.
+    std::size_t function_layout_count{};
     /// Callback that parses a client address spelling into the core address type.
     std::function<core::Address(std::string_view)> parse_address;
     /// Callback that formats a core address for RPC output.
@@ -62,9 +64,29 @@ public:
             const auto artifact = context_.generated_function_artifact(function);
             if (!artifact)
                 throw RpcError{-32001, "Generated function artifact could not be pinned for address resolution"};
+
+            // Source-map rendering applies the owning file's namespace and member-order line transform. Resolve the
+            // current assignment first so navigation continues to follow custom function files after a move.
+            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::function,
+                                                         function.key.entity.value(),
+                                                         core::GeneratedSourceEntityRole::definition};
+            const auto owner = context_.query->generated_source_file_for_member(
+                member.entity_kind, member.entity_id, member.role);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve the function's generated source file: " +
+                                           owner.error().message};
+            const auto relative_path = owner->has_value()
+                                           ? std::filesystem::path{owner->value().relative_path}
+                                           : GeneratedSourceRepository::function_source_relative_path(
+                                                 function, ".cpp", context_.function_layout_count);
+            const auto path = (std::filesystem::path(context_.project_root) / "recode" / relative_path)
+                                  .lexically_normal()
+                                  .generic_string();
+            const auto source_map = context_.source_map(object({{"documentPath", path},
+                                                                 {"functionId", function.key.entity.value()}}));
             const JsonValue* best_range = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
-            for (const auto& mapping : artifact->instruction_mappings) {
+            for (const auto& mapping : source_map.at("instructionMappings").array()) {
                 const auto& addresses = mapping.at("addresses").array();
                 if (!std::ranges::any_of(addresses, [&](const auto& candidate) {
                         return candidate.is_string() && candidate.string() == serialized_address;
@@ -78,7 +100,7 @@ public:
                 }
             }
             if (best_range == nullptr) {
-                for (const auto& mapping : artifact->instruction_coverage_mappings) {
+                for (const auto& mapping : source_map.at("instructionCoverageMappings").array()) {
                     if (mapping.at("address").string() == serialized_address) {
                         best_range = &mapping.at("range");
                         break;
@@ -87,10 +109,6 @@ public:
             }
             if (best_range == nullptr)
                 return std::nullopt;
-            const auto path = (std::filesystem::path(context_.project_root) / "recode" /
-                               GeneratedSourceRepository::function_source_relative_path(function, ".cpp"))
-                                  .lexically_normal()
-                                  .generic_string();
             const auto& range = *best_range;
             return object({{"documentPath", path},
                            {"functionId", function.key.entity.value()},
@@ -460,8 +478,10 @@ public:
                                             ? std::span<const core::FunctionSnapshot>{context_.functions}
                                             : std::span<const core::FunctionSnapshot>{};
         for (const auto& function : functions_to_match) {
-            if (!GeneratedSourceRepository::is_function_document_path(path, function, ".cpp") &&
-                !GeneratedSourceRepository::is_function_document_path(path, function, ".h"))
+            if (!GeneratedSourceRepository::is_function_document_path(
+                    path, function, ".cpp", context_.function_layout_count) &&
+                !GeneratedSourceRepository::is_function_document_path(
+                    path, function, ".h", context_.function_layout_count))
                 continue;
             known_document = true;
             const auto mapped = context_.source_map(object({{"documentPath", path}}));

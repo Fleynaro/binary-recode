@@ -19,6 +19,7 @@ import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.storage.cache_budget;
@@ -533,12 +534,23 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     for (const auto directory : {"types", "functions", "globals", "sdk"})
         EXPECT_TRUE(std::filesystem::is_directory(generated_root / directory)) << directory;
     EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
-    std::ifstream generated_global_header{generated_root / "globals" / "default.h"};
-    ASSERT_TRUE(generated_global_header.is_open());
-    const std::string generated_global_text{std::istreambuf_iterator<char>{generated_global_header},
-                                            std::istreambuf_iterator<char>{}};
-    // Release the generated file before project/close removes the source tree on Windows.
-    generated_global_header.close();
+    std::string generated_global_text;
+    std::size_t generated_global_shard_count{};
+    for (const auto& entry : std::filesystem::directory_iterator(generated_root / "globals")) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".h")
+            continue;
+        const auto filename = entry.path().filename().string();
+        if (filename != "default.h" && !filename.starts_with("default_"))
+            continue;
+        std::ifstream generated_global_header{entry.path(), std::ios::binary};
+        ASSERT_TRUE(generated_global_header.is_open()) << entry.path().string();
+        generated_global_text.append(std::istreambuf_iterator<char>{generated_global_header},
+                                     std::istreambuf_iterator<char>{});
+        generated_global_text.push_back('\n');
+        ++generated_global_shard_count;
+        generated_global_header.close();
+    }
+    EXPECT_GT(generated_global_shard_count, 0U);
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
     EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
@@ -549,7 +561,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 3);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 5);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
@@ -596,8 +608,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto projection_path = metadata_directory / "projection.sqlite";
     ASSERT_TRUE(std::filesystem::is_regular_file(log_path));
     ASSERT_TRUE(std::filesystem::is_regular_file(projection_path));
-    EXPECT_EQ(std::filesystem::file_size(log_path),
-              static_cast<std::uintmax_t>(imported.at("storage").at("eventsLogBytes").integer()));
+    EXPECT_GE(std::filesystem::file_size(log_path),
+              static_cast<std::uintmax_t>(imported.at("storage").at("eventsLogBytes").integer()))
+        << "Project activation may append events after migration captures its storage metrics";
     EXPECT_GT(imported.at("storage").at("eventsLogBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0);
     EXPECT_EQ(imported.at("storage").at("snapshotStoredBytes").integer(), 0)
@@ -1637,11 +1650,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_NE(filler_source_file, initial_migrated_source_tree.at("files").array().end());
     EXPECT_TRUE(std::filesystem::is_regular_file(filler_source_file->at("absolutePath").string()))
         << filler_source_file->at("relativePath").string();
-    const auto filler_header = generated_functions_root / "FUN_140001000" / "FUN_140001000.h";
-    EXPECT_TRUE(std::filesystem::is_regular_file(filler_header)) << filler_header.string();
+    const auto filler_header = std::filesystem::path{filler_source_file->at("absolutePath").string()};
+    auto filler_header_path = filler_header;
+    filler_header_path.replace_extension(".h");
+    EXPECT_TRUE(std::filesystem::is_regular_file(filler_header_path)) << filler_header_path.string();
     for (const auto address : {"14000B400", "14000B420"}) {
-        const auto name = std::string{"FUN_"} + address;
-        EXPECT_FALSE(std::filesystem::exists(generated_functions_root / name / (name + ".cpp")))
+        const auto numeric_address = std::stoull(address, nullptr, 16);
+        core::FunctionSnapshot no_code_function;
+        no_code_function.key = core::FunctionKey{
+            core::EntityId{canonical_function_id_for_address(address)},
+            core::Address{core::AddressSpaceId{"ram"}, numeric_address}};
+        const auto no_code_source = generated_root /
+                                    source::GeneratedSourceRepository::function_source_relative_path(
+                                        no_code_function, ".cpp");
+        EXPECT_FALSE(std::filesystem::exists(no_code_source))
             << "No-code functions must not materialize source files: " << address;
     }
     auto one_byte_function = std::ranges::find_if(workspace.at("functions").array(), [](const auto& function) {
@@ -1676,11 +1698,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << "A saved one-byte RET must not be mistaken for a missing instruction: " << one_byte_task_history.stringify();
     const auto one_byte_source_tree =
         migration_service.handle("source/tree", object({{"backgroundGeneration", true}}));
-    const auto one_byte_file_name = std::string{"FUN_140007200"};
-    const auto one_byte_source_path = generated_root / "functions" / one_byte_file_name /
-                                     (one_byte_file_name + ".cpp");
-    const auto one_byte_header_path = generated_root / "functions" / one_byte_file_name /
-                                     (one_byte_file_name + ".h");
+    core::FunctionSnapshot one_byte_source_function;
+    one_byte_source_function.key = core::FunctionKey{
+        core::EntityId{one_byte_function_id},
+        core::Address{core::AddressSpaceId{"ram"}, 0x140007200U}};
+    const auto one_byte_source_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(
+                                         one_byte_source_function, ".cpp");
+    const auto one_byte_header_path = generated_root /
+                                     source::GeneratedSourceRepository::function_source_relative_path(
+                                         one_byte_source_function, ".h");
     EXPECT_TRUE(std::filesystem::is_regular_file(one_byte_source_path))
         << "Function=" << one_byte_function->stringify()
         << "; task history=" << one_byte_task_history.stringify()

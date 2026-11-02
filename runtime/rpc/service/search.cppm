@@ -927,13 +927,15 @@ public:
                     return;
                 ++function_artifact_count;
                 const auto source_path =
-                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
+                    (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::definition))
+                        .generic_string();
                 append_function_references(source_path, "function-source", artifact->entries);
 
                 if (function_id != symbol_id || !context_.generated_function_source_map)
                     return;
                 const auto header_path =
-                    (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
+                    (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::declaration))
+                        .generic_string();
                 const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
                 ++function_header_map_count;
                 append_function_references(header_path, "function-header", header_map.at("entries").array());
@@ -1225,9 +1227,11 @@ public:
             if (!context_.function_source_materialized(function.key.entity.value()))
                 continue;
             const auto source_path =
-                (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
+                (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::definition))
+                    .generic_string();
             const auto header_path =
-                (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
+                (root / function_source_relative_path(function, core::GeneratedSourceEntityRole::declaration))
+                    .generic_string();
             const auto artifact = context_.generated_function_artifact(function);
             if (!artifact)
                 continue;
@@ -1263,6 +1267,22 @@ public:
     }
 
 private:
+    /// Resolves the indexed owning file for one materialized function role before applying the default path policy.
+    [[nodiscard]] std::filesystem::path function_source_relative_path(
+        const core::FunctionSnapshot& function, core::GeneratedSourceEntityRole role) const {
+        const auto extension = role == core::GeneratedSourceEntityRole::declaration ? ".h" : ".cpp";
+        if (context_.query) {
+            const auto owner = context_.query->generated_source_file_for_member(
+                core::GeneratedSourceEntityKind::function, function.key.entity.value(), role);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve function source ownership for references: " +
+                                           owner.error().message};
+            if (owner->has_value()) return std::filesystem::path{owner->value().relative_path};
+        }
+        return GeneratedSourceRepository::function_source_relative_path(function, extension,
+                                                                          context_.functions.size());
+    }
+
     /// Query callbacks used by function, symbol, and source search methods.
     SearchRpcContext context_;
 

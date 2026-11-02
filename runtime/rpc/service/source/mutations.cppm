@@ -956,8 +956,9 @@ public:
                             telemetry::Field{"recode.function.address",
                                              static_cast<std::int64_t>(owner->key.entry.offset)},
                             telemetry::Field{"recode.source.path",
-                                             GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp")
-                                                 .generic_string()},
+                                             function_source_relative_path(
+                                                 context, *owner,
+                                                 core::GeneratedSourceEntityRole::definition).generic_string()},
                             telemetry::Field{"recode.symbol.id", id},
                             telemetry::Field{"recode.symbol.old_name", old_name},
                             telemetry::Field{"recode.symbol.new_name", new_name},
@@ -991,8 +992,10 @@ public:
             span.attribute("recode.source.mutation.response_file_count", std::int64_t{2});
             ArtifactChangeSet changes;
             changes.invalidated_files = {
-                GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp").generic_string(),
-                GeneratedSourceRepository::function_source_relative_path(*owner, ".h").generic_string()};
+                function_source_relative_path(context, *owner,
+                                              core::GeneratedSourceEntityRole::definition).generic_string(),
+                function_source_relative_path(context, *owner,
+                                              core::GeneratedSourceEntityRole::declaration).generic_string()};
             changes.source_version = context.source_version();
             auto result = changes.to_json().object();
             result.emplace("entityId", id);
@@ -1005,8 +1008,10 @@ public:
                                              [](const auto& function) { return function.key.entity.value(); });
         if (owner != context.functions.end()) {
             changes.invalidated_files = {
-                GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp").generic_string(),
-                GeneratedSourceRepository::function_source_relative_path(*owner, ".h").generic_string()};
+                function_source_relative_path(context, *owner,
+                                              core::GeneratedSourceEntityRole::definition).generic_string(),
+                function_source_relative_path(context, *owner,
+                                              core::GeneratedSourceEntityRole::declaration).generic_string()};
         }
         changes.source_version = context.source_version();
         auto result = changes.to_json().object();
@@ -1015,6 +1020,24 @@ public:
     }
 
 private:
+    /// Resolves the indexed owner for one function role before using the count-aware default path fallback.
+    [[nodiscard]] static std::filesystem::path function_source_relative_path(
+        const SourceMutationContext& context, const core::FunctionSnapshot& function,
+        core::GeneratedSourceEntityRole role) {
+        const auto extension = role == core::GeneratedSourceEntityRole::declaration ? ".h" : ".cpp";
+        const auto query = context.facade ? context.facade->query() : nullptr;
+        if (query) {
+            const auto owner = query->generated_source_file_for_member(
+                core::GeneratedSourceEntityKind::function, function.key.entity.value(), role);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve function source ownership after mutation: " +
+                                           owner.error().message};
+            if (owner->has_value()) return std::filesystem::path{owner->value().relative_path};
+        }
+        return GeneratedSourceRepository::function_source_relative_path(function, extension,
+                                                                         context.functions.size());
+    }
+
     /// Commits one selected local-variable description while retaining only previously committed peers.
     /// @param context Synchronous mutation context with the open project facade and canonical revision query.
     /// @param function Owner function whose current committed variable set is the replacement base.

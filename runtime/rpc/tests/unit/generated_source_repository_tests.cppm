@@ -320,6 +320,10 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_name(function), "FUN_ABCD");
     EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string(),
               "functions/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1000U).generic_string(),
+              "functions/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp", 1001U).generic_string(),
+              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
         "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
@@ -330,6 +334,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         function_path.generic_string(), project_root.generic_string()));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
         "types/pdb/Entity.h", project_root.generic_string()));
+    EXPECT_EQ(source::GeneratedSourceRepository::legacy_function_source_relative_path(function, ".cpp").generic_string(),
+              "functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp");
 
 #if defined(_WIN32)
     // VS Code's file URI conversion can lowercase the drive letter while the project root keeps its original spelling.
@@ -338,7 +344,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     ASSERT_EQ(lowercase_drive_root[1], ':');
     lowercase_drive_root[0] = static_cast<char>(lowercase_drive_root[0] + ('a' - 'A'));
     EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
-        lowercase_drive_root + "/recode/functions/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
+        lowercase_drive_root + "/recode/functions/FUN_AB/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
     EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(
                   lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
               std::optional<std::string>{"types/pdb/Entity.h"});
@@ -368,6 +374,38 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
               std::optional<std::string>{"types/pdb/Entity.h"});
     EXPECT_FALSE(source::GeneratedSourceRepository::type_header_relative_path("types/../outside.h",
                                                                               project_root.generic_string()));
+}
+
+/// Verifies default global declarations use stable shard paths and normalized location lookup.
+TEST(RuntimeRpcGeneratedSourceRepository, GlobalShardsHaveStablePathsAndIndices) {
+    EXPECT_EQ(source::GeneratedSourceRepository::default_global_file_member_limit, 1000U);
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(0U).generic_string(),
+              "globals/default.h");
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_relative_path(1U).generic_string(),
+              "globals/default_0001.h");
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("recode/globals/default.h", ""),
+              std::optional<std::size_t>{0U});
+    EXPECT_EQ(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default_0027.h", ""),
+              std::optional<std::size_t>{27U});
+    EXPECT_FALSE(source::GeneratedSourceRepository::global_shard_index_from_path("globals/default.h.bak", ""));
+}
+
+/// Verifies newly discovered globals fill only the latest partial shard and create the next shard at the 1000 cap.
+TEST(RuntimeRpcGeneratedSourceRepository, AppendsNewGlobalsToTheNextShardAfterOneThousandMembers) {
+    const auto assignments = source::GeneratedSourceRepository::append_default_global_shard_indices(
+        {{0U, 999U}}, 1002U);
+    ASSERT_EQ(assignments.size(), 1002U);
+    EXPECT_EQ(assignments.front(), 0U);
+    EXPECT_EQ(assignments[1U], 1U);
+    EXPECT_EQ(assignments[1001U], 2U);
+    EXPECT_EQ(std::ranges::count(assignments, 0U), 1U);
+    EXPECT_EQ(std::ranges::count(assignments, 1U), 1000U);
+    EXPECT_EQ(std::ranges::count(assignments, 2U), 1U);
+
+    const auto first_file = source::GeneratedSourceRepository::append_default_global_shard_indices({}, 1001U);
+    ASSERT_EQ(first_file.size(), 1001U);
+    EXPECT_EQ(std::ranges::count(first_file, 0U), 1000U);
+    EXPECT_EQ(first_file.back(), 1U);
 }
 
 /// Verifies source-tree reconciliation removes stale generated files and preserves active paths.

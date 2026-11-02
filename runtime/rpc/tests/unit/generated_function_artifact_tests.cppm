@@ -33,7 +33,8 @@ namespace {
     std::span<const core::DataTypeDescriptor> data_types = {}, const JsonValue* durable_envelope = nullptr,
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {},
-    std::span<const core::FunctionSnapshot> callees = {}) {
+    std::span<const core::FunctionSnapshot> callees = {},
+    std::function<std::optional<std::string>(std::string_view)> global_file_path = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -97,6 +98,7 @@ namespace {
                 target, generated_source, signature, text_context);
         },
         .type_name = [](std::string_view type_id) { return std::string{type_id}; },
+        .global_file_path = std::move(global_file_path),
         // Direct callee snapshots let focused cases exercise namespace qualification without a project database.
         .called_functions = [callees](const core::FunctionSnapshot&) {
             std::vector<const core::FunctionSnapshot*> result;
@@ -257,6 +259,43 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, UsesFunctionScopedGlobalSymbolLookup) 
 
     ASSERT_EQ(artifact.high_pcode_values.size(), 1U);
     EXPECT_EQ(artifact.high_pcode_values.front().at("symbolName").string(), "global_counter");
+}
+
+/// Ensures generated implementations include the assigned global header instead of the historical default file.
+TEST(RuntimeRpcGeneratedFunctionArtifact, IncludesCurrentGlobalOwnerPath) {
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t global_address{0x140001100U};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function-global-owner-path"}, core::Address{ram, 0x140001000U}};
+    function.name = "function_global_owner_path";
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source = "int FUN_140001000(void) { return DAT_140001100; }\n";
+    core::DecompilationVarnodeProvenance global_varnode;
+    global_varnode.create_index = 1U;
+    global_varnode.space = "ram";
+    global_varnode.offset = global_address;
+    global_varnode.size = 4U;
+    global_varnode.high_variable_name = "DAT_140001100";
+    decompilation.varnode_provenance.push_back(global_varnode);
+    core::DecompilationMarkupNode global_markup;
+    global_markup.id = 2U;
+    global_markup.element = "variable";
+    global_markup.content = "DAT_140001100";
+    global_markup.selectable = true;
+    global_markup.varnode_ref = 1U;
+    decompilation.markup_nodes.push_back(global_markup);
+
+    const auto artifact = build_named_function_artifact(
+        function, decompilation, {}, nullptr, {}, {}, {}, [](std::string_view global_id) {
+            EXPECT_EQ(global_id, "global.ram.0x140001100");
+            return std::optional<std::string>{"globals/custom/engine_state.h"};
+        });
+
+    EXPECT_NE(artifact.source.find("#include \"globals/custom/engine_state.h\""), std::string::npos)
+        << artifact.source;
+    EXPECT_EQ(artifact.source.find("#include \"globals/default.h\""), std::string::npos) << artifact.source;
 }
 
 /// Ensures a direct member use receives a stable field mapping even when native decompiler markup omits field nodes.

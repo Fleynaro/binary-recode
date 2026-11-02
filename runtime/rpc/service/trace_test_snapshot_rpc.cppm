@@ -50,6 +50,8 @@ struct TraceTestSnapshotRpcContext final {
     const std::uint64_t& preferred_image_base;
     /// Canonical function snapshots searched by single-target and bulk snapshot operations.
     const std::vector<core::FunctionSnapshot>& functions;
+    /// Whole-project function count used by the count-aware default source-path fallback.
+    const std::size_t& function_layout_count;
     /// Decoded instruction snapshots referenced by function-to-instruction index vectors.
     const std::vector<core::Instruction>& instructions;
     /// Ordered instruction positions owned by each function in the canonical query snapshot.
@@ -132,8 +134,22 @@ private:
                                bool create_test_folder,
                                std::shared_ptr<const core::contracts::IProjectQuery>& target_query) const {
         const auto generated_root = std::filesystem::path{context_.project_root} / "recode";
-        const auto function_root =
-            generated_root / "functions" / source::GeneratedSourceRepository::function_source_name(function);
+        const core::GeneratedSourceFileMember source_member{core::GeneratedSourceEntityKind::function,
+                                                            function.key.entity.value(),
+                                                            core::GeneratedSourceEntityRole::definition};
+        std::filesystem::path source_relative;
+        if (query) {
+            const auto owner = query->generated_source_file_for_member(
+                source_member.entity_kind, source_member.entity_id, source_member.role);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve the function's generated test directory: " +
+                                           owner.error().message};
+            if (owner->has_value()) source_relative = std::string{owner->value().relative_path};
+        }
+        if (source_relative.empty())
+            source_relative = source::GeneratedSourceRepository::function_source_relative_path(
+                function, ".cpp", context_.function_layout_count);
+        const auto function_root = generated_root / source_relative.parent_path();
         const auto build_root = function_root / "build";
         const auto test_root = build_root / "tests";
         std::error_code error;

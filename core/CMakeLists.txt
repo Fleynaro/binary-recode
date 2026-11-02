@@ -30,6 +30,7 @@ set(RECODE_CORE_MODULES
     domain/symbol.cppm
     domain/reference.cppm
     domain/data_type.cppm
+    domain/generated_source.cppm
     domain/data_object.cppm
     domain/analysis_fact.cppm
     domain/architecture.cppm
@@ -83,6 +84,7 @@ set(RECODE_CORE_MODULES
     events/function_events.cppm
     events/symbol_events.cppm
     events/type_events.cppm
+    events/generated_source_events.cppm
     events/analysis_events.cppm
     events/migration_events.cppm
     events/bookmark_events.cppm

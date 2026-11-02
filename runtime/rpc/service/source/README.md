@@ -6,6 +6,10 @@ process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and explicit generated-root cleanup. Normal project close releases
 process-local state but preserves durable function source files for later workspace reopen.
+Default function output keeps one directory per function directly below `functions/` while the project has at most
+1,000 functions. Only larger inventories enable the address-prefix hierarchy. The threshold uses the already-known
+project function count and adds no project-wide path scan. During a function's next source publication, a singleton
+legacy automatic assignment is moved to the new flat path; custom or shared file assignments remain intact.
 Clean generated-source reads validate the current native artifact through the
 durable sidecar before consulting the process-local cache. A cached handle is
 therefore only a presentation optimization and cannot bypass a newer task

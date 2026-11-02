@@ -2,6 +2,9 @@
 // It owns process state, query projection, request serialization, and lifecycle callbacks while focused service modules
 // own source-RPC adaptation, trace DTO mapping, and trace-test snapshot orchestration.
 // Transport validation remains at the boundary; coordinators and providers own runtime behavior.
+module;
+#include <sstream>
+
 export module recode.runtime.rpc.backend_service;
 
 import recode.core;
@@ -27,6 +30,7 @@ import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.task_queue;
 import recode.runtime.rpc.service.decompilation_index;
+import recode.runtime.decompilation_index.index;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_analysis_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
@@ -50,6 +54,7 @@ namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
+namespace decompilation_index = recode::runtime::decompilation_index;
 namespace storage = recode::runtime::storage;
 namespace telemetry = recode::observability::telemetry;
 namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
@@ -707,6 +712,18 @@ public:
         }
         if (method == "source/tree/status")
             return source_rpc_.source_tree_status();
+        if (method == "source/file/search")
+            return source_rpc_.generated_source_file_search(params);
+        if (method == "source/file/get")
+            return source_rpc_.generated_source_file_get(params);
+        if (method == "source/file/layout/set")
+            return source_rpc_.generated_source_file_layout_set(params);
+        if (method == "source/entity/location/set")
+            return source_rpc_.generated_source_entity_location_set(params);
+        if (method == "source/collectStructureMethods")
+            return source_rpc_.collect_structure_methods(params);
+        if (method == "global/get")
+            return source_rpc_.global_get(params);
         if (method == "source/map")
             return source_rpc_.source_map(params);
         if (method == "source/resolveAddress")
@@ -965,6 +982,7 @@ private:
                 .architecture = project_state_.descriptor.architecture,
                 .preferred_image_base = query_state_.preferred_image_base,
                 .functions = query_state_.functions,
+                .function_layout_count = query_state_.project_function_count,
                 .instructions = query_state_.instructions,
                 .function_instruction_indices = query_state_.function_instruction_indices,
                 .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
@@ -996,6 +1014,7 @@ private:
             .functions = &query_state_.functions,
             .instructions = &query_state_.instructions,
             .project_query = query_state_.project_query,
+            .function_layout_count = query_state_.project_function_count,
             .function_instruction_indices = &query_state_.function_instruction_indices,
             .debugger_registry = &debug_sessions_,
         };
@@ -1058,22 +1077,45 @@ private:
 
             failure_stage = "request_validation";
             const auto function_id = required_string(params, "functionId");
-            failure_stage = "function_lookup";
-            const auto& function = find_function(function_id);
             // Editing one function needs only that function's canonical source and header. Publishing the complete
             // tree here scanned unrelated types and functions before the targeted materialization below.
             failure_stage = "function_source_materialization";
             static_cast<void>(source_rpc_.refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "function_metadata";
-            const auto metadata = function_metadata(function);
+            const auto live_project_query = project_state_.facade->query();
+            const auto project_query = live_project_query ? live_project_query->pinned_snapshot() : nullptr;
+            if (!project_query)
+                throw RpcError{-32001, "The indexed project query is unavailable for the selected function."};
+            const auto selected_function = project_query->function_by_identity(function_id);
+            if (!selected_function)
+                throw RpcError{-32001, "Unable to read selected function metadata: " +
+                                          selected_function.error().message};
+            if (!selected_function->has_value())
+                throw RpcError{-32602, "Unknown function: " + function_id};
+            const auto& function = selected_function->value();
+            const auto metadata = function_metadata(function, live_project_query);
             failure_stage = "function_source_identity";
             const auto function_stem = GeneratedSourceRepository::function_source_name(function);
-            const auto canonical_relative = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-            const auto header_relative = GeneratedSourceRepository::function_source_relative_path(function, ".h");
-            const auto source_path =
-                std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
-            const auto header_path =
-                std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / header_relative;
+            const core::GeneratedSourceFileMember source_member{
+                core::GeneratedSourceEntityKind::function, function_id,
+                core::GeneratedSourceEntityRole::definition};
+            const core::GeneratedSourceFileMember header_member{
+                core::GeneratedSourceEntityKind::function, function_id,
+                core::GeneratedSourceEntityRole::declaration};
+            const auto source_owner = project_query->generated_source_file_for_member(
+                source_member.entity_kind, source_member.entity_id, source_member.role);
+            if (!source_owner || !source_owner->has_value())
+                throw RpcError{-32001, "The selected function has no indexed definition file."};
+            const auto header_owner = project_query->generated_source_file_for_member(
+                header_member.entity_kind, header_member.entity_id, header_member.role);
+            if (!header_owner || !header_owner->has_value())
+                throw RpcError{-32001, "The selected function has no indexed declaration file."};
+            const auto canonical_relative = source_owner->value().relative_path;
+            const auto header_relative = header_owner->value().relative_path;
+            const auto source_path = std::filesystem::path{project_state_.descriptor.rootPath} / "recode" /
+                                     std::filesystem::path{canonical_relative};
+            const auto header_path = std::filesystem::path{project_state_.descriptor.rootPath} / "recode" /
+                                     std::filesystem::path{header_relative};
             failure_stage = "canonical_source_open";
             std::ifstream source_file{source_path, std::ios::binary};
             if (!source_file)
@@ -1083,11 +1125,110 @@ private:
                                                std::istreambuf_iterator<char>{}};
             if (source_file.bad())
                 throw RpcError{-32001, "Unable to read the canonical generated function source."};
+            failure_stage = "canonical_header_open";
+            std::ifstream header_file{header_path, std::ios::binary};
+            if (!header_file)
+                throw RpcError{-32001, "The canonical generated function header is missing: " + header_path.string()};
+            const std::string canonical_header{std::istreambuf_iterator<char>{header_file},
+                                               std::istreambuf_iterator<char>{}};
+            if (header_file.bad())
+                throw RpcError{-32001, "Unable to read the canonical generated function header."};
+
+            failure_stage = "isolate_function_members";
+            const auto extract_member = [&](std::string_view text) {
+                const auto marker = "// <recode-function id=\"" + function_id + "\">";
+                const auto marker_position = text.find(marker);
+                if (marker_position == std::string_view::npos) {
+                    if (source_owner->value().members.size() == 1U && header_owner->value().members.size() == 1U)
+                        return std::string{text};
+                    throw RpcError{-32001, "The generated function file does not contain one unambiguous member block for " +
+                                              function_id + "."};
+                }
+                if (text.find(marker, marker_position + marker.size()) != std::string_view::npos)
+                    throw RpcError{-32001, "The generated function file does not contain one unambiguous member block for " +
+                                              function_id + "."};
+                const auto line_end = text.find('\n', marker_position);
+                if (line_end == std::string_view::npos)
+                    throw RpcError{-32001, "The generated function member marker is incomplete."};
+                const auto body_start = line_end + 1U;
+                const auto close_position = text.find("// </recode-function>", body_start);
+                if (close_position == std::string_view::npos)
+                    throw RpcError{-32001, "The generated function member block is not closed."};
+                auto body_end = close_position;
+                if (body_end > body_start && text[body_end - 1U] == '\n')
+                    --body_end;
+                return std::string{text.substr(body_start, body_end - body_start)};
+            };
+            const auto selected_source_body = extract_member(canonical_source);
+            const auto selected_header_body = extract_member(canonical_header);
+            const auto includes_from = [](std::string_view text, bool include_pragma_once,
+                                          std::string_view excluded_include = {}) {
+                std::set<std::string, std::less<>> seen;
+                std::vector<std::string> directives;
+                std::istringstream lines{std::string{text}};
+                std::string line;
+                while (std::getline(lines, line)) {
+                    const auto first = line.find_first_not_of(" \t");
+                    if (first == std::string::npos)
+                        continue;
+                    const auto trimmed = std::string_view{line}.substr(first);
+                    if (trimmed.starts_with("#include") &&
+                        (excluded_include.empty() || trimmed.find(excluded_include) == std::string_view::npos) &&
+                        seen.emplace(trimmed).second)
+                        directives.emplace_back(trimmed);
+                    else if (include_pragma_once && trimmed == "#pragma once" && seen.emplace(trimmed).second)
+                        directives.emplace_back(trimmed);
+                }
+                std::string result;
+                for (const auto& directive : directives)
+                    result += directive + "\n";
+                if (!result.empty())
+                    result.push_back('\n');
+                return result;
+            };
+            const auto strip_include_directives = [](std::string_view text) {
+                std::istringstream lines{std::string{text}};
+                std::string line;
+                std::string result;
+                while (std::getline(lines, line)) {
+                    const auto first = line.find_first_not_of(" \t");
+                    const auto trimmed = first == std::string::npos ? std::string_view{} :
+                                         std::string_view{line}.substr(first);
+                    if (trimmed.starts_with("#include") || trimmed == "#pragma once")
+                        continue;
+                    result += line + "\n";
+                }
+                return result;
+            };
+            const auto qualified_function_name = source::TypeRendering::source_qualified_function_name(
+                function.name, function.namespace_name);
+            const auto namespace_separator = qualified_function_name.rfind("::");
+            const auto function_namespace = namespace_separator == std::string::npos
+                                                ? std::string{}
+                                                : qualified_function_name.substr(0U, namespace_separator);
+            const auto isolate_body = [&](std::string body, const core::GeneratedSourceFile& owner) {
+                body = strip_include_directives(body);
+                if (owner.group_by_namespace && !function_namespace.empty())
+                    body = source::TypeRendering::open_source_namespace(function_namespace) + body +
+                           source::TypeRendering::close_source_namespace(function_namespace);
+                return body;
+            };
+            auto isolated_source = includes_from(canonical_source, false, header_relative);
+            isolated_source += "#include \"" + function_stem + ".h\"\n\n";
+            isolated_source += isolate_body(selected_source_body, source_owner->value());
+            auto isolated_header = std::string{"#pragma once\n\n"} + includes_from(canonical_header, false);
+            isolated_header += isolate_body(selected_header_body, header_owner->value());
             RuntimePatchFunctionSource source{
                 .function_name = function.name.empty() ? function.key.entity.value() : function.name,
                 .function_stem = function_stem,
-                .canonical_header_relative_path = header_relative.generic_string(),
-                .canonical_source = canonical_source,
+                .canonical_header_relative_path = header_relative,
+                .canonical_source_relative_path = canonical_relative,
+                .canonical_source = std::move(isolated_source),
+                .canonical_header_source = std::move(isolated_header),
+                .editable_relative_directory =
+                    (GeneratedSourceRepository::function_source_relative_path(function, ".cpp").parent_path() /
+                     "build")
+                        .generic_string(),
                 .entry_address = function.key.entry.offset,
                 .preferred_image_base = query_state_.preferred_image_base,
                 .module_name = std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string(),
@@ -1120,9 +1261,25 @@ private:
                 source.parameter_names.push_back(std::move(identifier));
             }
             failure_stage = "function_identity_list";
-            source.function_addresses.reserve(query_state_.functions.size());
-            for (const auto& candidate : query_state_.functions)
-                source.function_addresses.emplace_back(candidate.name, candidate.key.entry.offset);
+            // Names on decompiler-generated address labels are decoded directly from FUN_<hex>; only semantic names
+            // need indexed call-target metadata, which is hydrated from the selected function's dependency rows.
+            if (const auto dependency_index = project_state_.facade->dependency_index()) {
+                const auto callees = dependency_index->query_direct_function_callees(function_id);
+                if (!callees)
+                    throw RpcError{-32001, "Unable to resolve selected function call dependencies: " +
+                                              callees.error().message};
+                constexpr std::size_t metadata_batch_size = 500U;
+                for (std::size_t offset{}; offset < callees->size(); offset += metadata_batch_size) {
+                    const auto count = std::min(metadata_batch_size, callees->size() - offset);
+                    const auto callees_metadata = project_query->function_metadata_by_identity(
+                        std::span<const std::string>{*callees}.subspan(offset, count));
+                    if (!callees_metadata)
+                        throw RpcError{-32001, "Unable to resolve called function names: " +
+                                                  callees_metadata.error().message};
+                    for (const auto& callee : *callees_metadata)
+                        source.function_addresses.emplace_back(callee.name, callee.entry.offset);
+                }
+            }
 
             failure_stage = "artifact_service";
             const auto project_root = std::filesystem::path{project_state_.descriptor.rootPath};
@@ -1462,6 +1619,38 @@ private:
                                      {"typeId", variable.type.value()},
                                      {"displayType", source_rpc_.type_name_for_id(variable.type.value(), type_query)}}));
         result.emplace("locals", std::move(locals));
+        const auto file_location = [&](core::GeneratedSourceEntityRole role,
+                                       std::string_view extension) -> std::pair<std::string, JsonValue> {
+            if (type_query) {
+                const auto owner = type_query->generated_source_file_for_member(
+                    core::GeneratedSourceEntityKind::function, function.key.entity.value(), role);
+                if (!owner)
+                    throw RpcError{-32001, "Unable to resolve the function's generated file: " +
+                                              owner.error().message};
+                if (owner->has_value())
+                    return {owner->value().relative_path, JsonValue{owner->value().id}};
+                if (role == core::GeneratedSourceEntityRole::declaration) {
+                    const auto definition_owner = type_query->generated_source_file_for_member(
+                        core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+                        core::GeneratedSourceEntityRole::definition);
+                    if (!definition_owner)
+                        throw RpcError{-32001, "Unable to resolve the function's definition file: " +
+                                                  definition_owner.error().message};
+                    if (definition_owner->has_value())
+                        return {std::string{}, JsonValue{}};
+                }
+            }
+            return {GeneratedSourceRepository::function_source_relative_path(function, extension).generic_string(),
+                    JsonValue{}};
+        };
+        const auto [declaration_path, declaration_file_id] =
+            file_location(core::GeneratedSourceEntityRole::declaration, ".h");
+        const auto [definition_path, definition_file_id] =
+            file_location(core::GeneratedSourceEntityRole::definition, ".cpp");
+        result.emplace("sourceFiles", object({{"declarationPath", declaration_path},
+                                               {"declarationFileId", declaration_file_id},
+                                               {"definitionPath", definition_path},
+                                               {"definitionFileId", definition_file_id}}));
         span.attribute("recode.function.metadata.parameter_count",
                        static_cast<std::int64_t>(signature ? signature->parameters.size() : 0U));
         span.result(signature ? "resolved_signature" : recovery_failed ? "recovery_failed" : "unknown_signature");
@@ -1952,7 +2141,7 @@ private:
         source_state_.materialized_function_ids.erase(std::string{function_id});
     }
 
-    /// Evicts function artifacts whose canonical signatures or locals depend on a changed data type.
+    /// Evicts cached artifacts selected by the persistent reverse type-use index.
     /// @param changed_type_id Stable identity of the type whose declaration or layout has changed.
     void invalidate_function_source_artifacts_for_type(std::string_view changed_type_id) {
         telemetry::Span span{"source.type_dependents.invalidate", telemetry::current_operation_id(),
@@ -1961,55 +2150,39 @@ private:
             span.result("no_project_or_type");
             return;
         }
-
-        const auto types = project_state_.facade->query()->data_types();
-        std::set<std::string> affected_types{std::string{changed_type_id}};
-        bool expanded = true;
-        while (expanded) {
-            expanded = false;
-            for (const auto& type : types) {
-                if (affected_types.contains(type.id))
-                    continue;
-                const bool references_affected_type =
-                    affected_types.contains(type.element_type) ||
-                    std::ranges::any_of(type.fields, [&](const auto& field) {
-                        return affected_types.contains(field.type_id);
-                    }) ||
-                    (type.function_signature &&
-                     (affected_types.contains(type.function_signature->return_type) ||
-                      std::ranges::any_of(type.function_signature->parameters, [&](const auto& parameter) {
-                          return affected_types.contains(parameter.type_id);
-                      })));
-                if (references_affected_type)
-                    expanded = affected_types.insert(type.id).second || expanded;
-            }
-        }
-
-        /// Checks whether one type identity lies in the changed type's dependency closure.
-        /// @param type_id Type identity referenced by a function signature or local variable.
-        /// @return True when re-decompilation can observe the changed declaration or layout.
-        const auto depends_on_changed_type = [&](std::string_view type_id) {
-            return affected_types.contains(std::string{type_id});
-        };
         std::size_t invalidated_count{};
-        for (const auto& function : query_state_.functions) {
-            const bool signature_depends =
-                function.signature &&
-                (depends_on_changed_type(function.signature->return_type.value()) ||
-                 std::ranges::any_of(function.signature->parameters, [&](const auto& parameter) {
-                     return depends_on_changed_type(parameter.type.value());
-                 }));
-            const bool local_depends = std::ranges::any_of(function.variables, [&](const auto& variable) {
-                return depends_on_changed_type(variable.type.value());
-            });
-            if (!signature_depends && !local_depends)
-                continue;
-            invalidate_function_source_artifacts(function.key.entity.value());
-            ++invalidated_count;
+        std::optional<std::string> after_function_identity;
+        constexpr std::size_t maximum_synchronous_cache_invalidations{10'000U};
+        constexpr std::uint32_t page_size{500U};
+        do {
+            const auto page = project_state_.facade->dependent_functions(
+                {decompilation_index::DependencyEntityKind::data_type, std::string{changed_type_id}, {}},
+                after_function_identity.value_or(std::string{}), page_size);
+            if (!page) {
+                span.attribute("recode.source.type_dependents.lookup_error", page.error().message);
+                span.result("reverse_index_unavailable");
+                return;
+            }
+            for (const auto& function_id : page->function_identities) {
+                invalidate_function_source_artifacts(function_id);
+                ++invalidated_count;
+                if (invalidated_count >= maximum_synchronous_cache_invalidations) {
+                    span.attribute("recode.source.type_dependents.truncated", true);
+                    span.result("bounded_reverse_index_invalidation");
+                    span.attribute("recode.source.type_dependents.invalidated_function_count",
+                                   static_cast<std::int64_t>(invalidated_count));
+                    return;
+                }
+            }
+            after_function_identity = page->next_cursor;
+        } while (after_function_identity.has_value());
+        if (invalidated_count != 0U) {
+            span.attribute("recode.source.type_dependents.invalidated_function_count",
+                           static_cast<std::int64_t>(invalidated_count));
+            span.result("indexed_dependents_invalidated");
+            return;
         }
-        span.attribute("recode.source.type_dependents.invalidated_function_count",
-                       static_cast<std::int64_t>(invalidated_count));
-        span.result(invalidated_count == 0U ? "no_dependents" : "invalidated");
+        span.result("no_dependents");
     }
 
     /// Writes the user-visible project descriptor after successful PE loading.
@@ -2049,6 +2222,8 @@ private:
         telemetry::Span span{"rpc.backend.project_close", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "rpc"};
         span.attribute("recode.source.generated_files_preserved", true);
+        source_state_.project_metadata_epoch.fetch_add(1U, std::memory_order_release);
+        source_state_.generated_function_layout_revision.store(0U, std::memory_order_release);
         if (!project_state_.descriptor.id.empty())
             trace_analysis_tasks_.cancel_project(core::ProjectId{project_state_.descriptor.id});
         ++source_state_.generation_epoch;

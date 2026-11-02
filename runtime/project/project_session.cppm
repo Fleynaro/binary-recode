@@ -1506,7 +1506,6 @@ type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
                                    previous->source_archive != replacement->source_archive ||
                                    previous->declaration != replacement->declaration ||
                                    previous->comment != replacement->comment ||
-                                   previous->file_id != replacement->file_id ||
                                    previous->source_priority != replacement->source_priority ||
                                    function_type_signature_changed(previous->function_signature,
                                                                    replacement->function_signature);
@@ -2205,6 +2204,15 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project decompilation index is unavailable"));
         return dependency_index_->decompilation_work_summary();
+    }
+
+    /// Returns compact dependency and published-source coverage without materializing function inventories.
+    [[nodiscard]] core::Result<decompilation_index::DependencyCoverageSummary>
+    runtime_dependency_coverage_summary() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project dependency index is unavailable"));
+        return dependency_index_->coverage();
     }
 
     /// Resolves the permanent all-internal-functions task by its kind and explicit parameters.
@@ -4678,6 +4686,203 @@ public:
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
+    }
+
+    /// Commits related generated-source file layout and membership snapshots as one synchronous event batch.
+    /// @param files Complete target file snapshots ordered so removed ownership is cleared before reassignment.
+    /// @param removals Existing file identities whose membership has already been moved elsewhere.
+    /// @param expected Expected current project revision for optimistic concurrency.
+    [[nodiscard]] core::Result<core::Revision>
+    mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
+                                  std::optional<core::Revision> expected = std::nullopt) {
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        constexpr std::size_t maximum_affected_files = 256U;
+        if (files.size() + removals.size() == 0U || files.size() + removals.size() > maximum_affected_files)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Generated-source mutation must affect between one and 256 files"));
+        std::set<std::string> file_ids;
+        std::set<std::string> paths;
+        std::map<core::GeneratedSourceFileMember, std::pair<std::string, std::uint64_t>> target_members;
+        for (const auto& file : files) {
+            if (const auto invalid = core::validate_generated_source_file(file))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, *invalid));
+            if (!file_ids.emplace(file.id).second || !paths.emplace(file.relative_path).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated-source mutation contains duplicate file identities or paths"));
+            for (std::size_t ordinal = 0; ordinal < file.members.size(); ++ordinal)
+                if (!target_members.emplace(file.members[ordinal],
+                                            std::pair{file.id, static_cast<std::uint64_t>(ordinal)}).second)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Generated-source mutation assigns one entity role to multiple files"));
+        }
+        for (const auto& id : removals)
+            if (id.empty() || id.size() > 4096U || file_ids.contains(id) || !file_ids.emplace(id).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated-source mutation contains an invalid or duplicate removed file identity"));
+
+        const auto correlation = core::CorrelationId{core::make_identifier("generated-source", next_operation_++)};
+        std::vector<core::events::EventDraft> events;
+        events.reserve(files.size() + removals.size() + target_members.size());
+        std::uint64_t next_revision = state_.revision.value + 1U;
+        std::map<std::string, std::optional<core::GeneratedSourceFile>> previous_files;
+        for (auto& file : files) {
+            const auto current = projection_->generated_source_file(file.id);
+            if (!current)
+                return std::unexpected(current.error());
+            previous_files.emplace(file.id, *current);
+            const auto existing_path = projection_->generated_source_file_by_path(file.relative_path);
+            if (!existing_path)
+                return std::unexpected(existing_path.error());
+            if (existing_path->has_value() && existing_path->value().id != file.id &&
+                !std::ranges::contains(removals, existing_path->value().id))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated-source path is already owned by another file"));
+            file.revision = current->has_value() ? current->value().revision + 1U : next_revision;
+            ++next_revision;
+        }
+        for (const auto& id : removals) {
+            const auto current = projection_->generated_source_file(id);
+            if (!current)
+                return std::unexpected(current.error());
+            if (!current->has_value())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Cannot remove an unknown generated-source file"));
+            previous_files.emplace(id, *current);
+        }
+
+        // Release retired paths first so a mutation can safely reuse a path without violating the unique path index.
+        // Their old memberships are restored below only when the target set assigns them to another file.
+        for (const auto& id : removals)
+            events.push_back(core::events::generated_source_file_removed(config_.id, id, correlation));
+
+        // Release every old owner before changed file snapshots insert target memberships. The database's unique
+        // entity-role key then guarantees a single current owner throughout the resulting projection batch.
+        for (const auto& [file_id, current] : previous_files) {
+            if (!current || std::ranges::contains(removals, file_id))
+                continue;
+            for (const auto& member : current->members) {
+                const auto target = target_members.find(member);
+                if (target != target_members.end() && target->second.first == file_id)
+                    continue;
+                events.push_back(core::events::generated_source_member_removed(config_.id, file_id, member,
+                                                                               correlation));
+            }
+        }
+
+        // File settings are independent of membership. Each physical file event stays small; indexed member deltas
+        // below change only assignments and manual ordinals that actually differ.
+        for (const auto& file : files) {
+            const auto& current = previous_files.at(file.id);
+            bool membership_changed = !current;
+            if (current) {
+                auto previous_members = current->members;
+                auto target_members_for_file = file.members;
+                std::ranges::sort(previous_members);
+                std::ranges::sort(target_members_for_file);
+                membership_changed = previous_members != target_members_for_file ||
+                                     (file.order_mode == core::GeneratedSourceOrderMode::manual &&
+                                      current->members != file.members);
+            }
+            const bool settings_changed = membership_changed || !current ||
+                                          current->relative_path != file.relative_path ||
+                                          current->kind != file.kind || current->order_mode != file.order_mode ||
+                                          current->sort_key != file.sort_key ||
+                                          current->group_by_namespace != file.group_by_namespace ||
+                                          current->namespace_order != file.namespace_order;
+            if (settings_changed)
+                events.push_back(core::events::generated_source_file_state_changed(config_.id, file, correlation,
+                                                                                    membership_changed));
+        }
+
+        for (const auto& file : files) {
+            const auto& current = previous_files.at(file.id);
+            if (!current)
+                continue; // New file snapshots already persist their bounded initial member set.
+            std::map<core::GeneratedSourceFileMember, std::uint64_t> prior_ordinals;
+            for (std::size_t ordinal = 0; ordinal < current->members.size(); ++ordinal)
+                prior_ordinals.emplace(current->members[ordinal], static_cast<std::uint64_t>(ordinal));
+            for (std::size_t ordinal = 0; ordinal < file.members.size(); ++ordinal) {
+                const auto& member = file.members[ordinal];
+                const auto prior = prior_ordinals.find(member);
+                if (prior != prior_ordinals.end() &&
+                    (file.order_mode == core::GeneratedSourceOrderMode::automatic ||
+                     prior->second == static_cast<std::uint64_t>(ordinal)))
+                    continue;
+                events.push_back(core::events::generated_source_member_state_changed(
+                    config_.id, file.id, member, static_cast<std::uint64_t>(ordinal), correlation));
+            }
+        }
+        if (events.empty())
+            return state_.revision;
+        if (events.size() > 20000U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Generated-source mutation exceeds the 20000-record synchronous change limit"));
+        std::vector<core::GeneratedSourceFileMember> target_member_keys;
+        target_member_keys.reserve(target_members.size());
+        for (const auto& [member, target] : target_members) {
+            static_cast<void>(target);
+            target_member_keys.push_back(member);
+        }
+        std::map<core::GeneratedSourceFileMember, std::string> current_owners;
+        constexpr auto owner_batch_size = core::contracts::maximum_generated_source_member_owner_batch_size;
+        for (std::size_t offset = 0U; offset < target_member_keys.size(); offset += owner_batch_size) {
+            const auto count = std::min(owner_batch_size, target_member_keys.size() - offset);
+            const auto owners = projection_->generated_source_member_owners(
+                std::span<const core::GeneratedSourceFileMember>{target_member_keys}.subspan(offset, count));
+            if (!owners)
+                return std::unexpected(owners.error());
+            for (const auto& owner : *owners)
+                current_owners.emplace(owner.member, owner.file_id);
+        }
+        for (const auto& [member, target] : target_members) {
+            const auto owner = current_owners.find(member);
+            if (owner != current_owners.end() && owner->second != target.first && !file_ids.contains(owner->second))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Moving a generated-source member requires including its current owner file"));
+        }
+        const auto committed = commit(events, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        if (dependency_index_) {
+            const auto advanced = dependency_index_->advance_source_layout_revision(
+                committed->previous_revision.value, committed->committed_revision.value);
+            if (!advanced) {
+                telemetry::log(telemetry::Severity::warning, "decompilation_index",
+                               "Unable to advance dependency coverage across generated-source layout metadata",
+                               std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                          telemetry::Field{"recode.project.previous_revision",
+                                                           static_cast<std::int64_t>(committed->previous_revision.value)},
+                                          telemetry::Field{"recode.project.current_revision",
+                                                           static_cast<std::int64_t>(committed->committed_revision.value)}});
+            }
+        }
+        return committed->committed_revision;
+    }
+
+    /// Synchronously publishes one complete generated-source file snapshot.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_generated_source_file(core::GeneratedSourceFile file,
+                                 std::optional<core::Revision> expected = std::nullopt) {
+        std::vector<core::GeneratedSourceFile> files;
+        files.push_back(std::move(file));
+        return mutate_generated_source_files(std::move(files), {}, expected);
+    }
+
+    /// Removes one empty generated-source file layout after its source file has been deleted.
+    [[nodiscard]] core::Result<core::Revision>
+    remove_generated_source_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
+        std::vector<std::string> removals;
+        removals.push_back(std::move(file_id));
+        return mutate_generated_source_files({}, std::move(removals), expected);
     }
 
     /// Commits a canonical data-type removal through the event log.

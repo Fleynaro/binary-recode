@@ -678,8 +678,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto function_entry = std::stoull(function.at("entry").string(), nullptr, 0);
     const auto source_name = std::format("FUN_{:X}", function_entry);
-    const auto source_path =
-        (project_root_ / "recode" / "functions" / source_name / (source_name + ".cpp")).string();
+    const auto function_directory = test_directory_for_function(function_id).parent_path().parent_path();
+    const auto source_path = (function_directory / (source_name + ".cpp")).string();
     const auto initial_source = decompiler_get_when_ready(service(), function_id);
     ASSERT_NE(initial_source.at("source").string().find("piVar1"), std::string::npos)
         << initial_source.at("source").string();

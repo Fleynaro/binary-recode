@@ -661,6 +661,21 @@ public:
             "CREATE TABLE IF NOT EXISTS data_type_files(entity_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL, "
             "payload TEXT NOT NULL, revision INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_files_by_path ON data_type_files(relative_path,entity_id);"
+            "CREATE TABLE IF NOT EXISTS generated_source_files(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
+            "relative_path TEXT NOT NULL,kind TEXT NOT NULL,order_mode TEXT NOT NULL,sort_key TEXT NOT NULL,"
+            "group_by_namespace INTEGER NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,event_id TEXT NOT NULL,"
+            "sequence_key TEXT NOT NULL,PRIMARY KEY(project_id,file_id));"
+            "CREATE UNIQUE INDEX IF NOT EXISTS generated_source_files_by_path ON "
+            "generated_source_files(project_id,relative_path);"
+            "CREATE INDEX IF NOT EXISTS generated_source_files_by_kind_path ON "
+            "generated_source_files(project_id,kind,relative_path);"
+            "CREATE TABLE IF NOT EXISTS current_generated_source_members(project_id TEXT NOT NULL,file_id TEXT NOT NULL,"
+            "ordinal INTEGER NOT NULL,entity_kind TEXT NOT NULL,entity_id TEXT NOT NULL,role TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,entity_kind,entity_id,role));"
+            "CREATE INDEX IF NOT EXISTS current_generated_source_members_by_entity ON "
+            "current_generated_source_members(project_id,entity_kind,entity_id,role,file_id);"
+            "CREATE INDEX IF NOT EXISTS current_generated_source_members_by_file ON "
+            "current_generated_source_members(project_id,file_id,ordinal);"
             "CREATE TABLE IF NOT EXISTS data_type_search_documents(project_id TEXT NOT NULL,type_id TEXT NOT NULL,"
             "result_id TEXT NOT NULL,event_id TEXT NOT NULL,category TEXT NOT NULL,name TEXT NOT NULL,"
             "namespace TEXT NOT NULL,parent_name TEXT NOT NULL,type_path TEXT NOT NULL,field_type_id TEXT NOT NULL,"
@@ -2138,7 +2153,11 @@ public:
                 span.attribute("recode.storage.sqlite.failure_event_index", static_cast<std::int64_t>(index));
                 span.attribute("recode.event.sequence", static_cast<std::int64_t>(event.global_sequence));
                 span.attribute("recode.event.type", event.event_type);
-                auto error = rollback(persisted.error());
+                auto cause = persisted.error();
+                cause.message = std::format("{} (event index {}, type {}, aggregate kind {}, aggregate ID {})",
+                                             cause.message, index, event.event_type, event.aggregate_kind,
+                                             event.aggregate_id);
+                auto error = rollback(cause);
                 record_statement_metrics();
                 span.fail(error.error(), "persist_event");
                 return error;
@@ -7564,6 +7583,40 @@ private:
         } else if (event.event_type == "TypeFileRemoved") {
             const std::vector<std::string> values{field("id")};
             entity_result = execute_entity("DELETE FROM data_type_files WHERE entity_id=?;", values);
+        } else if (event.event_type == "GeneratedSourceFileRemoved") {
+            const auto fields = core::events::decode_fields(event.payload);
+            if (event.schema_version != core::events::event_schema_versions::generated_source_file_removed ||
+                event.aggregate_kind != "generated_source_file" || fields.size() != 1U ||
+                !fields.contains("id") || fields.at("id") != event.aggregate_id)
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "Generated-source file tombstone schema or identity is unsupported"));
+            if (const auto removed = connection_->execute_cached(
+                    "DELETE FROM current_generated_source_members WHERE project_id=? AND file_id=?;",
+                    std::array<SqliteParameter, 2>{project_->value(), event.aggregate_id});
+                !removed)
+                return fail(removed.error());
+            entity_result = execute_entity("DELETE FROM generated_source_files WHERE project_id=? AND file_id=?;",
+                                           std::vector<SqliteParameter>{project_->value(), event.aggregate_id});
+        } else if (event.event_type == "GeneratedSourceMemberStateChanged" ||
+                   event.event_type == "GeneratedSourceMemberRemoved") {
+            const auto fields = core::events::decode_fields(event.payload);
+            const bool state_changed = event.event_type == "GeneratedSourceMemberStateChanged";
+            const bool supported = state_changed
+                                       ? core::events::has_supported_generated_source_member_state_fields_v1(fields)
+                                       : core::events::has_supported_generated_source_member_removed_fields_v1(fields);
+            if (!supported || event.schema_version != (state_changed
+                                                           ? core::events::event_schema_versions::generated_source_member_state_changed
+                                                           : core::events::event_schema_versions::generated_source_member_removed) ||
+                event.aggregate_kind != "generated_source_member" || event.aggregate_id != field("file_id"))
+                return fail(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              std::format("Generated-source member event schema or identity is "
+                                                          "unsupported (type {}, version {}, aggregate kind {}, "
+                                                          "aggregate ID {}, payload file ID {}, field count {}, "
+                                                          "supported {}).",
+                                                          event.event_type, event.schema_version, event.aggregate_kind,
+                                                          event.aggregate_id, field("file_id"), fields.size(),
+                                                          supported)));
+            entity_result = {};
         } else if (event.event_type == "TypeStateChanged") {
             if (!defer_type_projection) {
                 auto size = number("size");
@@ -7586,6 +7639,31 @@ private:
                 "INSERT INTO data_type_files(entity_id,relative_path,payload,revision) VALUES(?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET relative_path=excluded.relative_path,payload=excluded.payload,"
                 "revision=excluded.revision;",
+                values);
+        } else if (event.event_type == "GeneratedSourceFileStateChanged") {
+            const auto fields = core::events::decode_fields(event.payload);
+            const auto file = core::events::decode_generated_source_file_fields(fields);
+            if (event.schema_version != core::events::generated_source_file_event_schema_version || !file ||
+                event.aggregate_kind != "generated_source_file" || file->id != event.aggregate_id)
+                return fail(!file ? file.error()
+                                  : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                      "Generated-source file event schema or identity is unsupported"));
+            const std::vector<SqliteParameter> values{
+                project_->value(), file->id, file->relative_path,
+                file->kind == core::GeneratedSourceFileKind::header ? std::string{"header"}
+                                                                     : std::string{"implementation"},
+                file->order_mode == core::GeneratedSourceOrderMode::automatic ? std::string{"automatic"}
+                                                                               : std::string{"manual"},
+                file->sort_key, static_cast<std::int64_t>(file->group_by_namespace ? 1 : 0),
+                sqlite_integer_or_text(std::to_string(file->revision)), event.payload, event.event_id.value(),
+                sqlite_integer_or_text(std::to_string(event.global_sequence))};
+            entity_result = execute_entity(
+                "INSERT INTO generated_source_files(project_id,file_id,relative_path,kind,order_mode,sort_key,"
+                "group_by_namespace,revision,payload,event_id,sequence_key) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(project_id,file_id) DO UPDATE SET relative_path=excluded.relative_path,kind=excluded.kind,"
+                "order_mode=excluded.order_mode,sort_key=excluded.sort_key,"
+                "group_by_namespace=excluded.group_by_namespace,revision=excluded.revision,payload=excluded.payload,"
+                "event_id=excluded.event_id,sequence_key=excluded.sequence_key;",
                 values);
         } else if (event.event_type == "AnalysisRunStateChanged") {
             const std::vector<SqliteParameter> values{
@@ -7652,7 +7730,8 @@ private:
                 return std::unexpected(changed.error());
             return {};
         };
-        if (event.event_type == "TypeRemoved" || event.event_type == "TypeFileRemoved") {
+        if (event.event_type == "TypeRemoved" || event.event_type == "TypeFileRemoved" ||
+            event.event_type == "GeneratedSourceFileRemoved") {
             const auto removed = execute(
                 "DELETE FROM current_entity_events WHERE project_id=? AND aggregate_kind=? AND entity_id=?;",
                 {project_->value(), event.aggregate_kind, event.aggregate_id});
@@ -7679,6 +7758,9 @@ private:
                 return execute("DELETE FROM current_type_file_members WHERE project_id=? AND type_id=?;",
                                {project_->value(), event.aggregate_id});
             }
+            if (event.event_type == "GeneratedSourceFileRemoved")
+                return execute("DELETE FROM current_generated_source_members WHERE project_id=? AND file_id=?;",
+                               {project_->value(), event.aggregate_id});
             return execute("DELETE FROM current_type_file_members WHERE project_id=? AND file_id=?;",
                            {project_->value(), event.aggregate_id});
         }
@@ -7737,12 +7819,24 @@ private:
              !core::events::has_supported_type_event_fields_v2(fields)))
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Type event schema or field set is unsupported"));
+        std::optional<core::GeneratedSourceFile> generated_source_file;
+        if (event.event_type == "GeneratedSourceFileStateChanged") {
+            auto decoded_file = core::events::decode_generated_source_file_fields(fields);
+            if (event.schema_version != core::events::generated_source_file_event_schema_version || !decoded_file ||
+                event.aggregate_kind != "generated_source_file" || decoded_file->id != event.aggregate_id)
+                return std::unexpected(!decoded_file
+                                           ? decoded_file.error()
+                                           : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                               "Generated-source file schema or identity is unsupported"));
+            generated_source_file.emplace(std::move(*decoded_file));
+        }
         const bool indexed_entity_event = function_event || direct_instruction_event ||
                                           event.event_type == "MemoryStateChanged" ||
                                           event.event_type == "DataObjectStateChanged" ||
                                           event.event_type == "SymbolStateChanged" ||
                                           event.event_type == "TypeStateChanged" ||
-                                          event.event_type == "TypeFileStateChanged";
+                                          event.event_type == "TypeFileStateChanged" ||
+                                          event.event_type == "GeneratedSourceFileStateChanged";
         if (!indexed_entity_event)
             return {};
         const auto entity_id = field("id");
@@ -8028,6 +8122,72 @@ private:
                     return inserted;
             }
             return {};
+        }
+        if (event.event_type == "GeneratedSourceFileStateChanged") {
+            const auto& file = *generated_source_file;
+            const auto snapshot_field = fields.find("membership_snapshot");
+            if (snapshot_field == fields.end() || (snapshot_field->second != "0" && snapshot_field->second != "1"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source layout event has an invalid membership flag"));
+            if (snapshot_field->second == "0")
+                return {};
+            if (const auto cleared = execute(
+                    "DELETE FROM current_generated_source_members WHERE project_id=? AND file_id=?;",
+                    {project_->value(), entity_id});
+                !cleared)
+                return cleared;
+            for (std::size_t index = 0U; index < file.members.size(); ++index) {
+                const auto& member = file.members[index];
+                if (const auto inserted = execute(
+                        "INSERT INTO current_generated_source_members(project_id,file_id,ordinal,entity_kind,entity_id,role) "
+                        "VALUES(?,?,?,?,?,?);",
+                        {project_->value(), entity_id, static_cast<std::int64_t>(index),
+                         std::string{core::generated_source_entity_kind_name(member.entity_kind)}, member.entity_id,
+                         std::string{core::generated_source_entity_role_name(member.role)}});
+                    !inserted)
+                    return inserted;
+            }
+            return {};
+        }
+        if (event.event_type == "GeneratedSourceMemberStateChanged") {
+            const auto member_kind = core::generated_source_entity_kind_from_name(field("entity_kind"));
+            const auto member_role = core::generated_source_entity_role_from_name(field("role"));
+            const auto ordinal = parse_offset(field("ordinal"));
+            if (event.schema_version != core::events::event_schema_versions::generated_source_member_state_changed ||
+                event.aggregate_kind != "generated_source_member" || event.aggregate_id != field("file_id") ||
+                !core::events::has_supported_generated_source_member_state_fields_v1(fields) || !member_kind ||
+                !member_role || !ordinal || *ordinal > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source member assignment is malformed"));
+            const auto target_exists = connection_->query_text_rows_without_span(
+                "SELECT file_id FROM generated_source_files WHERE project_id=? AND file_id=? LIMIT 1;",
+                std::array<std::string, 2>{project_->value(), field("file_id")});
+            if (!target_exists || target_exists->size() != 1U)
+                return std::unexpected(target_exists ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                         "Generated-source member targets an unknown file")
+                                                     : target_exists.error());
+            return execute(
+                "INSERT INTO current_generated_source_members(project_id,file_id,ordinal,entity_kind,entity_id,role) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,entity_kind,entity_id,role) DO UPDATE SET "
+                "file_id=excluded.file_id,ordinal=excluded.ordinal;",
+                {project_->value(), field("file_id"), static_cast<std::int64_t>(*ordinal),
+                 std::string{core::generated_source_entity_kind_name(*member_kind)}, field("entity_id"),
+                 std::string{core::generated_source_entity_role_name(*member_role)}});
+        }
+        if (event.event_type == "GeneratedSourceMemberRemoved") {
+            const auto member_kind = core::generated_source_entity_kind_from_name(field("entity_kind"));
+            const auto member_role = core::generated_source_entity_role_from_name(field("role"));
+            if (event.schema_version != core::events::event_schema_versions::generated_source_member_removed ||
+                event.aggregate_kind != "generated_source_member" || event.aggregate_id != field("file_id") ||
+                !core::events::has_supported_generated_source_member_removed_fields_v1(fields) || !member_kind ||
+                !member_role)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Generated-source member removal is malformed"));
+            return execute(
+                "DELETE FROM current_generated_source_members WHERE project_id=? AND entity_kind=? AND entity_id=? "
+                "AND role=?;",
+                {project_->value(), std::string{core::generated_source_entity_kind_name(*member_kind)},
+                 field("entity_id"), std::string{core::generated_source_entity_role_name(*member_role)}});
         }
         return {};
     }
@@ -8597,7 +8757,7 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 50> derived_tables{
+        static constexpr std::array<std::string_view, 52> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_scope_row_counts", "listing_rank_dirty_scopes",
@@ -8609,7 +8769,7 @@ public:
             "listing_instruction_overlays", "functions", "memory_regions", "symbols",
             "symbol_search_fts", "analysis_runs",
             "data_object_string_search_fts", "data_objects", "data_types",
-            "data_type_files",
+            "data_type_files", "generated_source_files", "current_generated_source_members",
             "data_type_search_documents", "data_type_search_fts", "data_type_search_page_documents",
             "data_type_search_category_counts", "data_type_search_page_state", "reference_scope_heads",
             "reference_set_parts", "references_projection",
@@ -8902,7 +9062,9 @@ private:
             "ListingChunkPublished", "ListingChunkUnpublished",
             "AnalyzerReferenceSetManifest",
             "FunctionStateChanged", "SymbolStateChanged", "SymbolRemoved", "TypeStateChanged",
-            "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
+            "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "GeneratedSourceFileStateChanged",
+            "GeneratedSourceFileRemoved", "GeneratedSourceMemberStateChanged", "GeneratedSourceMemberRemoved",
+            "AnalysisRunStateChanged",
             "ProjectMigrationImported"};
         return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
                event_type == core::events::analyzer_reference_set_manifest_event_type ||

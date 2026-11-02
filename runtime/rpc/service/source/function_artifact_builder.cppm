@@ -367,12 +367,18 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::function<std::string(std::string_view)> type_name;
     /// Callback that resolves one referenced type to its generated header without loading the project-wide catalog.
     std::function<std::optional<std::string>(std::string_view)> type_file_path;
+    /// Callback that resolves an address-backed global to its current generated declaration header.
+    std::function<std::optional<std::string>(std::string_view)> global_file_path;
     /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
     std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
     std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
     /// Callback that builds a project-relative path for generated function source.
     std::function<std::filesystem::path(const core::FunctionSnapshot&, std::string_view)> function_source_relative_path;
+    /// Callback that resolves the signature and local-variable type headers needed when a function has no own header.
+    std::function<std::vector<std::string>(const core::FunctionSnapshot&, std::string_view,
+                                           const std::optional<core::FunctionSignature>&)>
+        function_type_header_paths;
     /// Callback that returns the generated source filename for a function.
     std::function<std::string(const core::FunctionSnapshot&)> function_source_name;
     /// Callback that finds the branch-condition address preceding a function instruction.
@@ -1237,17 +1243,33 @@ public:
         // Add only directly called function headers to avoid duplicate type includes.
         const auto callees = context.called_functions(function);
         const auto own_header = context.function_source_relative_path(function, ".h").generic_string();
-        std::string includes = "#include \"" + own_header + "\"\n";
-        std::set<std::string> included_headers{own_header};
+        std::string includes;
+        std::set<std::string> included_headers;
+        if (!own_header.empty()) {
+            includes += "#include \"" + own_header + "\"\n";
+            included_headers.emplace(own_header);
+        } else if (context.function_type_header_paths) {
+            for (const auto& include_path : context.function_type_header_paths(function, artifact.source,
+                                                                               artifact.signature))
+                if (included_headers.insert(include_path).second)
+                    includes += "#include \"" + include_path + "\"\n";
+        }
         for (const auto* callee : callees) {
             const auto callee_header = context.function_source_relative_path(*callee, ".h");
             const auto include_path = callee_header.generic_string();
-            if (included_headers.insert(include_path).second)
+            if (!include_path.empty() && included_headers.insert(include_path).second)
                 includes += "#include \"" + include_path + "\"\n";
         }
-        if ((!artifact.globals.empty() || has_scoped_msvc_global) &&
-            included_headers.insert("globals/default.h").second)
-            includes += "#include \"globals/default.h\"\n";
+        std::set<std::string> global_headers;
+        for (const auto& global : artifact.globals) {
+            const auto path = context.global_file_path ? context.global_file_path(global.id) : std::nullopt;
+            global_headers.emplace(path.value_or("globals/default.h"));
+        }
+        if (has_scoped_msvc_global)
+            global_headers.emplace("globals/default.h");
+        for (const auto& path : global_headers)
+            if (included_headers.insert(path).second)
+                includes += "#include \"" + path + "\"\n";
         std::string global_reference_declarations;
         std::set<std::string> global_type_headers;
         for (const auto& global : artifact.globals)

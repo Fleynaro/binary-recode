@@ -1,0 +1,65 @@
+﻿# Flexible Generated Source Layout and Tree Corrections
+
+## Task Statement
+
+Complete the authorized flexible generated-source layout work while preserving the existing default layout for projects that do not opt into a different arrangement. Every function, global variable, and type must be able to point to the file that owns its generated declaration or definition. Function declarations and definitions may have independent locations, with the normal default pairing remaining .h for declarations and .cpp for definitions. Publication and relocation must be synchronous: moving an entity republishes it at the selected location and removes the old generated location; redecompilation republishes at the current location without treating it as a move. Per-file ordering and namespace grouping belong to the generated file layout, not to entity records. Targeted mutations must update only affected artifacts and dependencies rather than refreshing all sources.
+
+The UI requirements include a searchable file selector that can choose an existing generated file or accept a new path, a shortcut to open that file's layout editor, an Edit Function dialog for function metadata and declaration/definition locations, a separate Edit Source action for the function body, a global-variable editor, and file-layout dialogs from Explorer and the editor context menus. Generated .h/.cpp files remain read-only views; the editable function source is created in the local build area. The structure-type CodeLens action must find functions whose first pointer parameter refers to that type and place the results into the type-named header/source pair, using indexed function candidates and signature checks.
+
+The default function tree must stay flat through 1,000 functions per folder and introduce prefix folders only as needed to stay within the limit. Default global-variable files must contain no more than 1,000 variables each. Preserve fast, bounded RPC and publication behavior for large projects.
+
+This correction also fixes the three attached screenshot regressions: (1) Edit Generated File Layout opened the data type editor; (2) invoking it on globals/default_0001.h opened nothing; and (3) 356 functions were unnecessarily nested through several FUN_14/FUN_1400/... prefix folders. The user initially requested a full backend test run, then explicitly changed that instruction to skip another full backend suite.
+
+## Execution Timeline
+
+- 2026-11-02 09:36 UTC - Started this task and recorded the screenshots and current checkout state. Both repositories contained extensive pre-existing changes from the broader feature; those changes were preserved.
+- 2026-11-02 09:40-10:05 UTC (estimated) - Traced Extension Host command routing, webview panel selection, generated-file path resolution, and mock RPC support. Added a dedicated layout editor route and mock source-file lookup.
+- 2026-11-02 10:05-10:15 UTC (estimated) - Corrected default function path selection and completed focused frontend/backend checks. Early backend compile attempts found and fixed two C++ issues: a missing const qualifier and an implicit string-view conversion.
+- 2026-11-02 10:13-10:23 UTC (estimated) - The initial full backend run completed in 612.70 seconds: 64/66 CTest executables passed. The report generation snapshot had old nested includes, and 36 RPC cases prepared files in old nested function folders.
+- 2026-11-02 10:25 UTC - Updated the RPC integration test directory helper to match the current 1,000-function path threshold. A focused P-Code snapshot test passed in 8.04 seconds of test time, approximately 75 seconds including compilation.
+- 2026-11-02 10:27-10:31 UTC (estimated) - Rewrote report expectations with the report-generation test. It passed in 102.27 seconds of test time, approximately 202 seconds including compilation.
+- 2026-11-02 10:33-10:40 UTC (estimated) - Ran the focused filter covering all 36 previously failing snapshot cases. It passed in 190.51 seconds of test time, approximately 276 seconds including the module rebuild.
+- 2026-11-02 10:40-10:42 UTC - Began a second full backend run, then stopped it after the user asked to skip full backend tests. It had started 9/66 CTest targets; no result was inferred from the interrupted run.
+- 2026-11-02 10:42-10:44 UTC - The required pnpm run dev:extension:real:ready command completed successfully. It rebuilt the frontend and backend, prepared the ready-mode workspace, and launched the VS Code Extension Development Host.
+
+## Implementation Details
+
+- In re-vscode/extension/src/analysisPanels.ts, extension/src/extension.ts, and webview/src/components/App.tsx, route generated file layout editing to a dedicated source-layout panel instead of the type editor. Resolve file URIs and wrapper arguments, look up the selected generated file, and open its layout editor for function and global-variable headers.
+- Added source/file/get support to the mock backend so the Explorer command works in mock and real Extension Host flows. Added focused tests in extension/tests/sourceMapping.test.ts, extension/test/extensionHost.test.ts, and webview/tests/generatedSourceFileLayoutEditor.test.tsx.
+- The path policy is count-aware: function paths stay flat up to 1,000 functions and use prefix directories above that limit. Targeted publication migrates old automatic paths and removes the obsolete physical file; explicit user-selected paths remain stable. Path consumers and tests were updated in runtime/rpc/service/source/generated_source_repository.cppm and related source-tree, mapping, resolution, and publication modules.
+- Updated BackendServiceIntegrationTest::test_directory_for_function in runtime/rpc/tests/integration/backend_service_integration_tests.cppm to read the current project function count and construct the same default directory used by publication.
+- Rewrote generated report snapshots under tests/integration/reports/native-function-report-generation/ to match the corrected flat include paths.
+- Related source references: [extension command](../../re-vscode/extension/src/extension.ts), [panel routing](../../re-vscode/extension/src/analysisPanels.ts), [layout editor](../../re-vscode/webview/src/components/GeneratedSourceFileLayoutEditor.tsx), [path policy](../runtime/rpc/service/source/generated_source_repository.cppm), [integration fixture helper](../runtime/rpc/tests/integration/backend_service_integration_tests.cppm), and [source service documentation](../runtime/rpc/service/source/README.md).
+
+## Problems and Resolutions
+
+- The Explorer action was registered under the types panel, which opened the primitive char data type editor. Added a separate source-layout panel and app view.
+- The mock backend lacked source/file/get, so a selected global header could not be resolved. Added the mock route and an Extension Host test.
+- The first complete backend run found report snapshots and test fixture paths that still assumed the previous nested function layout. Updated snapshots and the shared test helper. All 36 previously failing cases passed in the focused rerun.
+- Initial Extension Host attempts exposed test setup issues: a grep-isolated test did not activate the extension, the mock file lookup RPC was missing, and compiled frontend output was stale. The test now activates the extension, the mock route exists, and rebuilt outputs pass. Individual failed setup attempts were short; their durations were not retained.
+- CMake emitted module-location disagreement diagnostics while regenerating metadata for analyzer modules. Compilation continued and the affected targets linked successfully.
+- A combined backend whitespace check also reported a pre-existing staged trailing blank line at tasks/2026-11-02_04-04-28_backend-full-tests.md:75. That unrelated file was preserved.
+
+## Validation
+
+- Frontend checks passed: pnpm --filter recode-vscode exec tsx tests/sourceMapping.test.ts (2.33 s); pnpm --filter @recode/webview exec vitest run tests/generatedSourceFileLayoutEditor.test.tsx --coverage=false --pool=forks --maxWorkers=1 --minWorkers=1 (2/2, 3.84 s); pnpm --filter recode-vscode typecheck (4.83 s); pnpm --filter @recode/webview typecheck (18.95 s); pnpm --filter recode-vscode exec tsc -p test/tsconfig.json --noEmit (3.49 s). Prettier checks passed.
+- pnpm build:backend passed in 22.98 s. The extension and webview production builds passed in 12.65 s; Vite printed the existing large-chunk warning. The focused Extension Host test for opening the layout of a global header selected in Explorer passed (1 test, approximately 8.7 s).
+- Focused backend checks passed: RuntimeRpcGeneratedSourceRepository.KeepsFunctionPathsStableAcrossDisplayNameChanges (3/3 CTest targets, approximately 131 s including module compilation); BackendServiceIntegrationTest.FunctionLocationMoveRefreshesAtAssignedFiles (3/3 targets, approximately 95 s including compilation); and after the helper correction, BackendServiceIntegrationTest.SnapshotCreationAndPcodeVmExecutesAndStartsDebugSession (3/3 targets, 8.04 s of test time).
+- Snapshot rewrite validation passed: .\build.bat integration --test --snapshot-mode=rewrite --gtest_filter=NativeFunctionReportGenerationTest.FunctionReportGenerationWritesAllOracleStyleFiles (1/1 target; 102.27 s test time, approximately 202 s including build).
+- All 36 previously failing snapshot cases passed with the focused filter: .\build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.SnapshotCreationAndPcodeVmExecutes*:BackendServiceIntegrationTest.RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter:BackendServiceIntegrationTest.SnapshotCreationNativeReportCatalogContainsFiftyTraceExecutedFunctions:BackendServiceIntegrationTest.SnapshotLocalTypeAssignmentAcceptsInt8ForPointerLocal:SchemaSnapshotIntegrationTest.SnapshotCreationReusesAutomaticSchemaAndAcceptsCustomSchema:AdditionalAnalyzerSnapshotExamples/SnapshotExampleIntegrationTest.SnapshotCreationExample/*:RestoredSnapshotScenarios/SnapshotRestoredIntegrationTest.SnapshotCreationRestoredCase/* (3/3 CTest targets; 190.51 s test time, approximately 276 s including the C++ module rebuild).
+- The initial .\build.bat all --test run completed in 612.70 s with 64/66 CTest executables passing. Both failures were tied to the corrected function paths; the report snapshot and affected RPC cases pass focused checks after correction. A second full run was stopped at the user's request after 9/66 targets started, so no full post-fix backend result is claimed.
+- Frontend git diff --check passed. The combined backend git diff --check and git diff --cached --check returned 1 for the existing staged whitespace issue documented above and printed line-ending normalization warnings.
+- pnpm run dev:extension:real:ready completed successfully in approximately 81 seconds. It rebuilt the frontend and backend, prepared the ready-mode TTD trace/workspace, launched the real backend, and started the VS Code Extension Development Host for this checkout.
+
+## Performance and Process Reflection
+
+The task ran from 2026-11-02 09:36:03 UTC through approximately 10:47 UTC, for about 71 minutes. Estimated active investigation took 18 minutes and code/report editing took 13 minutes. Build and test commands occupied about 27 minutes; approximately 13 minutes were spent reviewing results, giving progress updates, and maintaining the execution report. Most build/test elapsed time was waiting on C++ module compilation and integration suites. The initial full suite took 612.70 seconds, report rewrite took about 202 seconds including build, the focused 36-case RPC command took about 276 seconds including build, and the final integrated frontend launch took about 81 seconds. Each final focused validation command ran once. The second full run was stopped after approximately 40 seconds at the user's request; a process check confirmed no backend test process remained active.
+
+The longest avoidable work was C++ module dependency regeneration after switching build modes; the report and focused RPC commands rebuilt roughly 181 and 390 Ninja actions respectively, and the integrated launch rebuilt 341 actions. Running validation in a consistent build mode, and avoiding switching between integration and RPC targets, would reduce repeated setup. Frontend focused checks took 2-19 seconds each. No parallel-agent or worktree conflicts occurred.
+
+## Final Outcome
+
+- Corrected layout editor routing for generated function and global-variable files, the flat default function tree through 1,000 functions, integration fixture path preparation, and generated report include paths.
+- Focused frontend checks, targeted Extension Host validation, affected backend tests, and report snapshot rewrite passed.
+- Per the user's latest instruction, no full post-fix backend suite will be run. Full post-fix suite status is unverified; the initial full run and all focused reruns are documented above.
+- Integrated frontend session build/launch completed successfully and left the VS Code Extension Development Host running.

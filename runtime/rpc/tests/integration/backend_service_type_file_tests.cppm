@@ -69,7 +69,7 @@ TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
             return service().handle("type/file/create",
                                     object({{"fileId", "type-file.bad"}, {"relativePath", "../escape.h"}}));
         },
-        -32602, "normalized .h path");
+        -32602, "normalized project-relative .h path");
     expect_rpc_error(
         [&] {
             return service().handle("type/file/create", object({{"fileId", "type-file.bad"},
@@ -95,6 +95,176 @@ TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
               "type-file.rpc.empty");
     expect_rpc_error([&] { return service().handle("type/file/delete", object({{"fileId", "missing"}})); }, -32602,
                      "Unknown type file");
+}
+
+/// Verifies the generated-file API falls back to legacy type-file bindings for both lookup forms.
+TEST_F(BackendServiceIntegrationTest, GeneratedFileLayoutLookupResolvesLegacyTypeFileByIdOrPath) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto create_file_request = object({
+        {"file", object({{"fileId", "type-file.rpc.layout-legacy"},
+                          {"relativePath", "types/ghidra/engine/engine.h"},
+                          {"typeIds", JsonValue{strings({"type.player_kind", "type.player_id"})}}})},
+    });
+    static_cast<void>(service().handle("type/file/create", create_file_request));
+
+    const auto verify_members = [&](const JsonValue& layout) {
+        EXPECT_EQ(layout.at("fileId").string(), "type-file.rpc.layout-legacy");
+        ASSERT_EQ(layout.at("members").array().size(), 2U);
+        EXPECT_EQ(layout.at("members").array()[0].at("entityKind").string(), "type");
+        EXPECT_EQ(layout.at("members").array()[0].at("entityId").string(), "type.player_kind");
+        EXPECT_EQ(layout.at("members").array()[0].at("displayName").string(),
+                  service().handle("type/get", object({{"typeId", "type.player_kind"}})).at("name").string());
+        EXPECT_TRUE(layout.at("members").array()[0].at("hasSourceDeclaration").boolean());
+        EXPECT_EQ(layout.at("members").array()[1].at("entityKind").string(), "type");
+        EXPECT_EQ(layout.at("members").array()[1].at("entityId").string(), "type.player_id");
+        EXPECT_EQ(layout.at("members").array()[1].at("displayName").string(),
+                  service().handle("type/get", object({{"typeId", "type.player_id"}})).at("name").string());
+        EXPECT_TRUE(layout.at("members").array()[1].at("hasSourceDeclaration").boolean());
+    };
+    verify_members(service().handle("source/file/get", object({{"fileId", "type-file.rpc.layout-legacy"}})));
+    const auto by_engine_path = service().handle(
+        "source/file/get", object({{"relativePath", "types/ghidra/engine/engine.h"}}));
+    verify_members(by_engine_path);
+    const auto saved_manual_layout = service().handle(
+        "source/file/layout/set", object({{"fileId", "type-file.rpc.layout-legacy"},
+                                           {"expectedRevision", by_engine_path.at("revision")},
+                                           {"orderMode", "manual"},
+                                           {"groupByNamespace", true},
+                                           {"namespaceOrder", JsonValue{strings({"engine"})}},
+                                           {"memberOrder", JsonValue{JsonValue::Array{
+                                                object({{"entityKind", "type"},
+                                                        {"entityId", "type.player_id"},
+                                                        {"role", "declaration"}}),
+                                                object({{"entityKind", "type"},
+                                                        {"entityId", "type.player_kind"},
+                                                        {"role", "declaration"}})}}}}));
+    EXPECT_FALSE(service().handle("source/file/get", object({{"fileId", "type-file.rpc.layout-legacy"}}))
+                     .at("groupByNamespace")
+                     .boolean());
+    EXPECT_TRUE(service().handle("source/file/get", object({{"fileId", "type-file.rpc.layout-legacy"}}))
+                    .at("namespaceOrder")
+                    .array()
+                    .empty());
+    EXPECT_EQ(saved_manual_layout.at("fileId").string(), "type-file.rpc.layout-legacy");
+}
+
+/// Zero-sized function-signature descriptors still emit C++ aliases and must remain visible in generated layouts.
+TEST_F(BackendServiceIntegrationTest, GeneratedLayoutRetainsZeroSizedFunctionSignatureAliases) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    auto signature = signature_descriptor("type.rpc.layout.zero-signature", "RpcZeroSizedFunctionAlias",
+                                          "type-file.rpc.layout.zero-signature");
+    signature.object()["size"] = std::int64_t{0};
+    signature.object()["functionSignature"].object()["parameters"].array()[0].object()["id"] =
+        "parameter.rpc.layout.zero-signature";
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", signature}, {"relativePath", "types/rpc-zero-signature.h"}})));
+
+    const auto layout = service().handle(
+        "source/file/get", object({{"fileId", "type-file.rpc.layout.zero-signature"}}));
+    const auto member = std::ranges::find_if(layout.at("members").array(), [](const auto& candidate) {
+        return candidate.at("entityKind").string() == "type" &&
+               candidate.at("entityId").string() == "type.rpc.layout.zero-signature";
+    });
+    ASSERT_NE(member, layout.at("members").array().end()) << layout.stringify();
+    EXPECT_EQ(member->at("displayName").string(), "RpcZeroSizedFunctionAlias");
+    EXPECT_TRUE(member->at("hasSourceDeclaration").boolean());
+}
+
+/// A materialized declaration marker takes precedence over a wrapper-kind visibility heuristic for this exact file.
+TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMaterializedHeader) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    constexpr std::string_view type_id{"type.rpc.layout.source-backed-pointer"};
+    constexpr std::string_view relative_path{"types/rpc-layout-source-backed.h"};
+    const auto descriptor = object({{"id", std::string{type_id}},
+                                    {"name", "RpcLayoutSourceBackedPointer"},
+                                    {"kind", "pointer"},
+                                    {"size", std::int64_t{8}},
+                                    {"alignment", std::int64_t{8}},
+                                    {"elementTypeId", "type.uint32"},
+                                    {"fileId", "type-file.rpc.layout.source-backed"}});
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", descriptor}, {"relativePath", std::string{relative_path}}})));
+
+    const auto pointer_only = service().handle(
+        "source/file/get", object({{"relativePath", std::string{relative_path}}}));
+    const auto find_member = [](const JsonValue& layout) {
+        return std::ranges::find_if(layout.at("members").array(), [](const auto& member) {
+            return member.at("entityKind").string() == "type" &&
+                   member.at("entityId").string() == "type.rpc.layout.source-backed-pointer";
+        });
+    };
+    auto member = find_member(pointer_only);
+    ASSERT_NE(member, pointer_only.at("members").array().end()) << pointer_only.stringify();
+    EXPECT_FALSE(member->at("hasSourceDeclaration").boolean());
+
+    const auto header_path = project_root_ / "recode" / relative_path;
+    std::error_code error;
+    std::filesystem::create_directories(header_path.parent_path(), error);
+    ASSERT_FALSE(error) << error.message();
+    {
+        std::ofstream output{header_path, std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(output);
+        output << "// <recode-type id=\"type.rpc.layout.source-backed-pointer\">\n"
+                  "using RpcLayoutSourceBackedPointer = std::uint32_t*;\n"
+                  "// </recode-type>\n";
+        ASSERT_TRUE(output);
+    }
+
+    const auto materialized = service().handle(
+        "source/file/get", object({{"relativePath", std::string{relative_path}}}));
+    member = find_member(materialized);
+    ASSERT_NE(member, materialized.at("members").array().end()) << materialized.stringify();
+    EXPECT_TRUE(member->at("hasSourceDeclaration").boolean());
+}
+
+/// A generic layout record may share a header with a legacy type binding; both sources must appear in one layout.
+TEST_F(BackendServiceIntegrationTest, GeneratedLayoutMergesLegacyTypesIntoGenericFileMembership) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::string relative_path{"types/rpc-mixed-layout.h"};
+    const auto generic_file_id = std::string{"generated-source:"} + relative_path;
+    const auto legacy_binding = object({{"fileId", "type-file.rpc.mixed-layout"},
+                                        {"relativePath", relative_path},
+                                        {"typeIds", JsonValue{strings({"type.player_kind", "type.player_id"})}}});
+    static_cast<void>(service().handle(
+        "type/file/create", object({{"file", legacy_binding}})));
+    const auto type_member = [](std::string_view entity_id) {
+        return object({{"entityKind", "type"}, {"entityId", std::string{entity_id}},
+                       {"role", "declaration"}});
+    };
+
+    // A partial manual order is rejected because the missing legacy member still occupies this physical header.
+    const auto partial_order = JsonValue{JsonValue::Array{type_member("type.player_kind")}};
+    const auto partial_request = object({{"fileId", generic_file_id},
+                                         {"expectedRevision", std::int64_t{0}},
+                                         {"orderMode", "manual"},
+                                         {"memberOrder", partial_order}});
+    expect_rpc_error(
+        [&] { return service().handle("source/file/layout/set", partial_request); },
+        -32602, "memberOrder must contain every current member exactly once");
+
+    const auto complete_order = JsonValue{JsonValue::Array{
+        type_member("type.player_id"), type_member("type.player_kind")}};
+    const auto complete_request = object({{"fileId", generic_file_id},
+                                         {"expectedRevision", std::int64_t{0}},
+                                         {"orderMode", "manual"},
+                                         {"memberOrder", complete_order}});
+    const auto saved = service().handle(
+        "source/file/layout/set", complete_request);
+    EXPECT_EQ(saved.at("fileId").string(), generic_file_id);
+
+    const auto layout = service().handle(
+        "source/file/get", object({{"fileId", generic_file_id}}));
+    ASSERT_EQ(layout.at("members").array().size(), 2U);
+    EXPECT_EQ(layout.at("members").array()[0].at("entityId").string(), "type.player_id");
+    EXPECT_EQ(layout.at("members").array()[1].at("entityId").string(), "type.player_kind");
+
+    // Older callers may still hold the type-file identity; resolve it to the canonical shared-path layout as well.
+    const auto legacy_id_lookup = service().handle(
+        "source/file/get", object({{"fileId", "type-file.rpc.mixed-layout"}}));
+    EXPECT_EQ(legacy_id_lookup.at("fileId").string(), generic_file_id);
+    ASSERT_EQ(legacy_id_lookup.at("members").array().size(), 2U);
+    EXPECT_EQ(legacy_id_lookup.at("members").array()[0].at("entityId").string(), "type.player_id");
+    EXPECT_EQ(legacy_id_lookup.at("members").array()[1].at("entityId").string(), "type.player_kind");
 }
 
 /// Verifies path-based type moves reuse existing headers and remove each emptied generated header.

@@ -2318,6 +2318,73 @@ public:
         return model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
     }
 
+    /// Resolves a bounded set of full function snapshots from the stable-identity SQLite index.
+    /// This lets CodeLens map a shared generated file without issuing one RPC or SQL lookup per function.
+    [[nodiscard]] core::Result<std::vector<core::FunctionSnapshot>>
+    function_snapshots_by_identity(std::span<const std::string> entity_ids) const override {
+        telemetry::Span span{"projection.function_snapshots_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(entity_ids.size()));
+        if (entity_ids.size() > core::contracts::maximum_function_snapshot_identity_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function snapshot request exceeds its 64-identity limit");
+            span.fail(error, "validate_identity_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> identities;
+        identities.reserve(entity_ids.size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(entity_ids.size());
+        for (const auto& identity : entity_ids) {
+            if (identity.empty() || identity.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity is outside its supported bounds");
+                span.fail(error, "validate_function_identity");
+                return std::unexpected(error);
+            }
+            if (seen.insert(identity).second)
+                identities.push_back(identity);
+        }
+        if (identities.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::FunctionSnapshot>{};
+        }
+
+        std::vector<core::FunctionSnapshot> result;
+        result.reserve(identities.size());
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || reference_store_ || uses_durable_read_head()) {
+                log_entity_query_failure("function_snapshots_by_identity", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            for (const auto& identity : identities)
+                if (auto function = model_query::SoftwareModelQuery::function_by_identity(query_context(), identity))
+                    result.push_back(std::move(*function));
+        } else {
+            const auto events = (*query)->functions_by_identity(identities);
+            if (!events) {
+                log_entity_query_failure("function_snapshots_by_identity", events.error());
+                span.fail(events.error(), "select_function_batch");
+                return std::unexpected(events.error());
+            }
+            for (const auto& event : *events) {
+                auto function = decode_function_entity_row(event);
+                if (!function) {
+                    log_entity_query_failure("function_snapshots_by_identity_decode", function.error());
+                    span.fail(function.error(), "decode_function_batch");
+                    return std::unexpected(function.error());
+                }
+                result.push_back(std::move(*function));
+            }
+        }
+        std::ranges::sort(result, {}, [](const auto& function) { return function.key.entity.value(); });
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result(result.empty() ? "empty" : "loaded_batch");
+        return result;
+    }
+
     /// Resolves one bounded set of function navigation metadata from the current entity index.
     /// @param entity_ids Stable function identities selected by the caller's bounded page.
     /// @return Existing functions ordered by identity, or a storage/event integrity diagnostic.
@@ -3474,6 +3541,55 @@ public:
         return result;
     }
 
+    /// Resolves compact type display names through the current indexed SQLite type-name projection.
+    /// @param type_ids Type IDs selected from one generated file's ordered membership.
+    /// @return Existing IDs and names in first-input order, or a storage/currentness diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelDataTypeName>>
+    data_type_names_checked(std::span<const std::string> type_ids) const override {
+        if (type_ids.size() > core::contracts::maximum_project_model_type_name_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-type name lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto names = (*entity_query)->data_type_names(type_ids);
+            if (names)
+                return std::move(*names);
+            log_entity_query_failure("data_type_names", names.error());
+            if (pinned_entity_query_ || uses_durable_read_head())
+                return std::unexpected(names.error());
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
+            return std::unexpected(entity_query.error());
+        }
+        std::vector<core::contracts::ProjectModelDataTypeName> result;
+        result.reserve(type_ids.size());
+        std::unordered_set<std::string> seen;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || !seen.emplace(type_id).second)
+                continue;
+            if (const auto type = model_query::SoftwareModelQuery::data_type(query_context(), type_id))
+                result.push_back({type_id, type->name, core::events::data_type_kind_name(type->kind)});
+        }
+        return result;
+    }
+
+    /// Resolves compact global display names through bounded indexed SQLite lookups.
+    /// @param symbol_ids IDs selected from one generated file's global membership.
+    /// @return Existing names in first-input order, or a storage/currentness diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::ProjectModelSymbolName>>
+    symbol_names_checked(std::span<const std::string> symbol_ids) const override {
+        if (symbol_ids.size() > core::contracts::maximum_project_model_symbol_name_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol name lookup exceeds its supported bounds"));
+        auto entity_query = entity_query_handle();
+        if (entity_query) {
+            auto names = (*entity_query)->symbol_names(symbol_ids);
+            if (names)
+                return std::move(*names);
+            log_entity_query_failure("symbol_names", names.error());
+            return std::unexpected(names.error());
+        }
+        return std::unexpected(entity_query.error());
+    }
+
     /// Resolves one exact canonical type name from the indexed SQLite type-name projection.
     /// @param name_space Exact namespace, empty for project-global types.
     /// @param name Exact unqualified type name.
@@ -3587,6 +3703,79 @@ public:
                 core::DiagnosticCode::event_corrupt,
                 "Type-file path index returned a binding outside the requested canonical path"));
         return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
+    }
+
+    /// Resolves one generated-source file and its complete file-local layout from the indexed file identity.
+    [[nodiscard]] core::Result<std::optional<core::GeneratedSourceFile>>
+    generated_source_file(std::string_view id) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto file = (*entity_query)->generated_source_file_by_id(id);
+        if (!file)
+            log_entity_query_failure("generated_source_file", file.error());
+        return file;
+    }
+
+    /// Resolves a bounded file-ID batch using one indexed SQLite query and one event-store batch.
+    [[nodiscard]] core::Result<std::vector<core::GeneratedSourceFile>>
+    generated_source_files_by_identity(std::span<const std::string> ids) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto files = (*entity_query)->generated_source_files_by_identity(ids);
+        if (!files)
+            log_entity_query_failure("generated_source_files_by_identity", files.error());
+        return files;
+    }
+
+    /// Resolves one generated-source file by exact normalized path.
+    [[nodiscard]] core::Result<std::optional<core::GeneratedSourceFile>>
+    generated_source_file_by_path(std::string_view relative_path) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto file = (*entity_query)->generated_source_file_by_path(relative_path);
+        if (!file)
+            log_entity_query_failure("generated_source_file_by_path", file.error());
+        return file;
+    }
+
+    /// Resolves one entity role to its explicit generated-source file through the reverse-membership index.
+    [[nodiscard]] core::Result<std::optional<core::GeneratedSourceFile>>
+    generated_source_file_for_member(core::GeneratedSourceEntityKind entity_kind, std::string_view entity_id,
+                                     core::GeneratedSourceEntityRole role) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto file = (*entity_query)->generated_source_file_for_member(entity_kind, entity_id, role);
+        if (!file)
+            log_entity_query_failure("generated_source_file_for_member", file.error());
+        return file;
+    }
+
+    /// Resolves a bounded set of source owners through SQLite without hydrating each file independently.
+    [[nodiscard]] core::Result<std::vector<core::contracts::GeneratedSourceMemberOwner>>
+    generated_source_member_owners(std::span<const core::GeneratedSourceFileMember> members) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto owners = (*entity_query)->generated_source_member_owners(members);
+        if (!owners)
+            log_entity_query_failure("generated_source_member_owners", owners.error());
+        return owners;
+    }
+
+    /// Returns a bounded path-prefix page for entity placement selectors.
+    [[nodiscard]] core::Result<core::contracts::GeneratedSourceFilePage>
+    generated_source_file_page(const core::contracts::GeneratedSourceFilePageRequest& request) const override {
+        const auto entity_query = entity_query_handle();
+        if (!entity_query)
+            return std::unexpected(entity_query.error());
+        auto page = (*entity_query)->generated_source_file_page(request);
+        if (!page)
+            log_entity_query_failure("generated_source_file_page", page.error());
+        return page;
     }
 
     /// Resolves only the generated-header memberships required by selected source descriptors.

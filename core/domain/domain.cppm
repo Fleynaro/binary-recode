@@ -31,6 +31,7 @@ export import recode.core.memory_region;
 export import recode.core.symbol;
 export import recode.core.reference;
 export import recode.core.data_type;
+export import recode.core.generated_source;
 export import recode.core.data_object;
 export import recode.core.analysis_fact;
 export import recode.core.architecture;

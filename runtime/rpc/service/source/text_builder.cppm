@@ -259,7 +259,8 @@ public:
     /// @param context Generation options and project facts used to build source artifacts.
     [[nodiscard]] static std::string render_type_file(std::span<const core::DataTypeDescriptor> types,
                                                       std::string_view relative_path,
-                                                      const GeneratedSourceTextContext& context) {
+                                                      const GeneratedSourceTextContext& context,
+                                                      const core::GeneratedSourceFile* file_layout = nullptr) {
         /// Keeps user-provided type comments on one generated source line.
         const auto comment = [](std::string value) {
             for (auto& character : value)
@@ -380,7 +381,49 @@ public:
         stable_input_order.reserve(types.size());
         for (const auto& type : types)
             stable_input_order.push_back(&type);
-        std::ranges::stable_sort(stable_input_order, [](const auto* left, const auto* right) {
+        const bool globally_group_types_by_namespace = file_layout != nullptr &&
+                                                       file_layout->order_mode ==
+                                                           core::GeneratedSourceOrderMode::automatic &&
+                                                       file_layout->group_by_namespace;
+        std::unordered_map<std::string, std::size_t> manual_ordinals;
+        if (file_layout != nullptr && file_layout->order_mode == core::GeneratedSourceOrderMode::manual) {
+            manual_ordinals.reserve(file_layout->members.size());
+            for (std::size_t ordinal{}; ordinal < file_layout->members.size(); ++ordinal) {
+                const auto& member = file_layout->members[ordinal];
+                if (member.entity_kind == core::GeneratedSourceEntityKind::data_type &&
+                    member.role == core::GeneratedSourceEntityRole::declaration)
+                    manual_ordinals.try_emplace(member.entity_id, ordinal);
+            }
+        }
+        const auto namespace_rank = [&](std::string_view name_space) {
+            if (!globally_group_types_by_namespace)
+                return std::size_t{};
+            const auto explicit_order = std::ranges::find(file_layout->namespace_order, name_space);
+            return explicit_order == file_layout->namespace_order.end()
+                       ? file_layout->namespace_order.size()
+                       : static_cast<std::size_t>(explicit_order - file_layout->namespace_order.begin());
+        };
+        std::ranges::stable_sort(stable_input_order, [&](const auto* left, const auto* right) {
+            if (globally_group_types_by_namespace) {
+                const auto left_rank = namespace_rank(left->namespace_name);
+                const auto right_rank = namespace_rank(right->namespace_name);
+                if (left_rank != right_rank)
+                    return left_rank < right_rank;
+                if (left->namespace_name != right->namespace_name)
+                    return left->namespace_name < right->namespace_name;
+            }
+            if (file_layout != nullptr && file_layout->order_mode == core::GeneratedSourceOrderMode::manual) {
+                const auto left_order = manual_ordinals.contains(left->id) ? manual_ordinals.at(left->id)
+                                                                           : manual_ordinals.size();
+                const auto right_order = manual_ordinals.contains(right->id) ? manual_ordinals.at(right->id)
+                                                                             : manual_ordinals.size();
+                if (left_order != right_order)
+                    return left_order < right_order;
+            } else if (file_layout != nullptr && left->name != right->name) {
+                return left->name < right->name;
+            }
+            if (file_layout == nullptr)
+                return false;
             return left->id < right->id;
         });
         for (const auto* type : stable_input_order)
@@ -390,36 +433,41 @@ public:
         for (std::size_t index{}; index < ordered_types.size(); ++index)
             local_definition_order.try_emplace(ordered_types[index]->id, index);
 
-        /// Opens every namespace component so nested definitions also work when their parent has no prior declaration.
-        const auto open_namespace = [](std::string_view qualified_namespace) {
-            std::string result;
+        /// Splits a canonical namespace into owned components so adjacent declarations can share every common prefix.
+        const auto namespace_components = [](std::string_view qualified_namespace) {
+            std::vector<std::string> components;
             std::size_t begin = 0U;
             while (begin < qualified_namespace.size()) {
                 const auto separator = qualified_namespace.find("::", begin);
                 const auto end = separator == std::string_view::npos ? qualified_namespace.size() : separator;
-                result += "namespace " + std::string{qualified_namespace.substr(begin, end - begin)} + " {\n";
+                components.emplace_back(qualified_namespace.substr(begin, end - begin));
                 if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
+            }
+            return components;
+        };
+        /// Transitions open namespace scopes to the next qualified namespace, retaining its longest common prefix.
+        const auto transition_namespace = [](std::vector<std::string>& open_components,
+                                              const std::vector<std::string>& requested_components) {
+            std::size_t common_prefix{};
+            while (common_prefix < open_components.size() && common_prefix < requested_components.size() &&
+                   open_components[common_prefix] == requested_components[common_prefix])
+                ++common_prefix;
+            std::string result;
+            while (open_components.size() > common_prefix) {
+                result += "} // namespace " + open_components.back() + "\n";
+                open_components.pop_back();
+            }
+            while (open_components.size() < requested_components.size()) {
+                const auto& component = requested_components[open_components.size()];
+                result += "namespace " + component + " {\n";
+                open_components.push_back(component);
             }
             return result;
         };
-        /// Closes the namespace components opened by `open_namespace` in reverse order.
-        const auto close_namespace = [](std::string_view qualified_namespace) {
-            std::vector<std::string_view> components;
-            std::size_t begin = 0U;
-            while (begin < qualified_namespace.size()) {
-                const auto separator = qualified_namespace.find("::", begin);
-                const auto end = separator == std::string_view::npos ? qualified_namespace.size() : separator;
-                components.push_back(qualified_namespace.substr(begin, end - begin));
-                if (separator == std::string_view::npos)
-                    break;
-                begin = separator + 2U;
-            }
-            std::string result;
-            for (auto component = components.rbegin(); component != components.rend(); ++component)
-                result += "} // namespace " + std::string{*component} + "\n";
-            return result;
+        const auto close_namespaces = [&transition_namespace](std::vector<std::string>& open_components) {
+            return transition_namespace(open_components, {});
         };
 
         std::string result =
@@ -442,11 +490,11 @@ public:
         for (const auto& dependency_id : dependencies)
             if (const auto* type = context.find_type(dependency_id))
                 add_forward_declaration(*type);
+        std::vector<std::string> forward_namespace;
         for (const auto& [unused, type] : forward_declarations) {
             const auto type_namespace = TypeRendering::source_namespace_name(type->namespace_name);
+            result += transition_namespace(forward_namespace, namespace_components(type_namespace));
             const auto type_name = TypeRendering::source_name(*type);
-            if (!type_namespace.empty())
-                result += open_namespace(type_namespace);
             if (type->kind == core::DataTypeKind::structure)
                 result += "struct " + type_name + ";\n";
             else if (type->kind == core::DataTypeKind::union_type)
@@ -456,9 +504,8 @@ public:
                 result += "enum class " + type_name + " : std::" + underlying +
                           std::to_string(type->size * 8U) + "_t;\n";
             }
-            if (!type_namespace.empty())
-                result += close_namespace(type_namespace);
         }
+        result += close_namespaces(forward_namespace);
         std::set<std::string> include_paths;
         for (const auto& dependency_id : include_dependencies)
             if (const auto path = type_file_path(context, dependency_id); path &&
@@ -468,6 +515,7 @@ public:
             result += "\n#include \"" + include_path + "\"";
         result += "\n\n";
         std::set<std::string> emitted_source_declarations;
+        std::vector<std::string> emitted_namespace;
         for (std::size_t current_definition_order{}; current_definition_order < ordered_types.size();
              ++current_definition_order) {
             const auto* type_pointer = ordered_types[current_definition_order];
@@ -494,6 +542,7 @@ public:
             if (type_name == "bool" || type_name == "float" || type_name == "double" || type_name == "wchar_t" ||
                 type_name == "char8_t" || type_name == "char16_t" || type_name == "char32_t")
                 continue;
+            result += transition_namespace(emitted_namespace, namespace_components(type_namespace));
             if (!type.comment.empty())
                 result += "// " + comment(type.comment) + "\n";
             result += "// <recode-type id=\"" + type.id + "\">\n";
@@ -504,8 +553,6 @@ public:
             const auto declaration_guard = TypeRendering::source_identity_macro(type.id);
             result += "#ifndef " + declaration_guard + "\n#define " + declaration_guard + "\n";
             // Namespace blocks keep the declaration identifier itself valid C++ while preserving its PDB scope.
-            if (!type_namespace.empty())
-                result += open_namespace(type_namespace);
             switch (type.kind) {
                 case core::DataTypeKind::structure:
                 case core::DataTypeKind::union_type: {
@@ -875,10 +922,9 @@ public:
                     break;
             }
             result += "// </recode-type>\n\n";
-            if (!type_namespace.empty())
-                result += close_namespace(type_namespace) + "\n";
             result += "#endif // " + declaration_guard + "\n\n";
         }
+        result += close_namespaces(emitted_namespace);
         // The decompiler emits `code **` for indirect calls with no recovered prototype. A plain function type keeps
         // its existing `(**(code **)slot)()` expressions valid C++ while preserving the x64 RAX result width.
         // Emit this compatibility declaration only in the primitive header and only when no canonical `code` type
@@ -892,6 +938,16 @@ public:
         return result;
     }
 
+    /// Renders the historical default global header as an umbrella for later shards.
+    /// @param included_shards Project-relative global shard paths in deterministic order.
+    [[nodiscard]] static std::string render_global_index_file(std::span<const std::string> included_shards) {
+        std::string result{"// Generated by ReCode C++23 global projection.\n#pragma once\n"};
+        for (const auto& path : included_shards)
+            if (path != "globals/default.h")
+                result += "#include \"" + path + "\"\n";
+        return result;
+    }
+
     /// Renders stable non-string global declarations and their canonical type-header dependencies.
     /// @param symbols Symbols to resolve, index, or include in the result.
     /// @param context Generation options and project facts used to build source artifacts.
@@ -902,7 +958,8 @@ public:
                                                         const GeneratedSourceTextContext& context,
                                                         const std::map<std::string, std::string>& global_type_overrides = {},
                                                         std::string_view renamed_symbol_id = {},
-                                                        std::string_view renamed_symbol_name = {}) {
+                                                        std::string_view renamed_symbol_name = {},
+                                                        const core::GeneratedSourceFile* file_layout = nullptr) {
         // Persisted string facts are authoritative; imported C-string type names cover older unmarked string objects.
         const auto is_string_data_symbol = [&](const GeneratedGlobalSymbol& symbol) {
             if (context.is_string_data_at_address &&
@@ -973,14 +1030,58 @@ public:
             if (!is_string_data_symbol(symbol))
                 ordered_symbols.push_back(&symbol);
         }
-        /// Orders declarations by address so output is stable regardless of function discovery order.
+        /// Resolves the emitted name used both by deterministic sorting and namespace grouping.
         const auto effective_name = [renamed_symbol_id, renamed_symbol_name](const auto* symbol) {
             return symbol->id == renamed_symbol_id ? renamed_symbol_name : std::string_view{symbol->name};
         };
-        std::ranges::sort(ordered_symbols, [&](const auto* left, const auto* right) {
-            return std::tuple{std::string_view{left->space}, left->address, effective_name(left)} <
-                   std::tuple{std::string_view{right->space}, right->address, effective_name(right)};
-        });
+        std::unordered_map<std::string, std::size_t> manual_ordinals;
+        const bool globally_group_globals_by_namespace = file_layout != nullptr &&
+                                                         file_layout->order_mode ==
+                                                             core::GeneratedSourceOrderMode::automatic &&
+                                                         file_layout->group_by_namespace;
+        if (file_layout != nullptr && file_layout->order_mode == core::GeneratedSourceOrderMode::manual) {
+            manual_ordinals.reserve(file_layout->members.size());
+            for (std::size_t ordinal{}; ordinal < file_layout->members.size(); ++ordinal) {
+                const auto& member = file_layout->members[ordinal];
+                if (member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                    member.role == core::GeneratedSourceEntityRole::declaration)
+                    manual_ordinals.try_emplace(member.entity_id, ordinal);
+            }
+        }
+        const auto namespace_rank = [&](std::string_view name_space) {
+            if (!globally_group_globals_by_namespace)
+                return std::size_t{};
+            const auto explicit_order = std::ranges::find(file_layout->namespace_order, name_space);
+            if (explicit_order != file_layout->namespace_order.end())
+                return static_cast<std::size_t>(explicit_order - file_layout->namespace_order.begin());
+            return file_layout->namespace_order.size();
+        };
+        if (file_layout != nullptr && file_layout->order_mode == core::GeneratedSourceOrderMode::manual) {
+            std::ranges::stable_sort(ordered_symbols, [&](const auto* left, const auto* right) {
+                return manual_ordinals[left->id] < manual_ordinals[right->id];
+            });
+        } else if (file_layout != nullptr) {
+            std::ranges::sort(ordered_symbols, [&](const auto* left, const auto* right) {
+                if (globally_group_globals_by_namespace) {
+                    const auto left_rank = namespace_rank(left->namespace_name);
+                    const auto right_rank = namespace_rank(right->namespace_name);
+                    if (left_rank != right_rank)
+                        return left_rank < right_rank;
+                    if (left->namespace_name != right->namespace_name)
+                        return left->namespace_name < right->namespace_name;
+                }
+                return std::tuple{effective_name(left), std::string_view{left->id},
+                                  std::string_view{left->space}, left->address} <
+                       std::tuple{effective_name(right), std::string_view{right->id},
+                                  std::string_view{right->space}, right->address};
+            });
+        } else {
+            // Legacy callers retain the stable address order until their file has an explicit layout record.
+            std::ranges::sort(ordered_symbols, [&](const auto* left, const auto* right) {
+                return std::tuple{std::string_view{left->space}, left->address, effective_name(left)} <
+                       std::tuple{std::string_view{right->space}, right->address, effective_name(right)};
+            });
+        }
         const auto open_global_namespace = [](std::string_view name_space) {
             std::string result;
             std::size_t begin{};
@@ -1010,6 +1111,7 @@ public:
                 result += "} // namespace " + std::string{*component} + "\n";
             return result;
         };
+        std::string grouped_namespace;
         for (const auto* symbol : ordered_symbols) {
             const auto& name = effective_name(symbol);
             const auto qualified_name =
@@ -1021,9 +1123,14 @@ public:
             const auto emitted_name = namespace_separator == std::string::npos
                                           ? qualified_name
                                           : qualified_name.substr(namespace_separator + 2U);
+            if (emitted_namespace != grouped_namespace) {
+                if (!grouped_namespace.empty())
+                    result += close_global_namespace(grouped_namespace);
+                grouped_namespace = emitted_namespace;
+                if (!grouped_namespace.empty())
+                    result += open_global_namespace(grouped_namespace);
+            }
             result += "// <recode-global id=\"" + symbol->id + "\">\n";
-            if (!emitted_namespace.empty())
-                result += open_global_namespace(emitted_namespace);
             result += "extern ";
             const auto override = global_type_overrides.find(symbol->id);
             const auto type_id = override == global_type_overrides.end() ? std::string_view{symbol->type_id}
@@ -1041,10 +1148,10 @@ public:
                 result += byte_type + emitted_name + "[" + std::to_string(std::max(1U, symbol->size)) + "]";
             }
             result += ";\n";
-            if (!emitted_namespace.empty())
-                result += close_global_namespace(emitted_namespace);
             result += "// </recode-global>\n\n";
         }
+        if (!grouped_namespace.empty())
+            result += close_global_namespace(grouped_namespace);
         return result;
     }
 

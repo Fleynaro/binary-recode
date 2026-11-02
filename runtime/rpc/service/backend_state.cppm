@@ -254,6 +254,11 @@ private:
         mutable std::map<std::string, std::string> local_symbol_names;
         /// Revision from which the generated source was produced.
         std::uint64_t source_revision{};
+        /// Canonical revisions appended only to register default function files during queued source publication.
+        /// This lets publishers distinguish safe sibling materialization from user or analysis model edits.
+        std::atomic_uint64_t generated_function_layout_revision{};
+        /// Process-local epoch changed on project close so retained source metadata cannot cross sessions.
+        std::atomic_uint64_t project_metadata_epoch{};
         /// Project identity for which the current asynchronous function-source generation is running.
         std::string generation_project_id;
         /// True while the background worker is producing functions for the current project revision.

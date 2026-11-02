@@ -201,6 +201,12 @@ public:
         return session_->runtime_decompilation_work_summary();
     }
 
+    /// Reads O(1) dependency and published-source coverage used to validate selective source mutations.
+    [[nodiscard]] core::Result<decompilation_index::DependencyCoverageSummary>
+    runtime_dependency_coverage_summary() const {
+        return session_->runtime_dependency_coverage_summary();
+    }
+
     /// Resolves the stable logical project-wide decompilation task, if it has been created.
     [[nodiscard]] core::Result<std::optional<task_queue::TaskRecord>> runtime_decompile_all_task() const {
         return session_->runtime_decompile_all_task();
@@ -391,6 +397,26 @@ public:
     [[nodiscard]] core::Result<core::Revision>
     upsert_data_type_file(core::DataTypeFileBinding file, std::optional<core::Revision> expected = std::nullopt) {
         return session_->upsert_data_type_file(std::move(file), expected);
+    }
+
+    /// Commits related generated-source memberships and per-file layout settings in one synchronous event batch.
+    [[nodiscard]] core::Result<core::Revision>
+    mutate_generated_source_files(std::vector<core::GeneratedSourceFile> files, std::vector<std::string> removals,
+                                  std::optional<core::Revision> expected = std::nullopt) {
+        return session_->mutate_generated_source_files(std::move(files), std::move(removals), expected);
+    }
+
+    /// Commits one generated-source layout and its file-local member sequence.
+    [[nodiscard]] core::Result<core::Revision>
+    upsert_generated_source_file(core::GeneratedSourceFile file,
+                                 std::optional<core::Revision> expected = std::nullopt) {
+        return session_->upsert_generated_source_file(std::move(file), expected);
+    }
+
+    /// Removes an empty generated-source layout.
+    [[nodiscard]] core::Result<core::Revision>
+    remove_generated_source_file(std::string file_id, std::optional<core::Revision> expected = std::nullopt) {
+        return session_->remove_generated_source_file(std::move(file_id), expected);
     }
 
     /// Removes one data type after caller-side dependency validation.

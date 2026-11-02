@@ -107,6 +107,8 @@ struct CapturedDiagnosticEvent final {
 struct CapturedSpanRecord final {
     /// Name of the completed span.
     std::string name;
+    /// Logical request or background-operation identity active when the span started.
+    std::string operation_id;
     /// Bounded result category set by the caller or inferred during unwinding.
     std::string outcome;
     /// Monotonic wall-clock duration in milliseconds.
@@ -141,10 +143,11 @@ public:
 
     /// Retains one span and its already bounded decompiler-oriented attributes.
     /// @param name Stable instrumentation span name.
+    /// @param operation_id Logical operation identity active when the span started.
     /// @param outcome Normalized span result category.
     /// @param duration_ms Wall-clock duration measured by the owning span state.
     /// @param attributes Bounded attributes recorded by the span.
-    void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+    void capture_span(std::string_view name, std::string_view operation_id, std::string_view outcome, double duration_ms,
                       std::span<const Field> attributes) noexcept;
 
 private:
@@ -818,10 +821,11 @@ struct SpanCaptureBuffer final {
 
     /// Appends one completed span while enforcing the test-only capture cap.
     /// @param name Stable instrumentation span name.
+    /// @param operation_id Logical operation identity active when the span started.
     /// @param outcome Normalized result category assigned by the owning span.
     /// @param duration_ms Wall-clock duration measured by the owning span.
     /// @param attributes Bounded attributes retained for deterministic assertions.
-    void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+    void capture_span(std::string_view name, std::string_view operation_id, std::string_view outcome, double duration_ms,
                       std::span<const Field> attributes) noexcept {
         if (!name_filter.empty() && name != name_filter)
             return;
@@ -833,7 +837,7 @@ struct SpanCaptureBuffer final {
             return;
         }
         try {
-            spans.push_back(CapturedSpanRecord{std::string{name.substr(0, 128U)},
+            spans.push_back(CapturedSpanRecord{std::string{name.substr(0, 128U)}, std::string{operation_id},
                                                std::string{outcome.substr(0, 64U)}, duration_ms,
                                                std::vector<Field>{attributes.begin(), attributes.end()}});
         } catch (...) {
@@ -1168,6 +1172,8 @@ template <typename Target>
 struct SpanState {
     /// Span name retained only when a test capture is active.
     std::string name;
+    /// Logical operation identity retained for request-scoped test capture.
+    std::string operation_id;
     /// Active OpenTelemetry span owned by this instrumentation scope.
     otel::nostd::shared_ptr<otel::trace::Span> span;
     /// Context token used to restore the span's parent when this scope ends.
@@ -1248,7 +1254,7 @@ struct SpanState {
         }
         if (capture_enabled && active_span_capture_state != nullptr)
             static_cast<SpanCaptureBuffer*>(active_span_capture_state.get())
-                ->capture_span(name, outcome, elapsed.count(), captured_attributes);
+                ->capture_span(name, operation_id, outcome, elapsed.count(), captured_attributes);
         scope.reset();
         const otel::context::Context metric_context;
         const std::array dimensions{
@@ -1614,9 +1620,10 @@ std::size_t SpanCaptureScope::truncated_span_count() const noexcept {
 /// @param outcome Normalized span result category.
 /// @param duration_ms Wall-clock duration measured by the owning span state.
 /// @param attributes Bounded attributes recorded by the span.
-void SpanCaptureScope::capture_span(std::string_view name, std::string_view outcome, double duration_ms,
+void SpanCaptureScope::capture_span(std::string_view name, std::string_view operation_id,
+                                    std::string_view outcome, double duration_ms,
                                     std::span<const Field> attributes) noexcept {
-    static_cast<SpanCaptureBuffer*>(state_.get())->capture_span(name, outcome, duration_ms, attributes);
+    static_cast<SpanCaptureBuffer*>(state_.get())->capture_span(name, operation_id, outcome, duration_ms, attributes);
 }
 
 ContextSnapshot::ContextSnapshot(std::shared_ptr<void> context, core::OperationId operation_id)
@@ -1719,6 +1726,7 @@ Span::Span(std::string_view name, const core::OperationId& operation_id, SpanKin
     span_state->capture_enabled = active_span_capture_state != nullptr;
     if (span_state->capture_enabled)
         span_state->name = name;
+    span_state->operation_id = effective_id.value();
     span_state->component = std::string{metric_component(component)};
     if (component == "decompiler")
         span_state->decompiler_stage = std::string{decompiler_metric_stage(name)};

@@ -15,6 +15,7 @@ import recode.core.processor_context;
 import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
+import recode.core.generated_source;
 
 export namespace recode::core::contracts {
 
@@ -23,6 +24,12 @@ inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4
 
 /// Maximum number of distinct type identities accepted by one compact type-size lookup.
 inline constexpr std::size_t maximum_project_model_type_size_lookup_count{4096U};
+
+/// Maximum number of type IDs accepted when resolving display names for one generated file's members.
+inline constexpr std::size_t maximum_project_model_type_name_lookup_count{50'000U};
+
+/// Maximum number of symbol IDs accepted when resolving display names for one generated file's members.
+inline constexpr std::size_t maximum_project_model_symbol_name_lookup_count{4'096U};
 
 /// Maximum number of distinct type identities accepted by one batched canonical type-descriptor lookup.
 inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{4096U};
@@ -35,6 +42,10 @@ inline constexpr std::size_t maximum_entity_last_modified_batch_size{500U};
 
 /// Maximum number of authoritative event payloads retained while resolving function metadata.
 inline constexpr std::size_t function_identity_metadata_read_batch_size{64U};
+
+/// Maximum number of full function snapshots returned by one set-oriented identity query.
+inline constexpr std::size_t maximum_function_snapshot_identity_batch_size{64U};
+inline constexpr std::size_t maximum_generated_source_file_identity_batch_size{250U};
 
 /// Carries only the function fields needed for identity-based navigation and list displays.
 struct FunctionIdentityMetadata final {
@@ -57,6 +68,30 @@ struct ProjectModelDataTypeSize final {
 
     /// Supports deterministic value comparisons in provider tests and query adapters.
     friend bool operator==(const ProjectModelDataTypeSize&, const ProjectModelDataTypeSize&) = default;
+};
+
+/// Carries stable identity, readable name, and source-renderer kind for one bounded set of type-file members.
+struct ProjectModelDataTypeName final {
+    /// Stable canonical type identity selected by the query.
+    std::string type_id;
+    /// Current unqualified source/display name.
+    std::string name;
+    /// Stable data-type kind spelling from the indexed projection.
+    std::string kind;
+
+    /// Supports deterministic value comparisons in provider tests and query adapters.
+    friend bool operator==(const ProjectModelDataTypeName&, const ProjectModelDataTypeName&) = default;
+};
+
+/// Carries the stable identity and current indexed display name for one generated-file global member.
+struct ProjectModelSymbolName final {
+    /// Stable project symbol identity selected by the query.
+    std::string symbol_id;
+    /// Current source/display name stored in the SQLite symbol projection.
+    std::string name;
+
+    /// Supports deterministic value comparisons in provider tests and query adapters.
+    friend bool operator==(const ProjectModelSymbolName&, const ProjectModelSymbolName&) = default;
 };
 
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
@@ -702,6 +737,49 @@ struct ProjectModelTypeFilePath final {
     /// Canonical project-relative header path bound to the type.
     std::string relative_path;
 };
+
+/// Bounded file-picker row containing no membership payload or hydrated entity data.
+struct GeneratedSourceFileSummary final {
+    /// Stable file identity selected by placement editors.
+    std::string id;
+    /// Project-relative path used for display, selection, and include generation.
+    std::string relative_path;
+    /// `.h` or `.cpp` source role.
+    GeneratedSourceFileKind kind{GeneratedSourceFileKind::header};
+};
+
+/// Cursor request for a path-prefix search over existing generated-source files.
+struct GeneratedSourceFilePageRequest final {
+    /// Optional literal prefix used by the file selector.
+    std::string path_prefix;
+    /// Exclusive path cursor from the previous page.
+    std::optional<std::string> after_path;
+    /// Maximum result count; providers cap this at the shared page limit.
+    std::size_t limit{50U};
+    /// Restricts results to declarations or definitions when supplied.
+    std::optional<GeneratedSourceFileKind> kind;
+};
+
+/// One bounded page of file-picker rows.
+struct GeneratedSourceFilePage final {
+    /// Indexed file rows in normalized path order.
+    std::vector<GeneratedSourceFileSummary> files;
+    /// True when a later cursor can return additional matching rows.
+    bool has_more{};
+    /// Exclusive continuation path for the next request.
+    std::optional<std::string> next_after_path;
+};
+
+/// One indexed reverse-owner match for a generated-source entity role.
+struct GeneratedSourceMemberOwner final {
+    /// Entity identity and declaration/definition role selected by the caller.
+    GeneratedSourceFileMember member;
+    /// Current managed file ID that owns this entity role.
+    std::string file_id;
+};
+
+/// Maximum members resolved in one set-oriented generated-source ownership query.
+inline constexpr std::size_t maximum_generated_source_member_owner_batch_size{250U};
 
 /// Validates the bounded row, category, and descriptor-reference contract for a type text-search page.
 /// @param request Search text, group selection, cursor, and per-group page limit.
@@ -1899,6 +1977,34 @@ public:
                                            "This project query provider cannot resolve functions by identity"));
     }
 
+    /// Resolves a bounded set of full function snapshots with one set-oriented identity query.
+    /// @param entity_ids Stable function identities selected from one generated-file layout.
+    /// @return Existing functions in deterministic identity order, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>>
+    function_snapshots_by_identity(std::span<const std::string> entity_ids) const {
+        if (entity_ids.size() > maximum_function_snapshot_identity_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function snapshot request exceeds its 64-identity limit"));
+        std::unordered_set<std::string> seen;
+        seen.reserve(entity_ids.size());
+        std::vector<FunctionSnapshot> result;
+        result.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Function snapshot request contains an empty identity"));
+            if (!seen.insert(entity_id).second)
+                continue;
+            const auto function = function_by_identity(entity_id);
+            if (!function)
+                return std::unexpected(function.error());
+            if (function->has_value())
+                result.push_back(std::move(**function));
+        }
+        std::ranges::sort(result, {}, [](const auto& function) { return function.key.entity.value(); });
+        return result;
+    }
+
     /// Resolves a bounded set of function identities into navigation metadata without retaining function bodies.
     /// @param entity_ids Stable identities selected by a bounded caller page; repeated identities are collapsed.
     /// @return Existing functions in stable identity order, or an argument/storage diagnostic.
@@ -2140,6 +2246,17 @@ public:
         return found == current.end() ? std::nullopt : std::optional<Symbol>{*found};
     }
 
+    /// Reads display names for a bounded set of symbol IDs through the indexed symbol projection.
+    /// @param symbol_ids IDs owned by one generated file; providers must avoid enumerating unrelated symbols.
+    /// @return Existing IDs and names in first-input order, or an argument/storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelSymbolName>>
+    symbol_names_checked(std::span<const std::string> symbol_ids) const {
+        static_cast<void>(symbol_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a bounded batch of symbol display names"));
+    }
+
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;
 
@@ -2172,6 +2289,17 @@ public:
             "This project query provider cannot resolve a bounded batch of data-type sizes"));
     }
 
+    /// Reads names and kinds for a bounded set of current canonical type identities without hydrating full events.
+    /// @param type_ids Distinct or repeated type IDs whose names are needed for a generated file's member list.
+    /// @return Existing type names in input order, omitting identities that are not present.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelDataTypeName>>
+    data_type_names_checked(std::span<const std::string> type_ids) const {
+        static_cast<void>(type_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a bounded batch of data-type names"));
+    }
+
     /// Returns one type whose exact canonical name and namespace match the supplied source spelling.
     /// @param name_space Exact namespace, empty for a project-global type.
     /// @param name Exact unqualified type name.
@@ -2195,6 +2323,84 @@ public:
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;
+
+    /// Resolves one managed generated-source file through its indexed stable identity.
+    /// Expected work is one file-index lookup plus hydration of only that file's bounded member list.
+    [[nodiscard]] virtual Result<std::optional<GeneratedSourceFile>>
+    generated_source_file(std::string_view id) const {
+        static_cast<void>(id);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve generated-source files"));
+    }
+
+    /// Resolves a bounded set of managed generated-source files and their indexed members in set-oriented batches.
+    /// Expected work is one file-index range query, one event-store batch, and one member-index query for at most
+    /// `maximum_generated_source_file_identity_batch_size` selected files; no unrelated file is hydrated.
+    [[nodiscard]] virtual Result<std::vector<GeneratedSourceFile>>
+    generated_source_files_by_identity(std::span<const std::string> ids) const {
+        if (ids.size() > maximum_generated_source_file_identity_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Generated-source file batch exceeds the 250-file limit"));
+        std::vector<GeneratedSourceFile> files;
+        files.reserve(ids.size());
+        for (const auto& id : ids) {
+            const auto file = generated_source_file(id);
+            if (!file)
+                return std::unexpected(file.error());
+            if (file->has_value())
+                files.push_back(file->value());
+        }
+        return files;
+    }
+
+    /// Resolves one managed generated-source file by its exact normalized project-relative path.
+    /// Expected work is one unique path-index lookup plus hydration of only the selected file.
+    [[nodiscard]] virtual Result<std::optional<GeneratedSourceFile>>
+    generated_source_file_by_path(std::string_view relative_path) const {
+        static_cast<void>(relative_path);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve generated-source paths"));
+    }
+
+    /// Resolves the file owning one exact entity role through the unique reverse-membership index.
+    /// Expected work is one `(entity kind, entity ID, role)` index seek plus one file hydration.
+    [[nodiscard]] virtual Result<std::optional<GeneratedSourceFile>>
+    generated_source_file_for_member(GeneratedSourceEntityKind entity_kind, std::string_view entity_id,
+                                     GeneratedSourceEntityRole role) const {
+        static_cast<void>(entity_kind);
+        static_cast<void>(entity_id);
+        static_cast<void>(role);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve generated-source ownership"));
+    }
+
+    /// Resolves a bounded set of exact entity roles through one set-oriented reverse-membership lookup.
+    /// Expected work is one indexed query over at most 250 requested owner keys; it does not hydrate file contents.
+    [[nodiscard]] virtual Result<std::vector<GeneratedSourceMemberOwner>>
+    generated_source_member_owners(std::span<const GeneratedSourceFileMember> members) const {
+        if (members.size() > maximum_generated_source_member_owner_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Generated-source owner batch exceeds the 250-member limit"));
+        std::vector<GeneratedSourceMemberOwner> owners;
+        owners.reserve(members.size());
+        for (const auto& member : members) {
+            const auto file = generated_source_file_for_member(member.entity_kind, member.entity_id, member.role);
+            if (!file)
+                return std::unexpected(file.error());
+            if (file->has_value())
+                owners.push_back({member, file->value().id});
+        }
+        return owners;
+    }
+
+    /// Returns a cursor page of generated files for a search picker.
+    /// Expected work is one path-index range seek and at most `limit + 1` summary rows.
+    [[nodiscard]] virtual Result<GeneratedSourceFilePage>
+    generated_source_file_page(const GeneratedSourceFilePageRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page generated-source files"));
+    }
 
     /// Returns one generated type-file binding by its stable identity without enumerating the project catalog.
     /// @param id Stable identity of the generated header binding stored on the selected type.

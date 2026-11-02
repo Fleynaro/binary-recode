@@ -128,6 +128,9 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
     EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
     const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    const auto editable_header_path = std::filesystem::path{edit.at("headerPath").string()};
+    EXPECT_EQ(editable_header_path, build_directory / (generated_stem + ".h"));
+    EXPECT_EQ(edit.at("createdHeader").boolean(), edit_status == "created");
     std::ifstream editable_file{editable_path, std::ios::binary};
     ASSERT_TRUE(editable_file) << editable_path.string();
     const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
@@ -146,6 +149,11 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     EXPECT_NE(editable_source.find("engine_state = engine_state ^ (int4)*pcVar2;"), std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
+    std::ifstream editable_header_file{editable_header_path, std::ios::binary};
+    ASSERT_TRUE(editable_header_file) << editable_header_path.string();
+    const std::string editable_header{std::istreambuf_iterator<char>{editable_header_file},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_header.find(function_name + "("), std::string::npos) << editable_header;
 
     const auto user_marker = std::string{"// preserved user edit"};
     {

@@ -43,6 +43,8 @@ struct PcodeSnapshotRpcContext final {
     const std::vector<core::Instruction>* instructions{};
     /// Live project query used to load only the selected function body when the bounded snapshot omits instructions.
     std::shared_ptr<const core::contracts::IProjectQuery> project_query;
+    /// Whole-project function count used by the count-aware default source-path fallback.
+    std::size_t function_layout_count{};
     /// Function-to-instruction index map matching the canonical query snapshots.
     const std::vector<std::vector<std::size_t>>* function_instruction_indices{};
     /// Shared debugger registry used to adopt VM sessions into the existing DAP lifecycle.
@@ -193,8 +195,21 @@ struct SnapshotFixture final {
     if (function == context.functions->end())
         throw rpc::RpcError{-32602, "The selected function is not present in the active project"};
     // Stable function IDs identify project entities, while generated folders use the canonical entry-address name.
-    const auto function_directory =
-        source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp").parent_path();
+    const core::GeneratedSourceFileMember source_member{core::GeneratedSourceEntityKind::function,
+                                                        std::string{function_id},
+                                                        core::GeneratedSourceEntityRole::definition};
+    std::filesystem::path source_relative;
+    if (context.project_query) {
+        const auto owner = context.project_query->generated_source_file_for_member(
+            source_member.entity_kind, source_member.entity_id, source_member.role);
+        if (!owner)
+            throw rpc::RpcError{-32001, "Unable to resolve the function snapshot directory: " + owner.error().message};
+        if (owner->has_value()) source_relative = std::string{owner->value().relative_path};
+    }
+    if (source_relative.empty())
+        source_relative = source::GeneratedSourceRepository::function_source_relative_path(
+            *function, ".cpp", context.function_layout_count);
+    const auto function_directory = source_relative.parent_path();
     const auto snapshot_root = project_root / "recode" / function_directory / "build" / "tests" / "snapshots";
     std::error_code error;
     const auto root_status = std::filesystem::symlink_status(snapshot_root, error);

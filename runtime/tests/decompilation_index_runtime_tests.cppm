@@ -702,6 +702,10 @@ TEST(RuntimeDependencyIndex, NestedFieldsAndArrayIndexesRoundTripThroughTheSidec
     ASSERT_TRUE(unrelated) << (unrelated ? "" : unrelated.error().message);
     EXPECT_TRUE(unrelated->function_identities.empty());
 
+    const auto callees = (*index)->query_direct_function_callees("function:consumer");
+    ASSERT_TRUE(callees) << (callees ? "" : callees.error().message);
+    EXPECT_EQ(*callees, (std::vector<std::string>{"function:callee"}));
+
     const auto persisted = (*index)->access_sites("function:consumer");
     ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
     ASSERT_EQ(persisted->size(), 1U);

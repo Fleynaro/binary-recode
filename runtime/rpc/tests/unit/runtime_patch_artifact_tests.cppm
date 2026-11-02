@@ -53,11 +53,15 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
         .function_name = "snapshot_damage",
         .function_stem = "FUN_140001320",
         .canonical_header_relative_path = "functions/FUN_140001320/FUN_140001320.h",
-        .canonical_source = "#include \"functions/FUN_140001320/FUN_140001320.h\"\n"
+        .canonical_source_relative_path = "functions/FUN_140001320/FUN_140001320.cpp",
+        .canonical_source = "#include \"FUN_140001320.h\"\n"
                             "int4 __cdecl snapshot_damage(engine::Ped* param_1) {\n"
                             "    if (param_1 == (engine::Ped*)0) return 0;\n"
                             "    return Ped();\n"
                             "}\n",
+        .canonical_header_source = "#pragma once\n#include \"types/pdb_imported.h\"\n"
+                                   "int4 __cdecl snapshot_damage(engine::Ped* param_1);\n",
+        .editable_relative_directory = "functions/FUN_140001320/build",
         .entry_address = 0x140001320ULL,
         .preferred_image_base = 0x140000000ULL,
         .module_name = "pdb-type-fixture.exe",
@@ -73,6 +77,7 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
     ASSERT_EQ(created.at("status").string(), "created") << created.stringify();
 
     const auto editable_path = std::filesystem::path{created.at("sourcePath").string()};
+    const auto editable_header_path = std::filesystem::path{created.at("headerPath").string()};
     std::ifstream input{editable_path, std::ios::binary};
     ASSERT_TRUE(input) << editable_path.string();
     const std::string editable_source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
@@ -81,6 +86,13 @@ TEST(RuntimePatchArtifact, PreservesNamespacedTypesAndRewritesUnqualifiedFunctio
     EXPECT_EQ(editable_source.find("engine::Ped_*"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("function_reference<decltype(&Ped)>"), std::string::npos) << editable_source;
     EXPECT_NE(editable_source.find("return Ped_();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("#include \"FUN_140001320.h\""), std::string::npos) << editable_source;
+    EXPECT_TRUE(created.at("createdHeader").boolean());
+    std::ifstream header_input{editable_header_path, std::ios::binary};
+    ASSERT_TRUE(header_input) << editable_header_path.string();
+    const std::string editable_header{std::istreambuf_iterator<char>{header_input},
+                                      std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_header.find("snapshot_damage(engine::Ped* param_1)"), std::string::npos) << editable_header;
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

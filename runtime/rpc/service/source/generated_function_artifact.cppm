@@ -149,9 +149,9 @@ using recode::runtime::rpc::JsonValue;
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
-    // Version 5 adopts imported type/global spellings; native decompilation provenance remains reusable while the
-    // derived source/navigation presentation is rebuilt with readable names.
-    static constexpr std::int64_t presentation_schema_version{5};
+    // Version 6 resolves each address-backed global include from its current generated-file owner. Native
+    // decompilation provenance remains reusable while source/navigation presentation is refreshed incrementally.
+    static constexpr std::int64_t presentation_schema_version{6};
 
     /// Complete generated C source for this function.
     std::string source;

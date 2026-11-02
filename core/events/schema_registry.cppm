@@ -51,6 +51,14 @@ inline constexpr std::uint32_t type_file_state_changed{1U};
 inline constexpr std::uint32_t type_removed{1U};
 /// Active schema for generated type file removal tombstones.
 inline constexpr std::uint32_t type_file_removed{1U};
+/// Active schema for generated-source file membership and file-owned layout snapshots.
+inline constexpr std::uint32_t generated_source_file_state_changed{1U};
+/// Active schema for generated-source file removal tombstones.
+inline constexpr std::uint32_t generated_source_file_removed{1U};
+/// Active schema for one generated-source membership assignment or order-key update.
+inline constexpr std::uint32_t generated_source_member_state_changed{1U};
+/// Active schema for one generated-source membership removal.
+inline constexpr std::uint32_t generated_source_member_removed{1U};
 /// Active schema for analysis run lifecycle events.
 inline constexpr std::uint32_t analysis_run_state_changed{1U};
 /// Active schema for one completed project migration and immutable snapshot reference.
@@ -88,6 +96,10 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"TypeFileStateChanged", event_schema_versions::type_file_state_changed},
     ActiveEventSchema{"TypeRemoved", event_schema_versions::type_removed},
     ActiveEventSchema{"TypeFileRemoved", event_schema_versions::type_file_removed},
+    ActiveEventSchema{"GeneratedSourceFileStateChanged", event_schema_versions::generated_source_file_state_changed},
+    ActiveEventSchema{"GeneratedSourceFileRemoved", event_schema_versions::generated_source_file_removed},
+    ActiveEventSchema{"GeneratedSourceMemberStateChanged", event_schema_versions::generated_source_member_state_changed},
+    ActiveEventSchema{"GeneratedSourceMemberRemoved", event_schema_versions::generated_source_member_removed},
     ActiveEventSchema{"AnalysisRunStateChanged", event_schema_versions::analysis_run_state_changed},
     ActiveEventSchema{"ProjectMigrationImported", event_schema_versions::project_migration_imported},
 };

@@ -1308,6 +1308,40 @@ public:
         return page;
     }
 
+    /// Reads distinct direct function call targets from one function's forward dependency index.
+    /// @param function_identity Stable identity of the single function being materialized.
+    /// @return Function identities referenced by call edges, bounded to 4096 targets and ordered by identity.
+    [[nodiscard]] core::Result<std::vector<std::string>>
+    query_direct_function_callees(std::string_view function_identity) const {
+        constexpr std::size_t maximum_callees{4096U};
+        if (function_identity.empty() || function_identity.size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Direct callee lookup requires one valid function identity"));
+        std::scoped_lock lock{mutex_};
+        const std::array<std::string, 3U> values{project_id_, std::string{function_identity},
+                                                 "function"};
+        const auto rows = connection_->query_text_rows(
+            "SELECT DISTINCT entity_id FROM function_dependencies WHERE project_id=? AND function_identity=? AND "
+            "entity_kind=? AND (relation='call' OR facet='call') ORDER BY entity_id LIMIT 4097;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > maximum_callees)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The selected function has more direct call targets than one synchronous source edit can resolve",
+                "Reduce the call fan-out or use a smaller function before creating an editable runtime patch."));
+        std::vector<std::string> result;
+        result.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U || row.front().empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Direct callee index returned a malformed row"));
+            result.push_back(row.front());
+        }
+        return result;
+    }
+
     /// Updates project-wide backfill coverage after a bounded enumeration or full index reconciliation.
     /// @param project_revision Highest project revision whose function set and dependency results were observed.
     /// @param total_functions Current function count in the project projection.
@@ -1336,6 +1370,68 @@ public:
         if (!stored)
             return std::unexpected(stored.error());
         return {};
+    }
+
+    /// Advances both dependency watermarks across a generated-source-only event batch.
+    /// These events change file ownership/layout but cannot change function inputs or dependency edges.
+    /// @param previous_revision The exact revision currently indexed before the source-file event batch.
+    /// @param current_revision The new project revision after that batch.
+    /// @return True when both watermarks advanced, false when the index was already stale or uninitialized.
+    [[nodiscard]] core::Result<bool> advance_source_layout_revision(std::uint64_t previous_revision,
+                                                                   std::uint64_t current_revision) {
+        constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (previous_revision > maximum || current_revision > maximum || current_revision < previous_revision)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Source-layout revision range is invalid"));
+        if (current_revision == previous_revision)
+            return true;
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto state_rows = connection_->query_text_rows(
+            "SELECT project_revision FROM dependency_backfill_state WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!state_rows)
+            return std::unexpected(state_rows.error());
+        const auto coverage_rows = connection_->query_text_rows(
+            "SELECT indexed_revision FROM dependency_project_coverage WHERE singleton=1;");
+        if (!coverage_rows)
+            return std::unexpected(coverage_rows.error());
+        if (state_rows->size() != 1U || state_rows->front().size() != 1U ||
+            coverage_rows->size() != 1U || coverage_rows->front().size() != 1U)
+            return false;
+        const auto state_revision = dependency_index_detail::parse_u64(
+            state_rows->front().front(), "source-layout backfill revision");
+        const auto coverage_revision = dependency_index_detail::parse_u64(
+            coverage_rows->front().front(), "source-layout coverage revision");
+        if (!state_revision || !coverage_revision)
+            return std::unexpected(!state_revision ? state_revision.error() : coverage_revision.error());
+        if (*state_revision != previous_revision || *coverage_revision != previous_revision)
+            return false;
+
+        const auto now = std::to_string(now_milliseconds());
+        const auto state_advanced = connection_->execute_cached(
+            "UPDATE dependency_backfill_state SET project_revision=?,updated_at_ms=? "
+            "WHERE project_id=? AND project_revision=?;",
+            std::array<std::string, 4>{std::to_string(current_revision), now, project_id_,
+                                       std::to_string(previous_revision)});
+        if (!state_advanced)
+            return std::unexpected(state_advanced.error());
+        if (*state_advanced != 1)
+            return false;
+        const auto coverage_advanced = connection_->execute_cached(
+            "UPDATE dependency_project_coverage SET indexed_revision=?,updated_at_ms=? "
+            "WHERE singleton=1 AND indexed_revision=?;",
+            std::array<std::string, 3>{std::to_string(current_revision), now,
+                                       std::to_string(previous_revision)});
+        if (!coverage_advanced)
+            return std::unexpected(coverage_advanced.error());
+        if (*coverage_advanced != 1)
+            return false;
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return true;
     }
 
     /// Claims or resumes the versioned keyset backfill after safely expiring an abandoned process lease.

@@ -547,11 +547,13 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
         return entry.find("ownerTypeId") != nullptr && entry.at("ownerTypeId").string() == function_id &&
                entry.at("editTarget").string() == "type";
     }));
+    const auto previous_return_type_source_run_id = latest_function_source_run_id(function_id);
     const auto return_type_assigned = service().handle("source/setSymbolType", object({{"symbolId", function_id},
                                                                                        {"targetKind", "return-type"},
                                                                                        {"ownerTypeId", function_id},
                                                                                        {"newTypeId", "type.uint32"}}));
     EXPECT_EQ(return_type_assigned.at("entityId").string(), function_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_return_type_source_run_id));
     static_cast<void>(decompiler_get_when_ready(service(), function_id));
     // Preserve the selected return type while accepting the imported calling convention in the declaration.
     const auto has_typed_signature = [&](std::string_view source_text) {

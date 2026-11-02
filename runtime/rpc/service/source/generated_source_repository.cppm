@@ -363,14 +363,49 @@ public:
         return "FUN_" + address.str();
     }
 
+    /// Maximum default function directories exposed at one prefix before address-prefix grouping is enabled.
+    static constexpr std::size_t default_function_directory_member_limit{1000U};
+
+    /// Returns the leaf directory for one function under the default address-prefix tree.
+    /// @param function Canonical function snapshot whose entry address determines the stable directory.
+    /// @param function_count Number of functions considered by the default project layout.
+    /// @return A direct per-function directory for small projects, or grouped prefix directories for larger projects.
+    [[nodiscard]] static std::filesystem::path
+    function_source_directory_relative_path(const recode::core::FunctionSnapshot& function,
+                                            std::size_t function_count = 0U) {
+        const auto name = function_source_name(function);
+        auto directory = std::filesystem::path{"functions"};
+        if (function_count > default_function_directory_member_limit) {
+            const std::string_view address{name.data() + 4U, name.size() - 4U};
+            // Enable the address-prefix tree only when the flat function directory has crossed its fan-out limit.
+            // Each level adds two address digits; small projects keep their historical single-folder layout.
+            for (std::size_t length = 2U; length < address.size(); length += 2U)
+                directory /= "FUN_" + std::string{address.substr(0U, length)};
+        }
+        directory /= name;
+        return directory;
+    }
+
+    /// Returns the pre-sharding default path used by earlier generated-source revisions.
+    /// @param function Canonical function snapshot whose entry address determines the stable directory.
+    /// @return Legacy nested address-prefix directory, used only to recognize and migrate old automatic assignments.
+    [[nodiscard]] static std::filesystem::path
+    legacy_function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension) {
+        return function_source_directory_relative_path(function, default_function_directory_member_limit + 1U) /
+               (function_source_name(function) + std::string(extension));
+    }
+
     /// Returns one project-relative generated source path for a function and extension.
     /// @param function Canonical function snapshot whose entry address determines the path.
     /// @param extension Generated suffix, normally `.cpp` or `.h`.
-    /// @return Relative path under `functions/<stable-name>/`.
+    /// @param function_count Number of functions considered by the default project layout.
+    /// @return Relative path whose tree stays flat up to the 1,000-function threshold.
     [[nodiscard]] static std::filesystem::path
-    function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension) {
+    function_source_relative_path(const recode::core::FunctionSnapshot& function, std::string_view extension,
+                                  std::size_t function_count = 0U) {
         const auto name = function_source_name(function);
-        return std::filesystem::path("functions") / name / (name + std::string(extension));
+        return function_source_directory_relative_path(function, function_count) /
+               (name + std::string(extension));
     }
 
     /// Matches a source or header document path to a function after normalizing Windows separators.
@@ -380,9 +415,10 @@ public:
     /// @return True when the normalized path ends in the function's generated relative path.
     [[nodiscard]] static bool is_function_document_path(std::string path,
                                                         const recode::core::FunctionSnapshot& function,
-                                                        std::string_view extension) {
+                                                        std::string_view extension,
+                                                        std::size_t function_count = 0U) {
         std::ranges::replace(path, '\\', '/');
-        const auto expected = function_source_relative_path(function, extension).generic_string();
+        const auto expected = function_source_relative_path(function, extension, function_count).generic_string();
         const auto absolute_suffix = "/" + expected;
         return (path.size() == expected.size() &&
                 generated_source_repository_detail::path_starts_with(path, expected)) ||
@@ -439,6 +475,40 @@ public:
         return std::filesystem::path{"globals/default.h"};
     }
 
+    /// Maximum global declaration members in one default generated header shard.
+    static constexpr std::size_t default_global_file_member_limit{1000U};
+
+    /// Returns the stable path assigned to one append-only default global shard.
+    /// @param shard_index Zero selects the historical `globals/default.h` first shard.
+    /// @return A project-relative `.h` path whose index never depends on current symbol sorting.
+    [[nodiscard]] static std::filesystem::path global_shard_relative_path(std::size_t shard_index) {
+        if (shard_index == 0U)
+            return global_header_relative_path();
+        return std::filesystem::path{"globals"} /
+               ("default_" + std::format("{:04}", shard_index) + ".h");
+    }
+
+    /// Plans append-only shard indices for new globals using only the current per-file member counts.
+    /// @param member_counts Existing default shard index to global declaration count pairs.
+    /// @param additional_count Number of newly discovered globals to assign.
+    /// @return One shard index per new global, in append order; existing assignments are never rearranged.
+    [[nodiscard]] static std::vector<std::size_t> append_default_global_shard_indices(
+        std::map<std::size_t, std::size_t> member_counts, std::size_t additional_count) {
+        if (member_counts.empty())
+            member_counts.emplace(0U, 0U);
+        auto active_shard = member_counts.rbegin()->first;
+        auto next_shard = active_shard + 1U;
+        std::vector<std::size_t> result;
+        result.reserve(additional_count);
+        for (std::size_t index{}; index < additional_count; ++index) {
+            if (member_counts[active_shard] >= default_global_file_member_limit)
+                active_shard = next_shard++;
+            result.push_back(active_shard);
+            ++member_counts[active_shard];
+        }
+        return result;
+    }
+
     /// Returns the persisted source-version manifest that permits generated functions to be reused on startup.
     /// @return Relative hidden metadata path below `recode/`.
     [[nodiscard]] static std::filesystem::path function_manifest_relative_path() {
@@ -452,7 +522,8 @@ public:
     /// @return True only when the manifest and every expected source/header path match and exist on disk.
     [[nodiscard]] static bool has_current_function_manifest(const std::filesystem::path& generated_root,
                                                             std::uint64_t source_version,
-                                                            std::span<const recode::core::FunctionSnapshot> functions) {
+                                                            std::span<const recode::core::FunctionSnapshot> functions,
+                                                            std::size_t function_layout_count = 0U) {
         const auto manifest_path = generated_root / function_manifest_relative_path();
         std::ifstream input(manifest_path, std::ios::binary);
         if (!input)
@@ -474,8 +545,11 @@ public:
                 return false;
             for (std::size_t index = 0U; index < functions.size(); ++index) {
                 const auto& function = functions[index];
-                const auto source_path = function_source_relative_path(function, ".cpp");
-                const auto header_path = function_source_relative_path(function, ".h");
+                const auto effective_function_count = function_layout_count == 0U ? functions.size()
+                                                                                  : function_layout_count;
+                const auto source_path =
+                    function_source_relative_path(function, ".cpp", effective_function_count);
+                const auto header_path = function_source_relative_path(function, ".h", effective_function_count);
                 const auto& recorded = recorded_functions[index];
                 if (recorded.at("functionId").string() != function.key.entity.value() ||
                     recorded.at("sourcePath").string() != source_path.generic_string() ||
@@ -496,14 +570,16 @@ public:
     /// @param functions Complete deterministic project function inventory for this revision.
     /// @throws RpcError when manifest publication fails.
     static void write_function_manifest(const std::filesystem::path& generated_root, std::uint64_t source_version,
-                                        std::span<const recode::core::FunctionSnapshot> functions) {
+                                        std::span<const recode::core::FunctionSnapshot> functions,
+                                        std::size_t function_layout_count = 0U) {
         recode::runtime::rpc::JsonValue::Array entries;
         entries.reserve(functions.size());
+        const auto effective_function_count = function_layout_count == 0U ? functions.size() : function_layout_count;
         for (const auto& function : functions)
             entries.push_back(recode::runtime::rpc::object(
                 {{"functionId", function.key.entity.value()},
-                 {"sourcePath", function_source_relative_path(function, ".cpp").generic_string()},
-                 {"headerPath", function_source_relative_path(function, ".h").generic_string()}}));
+                 {"sourcePath", function_source_relative_path(function, ".cpp", effective_function_count).generic_string()},
+                 {"headerPath", function_source_relative_path(function, ".h", effective_function_count).generic_string()}}));
         const auto manifest =
             recode::runtime::rpc::object({{"schemaVersion", std::int64_t{1}},
                                           {"sourceVersion", static_cast<std::int64_t>(source_version)},
@@ -512,23 +588,51 @@ public:
         write_generated(generated_root / function_manifest_relative_path(), manifest.stringify(), error);
     }
 
-    /// Matches the generated global header by relative, `recode`-prefixed, or project-absolute path.
+    /// Resolves a generated global shard from relative, `recode`-prefixed, or project-absolute paths.
     /// @param path Absolute or root-relative frontend document path.
     /// @param project_root Absolute root directory recorded for the open project.
-    /// @return True when the normalized path names the generated global header.
-    [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
+    /// @return Stable shard index when the path names a default global shard.
+    [[nodiscard]] static std::optional<std::size_t> global_shard_index_from_path(std::string_view path,
+                                                                                 std::string_view project_root) {
         std::string normalized{path};
         std::ranges::replace(normalized, '\\', '/');
-        const auto relative = global_header_relative_path().generic_string();
-        if ((normalized.size() == relative.size() &&
-             generated_source_repository_detail::path_starts_with(normalized, relative)) ||
-            (normalized.size() == relative.size() + std::string_view{"recode/"}.size() &&
-             generated_source_repository_detail::path_starts_with(normalized, "recode/" + relative)))
-            return true;
-        auto absolute = (std::filesystem::path(project_root) / "recode" / relative).generic_string();
-        std::ranges::replace(absolute, '\\', '/');
-        return normalized.size() == absolute.size() &&
-               generated_source_repository_detail::path_starts_with(normalized, absolute);
+        constexpr std::string_view global_prefix{"globals/"};
+        constexpr std::string_view default_name{"default"};
+        if (normalized.starts_with("recode/"))
+            normalized.erase(0U, std::string_view{"recode/"}.size());
+        auto absolute_root = (std::filesystem::path(project_root) / "recode").generic_string();
+        std::ranges::replace(absolute_root, '\\', '/');
+        const auto absolute_prefix = absolute_root + "/";
+        if (normalized.size() >= absolute_prefix.size() &&
+            std::equal(absolute_prefix.begin(), absolute_prefix.end(), normalized.begin(),
+                       [](unsigned char expected, unsigned char actual) {
+                           return std::tolower(expected) == std::tolower(actual);
+                       }))
+            normalized.erase(0U, absolute_prefix.size());
+        if (!normalized.starts_with(global_prefix) || !normalized.ends_with(".h"))
+            return std::nullopt;
+        const auto name = std::string_view{normalized}.substr(global_prefix.size(),
+                                                               normalized.size() - global_prefix.size() - 2U);
+        if (name == default_name)
+            return 0U;
+        if (!name.starts_with("default_") || name.size() <= std::string_view{"default_"}.size())
+            return std::nullopt;
+        const auto digits = name.substr(std::string_view{"default_"}.size());
+        std::size_t index{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+        if (error != std::errc{} || end != digits.data() + digits.size() || index == 0U)
+            return std::nullopt;
+        return index;
+    }
+
+    /// Matches any default generated global shard path.
+    [[nodiscard]] static bool is_global_source_path(std::string_view path, std::string_view project_root) {
+        return global_shard_index_from_path(path, project_root).has_value();
+    }
+
+    /// Matches the historical first generated global header.
+    [[nodiscard]] static bool is_global_header_path(std::string_view path, std::string_view project_root) {
+        return global_shard_index_from_path(path, project_root) == std::optional<std::size_t>{0U};
     }
 
     /// Finds and pins one cached artifact by its stable function-and-revision key.
@@ -824,6 +928,9 @@ public:
     /// @param error Receives filesystem errors from permission and rename operations.
     /// @throws RpcError when directory creation, writing, publication, or permission updates fail.
     static void write_generated(const std::filesystem::path& path, std::string_view text, std::error_code& error) {
+        // Source-tree reconciliation, source refresh, and queued function publication can overlap. Serialize the
+        // short filesystem operation so two publishers never try to replace the same readonly destination at once.
+        const std::scoped_lock publication_lock{generated_file_publication_mutex()};
         error.clear();
         const auto temporary = path.string() + ".tmp";
         std::filesystem::create_directories(path.parent_path(), error);
@@ -870,10 +977,28 @@ public:
         }
         std::filesystem::rename(temporary, path, error);
         if (error) {
-            error.clear();
-            std::filesystem::remove(path, error);
-            error.clear();
-            std::filesystem::rename(temporary, path, error);
+            // Windows readers such as antivirus/indexing hooks may briefly deny delete sharing after a readonly
+            // generated file is opened. Retry only this exceptional replacement path; the steady-state writer is
+            // still one indexed render and one filesystem operation.
+            constexpr std::array retry_delays{std::chrono::milliseconds{25}, std::chrono::milliseconds{75},
+                                              std::chrono::milliseconds{175}};
+            for (const auto delay : retry_delays) {
+                std::error_code remove_error;
+                static_cast<void>(std::filesystem::remove(path, remove_error));
+                if (remove_error && remove_error != std::errc::no_such_file_or_directory) {
+                    error = remove_error;
+                    if (remove_error != std::errc::permission_denied &&
+                        remove_error != std::errc::device_or_resource_busy &&
+                        remove_error != std::errc::resource_unavailable_try_again)
+                        break;
+                    std::this_thread::sleep_for(delay);
+                    continue;
+                }
+                std::filesystem::rename(temporary, path, error);
+                if (!error)
+                    break;
+                std::this_thread::sleep_for(delay);
+            }
         }
         if (error) {
             const auto publish_error = error.message();
@@ -908,6 +1033,7 @@ public:
     /// @return True when a file was removed, or false when it was already absent.
     /// @throws RpcError when inspecting, changing permissions, or removing the path fails.
     [[nodiscard]] static bool remove_generated_file(const std::filesystem::path& path) {
+        const std::scoped_lock publication_lock{generated_file_publication_mutex()};
         std::error_code error;
         if (!std::filesystem::exists(path, error)) {
             if (error)
@@ -1029,6 +1155,12 @@ public:
     }
 
 private:
+    /// One bounded process-wide lock for the short replace/remove operation on managed generated files.
+    [[nodiscard]] static std::mutex& generated_file_publication_mutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+
     /// Finds and pins an artifact while the caller owns `mutex_`.
     /// @param key Stable cache key produced by the source generation caller.
     /// @return Shared immutable handle, or empty when the key is not cached.
