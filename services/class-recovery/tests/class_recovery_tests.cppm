@@ -18411,6 +18411,7 @@ TEST(ClassRecoveryPackedIntegration, RecoversSecondFloatLaneAcrossXmmMemoryRound
 /// resolution, preventing one invocation's register value from contaminating the other's continuation.
 TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedCallsiteArgumentsAndReturnsSeparate) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -18429,6 +18430,12 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedCallsiteArgumentsAndR
     const auto model_result = service->build(*global_dfg, "two-callsite-identity-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    const auto source_call_effect_count = static_cast<std::int64_t>(std::ranges::count_if(
+        (*caller_graph)->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.call_site.has_value();
+        }));
+    ASSERT_GT(source_call_effect_count, 0)
+        << "The fixture must exercise multiple call-effect identities, not only call boundary rows.";
     EXPECT_GE(model.statistics.call_input_queries, 2U);
     EXPECT_GE(model.statistics.call_output_queries, 2U);
     std::vector<std::uint32_t> call_argument_contexts;
@@ -18478,6 +18485,58 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedCallsiteArgumentsAndR
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "global_dfg.query.resolve_call_output";
     }));
+    const auto handoff_span = std::ranges::find(spans.spans(), "class_recovery.compact_graph_handoff",
+                                                &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, spans.spans().end());
+    const auto handoff_integer = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(handoff_span->attributes, key, &telemetry::Field::key);
+        if (attribute == handoff_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute->value))
+            return *value;
+        return std::nullopt;
+    };
+    EXPECT_EQ(handoff_integer("class_recovery.graph_handoff.call_effect_site_reference_count"),
+              source_call_effect_count);
+    EXPECT_EQ(handoff_integer("class_recovery.graph_handoff.call_site_boundary_identity_reference_count"),
+              source_call_effect_count)
+        << "Every generated call-effect must borrow the one matching call-boundary string.";
+    EXPECT_EQ(handoff_integer("class_recovery.graph_handoff.call_site_fallback_identity_reference_count"), 0);
+    EXPECT_GT(handoff_integer("class_recovery.graph_handoff.call_site_string_object_bytes_avoided").value_or(0), 0);
+    EXPECT_GT(handoff_integer("class_recovery.graph_handoff.call_site_string_character_bytes_avoided").value_or(0), 0);
+    const auto identity_strategy = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.call_site_identity_storage_strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(identity_strategy, handoff_span->attributes.end());
+    const auto* identity_strategy_value = std::get_if<std::string>(&identity_strategy->value);
+    ASSERT_NE(identity_strategy_value, nullptr);
+    EXPECT_EQ(*identity_strategy_value,
+              "reuse_global_dfg_call_site_index_borrow_boundary_id_keep_unmatched_fallback");
+    const auto handoff_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.message == "Detached compact graph facts for semantic staging";
+    });
+    ASSERT_NE(handoff_log, logs.logs().end());
+    const auto handoff_log_integer = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(handoff_log->fields, key, &telemetry::Field::key);
+        if (field == handoff_log->fields.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&field->value))
+            return *value;
+        return std::nullopt;
+    };
+    EXPECT_EQ(handoff_log_integer("call_effect_site_reference_count"), source_call_effect_count);
+    EXPECT_EQ(handoff_log_integer("call_site_boundary_identity_reference_count"), source_call_effect_count);
+    EXPECT_EQ(handoff_log_integer("call_site_fallback_identity_reference_count"), 0);
+    EXPECT_EQ(handoff_log_integer("call_site_string_object_bytes_avoided"),
+              handoff_integer("class_recovery.graph_handoff.call_site_string_object_bytes_avoided"));
+    EXPECT_EQ(handoff_log_integer("call_site_string_character_bytes_avoided"),
+              handoff_integer("class_recovery.graph_handoff.call_site_string_character_bytes_avoided"));
+    const auto handoff_log_strategy = std::ranges::find(handoff_log->fields, "call_site_identity_storage_strategy",
+                                                        &telemetry::Field::key);
+    ASSERT_NE(handoff_log_strategy, handoff_log->fields.end());
+    const auto* handoff_log_strategy_value = std::get_if<std::string>(&handoff_log_strategy->value);
+    ASSERT_NE(handoff_log_strategy_value, nullptr);
+    EXPECT_EQ(*handoff_log_strategy_value, *identity_strategy_value);
 }
 
 /// Verifies that two scalar calls share one increment body but keep distinct arguments and matched RAX results.

@@ -275,6 +275,11 @@ not themselves the semantic evidence or the authority for a recovered type.
   strings). Cancellation totals cover completed graph projections only. The focused cancellation regression checks
   that every family attribute is present and that the partial family totals reconcile exactly to the reported total;
   these estimates still exclude allocator overhead and later semantic-model residency.
+  Call-effect values borrow their call-site identity from the matching detached call-boundary row, resolved with the
+  source graph's existing call-site index; handoff does not build a duplicate identity map. Only malformed or
+  unmatched value identities keep fallback strings. The projection estimate follows that same rule, and the handoff
+  span/log report matched references, fallback references, and fixed string-object plus lower-bound character bytes
+  avoided. These byte counters exclude allocator metadata and are not an RSS measurement.
   `GlobalDfgLocalInputRead` retains its operation and operand ordinal in the canonical Global DFG, while the detached
   semantic projection keeps only the compact storage slice used for ABI-formal discovery. The row uses a checked
   32-bit index into the build-local address-space interner and changes from 64 to 16 bytes in the density fixture,

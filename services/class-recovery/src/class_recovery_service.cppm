@@ -374,6 +374,20 @@ static_assert(sizeof(FunctionWorkOptionalId) == sizeof(GlobalDfgId));
 inline constexpr std::uint32_t function_work_no_pcode_descriptor =
     std::numeric_limits<std::uint32_t>::max();
 
+/// Summarizes call-effect identities reused from their function-local call-boundary rows during graph handoff.
+struct FunctionWorkCallSiteProjectionStats final {
+    /// Number of source value rows carrying a call-site identity.
+    std::uint64_t call_effect_site_reference_count{};
+    /// Number of those identities rebound to an existing detached boundary string.
+    std::uint64_t boundary_identity_reference_count{};
+    /// Malformed or boundary-less identities that require one conservative fallback string copy.
+    std::uint64_t fallback_identity_reference_count{};
+    /// Exact fixed string-object slots avoided by replacing duplicate owning strings with borrowed pointers.
+    std::uint64_t string_object_bytes_avoided{};
+    /// Lower-bound character payload bytes avoided; allocator capacity and SSO are intentionally excluded.
+    std::uint64_t string_character_bytes_avoided{};
+};
+
 /// Nullable view into a projection-owned span directory; empty rows pay one pointer instead of two words.
 template <typename T>
 struct FunctionWorkOptionalSpan final {
@@ -706,7 +720,8 @@ struct FunctionWorkGraphProjection final {
     std::vector<std::span<const GlobalDfgId>> value_phi_edge_ranges;
     /// Sparse register-write composition descriptors referenced by detached value rows.
     std::vector<GlobalDfgRegisterComposition> value_register_compositions;
-    /// Sparse call-site identities referenced by detached call-effect values.
+    /// Fallback call-site strings for malformed detached values that have no matching boundary row.
+    /// Normal call effects borrow the identical identity string directly from `call_boundaries`.
     std::vector<GlobalDfgCallSiteId> value_call_sites;
     /// Constants, sparse local entries, SSA definitions, PHIs, and call effects in compact rows.
     std::vector<FunctionWorkValue> values;
@@ -1415,12 +1430,14 @@ struct FunctionWorkGraphCompactionPlan final {
 /// @param compact_block_operations Whether exact canonical block membership was verified before the copy.
 /// @param compact_operation_guards Whether exact within-block guard equality was verified before the copy.
 /// @param pcode_storage_elided_by_operation Output flags aligned with projected operations.
+/// @param call_site_projection_stats Aggregate counts and lower-bound byte savings for call-effect identity reuse.
 /// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
 /// @sideeffects Allocates a detached projection and leaves the leased source body unchanged.
 [[nodiscard]] std::shared_ptr<FunctionWorkGraphProjection> make_function_work_graph_projection(
     const GlobalDfgLocalGraph& source, bool compact_block_operations, bool compact_operation_guards,
     std::vector<std::uint8_t>& pcode_storage_elided_by_operation,
-    FunctionWorkStorageSpacePool& storage_space_pool) {
+    FunctionWorkStorageSpacePool& storage_space_pool,
+    FunctionWorkCallSiteProjectionStats& call_site_projection_stats) {
     auto projection = std::make_shared<FunctionWorkGraphProjection>();
     projection->function = source.function;
     projection->storage_space_pool = std::addressof(storage_space_pool);
@@ -1535,12 +1552,24 @@ struct FunctionWorkGraphCompactionPlan final {
         operation.low_pcode.atomic_access = source_operation.low_pcode.atomic_access;
         projection->operations.push_back(std::move(operation));
     }
+    // Each detached boundary owns the call-site string once. Call-effect values below borrow that exact stable
+    // string, avoiding one heap-owning copy for every register clobber produced by the same call. Reuse Global DFG's
+    // already-built call-site index instead of allocating a second function-sized identity map during handoff.
+    projection->call_boundaries = source.call_boundaries;
+    const auto detached_call_boundary_index = [&](const GlobalDfgCallSiteId& identity)
+        -> std::optional<std::size_t> {
+        const auto boundary = source.call_site_index.find(identity);
+        if (boundary == source.call_site_index.end() || boundary->second >= projection->call_boundaries.size() ||
+            projection->call_boundaries[boundary->second].id != identity)
+            return std::nullopt;
+        return boundary->second;
+    };
     std::size_t total_value_input_count{};
     std::size_t total_phi_edge_count{};
     std::size_t total_value_input_range_count{};
     std::size_t total_phi_edge_range_count{};
     std::size_t total_register_composition_count{};
-    std::size_t total_call_site_count{};
+    std::size_t fallback_call_site_count{};
     for (const auto& source_value : source.values) {
         const auto maximum_size = std::numeric_limits<std::size_t>::max();
         if (source_value.inputs.size() > maximum_size - total_value_input_count)
@@ -1552,14 +1581,15 @@ struct FunctionWorkGraphCompactionPlan final {
         total_phi_edge_count += source_value.phi_incoming_edges.size();
         total_phi_edge_range_count += static_cast<std::size_t>(!source_value.phi_incoming_edges.empty());
         total_register_composition_count += static_cast<std::size_t>(source_value.register_composition.has_value());
-        total_call_site_count += static_cast<std::size_t>(source_value.call_site.has_value());
+        if (source_value.call_site && !detached_call_boundary_index(*source_value.call_site))
+            ++fallback_call_site_count;
     }
     projection->value_input_ids.reserve(total_value_input_count);
     projection->value_input_ranges.reserve(total_value_input_range_count);
     projection->value_phi_incoming_edge_ids.reserve(total_phi_edge_count);
     projection->value_phi_edge_ranges.reserve(total_phi_edge_range_count);
     projection->value_register_compositions.reserve(total_register_composition_count);
-    projection->value_call_sites.reserve(total_call_site_count);
+    projection->value_call_sites.reserve(fallback_call_site_count);
     projection->values.reserve(source.values.size());
     for (const auto& source_value : source.values) {
         const auto input_begin = projection->value_input_ids.size();
@@ -1597,8 +1627,28 @@ struct FunctionWorkGraphCompactionPlan final {
             value.phi_incoming_edges.bind(std::addressof(projection->value_phi_edge_ranges.back()));
         }
         if (source_value.call_site) {
-            projection->value_call_sites.push_back(*source_value.call_site);
-            value.call_site = std::addressof(projection->value_call_sites.back());
+            ++call_site_projection_stats.call_effect_site_reference_count;
+            const auto boundary = detached_call_boundary_index(*source_value.call_site);
+            if (boundary) {
+                value.call_site = std::addressof(projection->call_boundaries[*boundary].id);
+                ++call_site_projection_stats.boundary_identity_reference_count;
+                const auto object_bytes = static_cast<std::uint64_t>(sizeof(GlobalDfgCallSiteId));
+                call_site_projection_stats.string_object_bytes_avoided =
+                    object_bytes > std::numeric_limits<std::uint64_t>::max() -
+                                       call_site_projection_stats.string_object_bytes_avoided
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : call_site_projection_stats.string_object_bytes_avoided + object_bytes;
+                const auto character_bytes = static_cast<std::uint64_t>(source_value.call_site->size());
+                call_site_projection_stats.string_character_bytes_avoided =
+                    character_bytes > std::numeric_limits<std::uint64_t>::max() -
+                                          call_site_projection_stats.string_character_bytes_avoided
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : call_site_projection_stats.string_character_bytes_avoided + character_bytes;
+            } else {
+                projection->value_call_sites.push_back(*source_value.call_site);
+                value.call_site = std::addressof(projection->value_call_sites.back());
+                ++call_site_projection_stats.fallback_identity_reference_count;
+            }
         }
         value.persistent = source_value.persistent;
         projection->values.push_back(std::move(value));
@@ -1645,7 +1695,6 @@ struct FunctionWorkGraphCompactionPlan final {
         access.has_unknown_effect = source_access.has_unknown_effect;
         projection->memory_accesses.push_back(std::move(access));
     }
-    projection->call_boundaries = source.call_boundaries;
     projection->call_entry_proofs.reserve(source.call_boundaries.size());
     for (const auto& call : source.call_boundaries) {
         bool is_entry_only_call{};
@@ -1716,7 +1765,9 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
 };
 
 /// Estimates a conservative per-function pre-intern projection upper bound using fixed rows, flat adjacency arenas,
-/// retained vector elements, and copied string contents. ABI/effect profile payload is counted once per source function even though the actual
+/// retained vector elements, and copied string contents. A call-effect value whose identity resolves through the
+/// canonical source call-site index borrows the detached boundary string and is not charged a duplicate string row;
+/// unmatched malformed identities remain charged as fallback copies. ABI/effect profile payload is counted once per source function even though the actual
 /// handoff interns equal profiles into shared owners; this avoids allocating or hashing profiles before the byte-budget
 /// decision. The estimate excludes allocator slack and shared typed-guard payloads.
 /// @param source Revision-pinned source graph whose retained fields are projected into Class Recovery staging.
@@ -1767,6 +1818,11 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
     const auto add_address_space = [&](const auto& space) { add_string(space.name()); };
     const auto add_address = [&](const Address& address) { add_address_space(address.space); };
     const auto add_storage = [&](const StorageLocation& storage) { add_address_space(storage.space); };
+    const auto has_detached_call_boundary = [&](const GlobalDfgCallSiteId& identity) {
+        const auto boundary = source.call_site_index.find(identity);
+        return boundary != source.call_site_index.end() && boundary->second < source.call_boundaries.size() &&
+               source.call_boundaries[boundary->second].id == identity;
+    };
 
     // Count only fields that make_function_work_graph_projection copies. Source indexes and reverse-use adjacency
     // deliberately stay in Global DFG; shared typed guard alternatives remain shared between both graph owners.
@@ -1851,7 +1907,7 @@ struct FunctionWorkGraphProjectionPayloadBreakdown final {
             add_elements(1U, sizeof(GlobalDfgRegisterComposition));
             add_storage(value.register_composition->written_storage);
         }
-        if (value.call_site) {
+        if (value.call_site && !has_detached_call_boundary(*value.call_site)) {
             add_elements(1U, sizeof(GlobalDfgCallSiteId));
             add_string(*value.call_site);
         }
@@ -9906,6 +9962,7 @@ public:
                                      static_cast<std::int64_t>(maximum_detailed_graph_lease_span_count));
         std::uint64_t graph_handoff_count{};
         std::uint64_t graph_handoff_call_boundary_count{};
+        FunctionWorkCallSiteProjectionStats graph_handoff_call_site_projection_stats;
         std::uint64_t graph_handoff_operation_count{};
         std::uint64_t graph_handoff_operation_input_id_count{};
         std::uint64_t graph_handoff_operation_input_heap_allocation_count_avoided{};
@@ -10438,7 +10495,8 @@ public:
             }
             item.graph = make_function_work_graph_projection(
                 graph, item.block_operation_membership_compacted, compaction_plan.block_operation_guards,
-                item.pcode_storage_elided_by_operation, storage_space_pool);
+                item.pcode_storage_elided_by_operation, storage_space_pool,
+                graph_handoff_call_site_projection_stats);
             accumulate_handoff_count(graph_handoff_local_input_read_count,
                                      item.graph->local_input_reads.size());
             constexpr auto local_input_read_row_bytes_saved =
@@ -10634,6 +10692,23 @@ public:
                                      "reserved_to_min(inventory_rows,maximum_functions)");
         graph_handoff_span.attribute("class_recovery.graph_handoff.call_boundary_count",
                                      bounded_handoff_count(graph_handoff_call_boundary_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_effect_site_reference_count",
+                                     bounded_handoff_count(
+                                         graph_handoff_call_site_projection_stats.call_effect_site_reference_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_site_boundary_identity_reference_count",
+                                     bounded_handoff_count(
+                                         graph_handoff_call_site_projection_stats.boundary_identity_reference_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_site_fallback_identity_reference_count",
+                                     bounded_handoff_count(
+                                         graph_handoff_call_site_projection_stats.fallback_identity_reference_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_site_string_object_bytes_avoided",
+                                     bounded_handoff_count(
+                                         graph_handoff_call_site_projection_stats.string_object_bytes_avoided));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_site_string_character_bytes_avoided",
+                                     bounded_handoff_count(
+                                         graph_handoff_call_site_projection_stats.string_character_bytes_avoided));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.call_site_identity_storage_strategy",
+                                     "reuse_global_dfg_call_site_index_borrow_boundary_id_keep_unmatched_fallback");
         graph_handoff_span.attribute("class_recovery.graph_handoff.operation_count",
                                      bounded_handoff_count(graph_handoff_operation_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.operation_input_id_count_flattened",
@@ -10911,6 +10986,25 @@ public:
                        telemetry::Field{"operation_guard_storage_strategy",
                                         "uniform_block_guard_with_exact_per_operation_fallback"},
                        telemetry::Field{"value_count", bounded_handoff_count(graph_handoff_value_count)},
+                       telemetry::Field{"call_boundary_count",
+                                        bounded_handoff_count(graph_handoff_call_boundary_count)},
+                       telemetry::Field{"call_effect_site_reference_count",
+                                        bounded_handoff_count(
+                                            graph_handoff_call_site_projection_stats.call_effect_site_reference_count)},
+                       telemetry::Field{"call_site_boundary_identity_reference_count",
+                                        bounded_handoff_count(
+                                            graph_handoff_call_site_projection_stats.boundary_identity_reference_count)},
+                       telemetry::Field{"call_site_fallback_identity_reference_count",
+                                        bounded_handoff_count(
+                                            graph_handoff_call_site_projection_stats.fallback_identity_reference_count)},
+                       telemetry::Field{"call_site_string_object_bytes_avoided",
+                                        bounded_handoff_count(
+                                            graph_handoff_call_site_projection_stats.string_object_bytes_avoided)},
+                       telemetry::Field{"call_site_string_character_bytes_avoided",
+                                        bounded_handoff_count(
+                                            graph_handoff_call_site_projection_stats.string_character_bytes_avoided)},
+                       telemetry::Field{"call_site_identity_storage_strategy",
+                                        "reuse_global_dfg_call_site_index_borrow_boundary_id_keep_unmatched_fallback"},
                        telemetry::Field{"local_input_read_count",
                                         bounded_handoff_count(graph_handoff_local_input_read_count)},
                        telemetry::Field{"local_input_read_row_fixed_bytes_reduced",

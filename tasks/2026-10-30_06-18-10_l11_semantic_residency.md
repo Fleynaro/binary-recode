@@ -1082,6 +1082,46 @@ External lifetime and exact no-write contracts now use compact, pageable model s
 - The broad report comparison initially found 109 mismatching source snapshots among 297 artifacts from the early run window. A normalized review showed that 105 of those differed only by model identity and type-evidence row order; the four residual files were inspected individually and contained bounded-report sample changes or a terminal blank-line difference, rather than malformed diagrams or failed model assertions. Later reports from that same test run and focused reruns accounted for the remaining snapshot changes.
 - No analyzer source was changed in response to this snapshot-only failure. The generated reports are now the checked-in baselines for the already-executed current implementation.
 
+### 2026-11-02 P2/P10 compact call-effect identity handoff
+
+#### Task Statement
+
+Reduce duplicate call-site string storage in the Class Recovery detached graph projection while preserving exact interprocedural argument/return resolution. Reuse existing Global DFG identity structures where possible, keep malformed unmatched identities safe, align memory preflight estimates with the actual projection, add OTel span/log observability and regression assertions, and update module/test/design documentation.
+
+#### Execution Timeline
+
+- 2026-11-02 04:35-04:40 UTC (approximate): Inspected the pending detached-projection changes and confirmed generated `call_effect` values carried one owning call-site string each even though the same identity was already owned by a call-boundary row. Added borrowed boundary-ID references, a conservative unmatched fallback, aggregate byte/reference telemetry, and a repeated-callsite regression. The initial focused VERIFY build passed.
+- 2026-11-02 04:40-04:47 UTC (approximate): Removed the temporary function-sized lookup map in favor of Global DFG's existing `call_site_index`, aligned the projection preflight estimate with fallback-only copies, and added the strategy assertion. Rebuilt and directly ran the focused regression successfully.
+- 2026-11-02 04:47-04:50 UTC (approximate): Added span/log metric-parity assertions, synchronized service/test READMEs and the design history, then ran final focused VERIFY and direct GoogleTest checks.
+
+#### Implementation Details
+
+- In [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm), each projected call effect now points to the matching ID string in its graph-owned `call_boundaries` vector. The source graph's preexisting `call_site_index` supplies the stable row ordinal; no second function-sized identity map is built. Missing/stale index entries retain an owning fallback string, reserved before value projection.
+- The per-function payload estimator now excludes matched borrowed strings and continues charging fallback strings, preventing duplicate-string estimates from inflating the graph-handoff budget. Span and summary-log telemetry expose reference counts, fallback counts, storage strategy, fixed string-object slots avoided, and lower-bound character payload avoided.
+- [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm) strengthens `KeepsRepeatedCallsiteArgumentsAndReturnsSeparate`: it preserves the argument/RAX semantic checks and verifies exact span/log counter parity plus the selected identity-storage strategy. Documentation was updated in [the service README](../services/class-recovery/src/README.md), [the test README](../services/class-recovery/tests/README.md), and [the PSM plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+#### Problems and Resolutions
+
+- The first working draft created a temporary string-view hash map per graph. Review showed the canonical Global DFG graph already provides the exact ID-to-boundary index, so the extra map was removed to avoid unnecessary transient memory and construction work.
+- The existing graph projection estimator still charged every call-effect string even after the representation stopped copying matched strings. It now uses the same indexed exact-match test and charges only fallback copies. The initial implementation and each follow-up compile passed; no code failure remained.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryInterproceduralIntegration.KeepsRepeatedCallsiteArgumentsAndReturnsSeparate --snapshot-mode=VERIFY` ran three times while refining the implementation and test. Each completed build succeeded and both registered CTest targets passed; the final run reported `class_recovery_tests` and `class_recovery_loader_identity_tests` passing and VERIFY-mode report snapshots remained unchanged.
+- `build/services/class-recovery/tests/class_recovery_tests.exe --gtest_filter=ClassRecoveryInterproceduralIntegration.KeepsRepeatedCallsiteArgumentsAndReturnsSeparate` passed the exact GoogleTest case after the first, second, and final binaries (about 41 ms, 38 ms, and 29 ms test time respectively).
+- `git diff --check` passed after the final edits. No broad class-recovery suite, dense scale tier, or whole-build RSS benchmark was run for this bounded projection change.
+
+#### Performance and Process Reflection
+
+- This follow-up took approximately 15 minutes wall-clock from the first recorded inspection to final checks. About 3 minutes went to source/design review and edits; roughly 10.8 minutes were spent waiting for three MSVC module builds (approximately 312 s, 201 s, and 134 s); focused CTest/direct executions completed in under a second each, with report/document review and diff checks accounting for the remainder.
+- The three VERIFY builds were intentionally repeated because the implementation changed from a temporary lookup map to the existing Global DFG index, then the test was strengthened to compare all span/log metrics. A single build of the final code would have been faster, but would not have validated the intermediate correctness changes as they were made. No parallel agents or worktree conflicts occurred.
+- For similar module-heavy changes, compiling a small standalone projection-test target would reduce feedback latency; until that exists, the aggregate class-recovery module rebuild is the narrowest available reliable path.
+
+#### Final Outcome
+
+- Matched call-effect IDs are shared with detached boundary rows and the estimator/telemetry reflect that representation. Exact callsite argument and return behavior remains covered by the repeated-callsite regression.
+- This change reports avoided object/character payload, not an allocator-exact RSS reduction. The broad P10 whole-build residency and L11 dense-scale gates remain open.
+
 #### Problems and Resolutions
 
 - The full VERIFY command returned nonzero because stale report snapshots no longer matched generated model IDs and report row order. Its logged test failures were snapshot comparisons, not failing DFG/class-recovery assertions. Updated snapshots only after comparing generated content and confirming the report parser result.

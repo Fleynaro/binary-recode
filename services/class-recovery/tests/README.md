@@ -72,6 +72,12 @@ documentation-only oracles and are never passed to the analyzer.
   scenarios. Rows enumerate machine-memory, call, CFG, image, semantic field/relation/frontier, mutation, and scale
   obligations; plan-bound machine manifests fail early when required typed anchor vectors are empty. The catalog is a
   traceability contract and does not claim that every scenario's full acceptance gate has already passed.
+- [class_recovery_tests.cppm](class_recovery_tests.cppm) includes
+  `ClassRecoveryInterproceduralIntegration.KeepsRepeatedCallsiteArgumentsAndReturnsSeparate`, which invokes one
+  static callee twice and verifies both argument and RAX return resolution remain scoped to their exact callsites.
+  The same regression checks compact graph handoff telemetry: each generated call-effect value reuses the matching
+  detached call-boundary ID through Global DFG's existing index, no normal row needs a fallback string, and both the
+  OTel span and structured log report the fixed string-object and lower-bound character bytes avoided.
 - [class_recovery_memory_epoch_tests.cppm](class_recovery_memory_epoch_tests.cppm) isolates S3.9 byte-overlap,
   volatile/atomic, packed, and ordinary whole-byte current-memory fixtures from the broad stress module. It emits
   paired semantic/raw-DFG snapshots for unaligned tag writes, externally mutable state frontiers, a branch-joined
