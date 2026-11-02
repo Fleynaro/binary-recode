@@ -9868,7 +9868,7 @@ TEST(ClassRecoveryStress, ScalarComparisonsProduceBooleanResultsAndTypedOperands
     EXPECT_TRUE(has_type(boolean_xor->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(boolean_negate->output.value(), SemanticTypeKind::boolean_value));
     EXPECT_TRUE(has_type(conditional_branch->inputs[1], SemanticTypeKind::boolean_value));
-    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v45");
+    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v46");
 
     const auto encoded_model = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model) << encoded_model.error().message;
@@ -13551,12 +13551,32 @@ void run_representative_density_inventory(const std::size_t function_count, cons
             return *value;
         return std::nullopt;
     };
+    const auto memory_state_string = [&](std::string_view name) -> std::optional<std::string> {
+        const auto attribute = std::ranges::find(memory_state_span->attributes, name, &telemetry::Field::key);
+        if (attribute == memory_state_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::string>(&attribute->value))
+            return *value;
+        return std::nullopt;
+    };
     const auto memory_state_candidates = memory_state_integer("class_recovery.memory_state_candidate_count");
     const auto memory_state_queries = memory_state_integer("class_recovery.memory_state_query_count");
     const auto memory_state_facts = memory_state_integer("class_recovery.memory_state_fact_count");
     const auto memory_state_unresolved = memory_state_integer("class_recovery.memory_state_unresolved_count");
     const auto store_summary_staging_bytes = memory_state_integer(
         "class_recovery.store_address_summary_release.estimated_staging_bytes");
+    const auto store_summary_function_bytes = memory_state_integer(
+        "class_recovery.store_address_summary_release.function_directory_bytes");
+    const auto store_summary_space_bytes = memory_state_integer(
+        "class_recovery.store_address_summary_release.address_space_directory_bytes");
+    const auto store_summary_range_bytes = memory_state_integer(
+        "class_recovery.store_address_summary_release.byte_range_directory_bytes");
+    const auto store_summary_flag_bytes = memory_state_integer(
+        "class_recovery.store_address_summary_release.interprocedural_flag_bytes");
+    const auto store_summary_sort_scratch_bytes = memory_state_integer(
+        "class_recovery.store_address_summary_release.sort_scratch_peak_bytes");
+    const auto store_summary_strategy = memory_state_string(
+        "class_recovery.store_address_summary_release.strategy");
     const auto store_context_index_capacity_bytes = memory_state_integer(
         "class_recovery.memory_state.store_context_index.vector_capacity_bytes_before_release");
     const auto call_site_lookup_capacity_bytes = memory_state_integer(
@@ -13570,6 +13590,12 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     ASSERT_TRUE(memory_state_facts.has_value());
     ASSERT_TRUE(memory_state_unresolved.has_value());
     ASSERT_TRUE(store_summary_staging_bytes.has_value());
+    ASSERT_TRUE(store_summary_function_bytes.has_value());
+    ASSERT_TRUE(store_summary_space_bytes.has_value());
+    ASSERT_TRUE(store_summary_range_bytes.has_value());
+    ASSERT_TRUE(store_summary_flag_bytes.has_value());
+    ASSERT_TRUE(store_summary_sort_scratch_bytes.has_value());
+    ASSERT_TRUE(store_summary_strategy.has_value());
     ASSERT_TRUE(store_context_index_capacity_bytes.has_value());
     ASSERT_TRUE(call_site_lookup_capacity_bytes.has_value());
     ASSERT_TRUE(callee_membership_marker_capacity_bytes.has_value());
@@ -13580,7 +13606,15 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     EXPECT_EQ(*memory_state_facts, 0);
     EXPECT_EQ(*memory_state_unresolved, 0);
     EXPECT_GE(*memory_state_queries, 0);
-    EXPECT_GE(*store_summary_staging_bytes, 0);
+    EXPECT_GT(*store_summary_staging_bytes, 0);
+    EXPECT_GT(*store_summary_function_bytes, 0);
+    EXPECT_GT(*store_summary_space_bytes, 0);
+    EXPECT_GT(*store_summary_range_bytes, 0);
+    EXPECT_EQ(*store_summary_staging_bytes,
+              *store_summary_function_bytes + *store_summary_space_bytes + *store_summary_range_bytes +
+                  *store_summary_flag_bytes);
+    EXPECT_GT(*store_summary_sort_scratch_bytes, 0);
+    EXPECT_EQ(*store_summary_strategy, "sorted_flat_function_space_ranges");
     EXPECT_GE(*store_context_index_capacity_bytes, 0);
     EXPECT_GE(*call_site_lookup_capacity_bytes, 0);
     EXPECT_GE(*callee_membership_marker_capacity_bytes, 0);
@@ -14054,6 +14088,11 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << *memory_state_unresolved << " |\n"
                        << "| Store-address summary staging estimate before release (bytes) | "
                        << *store_summary_staging_bytes << " |\n"
+                       << "| Local STORE function/space/range directory bytes | "
+                       << *store_summary_function_bytes << " / " << *store_summary_space_bytes << " / "
+                       << *store_summary_range_bytes << " |\n"
+                       << "| Local STORE sort scratch peak (bytes) | " << *store_summary_sort_scratch_bytes << " |\n"
+                       << "| Local STORE summary strategy | " << *store_summary_strategy << " |\n"
                        << "| Store-context index vector capacity before release (bytes) | "
                        << *store_context_index_capacity_bytes << " |\n"
                        << "| Call-site lookup vector capacity before release (bytes) | "

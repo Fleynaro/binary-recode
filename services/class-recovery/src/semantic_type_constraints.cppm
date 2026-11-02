@@ -44,6 +44,9 @@ inline constexpr std::uint32_t semantic_field_slot_type_affine_term_budget{1'000
 /// Maximum relation rows inspected while building type-use transfer adjacency for one whole-model pass.
 inline constexpr std::uint64_t semantic_type_transfer_relation_row_budget{2'000'000U};
 
+/// Maximum affine P-code definitions one guard normalization may follow before keeping the original value opaque.
+inline constexpr std::uint32_t semantic_scalar_guard_affine_depth_budget{16U};
+
 /// Maximum relation rows the whole-model builder may inspect when an inventory-sized pass is required.
 /// The 200k representative-density tier scales to about 20.8 million rows, so retain a bounded 20% margin.
 inline constexpr std::uint64_t semantic_type_transfer_relation_row_hard_cap{25'000'000U};
@@ -168,6 +171,10 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t scalar_guard_call_binding_missing_count{};
     /// Scalar guard operands whose formal had multiple exact actuals at one projected call boundary.
     std::uint64_t scalar_guard_call_binding_ambiguous_count{};
+    /// Scalar guards rejected because an occurrence, function, or context did not match its projection hop.
+    std::uint64_t scalar_guard_call_binding_invalid_hop_count{};
+    /// Scalar guard lookups for which the bounded call/formal index had no matching row.
+    std::uint64_t scalar_guard_call_binding_key_miss_count{};
     /// Call-binding rows inspected while resolving exact scalar guard formals across context aliases.
     std::uint64_t scalar_guard_call_binding_lookup_scan_row_count{};
     /// Bindings accepted because their context ID differed but their complete local guard facts matched.
@@ -176,11 +183,36 @@ struct SemanticFieldSlotTypeConstraintSummary final {
     std::uint64_t scalar_guard_exact_value_group_normalization_count{};
     /// Durable occurrence handles retained as provenance for projected scalar guard comparisons.
     std::uint64_t guard_projection_support_occurrence_count{};
+    /// Same-width affine arithmetic definitions followed while rebasing equality guards through call arguments.
+    std::uint64_t scalar_guard_affine_expression_step_count{};
+    /// Maximum affine arithmetic depth used by one normalized guard operand.
+    std::uint64_t scalar_guard_affine_expression_max_depth{};
     /// True when the bounded relation scan or call-binding lookup omitted possible routes.
     bool call_binding_index_truncated{};
     /// True when the candidate or relation bound left unprocessed slots.
     bool budget_exhausted{};
 };
+
+/// One exact-width symbolic value fact used only to canonicalize scalar guard predicates.
+/// Arithmetic results stay distinct semantic values; this fact never creates ExactBits or SameType evidence.
+struct SemanticScalarGuardValue final {
+    /// Describes what the resolver proved about one semantic value occurrence.
+    enum class Kind : std::uint8_t { symbol, constant, affine };
+
+    Kind kind{Kind::symbol};
+    std::uint32_t bit_width{};
+    /// Constant bit pattern for constant values, or modular additive displacement for affine values.
+    std::uint64_t bits{};
+    /// True when a constant's identity is relocation/image-qualified rather than an ordinary bit-vector literal.
+    bool address_constant{};
+    /// Input symbol and defining arithmetic operation for one affine step.
+    std::uint32_t source_occurrence{};
+    std::uint32_t operation_occurrence{};
+};
+
+/// Resolves one value to a constant, one safe affine step, or no additional information.
+using SemanticScalarGuardValueResolver =
+    std::function<std::optional<SemanticScalarGuardValue>(std::uint32_t)>;
 
 /// One compact context fact used to attach field guards to pointer-access type requirements.
 struct SemanticPointerAccessContextIndexRow final {
@@ -317,6 +349,7 @@ void seed_pointer_access_requirements(
 /// @param maximum_bit_mappings_scanned Caller work bound for validating scattered value-to-memory coordinates.
 /// @param maximum_guard_formula_tokens Caller work bound for canonicalizing equivalent complete typed contexts.
 /// @param maximum_affine_terms_scanned Caller work bound for indexing affine array-element shapes.
+/// @param scalar_guard_value_resolver Optional source-graph view for constants and exact-width affine arithmetic.
 /// @return Counts and budget state for the single aggregated telemetry event emitted by this pass.
 /// @sideeffects Appends provenance-backed `compatible_type` constraints and one explicit frontier if its deterministic
 ///              working budget is exhausted; existing observations and value-identity groups are not rewritten.
@@ -337,7 +370,8 @@ void seed_pointer_access_requirements(
     std::uint64_t maximum_fields_scanned = semantic_field_slot_type_scan_budget,
     std::uint64_t maximum_bit_mappings_scanned = semantic_field_slot_type_mapping_scan_budget,
     std::uint64_t maximum_guard_formula_tokens = semantic_field_slot_type_guard_formula_token_budget,
-    std::uint64_t maximum_affine_terms_scanned = semantic_field_slot_type_affine_term_budget) {
+    std::uint64_t maximum_affine_terms_scanned = semantic_field_slot_type_affine_term_budget,
+    SemanticScalarGuardValueResolver scalar_guard_value_resolver = {}) {
     telemetry::Span span{"class_recovery.field_slot_type_constraints", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     span.attribute("class_recovery.field_slot_type_candidate_budget",
@@ -358,6 +392,8 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(std::min<std::uint64_t>(
                        maximum_guard_formula_tokens, semantic_field_slot_type_guard_formula_token_budget)));
     span.attribute("class_recovery.field_slot_type_guarded_projection_chain_frontier_emitted", false);
+    span.attribute("class_recovery.field_slot_type_scalar_guard_affine_depth_budget",
+                   static_cast<std::int64_t>(semantic_scalar_guard_affine_depth_budget));
 
     struct Candidate final {
         /// Exact field displacement from that object view.
@@ -500,6 +536,19 @@ void seed_pointer_access_requirements(
     using GuardAtomKey = std::vector<std::uint64_t>;
     using GuardRouteKey = std::vector<GuardAtomKey>;
     using GuardFormulaKey = std::vector<GuardRouteKey>;
+    struct NormalizedGuardOperand final {
+        enum class Kind : std::uint8_t { other, scalar, constant, field };
+
+        Kind kind{Kind::other};
+        GuardAtomKey key;
+        GuardAtomKey scalar_root_key;
+        std::uint32_t bit_width{};
+        std::uint32_t affine_step_count{};
+        std::uint64_t constant_bits{};
+        std::uint64_t affine_delta{};
+        bool address_constant{};
+        bool adjustable_constant{};
+    };
     std::map<GuardFormulaKey, std::uint32_t> context_partitions;
     std::vector<std::uint32_t> preferred_context_by_partition;
     std::vector<std::uint8_t> has_local_context_by_partition;
@@ -590,8 +639,10 @@ void seed_pointer_access_requirements(
             formal_call_argument_binding_rows.end(), key,
             [&](std::uint32_t row, const auto& target) { return binding_prefix(row) < target; });
         std::optional<std::uint32_t> selected_actual;
+        bool matching_key_row{};
         for (auto current = first; current != formal_call_argument_binding_rows.end() &&
              binding_prefix(*current) == key; ++current) {
+            matching_key_row = true;
             ++summary.scalar_guard_call_binding_lookup_scan_row_count;
             if (!consume_guard_formula_work(1U))
                 return ScalarGuardBindingResult{ScalarGuardBindingStatus::budget_exhausted, 0U};
@@ -620,8 +671,12 @@ void seed_pointer_access_requirements(
                 return ScalarGuardBindingResult{ScalarGuardBindingStatus::ambiguous, 0U};
             selected_actual = binding.actual_occurrence;
         }
-        if (!selected_actual)
+        if (!selected_actual) {
+            if (!matching_key_row) {
+                ++summary.scalar_guard_call_binding_key_miss_count;
+            }
             return ScalarGuardBindingResult{ScalarGuardBindingStatus::missing, 0U};
+        }
         return ScalarGuardBindingResult{ScalarGuardBindingStatus::found, *selected_actual};
     };
 
@@ -1127,13 +1182,13 @@ void seed_pointer_access_requirements(
         }
 
         const auto normalize_operand = [&](std::uint32_t occurrence, std::uint32_t operand_width_bits,
-                                           GuardAtomKey& atom,
-                                           bool& route_tests_owner_field) {
+                                           bool& route_tests_owner_field)
+            -> std::optional<NormalizedGuardOperand> {
             // Demand-created ABI ports are local semantic values even when the source graph has no entry node.
             if (occurrence >= model.occurrences.size() ||
                 !is_semantic_value_node_kind(model.occurrences[occurrence].kind) ||
                 model.occurrences[occurrence].function_index != context.function_index)
-                return false;
+                return std::nullopt;
             auto local_field = find_local_guard_field(context_field.owner_group, occurrence,
                                                       context.function_index);
             if (local_field) {
@@ -1141,32 +1196,67 @@ void seed_pointer_access_requirements(
                 for (auto hop_index = chain_index; hop_index > 0U; --hop_index) {
                     const auto rebased = find_projected_guard_field(projected_field, chain[hop_index - 1U]);
                     if (!rebased)
-                        return false;
+                        return std::nullopt;
                     projected_field = *rebased;
                 }
                 const auto final_field = model.fields.view(projected_field);
                 if (final_field.owner_group != model.fields.view(chain.front()).owner_group ||
-                    !same_affine_selection(final_field, model.fields.view(chain.front())) ||
-                    !append_guard_field_key(atom, projected_field))
-                    return false;
+                    !same_affine_selection(final_field, model.fields.view(chain.front())))
+                    return std::nullopt;
+                NormalizedGuardOperand normalized;
+                normalized.kind = NormalizedGuardOperand::Kind::field;
+                if (!append_guard_field_key(normalized.key, projected_field))
+                    return std::nullopt;
                 route_tests_owner_field = true;
-                return true;
+                return normalized;
             }
 
-            // Occurrence IDs are stable handles, while view() takes a sorted row position. operator[] follows the
-            // occurrence-to-row permutation that is rebuilt when durable node identities are sorted.
-            const auto identity = model.occurrences[occurrence];
-            if (identity.stability == SemanticIdentityStability::canonical &&
-                (identity.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
-                 identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos)) {
+            const auto make_constant_operand = [&](std::uint32_t constant_occurrence,
+                                                   std::uint32_t width_bits,
+                                                   std::optional<SemanticScalarGuardValue> resolution)
+                -> std::optional<NormalizedGuardOperand> {
+                // Occurrence IDs are stable handles, while view() takes a sorted row position. operator[] follows
+                // the occurrence-to-row permutation rebuilt when durable node identities are sorted.
+                const auto identity = model.occurrences[constant_occurrence];
+                if (identity.stability != SemanticIdentityStability::canonical ||
+                    (identity.canonical_identity.find("constant-bit-vector") == std::string_view::npos &&
+                     identity.canonical_identity.find("mapped-address-constant") == std::string_view::npos))
+                    return std::nullopt;
+                NormalizedGuardOperand normalized;
+                normalized.kind = NormalizedGuardOperand::Kind::constant;
+                normalized.bit_width = width_bits;
+                normalized.address_constant =
+                    identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos;
+                normalized.adjustable_constant = resolution &&
+                    resolution->kind == SemanticScalarGuardValue::Kind::constant &&
+                    resolution->bit_width == width_bits && !normalized.address_constant;
+                if (normalized.adjustable_constant) {
+                    normalized.constant_bits = resolution->bits;
+                }
+                // Keep ordinary constants on their existing canonical identity encoding. Numeric comparison keys
+                // are introduced only when an affine equality must adjust a literal below.
                 const auto identity_id = intern_guard_identity(identity.canonical_identity);
-                return identity_id && append_guard_token(atom, 2U) && append_guard_token(atom, *identity_id);
-            }
+                if (!identity_id || !append_guard_token(normalized.key, 2U) ||
+                    !append_guard_token(normalized.key, *identity_id))
+                    return std::nullopt;
+                return normalized;
+            };
+
+            // Guard literals are invariant across call boundaries. Normalize them before attempting formal-to-actual
+            // substitution; a literal such as `type == 1` has no callee formal and must never be looked up as one.
+            const auto initial_resolution = scalar_guard_value_resolver
+                ? scalar_guard_value_resolver(occurrence)
+                : std::optional<SemanticScalarGuardValue>{};
+            const auto& initial_identity = model.occurrences[occurrence];
+            if ((initial_resolution && initial_resolution->kind == SemanticScalarGuardValue::Kind::constant) ||
+                (initial_identity.stability == SemanticIdentityStability::canonical &&
+                 (initial_identity.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
+                  initial_identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos)))
+                return make_constant_operand(occurrence, operand_width_bits, initial_resolution);
 
             // A non-field guard value can cross a projected call chain only when every hop proves the complete
             // machine-width formal-to-actual binding at the same callsite and invocation context. Exact local
-            // aliases can be compared later through the model's exact-value groups; computed relay values still need
-            // a transformation-aware symbolic proof and are deliberately not treated as direct aliases.
+            // aliases remain value groups; supported arithmetic is normalized only for equality predicates below.
             auto normalized_occurrence = occurrence;
             auto expected_function = context.function_index;
             for (auto hop_index = chain_index; hop_index > 0U; --hop_index) {
@@ -1176,7 +1266,7 @@ void seed_pointer_access_requirements(
                     *hop.projection_actual_occurrence >= model.occurrences.size() ||
                     normalized_occurrence >= model.occurrences.size()) {
                     ++summary.scalar_guard_call_binding_missing_count;
-                    return false;
+                    return std::nullopt;
                 }
                 const auto& call = model.occurrences[*hop.projection_call_occurrence];
                 const auto& receiver_actual = model.occurrences[*hop.projection_actual_occurrence];
@@ -1185,24 +1275,25 @@ void seed_pointer_access_requirements(
                     call.function_index != receiver_actual.function_index ||
                     formal.function_index != expected_function || hop.context_id == no_context) {
                     ++summary.scalar_guard_call_binding_missing_count;
-                    return false;
+                    ++summary.scalar_guard_call_binding_invalid_hop_count;
+                    return std::nullopt;
                 }
                 const auto binding = find_unique_scalar_actual(*hop.projection_call_occurrence, hop.context_id,
                                                                normalized_occurrence);
                 if (binding.status == ScalarGuardBindingStatus::ambiguous) {
                     ++summary.scalar_guard_call_binding_ambiguous_count;
-                    return false;
+                    return std::nullopt;
                 }
                 if (binding.status == ScalarGuardBindingStatus::budget_exhausted)
-                    return false;
+                    return std::nullopt;
                 if (binding.status != ScalarGuardBindingStatus::found ||
                     binding.actual_occurrence >= model.occurrences.size() ||
                     model.occurrences[binding.actual_occurrence].function_index != call.function_index) {
                     ++summary.scalar_guard_call_binding_missing_count;
-                    return false;
+                    return std::nullopt;
                 }
                 if (!consume_guard_formula_work(3U))
-                    return false;
+                    return std::nullopt;
                 candidate_guard_projection_supports.push_back(*hop.projection_call_occurrence);
                 candidate_guard_projection_supports.push_back(binding.actual_occurrence);
                 candidate_guard_projection_supports.push_back(normalized_occurrence);
@@ -1211,31 +1302,132 @@ void seed_pointer_access_requirements(
                 ++summary.scalar_guard_call_binding_hop_count;
             }
 
-            // The final opaque token is scoped to the caller that owns this candidate field. A same-numbered callee
-            // value can therefore never satisfy a caller guard without all intervening exact argument proofs.
+            // The final value is interpreted only in the caller that owns this candidate field.
             if (normalized_occurrence >= model.occurrences.size() ||
                 model.occurrences[normalized_occurrence].function_index != expected_function)
-                return false;
+                return std::nullopt;
+            auto resolution = scalar_guard_value_resolver
+                ? scalar_guard_value_resolver(normalized_occurrence)
+                : std::optional<SemanticScalarGuardValue>{};
             const auto& normalized_identity = model.occurrences[normalized_occurrence];
-            if (normalized_identity.stability == SemanticIdentityStability::canonical &&
-                (normalized_identity.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
-                 normalized_identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos)) {
-                const auto identity_id = intern_guard_identity(normalized_identity.canonical_identity);
-                return identity_id && append_guard_token(atom, 2U) && append_guard_token(atom, *identity_id);
+            if ((resolution && resolution->kind == SemanticScalarGuardValue::Kind::constant) ||
+                (normalized_identity.stability == SemanticIdentityStability::canonical &&
+                 (normalized_identity.canonical_identity.find("constant-bit-vector") != std::string_view::npos ||
+                  normalized_identity.canonical_identity.find("mapped-address-constant") != std::string_view::npos)))
+                return make_constant_operand(normalized_occurrence, operand_width_bits, resolution);
+
+            // Follow only exact-width INT_ADD/INT_SUB-with-constant steps supplied by the source graph. Each
+            // operation remains a computed value; its support is provenance for this guard comparison only.
+            auto root_occurrence = normalized_occurrence;
+            auto current_occurrence = normalized_occurrence;
+            std::uint64_t affine_delta{};
+            std::uint32_t affine_step_count{};
+            std::array<std::uint32_t, semantic_scalar_guard_affine_depth_budget> visited{};
+            std::array<std::uint32_t, semantic_scalar_guard_affine_depth_budget> affine_sources{};
+            std::array<std::uint32_t, semantic_scalar_guard_affine_depth_budget> affine_operations{};
+            std::optional<std::pair<std::uint32_t, SemanticScalarGuardValue>> constant_root;
+            bool affine_proof_valid = true;
+            for (std::uint32_t depth = 0U; depth < semantic_scalar_guard_affine_depth_budget; ++depth) {
+                const auto visited_prefix = std::span{visited}.first(depth);
+                if (std::ranges::find(visited_prefix, current_occurrence) != visited_prefix.end()) {
+                    affine_proof_valid = false;
+                    break;
+                }
+                visited[depth] = current_occurrence;
+                if (!scalar_guard_value_resolver)
+                    break;
+                const auto current = scalar_guard_value_resolver(current_occurrence);
+                if (!current || current->bit_width != operand_width_bits)
+                    break;
+                if (current->kind == SemanticScalarGuardValue::Kind::constant) {
+                    if (current->address_constant && affine_delta != 0U)
+                        affine_proof_valid = false;
+                    else
+                        constant_root = std::pair{current_occurrence, *current};
+                    break;
+                }
+                if (current->kind != SemanticScalarGuardValue::Kind::affine)
+                    break;
+                if (current->source_occurrence >= model.occurrences.size() ||
+                    current->operation_occurrence >= model.occurrences.size() ||
+                    model.occurrences[current->source_occurrence].function_index != expected_function ||
+                    model.occurrences[current->operation_occurrence].kind != SemanticNodeKind::operation ||
+                    model.occurrences[current->operation_occurrence].function_index != expected_function) {
+                    affine_proof_valid = false;
+                    break;
+                }
+                affine_sources[affine_step_count] = current->source_occurrence;
+                affine_operations[affine_step_count++] = current->operation_occurrence;
+                affine_delta += current->bits;
+                if (operand_width_bits < 64U)
+                    affine_delta &= (std::uint64_t{1U} << operand_width_bits) - 1U;
+                current_occurrence = current->source_occurrence;
+                root_occurrence = current_occurrence;
+                if (depth + 1U == semantic_scalar_guard_affine_depth_budget) {
+                    const auto next = scalar_guard_value_resolver(current_occurrence);
+                    if (next && next->kind == SemanticScalarGuardValue::Kind::affine)
+                        affine_proof_valid = false;
+                }
             }
-            // Exact-value groups contain full bit-identical local values (COPY and same-width CAST today). They
-            // allow a guarded input and a copied call actual to compare equal without treating arithmetic,
-            // extraction, or other computed dependencies as copies. Require a known width match so a differently
-            // sized guard operand cannot borrow the group's identity.
-            if (normalized_identity.exact_value_group != std::numeric_limits<std::uint32_t>::max() &&
-                normalized_occurrence < value_widths.size() &&
-                value_widths[normalized_occurrence] == operand_width_bits) {
+            if (!affine_proof_valid) {
+                // Cycles, foreign provenance, and depth overflow keep the original computed value opaque.
+                root_occurrence = normalized_occurrence;
+                affine_delta = 0U;
+                affine_step_count = 0U;
+            } else {
+                for (std::uint32_t index = 0U; index < affine_step_count; ++index) {
+                    candidate_guard_projection_supports.push_back(affine_sources[index]);
+                    candidate_guard_projection_supports.push_back(affine_operations[index]);
+                }
+                summary.scalar_guard_affine_expression_step_count += affine_step_count;
+                summary.scalar_guard_affine_expression_max_depth = std::max<std::uint64_t>(
+                    summary.scalar_guard_affine_expression_max_depth, affine_step_count);
+            }
+
+            if (affine_proof_valid && constant_root) {
+                auto normalized_constant = make_constant_operand(
+                    constant_root->first, operand_width_bits, constant_root->second);
+                if (!normalized_constant)
+                    return std::nullopt;
+                if (affine_delta != 0U) {
+                    normalized_constant->key.clear();
+                    auto adjusted_bits = constant_root->second.bits + affine_delta;
+                    if (operand_width_bits < 64U)
+                        adjusted_bits &= (std::uint64_t{1U} << operand_width_bits) - 1U;
+                    normalized_constant->constant_bits = adjusted_bits;
+                    normalized_constant->adjustable_constant = true;
+                    if (!append_guard_token(normalized_constant->key, 6U) ||
+                        !append_guard_token(normalized_constant->key, operand_width_bits) ||
+                        !append_guard_token(normalized_constant->key, adjusted_bits))
+                        return std::nullopt;
+                }
+                return normalized_constant;
+            }
+
+            NormalizedGuardOperand normalized;
+            normalized.kind = NormalizedGuardOperand::Kind::scalar;
+            normalized.bit_width = operand_width_bits;
+            normalized.affine_delta = affine_delta;
+            normalized.affine_step_count = affine_step_count;
+            const auto& root_identity = model.occurrences[root_occurrence];
+            if (root_identity.exact_value_group != std::numeric_limits<std::uint32_t>::max() &&
+                root_occurrence < value_widths.size() && value_widths[root_occurrence] == operand_width_bits) {
                 ++summary.scalar_guard_exact_value_group_normalization_count;
-                return append_guard_token(atom, 4U) &&
-                    append_guard_token(atom, normalized_identity.exact_value_group);
+                if (!append_guard_token(normalized.scalar_root_key, 4U) ||
+                    !append_guard_token(normalized.scalar_root_key, root_identity.exact_value_group))
+                    return std::nullopt;
+            } else if (!append_guard_token(normalized.scalar_root_key, 3U) ||
+                       !append_guard_token(normalized.scalar_root_key, expected_function) ||
+                       !append_guard_token(normalized.scalar_root_key, root_occurrence)) {
+                return std::nullopt;
             }
-            return append_guard_token(atom, 3U) && append_guard_token(atom, expected_function) &&
-                append_guard_token(atom, normalized_occurrence);
+            normalized.key = normalized.scalar_root_key;
+            if (affine_delta != 0U &&
+                (!append_guard_token(normalized.key, 7U) ||
+                 !append_guard_token(normalized.key, operand_width_bits) ||
+                 !append_guard_token(normalized.key, affine_delta)))
+                return std::nullopt;
+            return normalized;
         };
 
         GuardFormulaKey formula;
@@ -1278,13 +1470,68 @@ void seed_pointer_access_requirements(
                     !append_guard_token(atom, predicate.left_operand_mask.has_value()) ||
                     !append_guard_token(atom, predicate.left_operand_mask.value_or(0U)) ||
                     !append_guard_token(atom, predicate.right_operand_mask.has_value()) ||
-                    !append_guard_token(atom, predicate.right_operand_mask.value_or(0U)) ||
-                    !normalize_operand(predicate.left_occurrence, predicate.left_width_bits, atom,
-                                       route_tests_owner_field) ||
+                    !append_guard_token(atom, predicate.right_operand_mask.value_or(0U)))
+                    return std::nullopt;
+                auto left_operand = normalize_operand(predicate.left_occurrence, predicate.left_width_bits,
+                                                     route_tests_owner_field);
+                if (!left_operand)
+                    return std::nullopt;
+                std::optional<NormalizedGuardOperand> right_operand;
+                if (predicate.right_occurrence) {
+                    right_operand = normalize_operand(*predicate.right_occurrence, predicate.right_width_bits,
+                                                      route_tests_owner_field);
+                    if (!right_operand)
+                        return std::nullopt;
+                }
+
+                const bool equality_predicate = predicate.predicate == GlobalDfgPredicateOperator::equal ||
+                    predicate.predicate == GlobalDfgPredicateOperator::not_equal;
+                if (equality_predicate && !predicate.left_operand_mask && !predicate.right_operand_mask &&
+                    right_operand && left_operand->bit_width == right_operand->bit_width) {
+                    const auto modular_subtract = [](std::uint64_t value, std::uint64_t delta,
+                                                     std::uint32_t width) {
+                        auto result = value - delta;
+                        if (width < 64U)
+                            result &= (std::uint64_t{1U} << width) - 1U;
+                        return result;
+                    };
+                    const auto make_numeric_constant_key = [&](std::uint32_t width, std::uint64_t value,
+                                                               GuardAtomKey& key) {
+                        return append_guard_token(key, 6U) && append_guard_token(key, width) &&
+                            append_guard_token(key, value);
+                    };
+                    if (left_operand->kind == NormalizedGuardOperand::Kind::scalar &&
+                        right_operand->kind == NormalizedGuardOperand::Kind::constant &&
+                        right_operand->adjustable_constant) {
+                        left_operand->key = left_operand->scalar_root_key;
+                        right_operand->key.clear();
+                        right_operand->constant_bits = modular_subtract(right_operand->constant_bits,
+                                                                        left_operand->affine_delta,
+                                                                        left_operand->bit_width);
+                        if (!make_numeric_constant_key(right_operand->bit_width, right_operand->constant_bits,
+                                                       right_operand->key))
+                            return std::nullopt;
+                    } else if (right_operand->kind == NormalizedGuardOperand::Kind::scalar &&
+                               left_operand->kind == NormalizedGuardOperand::Kind::constant &&
+                               left_operand->adjustable_constant) {
+                        right_operand->key = right_operand->scalar_root_key;
+                        left_operand->key.clear();
+                        left_operand->constant_bits = modular_subtract(left_operand->constant_bits,
+                                                                       right_operand->affine_delta,
+                                                                       right_operand->bit_width);
+                        if (!make_numeric_constant_key(left_operand->bit_width, left_operand->constant_bits,
+                                                       left_operand->key))
+                            return std::nullopt;
+                    }
+                }
+
+                const auto append_normalized_operand = [&](const NormalizedGuardOperand& operand) {
+                    atom.insert(atom.end(), operand.key.begin(), operand.key.end());
+                    return true;
+                };
+                if (!append_normalized_operand(*left_operand) ||
                     !append_guard_token(atom, predicate.right_occurrence.has_value()) ||
-                    (predicate.right_occurrence &&
-                     !normalize_operand(*predicate.right_occurrence, predicate.right_width_bits, atom,
-                                        route_tests_owner_field)))
+                    (right_operand && !append_normalized_operand(*right_operand)))
                     return std::nullopt;
                 route_key.push_back(std::move(atom));
             }
@@ -1707,12 +1954,20 @@ void seed_pointer_access_requirements(
                    static_cast<std::int64_t>(summary.scalar_guard_call_binding_missing_count));
     span.attribute("class_recovery.field_slot_type_scalar_guard_call_binding_ambiguous_count",
                    static_cast<std::int64_t>(summary.scalar_guard_call_binding_ambiguous_count));
+    span.attribute("class_recovery.field_slot_type_scalar_guard_call_binding_invalid_hop_count",
+                   static_cast<std::int64_t>(summary.scalar_guard_call_binding_invalid_hop_count));
+    span.attribute("class_recovery.field_slot_type_scalar_guard_call_binding_key_miss_count",
+                   static_cast<std::int64_t>(summary.scalar_guard_call_binding_key_miss_count));
     span.attribute("class_recovery.field_slot_type_scalar_guard_call_binding_lookup_scan_row_count",
                    static_cast<std::int64_t>(summary.scalar_guard_call_binding_lookup_scan_row_count));
     span.attribute("class_recovery.field_slot_type_scalar_guard_call_binding_equivalent_context_count",
                    static_cast<std::int64_t>(summary.scalar_guard_call_binding_equivalent_context_count));
     span.attribute("class_recovery.field_slot_type_scalar_guard_exact_value_group_normalization_count",
                    static_cast<std::int64_t>(summary.scalar_guard_exact_value_group_normalization_count));
+    span.attribute("class_recovery.field_slot_type_scalar_guard_affine_expression_step_count",
+                   static_cast<std::int64_t>(summary.scalar_guard_affine_expression_step_count));
+    span.attribute("class_recovery.field_slot_type_scalar_guard_affine_expression_max_depth",
+                   static_cast<std::int64_t>(summary.scalar_guard_affine_expression_max_depth));
     span.attribute("class_recovery.field_slot_type_guard_projection_support_occurrence_count",
                    static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count));
     span.attribute("class_recovery.field_slot_type_call_binding_index_truncated",
@@ -1782,6 +2037,10 @@ void seed_pointer_access_requirements(
                                         static_cast<std::int64_t>(summary.scalar_guard_call_binding_missing_count)},
                        telemetry::Field{"scalar_guard_call_binding_ambiguous_count",
                                         static_cast<std::int64_t>(summary.scalar_guard_call_binding_ambiguous_count)},
+                       telemetry::Field{"scalar_guard_call_binding_invalid_hop_count",
+                                        static_cast<std::int64_t>(summary.scalar_guard_call_binding_invalid_hop_count)},
+                       telemetry::Field{"scalar_guard_call_binding_key_miss_count",
+                                        static_cast<std::int64_t>(summary.scalar_guard_call_binding_key_miss_count)},
                        telemetry::Field{"scalar_guard_call_binding_lookup_scan_row_count",
                                         static_cast<std::int64_t>(
                                             summary.scalar_guard_call_binding_lookup_scan_row_count)},
@@ -1791,6 +2050,12 @@ void seed_pointer_access_requirements(
                        telemetry::Field{"scalar_guard_exact_value_group_normalization_count",
                                         static_cast<std::int64_t>(
                                             summary.scalar_guard_exact_value_group_normalization_count)},
+                       telemetry::Field{"scalar_guard_affine_expression_step_count",
+                                        static_cast<std::int64_t>(
+                                            summary.scalar_guard_affine_expression_step_count)},
+                       telemetry::Field{"scalar_guard_affine_expression_max_depth",
+                                        static_cast<std::int64_t>(
+                                            summary.scalar_guard_affine_expression_max_depth)},
                        telemetry::Field{"guard_projection_support_occurrence_count",
                                         static_cast<std::int64_t>(summary.guard_projection_support_occurrence_count)},
                        telemetry::Field{"call_binding_index_truncated",

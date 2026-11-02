@@ -7,8 +7,8 @@ A guarded field reader is reached through an intermediate relay, but the outer c
 | Item | Value |
 |---|---|
 | Program identity | `unguarded-writer-guarded-relay-v1` |
-| Model identity | `psm-model-sha256-v24-d1d1e2c840e9fbda4e46313b2dd6aa7755d5f59665c9b45bdc444d6ad712e1c2` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-d6fcf6a512b45f454621bae3abf1fc7f8907309fe8de3cb6a122c32f058d0fd9` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

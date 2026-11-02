@@ -7,8 +7,8 @@ The unconditional getter returns the pointer loaded from the parent's +0 slot, w
 | Item | Value |
 |---|---|
 | Program identity | `returned-child-pointer-distinct-object-v1` |
-| Model identity | `psm-model-sha256-v24-5124ba35b87e4dfa737feb901e5c7b368c53e56a180d53600f8161b0a4b4312c` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-76ab7de39deab403344ae48eb37e156b9a630147b22d8eacd632ffad46951898` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

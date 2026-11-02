@@ -7,8 +7,8 @@ The helper computes `index + 1` in the same 32-bit width as its input. At the ma
 | Item | Value |
 |---|---|
 | Program identity | `wrapping-affine-index-callsite-frontier-v1` |
-| Model identity | `psm-model-sha256-v24-402146918894dc9c223260fa9ae46bf1498835c5a458e679c18bdf9a479422c0` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-02c5eb3e77993ee11ca623e7ea3e5917c1d3ac1d3018df74134ef685ceab2d42` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

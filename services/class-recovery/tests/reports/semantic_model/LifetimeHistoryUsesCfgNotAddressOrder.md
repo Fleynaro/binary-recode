@@ -7,8 +7,8 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v24-4acf2565b0797ebfb0283bce5be373d328cc8334faba24e9d7b8d62859266dc5` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-4bbd5597986581737e5accc0d536d2e171fa62361ec61a8ea65df9aa918e4eaf` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

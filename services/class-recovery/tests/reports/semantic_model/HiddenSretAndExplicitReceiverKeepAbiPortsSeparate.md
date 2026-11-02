@@ -7,8 +7,8 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v24-8653dfb91fad22678339c68a35727043d0f383f837d445e2e63ec7a75449190f` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-f5d55738047fab5334f31a10f4f0556afddfc2b77b6b5c647e8dbcba69dbff8f` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

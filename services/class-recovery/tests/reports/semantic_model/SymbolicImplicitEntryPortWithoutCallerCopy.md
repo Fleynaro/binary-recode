@@ -7,8 +7,8 @@ The caller never reads or copies RCX locally. Global DFG therefore resolves its 
 | Item | Value |
 |---|---|
 | Program identity | `symbolic-implicit-entry-port-v1` |
-| Model identity | `psm-model-sha256-v24-6b9f70df0d5f39c19c621b1c73a8c91b99a9ae91bd0028770192b1bcc2a3f9b1` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-5e9f248149889b3fef2b58b80c10f9326ea39bffa4835eba204a74116078bf50` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -676,7 +676,8 @@ struct SemanticProgramSourceManifest final {
     friend bool operator==(const SemanticProgramSourceManifest&, const SemanticProgramSourceManifest&) = default;
 };
 
-/// Validates bounded module identities, non-overlapping ranges, and nonempty exhaustive-inventory attestations.
+/// Validates bounded module/address-space identities, non-overlapping ranges, and nonempty exhaustive-inventory
+/// attestations.
 /// @param manifest Source image facts supplied to a semantic-model build or loaded from a snapshot.
 /// @return True when optional identities and every module mapping are valid, deterministically ordered, and any
 ///         complete-inventory claim has at least one declared module.
@@ -696,14 +697,16 @@ inline bool semantic_program_source_manifest_is_valid(const SemanticProgramSourc
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_key;
     std::optional<std::pair<std::string, std::uint64_t>> previous_end;
     for (const auto& module : manifest.modules) {
-        const auto space = module.load_base.space.name();
-        const auto key = std::tuple{space, module.load_base.offset, module.module_identity};
+        const auto& space = module.load_base.space.name();
         if (module.module_identity.empty() || module.module_identity.size() > maximum_identity_bytes ||
             module.image_content_id.empty() || module.image_content_id.size() > maximum_identity_bytes ||
-            space.empty() || module.image_size == 0U ||
-            module.load_base.offset > std::numeric_limits<std::uint64_t>::max() - module.image_size ||
-            (previous_key && *previous_key >= key) ||
-            !module_identities.insert(module.module_identity).second)
+            space.empty() || space.size() > maximum_identity_bytes || module.image_size == 0U ||
+            module.load_base.offset > std::numeric_limits<std::uint64_t>::max() - module.image_size)
+            return false;
+
+        // Reject oversized names before copying them into the sort key or uniqueness set.
+        const auto key = std::tuple{space, module.load_base.offset, module.module_identity};
+        if ((previous_key && *previous_key >= key) || !module_identities.insert(module.module_identity).second)
             return false;
 
         // Sorted half-open ranges allow an adjacent comparison to reject overlap without quadratic work.
@@ -11540,7 +11543,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v45"};
+    std::string rule_set_version{"program-semantic-model.rules.v46"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     SemanticExternalEffectContractTable<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Canonically ordered exact external targets whose memory-write effect was explicitly proven empty.

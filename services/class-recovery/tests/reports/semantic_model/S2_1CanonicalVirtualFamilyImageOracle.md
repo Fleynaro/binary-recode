@@ -7,8 +7,8 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v24-7ebf8de3847bc69217d5ac26eb826da9713e0902eeded3067446a9cdeb1d3784` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-84d5e10a6ec23d1cb81520d49e1f2e9be1908390548a40a1debade189c84186c` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |

@@ -703,6 +703,95 @@ TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
+/// Keeps a LOAD eligible for memory-state resolution when local stores use multiple symbolic pointer bases.
+/// The flat summary may retain exact byte ranges only after proving there is one exact base for that address space;
+/// otherwise it must conservatively preserve the candidate instead of treating the bases as disjoint.
+TEST(ClassRecoveryStress, MultipleLocalStoreBasesKeepLoadCandidateConservative) {
+    constexpr std::uint64_t entry = 0xA21400U;
+    const std::string name{"multiple_local_store_bases"};
+    const auto first_object = storage("register", 0x08U, 8U);
+    const auto second_object = storage("register", 0x10U, 8U);
+    const auto loaded_value = storage("unique", entry + 0x100U, 4U);
+    const auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), first_object, storage("const", 0x11223344U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), second_object, storage("const", 0x55667788U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), first_object}, memory_space("ram")),
+        }),
+        one_operation_instruction(
+            name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {loaded_value}), return_flow()),
+    });
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(std::ranges::count_if((*graph_result)->memory_accesses,
+                                    [](const GlobalDfgMemoryAccess& access) { return access.is_write; }), 2U);
+    const auto load_access = std::ranges::find_if((*graph_result)->memory_accesses,
+                                                   [](const GlobalDfgMemoryAccess& access) {
+                                                       return !access.is_write;
+                                                   });
+    ASSERT_NE(load_access, (*graph_result)->memory_accesses.end());
+    ASSERT_TRUE(load_access->normalized_base);
+    const auto first_store = std::ranges::find_if((*graph_result)->memory_accesses,
+                                                   [](const GlobalDfgMemoryAccess& access) {
+                                                       return access.is_write;
+                                                   });
+    ASSERT_NE(first_store, (*graph_result)->memory_accesses.end());
+    auto second_store = std::ranges::find_if(std::next(first_store), (*graph_result)->memory_accesses.end(),
+                                              [](const GlobalDfgMemoryAccess& access) {
+                                                  return access.is_write;
+                                              });
+    ASSERT_NE(second_store, (*graph_result)->memory_accesses.end());
+    ASSERT_TRUE(first_store->normalized_base);
+    ASSERT_TRUE(second_store->normalized_base);
+    EXPECT_NE(first_store->normalized_base, second_store->normalized_base)
+        << "The fixture must exercise two distinct symbolic pointer bases in one memory space.";
+
+    telemetry::SpanCaptureScope spans;
+    const auto model_result = semantic_service->build(*global_dfg, "multiple-local-store-bases-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto memory_state_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.memory_state_projection";
+    });
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto read_integer = [](const telemetry::CapturedSpanRecord& span,
+                                 std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        if (attribute == span.attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute->value))
+            return *value;
+        return std::nullopt;
+    };
+    const auto candidate_count = read_integer(*memory_state_span,
+                                              "class_recovery.memory_state_ordinary_candidate_count");
+    ASSERT_TRUE(candidate_count);
+    EXPECT_GT(*candidate_count, 0)
+        << "Multiple exact bases are not enough to prove that the LOAD has no reaching local STORE.";
+
+    const auto store_summary_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.release_consumed_store_address_summaries";
+    });
+    ASSERT_NE(store_summary_span, spans.spans().end());
+    const auto exact_base_count = read_integer(*store_summary_span,
+                                                "class_recovery.store_address_summary_release.exact_range_base_entry_count");
+    const auto exact_range_count = read_integer(*store_summary_span,
+                                                 "class_recovery.store_address_summary_release.exact_range_row_count");
+    ASSERT_TRUE(exact_base_count);
+    ASSERT_TRUE(exact_range_count);
+    EXPECT_GE(*exact_base_count, 2);
+    EXPECT_EQ(*exact_range_count, 0)
+        << "A multi-base space must not retain ranges that its conservative lookup path cannot use.";
+}
+
 /// Verifies unaligned one-, two-, and four-byte writes all invalidate a unique four-byte current discriminator.
 /// The report compares physical overlap widths side by side and preserves historical branch and payload evidence.
 TEST(ClassRecoveryStress, PartialTagOverlapWidthsKeepCurrentDiscriminatorOpen) {

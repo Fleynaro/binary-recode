@@ -7,8 +7,8 @@
 | Item | Value |
 |---|---|
 | Program identity | `scale-five-thousand-three-way-open-v1` |
-| Model identity | `psm-model-sha256-v24-45f3e095f8c15cdbb6f03f6cfc0d778b204244ba3296fd31b72cee61425b4f1f` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-3f37b39101a7517bd6c459d7b20a425b197703a620a9404c489a1f5be27a43b5` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

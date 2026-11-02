@@ -7,8 +7,8 @@ One indirect callsite receives six successive producer-owned candidate-set repla
 | Item | Value |
 |---|---|
 | Program identity | `l10-hot-callsite-target-mutation-v1` |
-| Model identity | `psm-model-sha256-v24-d8fe97fc7bdf7003f6cdcc492386e051f498bc87c46907123320d8a609a3f87a` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-2b6e29c72db5b1e2e66cff73b62944a205b79f8d0f4d530b6568cc10e89791c4` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

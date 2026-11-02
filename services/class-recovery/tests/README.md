@@ -338,9 +338,10 @@ documentation-only oracles and are never passed to the analyzer.
   The same route checks that its two callee-to-caller may-write edges and the propagation-only bit vectors are
   released after the fixed point, before memory-source resolution; their lifecycle span/log report populated edges,
   the scoped capacity estimate, and zero residual slots without changing the two-hop STORE result.
-  It also checks that local STORE range summaries are populated and released after the LOAD-source candidate scan,
-  verifies the lifecycle estimate/log parity and zero remainder, and keeps the original interprocedural writer count
-  and composed memory alternative intact.
+  It also checks that flat local STORE address summaries are released after the LOAD-source candidate scan and that
+  the span/log report function, space, and range directory bytes, sort-scratch high-water, strategy, and zero
+  remainder. `ClassRecoveryStress.MultipleLocalStoreBasesKeepLoadCandidateConservative` adds a same-space, two-base
+  regression: the LOAD remains a candidate and the unusable exact-range slice stays empty.
    The fixture also checks schema-v51 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).
@@ -630,18 +631,18 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   The focused `ClassRecoveryTypeCapabilityConstraints.KeepsGuardedFieldSlotTypeUseWithinTheExactContext` contract
   regression also includes an implicit ABI entry port as a second conjunct beside the object discriminator. This
   ensures a local guard route is not discarded merely because its scalar operand has no local DFG entry node.
-  `ClassRecoveryTypeCapabilityIntegration.RebasesScalarGuardAcrossCallOnlyRelayByExactActual` extends that case
-  across a call-only relay: the reader checks both `object->tag == 1` and `selector == 7`, the relay forwards its RDX
-  formal unchanged, the matching caller passes a full-width `COPY` alias of its guarded RDX input, and another caller
-  overwrites RDX after the guard. A third caller extracts byte one with `SUBPIECE` and zero-extends it with
-  `INT_ZEXT`; that computed actual stays outside the original exact-value group and does not borrow the guard under
-  the current exact-alias rule. The accepted caller gets a MAY STORE-to-LOAD type
-  constraint only after the scalar formal is rebased through both exact full-range call-argument relations and its
-  same-width local COPY is matched through the existing exact-value group; the changed and computed actuals receive
-  no relation, with the unsupported computed route retained as a frontier.
+  `ClassRecoveryTypeCapabilityIntegration.RebasesScalarGuardAcrossCallOnlyRelayByExactAndAffineActuals` extends that
+  case across a call-only relay. The reader checks `object->tag == 1` and `selector == 7`; callers cover an unchanged
+  full-width `COPY`, an overwritten actual, a byte-one `SUBPIECE`/`INT_ZEXT`, `selector + 1`, wrapping
+  `UINT32_MAX + 8`, same-width `selector - 1`, and deliberately unsupported `1 - selector` (which also evaluates to
+  7 modulo 2^32 for the selected input). Only the exact alias and supported same-width affine equality routes receive
+  MAY STORE-to-LOAD type constraints. Computed results remain outside the selector's exact-value group; their
+  arithmetic operations and source values are retained as proof provenance while equality is normalized modulo the
+  operand width. Overwritten, partial-width, and reversed-subtraction routes receive no relation, and unsupported
+  transformations remain explicit frontiers.
   The fixture also exercises structurally equivalent guard contexts with
   different IDs, deduplicated call/formal provenance, and OTel/log counters for lookup rows, context aliases, hops,
-  missing bindings, and ambiguity. Its paired reports are
+  affine expression depth, missing bindings, and ambiguity. Its paired reports are
   [semantic](reports/semantic_model/ScalarGuardRebasesAcrossCallOnlyRelay.md) and
   [raw Global DFG with traversal](reports/global_dfg/interprocedural/ScalarGuardRebasesAcrossCallOnlyRelay.md).
   `ClassRecoveryRegularTypeGraph.RebasesComputedIndexAcrossTransitiveCallProjectionHops` composes a 16-bit caller
@@ -1067,8 +1068,9 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   nonempty PHI value and incoming-edge spans. The performance artifact also records final semantic fixed-table,
   occurrence-table, and query-index capacities from the build span; this lower-bound accounting excludes nested
   payload allocations and allocator metadata, helping distinguish retained model facts from transient build staging.
-  The memory-state projection span records candidate/query/fact counts and temporary store-address, store-context,
-  and call-site index capacities before release, so the measured memory-access density also exposes its main build
+  The memory-state projection span records candidate/query/fact counts and temporary flat store-address directory
+  bytes plus the one-function sort-scratch high-water, store-context, and call-site index capacities before release,
+  so the measured memory-access density also exposes its main build
   scratch families. The performance artifact also samples process memory after selected aggregate semantic-build
   spans and records active type-transfer worklist counts plus direct-evidence rows/states, pruned seeds, and pruning
   relation checks. These point samples accompany the phase-wide peak sampler and distinguish retained table growth

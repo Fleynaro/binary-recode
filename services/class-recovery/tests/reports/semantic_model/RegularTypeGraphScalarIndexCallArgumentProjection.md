@@ -7,8 +7,8 @@ The caller invokes one helper twice with the same base pointer but distinct scal
 | Item | Value |
 |---|---|
 | Program identity | `affine-scalar-index-callsite-rebase-v1` |
-| Model identity | `psm-model-sha256-v24-cfad1822d50c1c252f396e4e2d9f6e2b6b606016011cb8f7b12caed1b627ff8a` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-60106462860a2cb4a0adf73f082b1545325dce9c6307c285e7b66ab84ae5e4fc` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

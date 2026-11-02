@@ -1122,6 +1122,53 @@ Reduce duplicate call-site string storage in the Class Recovery detached graph p
 - Matched call-effect IDs are shared with detached boundary rows and the estimator/telemetry reflect that representation. Exact callsite argument and return behavior remains covered by the repeated-callsite regression.
 - This change reports avoided object/character payload, not an allocator-exact RSS reduction. The broad P10 whole-build residency and L11 dense-scale gates remain open.
 
+### 2026-11-02 L11 representative-density follow-up
+
+#### Task Statement
+
+Continue the active Program Semantic Model completion goal in the `global-isolated-dfg` worktree. Validate the committed call-effect handoff against the representative 10,000-function density fixture, record measured resource and model statistics, preserve the required 24 GiB system-commit preflight for the 200,000-function tier, and continue the unfinished design-plan work without treating a smaller run as release-scale proof.
+
+#### Execution Timeline
+
+- 2026-11-02 04:51-04:55 UTC (approximate): Started the 10,000-function representative-density test in VERIFY mode from `C:\RE\wt\global-isolated-dfg\re` on `re/global-isolated-dfg`. The build completed successfully; CTest passed both registered targets. The `class_recovery_tests` target took 203.60 seconds, the loader identity target took 0.14 seconds, and aggregate CTest time was 204.21 seconds.
+- 2026-11-02 05:03 UTC: Read the generated build-tree performance artifact and verified Git remained clean. Available system commit was 22.6 GiB, below the unchanged 24 GiB dense-tier floor; physical free memory was 8.1 GiB and C: free disk was 59.06 GiB.
+- 2026-11-02 05:08-05:22 UTC (approximate): Re-ran the complete Class Recovery VERIFY suite after the report-snapshot refresh. All 3 CTest targets passed; the main binary ran 303 tests (302 passed, one environment-guarded worker test skipped, and three tests remain GoogleTest-disabled), and Mermaid validation parsed all generated reports. The `class_recovery_tests` target took 815.42 seconds and the validator 58.02 seconds; aggregate CTest time was 873.49 seconds.
+
+#### Implementation Details
+
+- No source files or snapshots changed in this validation-only continuation. The exact command was `build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity --snapshot-mode=VERIFY`.
+- The generated artifact is [TenThousandFunctionInventoryRepresentativeDensity.performance.md](../build/test-reports/class_recovery/performance/TenThousandFunctionInventoryRepresentativeDensity.performance.md) (a build artifact, not a checked-in deliverable). It records 10,000 functions, 500,000 Low P-code operations, 1,030,000 semantic occurrences, 1,040,000 semantic relations, zero frontiers, and 112 ms for model queries plus exact source reload.
+- The measured semantic-build private high-water was 1,112,252,416 bytes; working-set high-water was 1,241,456,640 bytes. The build reported 581,563,064 fixed-table payload bytes backed by storage and 361,765,936 logical fact-page bytes represented by 68,595,630 physical bytes. These are workload-specific measurements, not linear extrapolation or proof of bounded 200k memory.
+
+#### Problems and Resolutions
+
+- The 200,000-function density tier could not be run safely: system commit was below its explicit 24 GiB preflight threshold. The threshold remains unchanged. The test was not started, so there is no code or test failure to resolve.
+- The 10k fixture does not exercise a broad range of interprocedural fan-in and memory-effect density; its passing result establishes only the exact synthetic workload captured by that test.
+
+#### Validation
+
+- The focused VERIFY command above completed successfully. CTest passed 2/2 targets; its test report snapshots remained verified.
+- Immediately after the 10k run and before adding this documentation record, `git status --short` was empty and `git diff --check` passed; `git log -1 --oneline` remained `9afaede9 Reuse call-boundary identities in semantic handoff`.
+- The 200k representative-density tier was intentionally withheld by its documented resource guard. The broad Class Recovery suite was run afterward and its result is recorded in the validation addendum below.
+
+#### Validation addendum: full-suite confirmation
+
+- `build.bat class_recovery --test --snapshot-mode=VERIFY` completed successfully with 3/3 CTest targets passing: `class_recovery_tests` (815.42 s), `class_recovery_loader_identity_tests` (0.45 s), and `class_recovery_mermaid_validation` (58.02 s). Total CTest time was 873.49 s.
+- `build/Testing/Temporary/LastTest.log` reports 303 GoogleTests: 302 passed and `ClassRecoverySnapshotStore.ProcessQuotaWorker` skipped by its process-quota guard. Three tests are still marked DISABLED and were not run. The generated report set passed Mermaid validation; VERIFY did not modify report snapshots.
+- During periodic resource checks the largest observed test-process sample was about 3.8 GiB private / 3.8 GiB working set; this is a sampled observation, not a phase-wide peak. After completion, free system commit was 18.28 GiB, free physical memory 6.7 GiB, and C: free space 55.1 GiB.
+- `git status --short` showed only this execution report and the design-plan history entry; `git diff --check` passed. The branch remained `re/global-isolated-dfg` at `9afaede9`.
+
+#### Performance and Process Reflection
+
+- The 10k validation/reporting portion took approximately 12 minutes wall-clock from the recorded start at 04:51 UTC to artifact/status review at 05:03 UTC. The additional full-suite verification took approximately 14.6 minutes wall-clock (873.49 seconds of CTest time). The only extra wait was for these two planned validation commands; neither required a retry. No worktree conflicts or agent coordination occurred.
+- A direct first read of the full output was brief, but a combined multi-command query returned truncated output; the artifact was then read in bounded sections. Future scale runs should persist a compact final metric summary directly from the harness so the phase-peak and table-spill values are immediately visible.
+
+#### Final Outcome
+
+- The committed code passes the 10k representative-density VERIFY gate with complete synthetic-model counts and a measured semantic-build peak of approximately 1.11 GB private memory.
+- After the 127 snapshot refresh, the broad Class Recovery VERIFY suite passes, and all generated Markdown traversal reports parse as Mermaid.
+- L11 remains incomplete: the 200k representative-density, memory, throughput, and cold query/reload gate remains open. P2 whole-build residency, P4/G07 memory epochs, P5 recursive/polymorphic constraints, P8 fixed-point coverage, and P10 complete compact-generation residency gates also remain open.
+
 #### Problems and Resolutions
 
 - The full VERIFY command returned nonzero because stale report snapshots no longer matched generated model IDs and report row order. Its logged test failures were snapshot comparisons, not failing DFG/class-recovery assertions. Updated snapshots only after comparing generated content and confirming the report parser result.

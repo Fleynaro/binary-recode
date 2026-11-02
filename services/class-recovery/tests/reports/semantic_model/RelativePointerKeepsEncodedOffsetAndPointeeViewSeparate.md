@@ -7,8 +7,8 @@ A signed 32-bit displacement is read from an object, extended, and combined with
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_signed_relative_pointer` |
-| Model identity | `psm-model-sha256-v24-5a2e999001073fff42481e8bfef35cefa5e57c97b733e7f7df65eaf837a3ae84` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-38512f31687a37c0986ebc63ebb3f14090653145c1e1bd6be2776a0498259011` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

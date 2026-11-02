@@ -2503,10 +2503,10 @@ TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesUnsizedCodePointerEvidenc
     })) << "The type-transfer lifecycle log records the solver's bounded outcome.";
 }
 
-/// Rebases a scalar guard through a call-only ABI formal and a local exact COPY alias while rejecting stale or
-/// computed values. The first caller preserves the guarded selector, the second overwrites it, and the third extracts
-/// byte one and zero-extends that result before the call. The computed route must not masquerade as an exact alias.
-TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRelayByExactActual) {
+/// Rebases a scalar guard through a call-only ABI formal, exact aliases, and a supported affine selector while
+/// rejecting stale or width-changing computed values. The affine actual remains a computed value and contributes
+/// only a bounded equality proof with explicit arithmetic provenance.
+TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRelayByExactAndAffineActuals) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t reader_entry = 0x847100U;
@@ -2514,6 +2514,10 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     constexpr std::uint64_t matching_caller_entry = 0x847300U;
     constexpr std::uint64_t changed_caller_entry = 0x847400U;
     constexpr std::uint64_t computed_caller_entry = 0x847500U;
+    constexpr std::uint64_t affine_caller_entry = 0x847600U;
+    constexpr std::uint64_t wrapping_affine_caller_entry = 0x847700U;
+    constexpr std::uint64_t subtractive_affine_caller_entry = 0x847800U;
+    constexpr std::uint64_t reversed_affine_caller_entry = 0x847900U;
     const auto profile_result = microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     ASSERT_TRUE(profile_result->has_value());
@@ -2576,11 +2580,16 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     enum class SelectorActual : std::uint8_t {
         exact_copy,
         changed_constant,
+        affine_plus_one,
+        affine_wrap_plus_eight,
+        affine_minus_one,
+        constant_minus_selector,
         truncated_then_zero_extended,
     };
 
     /// Creates a caller guarded by tag and the original RDX value, then prepares the call actual in RDX.
-    const auto make_caller = [&](std::string name, std::uint64_t entry, SelectorActual actual_kind) {
+    const auto make_caller = [&](std::string name, std::uint64_t entry, SelectorActual actual_kind,
+                                 std::uint32_t guarded_selector) {
         const auto receiver = storage("register", 0x08U, 8U);
         const auto selector = storage("register", 0x10U, 4U);
         const auto tag_address = storage("unique", entry + 0x100U, 8U);
@@ -2601,7 +2610,8 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
             one_operation_instruction(name, "ram", entry + 1U,
                 operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 4U)}), return_flow()),
             instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
-                operation(PcodeOpcode::int_equal, selector_condition, {selector, storage("const", 7U, 4U)}),
+                operation(PcodeOpcode::int_equal, selector_condition,
+                          {selector, storage("const", guarded_selector, 4U)}),
                 operation(PcodeOpcode::cbranch, std::nullopt,
                           {storage("const", entry + 4U, 8U), selector_condition}),
             }, conditional_flow("ram", entry + 4U)),
@@ -2627,9 +2637,27 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
             instructions.push_back(one_operation_instruction(name, "ram", entry + 8U,
                 operation(PcodeOpcode::int_zext, call_selector, {low_byte})));
             call_address = entry + 9U;
+        } else if (actual_kind == SelectorActual::affine_plus_one ||
+                   actual_kind == SelectorActual::affine_wrap_plus_eight ||
+                   actual_kind == SelectorActual::affine_minus_one ||
+                   actual_kind == SelectorActual::constant_minus_selector) {
+            // Keep the source COPY exact while each call-site ABI result remains a distinct computed value.
+            const auto selector_copy = storage("unique", entry + 0x13CU, 4U);
+            instructions.push_back(one_operation_instruction(name, "ram", entry + 6U,
+                operation(PcodeOpcode::copy, selector_copy, {selector})));
+            const bool subtract = actual_kind == SelectorActual::affine_minus_one ||
+                actual_kind == SelectorActual::constant_minus_selector;
+            const bool reverse_operands = actual_kind == SelectorActual::constant_minus_selector;
+            const auto affine_constant = actual_kind == SelectorActual::affine_wrap_plus_eight ? 8U : 1U;
+            const auto affine_left = reverse_operands ? storage("const", affine_constant, 4U) : selector_copy;
+            const auto affine_right = reverse_operands ? selector_copy : storage("const", affine_constant, 4U);
+            instructions.push_back(one_operation_instruction(name, "ram", entry + 7U,
+                operation(subtract ? PcodeOpcode::int_sub : PcodeOpcode::int_add,
+                          call_selector, {affine_left, affine_right})));
+            call_address = entry + 8U;
         } else {
             const auto replacement = actual_kind == SelectorActual::changed_constant
-                ? storage("const", 8U, 4U)
+                ? storage("const", 9U, 4U)
                 : selector;
             instructions.push_back(one_operation_instruction(name, "ram", entry + 6U,
                 operation(PcodeOpcode::copy, call_selector, {replacement})));
@@ -2647,14 +2675,29 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     auto reader = make_reader();
     auto relay = make_relay();
     auto matching_caller = make_caller("scalar_guard_matching_caller", matching_caller_entry,
-                                       SelectorActual::exact_copy);
+                                       SelectorActual::exact_copy, 7U);
     auto changed_caller = make_caller("scalar_guard_changed_actual_caller", changed_caller_entry,
-                                      SelectorActual::changed_constant);
+                                      SelectorActual::changed_constant, 7U);
     auto computed_caller = make_caller("scalar_guard_computed_actual_caller", computed_caller_entry,
-                                       SelectorActual::truncated_then_zero_extended);
+                                       SelectorActual::truncated_then_zero_extended, 7U);
+    auto affine_caller = make_caller("scalar_guard_affine_actual_caller", affine_caller_entry,
+                                     SelectorActual::affine_plus_one, 6U);
+    auto wrapping_affine_caller = make_caller("scalar_guard_wrapping_affine_actual_caller",
+                                              wrapping_affine_caller_entry,
+                                              SelectorActual::affine_wrap_plus_eight,
+                                              std::numeric_limits<std::uint32_t>::max());
+    auto subtractive_affine_caller = make_caller("scalar_guard_subtractive_affine_actual_caller",
+                                                 subtractive_affine_caller_entry,
+                                                 SelectorActual::affine_minus_one, 8U);
+    auto reversed_affine_caller = make_caller("scalar_guard_reversed_affine_actual_caller",
+                                              reversed_affine_caller_entry,
+                                              SelectorActual::constant_minus_selector,
+                                              0xffff'fffaU);
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
-    const std::vector<GlobalDfgFunctionInput> inputs{reader, relay, matching_caller, changed_caller, computed_caller};
+    const std::vector<GlobalDfgFunctionInput> inputs{
+        reader, relay, matching_caller, changed_caller, computed_caller, affine_caller,
+        wrapping_affine_caller, subtractive_affine_caller, reversed_affine_caller};
     const auto graphs_result = global_dfg->build_functions(inputs);
     ASSERT_TRUE(graphs_result) << graphs_result.error().message;
     ASSERT_EQ(graphs_result->size(), inputs.size());
@@ -2673,11 +2716,19 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     const auto matching_function = function_index_for(matching_caller.function.key);
     const auto changed_function = function_index_for(changed_caller.function.key);
     const auto computed_function = function_index_for(computed_caller.function.key);
+    const auto affine_function = function_index_for(affine_caller.function.key);
+    const auto wrapping_affine_function = function_index_for(wrapping_affine_caller.function.key);
+    const auto subtractive_affine_function = function_index_for(subtractive_affine_caller.function.key);
+    const auto reversed_affine_function = function_index_for(reversed_affine_caller.function.key);
     ASSERT_NE(reader_function, std::numeric_limits<std::uint32_t>::max());
     ASSERT_NE(relay_function, std::numeric_limits<std::uint32_t>::max());
     ASSERT_NE(matching_function, std::numeric_limits<std::uint32_t>::max());
     ASSERT_NE(changed_function, std::numeric_limits<std::uint32_t>::max());
     ASSERT_NE(computed_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(affine_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(wrapping_affine_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(subtractive_affine_function, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(reversed_affine_function, std::numeric_limits<std::uint32_t>::max());
     const auto graph_for = [&](const auto& key) {
         const auto found = std::ranges::find_if(*graphs_result, [&](const auto& graph) {
             return graph->function == key;
@@ -2742,9 +2793,17 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     const auto matching_selector_binding = caller_selector_binding(matching_function);
     const auto changed_selector_binding = caller_selector_binding(changed_function);
     const auto computed_selector_binding = caller_selector_binding(computed_function);
+    const auto affine_selector_binding = caller_selector_binding(affine_function);
+    const auto wrapping_affine_selector_binding = caller_selector_binding(wrapping_affine_function);
+    const auto subtractive_affine_selector_binding = caller_selector_binding(subtractive_affine_function);
+    const auto reversed_affine_selector_binding = caller_selector_binding(reversed_affine_function);
     ASSERT_NE(matching_selector_binding, model.relations.end());
     ASSERT_NE(changed_selector_binding, model.relations.end());
     ASSERT_NE(computed_selector_binding, model.relations.end());
+    ASSERT_NE(affine_selector_binding, model.relations.end());
+    ASSERT_NE(wrapping_affine_selector_binding, model.relations.end());
+    ASSERT_NE(subtractive_affine_selector_binding, model.relations.end());
+    ASSERT_NE(reversed_affine_selector_binding, model.relations.end());
     EXPECT_NE(matching_selector_binding->source_occurrence, changed_selector_binding->source_occurrence)
         << "The second caller changes the actual after testing the original selector.";
     const auto matching_graph = graph_for(matching_caller.function.key);
@@ -2806,6 +2865,108 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
             *operation.output == computed_actual_identity.local_id;
     })) << "The call actual must be the zero-extended computed value.";
 
+    const auto affine_graph = graph_for(affine_caller.function.key);
+    ASSERT_TRUE(affine_graph);
+    ASSERT_LT(affine_selector_binding->source_occurrence, model.occurrences.size());
+    const auto& affine_actual_identity = model.occurrences[affine_selector_binding->source_occurrence];
+    const auto affine_selector_entry_node = std::ranges::find_if(affine_graph->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+               *value.storage == storage("register", 0x10U, 4U);
+    });
+    ASSERT_NE(affine_selector_entry_node, affine_graph->values.end());
+    const auto affine_selector_entry = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index == affine_function && occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == affine_selector_entry_node->id;
+    });
+    ASSERT_NE(affine_selector_entry, model.occurrences.end());
+    EXPECT_NE(affine_actual_identity.exact_value_group, (*affine_selector_entry).exact_value_group)
+        << "INT_ADD remains computed and must not be promoted to an exact-value alias.";
+    const auto affine_definition = std::ranges::find_if(affine_graph->operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::int_add && operation.output &&
+            *operation.output == affine_actual_identity.local_id;
+    });
+    ASSERT_NE(affine_definition, affine_graph->operations.end());
+    const auto affine_operation_occurrence = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index == affine_function && occurrence.kind == SemanticNodeKind::operation &&
+               occurrence.local_id == affine_definition->id;
+    });
+    ASSERT_NE(affine_operation_occurrence, model.occurrences.end());
+
+    const auto affine_operation_occurrence_for = [&](const auto& function_key,
+                                                     const auto& binding,
+                                                     std::uint32_t function_index,
+                                                     PcodeOpcode opcode)
+        -> std::optional<std::uint32_t> {
+        const auto graph = graph_for(function_key);
+        if (!graph || binding.source_occurrence >= model.occurrences.size())
+            return std::nullopt;
+        const auto definition = std::ranges::find_if(graph->operations, [&](const auto& operation) {
+            return operation.low_pcode.opcode == opcode && operation.output &&
+                *operation.output == model.occurrences[binding.source_occurrence].local_id;
+        });
+        if (definition == graph->operations.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::operation &&
+                candidate.local_id == definition->id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+    const auto wrapping_affine_operation_occurrence = affine_operation_occurrence_for(
+        wrapping_affine_caller.function.key, *wrapping_affine_selector_binding,
+        wrapping_affine_function, PcodeOpcode::int_add);
+    const auto subtractive_affine_operation_occurrence = affine_operation_occurrence_for(
+        subtractive_affine_caller.function.key, *subtractive_affine_selector_binding,
+        subtractive_affine_function, PcodeOpcode::int_sub);
+    const auto reversed_affine_operation_occurrence = affine_operation_occurrence_for(
+        reversed_affine_caller.function.key, *reversed_affine_selector_binding,
+        reversed_affine_function, PcodeOpcode::int_sub);
+    ASSERT_TRUE(wrapping_affine_operation_occurrence)
+        << "The wrapping call actual must be defined by its same-width INT_ADD.";
+    ASSERT_TRUE(subtractive_affine_operation_occurrence)
+        << "The supported subtraction actual must be defined by x - constant.";
+    ASSERT_TRUE(reversed_affine_operation_occurrence)
+        << "The deliberately unsupported constant - x actual must remain visible in the DFG.";
+    const auto selector_entry_group_for = [&](const auto& function_key, std::uint32_t function_index)
+        -> std::optional<std::uint32_t> {
+        const auto graph = graph_for(function_key);
+        if (!graph)
+            return std::nullopt;
+        const auto entry_value = std::ranges::find_if(graph->values, [](const auto& value) {
+            return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                *value.storage == storage("register", 0x10U, 4U);
+        });
+        if (entry_value == graph->values.end())
+            return std::nullopt;
+        const auto entry_occurrence = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+            return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::value &&
+                occurrence.local_id == entry_value->id;
+        });
+        if (entry_occurrence == model.occurrences.end())
+            return std::nullopt;
+        return (*entry_occurrence).exact_value_group;
+    };
+    const auto wrapping_selector_entry_group = selector_entry_group_for(
+        wrapping_affine_caller.function.key, wrapping_affine_function);
+    const auto subtractive_selector_entry_group = selector_entry_group_for(
+        subtractive_affine_caller.function.key, subtractive_affine_function);
+    const auto reversed_selector_entry_group = selector_entry_group_for(
+        reversed_affine_caller.function.key, reversed_affine_function);
+    ASSERT_TRUE(wrapping_selector_entry_group);
+    ASSERT_TRUE(subtractive_selector_entry_group);
+    ASSERT_TRUE(reversed_selector_entry_group);
+    EXPECT_NE(model.occurrences[wrapping_affine_selector_binding->source_occurrence].exact_value_group,
+              *wrapping_selector_entry_group)
+        << "The wrapping INT_ADD remains computed, not an exact alias.";
+    EXPECT_NE(model.occurrences[subtractive_affine_selector_binding->source_occurrence].exact_value_group,
+              *subtractive_selector_entry_group)
+        << "The supported INT_SUB remains computed, not an exact alias.";
+    EXPECT_NE(model.occurrences[reversed_affine_selector_binding->source_occurrence].exact_value_group,
+              *reversed_selector_entry_group)
+        << "The unsupported reversed subtraction remains a computed, separate value.";
+
     const auto field_for = [&](std::uint32_t function_index, bool is_write) {
         return std::ranges::find_if(model.fields, [&](const auto& field) {
             return !field.projection_source_field && field.is_write == is_write && field.byte_offset == 0x10 &&
@@ -2818,10 +2979,18 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     const auto matching_store = field_for(matching_function, true);
     const auto changed_store = field_for(changed_function, true);
     const auto computed_store = field_for(computed_function, true);
+    const auto affine_store = field_for(affine_function, true);
+    const auto wrapping_affine_store = field_for(wrapping_affine_function, true);
+    const auto subtractive_affine_store = field_for(subtractive_affine_function, true);
+    const auto reversed_affine_store = field_for(reversed_affine_function, true);
     ASSERT_NE(reader_payload, model.fields.end());
     ASSERT_NE(matching_store, model.fields.end());
     ASSERT_NE(changed_store, model.fields.end());
     ASSERT_NE(computed_store, model.fields.end());
+    ASSERT_NE(affine_store, model.fields.end());
+    ASSERT_NE(wrapping_affine_store, model.fields.end());
+    ASSERT_NE(subtractive_affine_store, model.fields.end());
+    ASSERT_NE(reversed_affine_store, model.fields.end());
     const auto reader_payload_index = static_cast<std::uint32_t>(reader_payload - model.fields.begin());
     const auto relay_payload = std::ranges::find_if(model.fields, [&](const auto& field) {
         return field.projection_source_field == std::optional<std::uint32_t>{reader_payload_index} &&
@@ -2841,9 +3010,17 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     const auto matching_projection = projected_payload_for(matching_function);
     const auto changed_projection = projected_payload_for(changed_function);
     const auto computed_projection = projected_payload_for(computed_function);
+    const auto affine_projection = projected_payload_for(affine_function);
+    const auto wrapping_affine_projection = projected_payload_for(wrapping_affine_function);
+    const auto subtractive_affine_projection = projected_payload_for(subtractive_affine_function);
+    const auto reversed_affine_projection = projected_payload_for(reversed_affine_function);
     ASSERT_NE(matching_projection, model.fields.end());
     ASSERT_NE(changed_projection, model.fields.end());
     ASSERT_NE(computed_projection, model.fields.end());
+    ASSERT_NE(affine_projection, model.fields.end());
+    ASSERT_NE(wrapping_affine_projection, model.fields.end());
+    ASSERT_NE(subtractive_affine_projection, model.fields.end());
+    ASSERT_NE(reversed_affine_projection, model.fields.end());
 
     const auto type_relation = [&](std::uint32_t stored, std::uint32_t loaded) {
         return std::ranges::find_if(model.relations, [&](const auto& relation) {
@@ -2852,10 +3029,23 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
                 relation.strength == SemanticEvidenceStrength::may;
         });
     };
+    const auto scalar_guard_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints";
+    });
+    ASSERT_NE(scalar_guard_span, spans.spans().end());
+    const auto span_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(scalar_guard_span->attributes, [&](const auto& value) {
+            return value.key == key;
+        });
+        if (attribute == scalar_guard_span->attributes.end())
+            return std::nullopt;
+        const auto* number = std::get_if<std::int64_t>(&attribute->value);
+        return number ? std::optional<std::int64_t>{*number} : std::nullopt;
+    };
     const auto matching_relation = type_relation(*matching_store->content_occurrence,
                                                  *reader_payload->content_occurrence);
     ASSERT_NE(matching_relation, model.relations.end())
-        << "The caller's tag and selector predicates match after exact ABI rebasing through both call hops.";
+        << "Exact caller selector and discriminator guards match after rebasing through both call hops.";
     const auto relay_call = *relay_payload->projection_call_occurrence;
     const auto matching_call = *matching_projection->projection_call_occurrence;
     for (const auto occurrence : {*matching_selector_binding->boundary_occurrence,
@@ -2870,16 +3060,66 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     }
     EXPECT_TRUE(std::ranges::contains(matching_relation->support_occurrences, matching_call));
     EXPECT_TRUE(std::ranges::contains(matching_relation->support_occurrences, relay_call));
+    const auto affine_relation = type_relation(*affine_store->content_occurrence,
+                                               *reader_payload->content_occurrence);
+    ASSERT_NE(affine_relation, model.relations.end())
+        << "selector == 6 implies the reader's selector + 1 == 7 after exact-width modular rebasing. "
+        << "binding hops="
+        << span_count("class_recovery.field_slot_type_scalar_guard_call_binding_hop_count").value_or(-1)
+        << "; missing="
+        << span_count("class_recovery.field_slot_type_scalar_guard_call_binding_missing_count").value_or(-1)
+        << "; key misses="
+        << span_count("class_recovery.field_slot_type_scalar_guard_call_binding_key_miss_count").value_or(-1)
+        << "; affine steps="
+        << span_count("class_recovery.field_slot_type_scalar_guard_affine_expression_step_count").value_or(-1)
+        << "; affine depth="
+        << span_count("class_recovery.field_slot_type_scalar_guard_affine_expression_max_depth").value_or(-1)
+        << "; guarded rejects="
+        << span_count("class_recovery.field_slot_type_guarded_rejection_count").value_or(-1)
+        << "; caller/reader guard: " << affine_store->guard << " / " << reader_payload->guard
+        << "; contexts: " << affine_store->context_id << '/' << reader_payload->context_id;
+    EXPECT_TRUE(std::ranges::contains(affine_relation->support_occurrences,
+                                      static_cast<std::uint32_t>(affine_operation_occurrence - model.occurrences.begin())))
+        << "The MAY relation must retain the INT_ADD occurrence as proof provenance.";
+    EXPECT_TRUE(std::ranges::contains(affine_relation->support_occurrences,
+                                      *affine_projection->projection_call_occurrence));
+    const auto wrapping_affine_relation = type_relation(*wrapping_affine_store->content_occurrence,
+                                                       *reader_payload->content_occurrence);
+    ASSERT_NE(wrapping_affine_relation, model.relations.end())
+        << "UINT32_MAX + 8 wraps to 7, matching the reader's selector == 7 guard.";
+    EXPECT_TRUE(std::ranges::contains(wrapping_affine_relation->support_occurrences,
+                                      *wrapping_affine_operation_occurrence))
+        << "The wraparound proof must retain its INT_ADD occurrence.";
+    EXPECT_TRUE(std::ranges::contains(wrapping_affine_relation->support_occurrences,
+                                      *wrapping_affine_selector_binding->boundary_occurrence));
+    EXPECT_TRUE(std::ranges::contains(wrapping_affine_relation->support_occurrences,
+                                      *wrapping_affine_projection->projection_call_occurrence));
+
+    const auto subtractive_affine_relation = type_relation(*subtractive_affine_store->content_occurrence,
+                                                           *reader_payload->content_occurrence);
+    ASSERT_NE(subtractive_affine_relation, model.relations.end())
+        << "8 - 1 matches the reader's selector == 7 guard through the call-only relay.";
+    EXPECT_TRUE(std::ranges::contains(subtractive_affine_relation->support_occurrences,
+                                      *subtractive_affine_operation_occurrence))
+        << "The subtraction proof must retain its INT_SUB occurrence.";
+    EXPECT_TRUE(std::ranges::contains(subtractive_affine_relation->support_occurrences,
+                                      *subtractive_affine_selector_binding->boundary_occurrence));
+    EXPECT_TRUE(std::ranges::contains(subtractive_affine_relation->support_occurrences,
+                                      *subtractive_affine_projection->projection_call_occurrence));
+
+    EXPECT_EQ(type_relation(*reversed_affine_store->content_occurrence, *reader_payload->content_occurrence),
+              model.relations.end())
+        << "The deliberately unsupported constant - selector expression must not borrow affine x - constant rules.";
     EXPECT_EQ(type_relation(*changed_store->content_occurrence, *reader_payload->content_occurrence),
               model.relations.end())
         << "A caller that overwrites RDX after checking selector == 7 cannot reuse that stale guard.";
     EXPECT_EQ(type_relation(*computed_store->content_occurrence, *reader_payload->content_occurrence),
               model.relations.end())
-        << "The current exact-alias guard rule must not infer a call guard through SUBPIECE/INT_ZEXT.";
+        << "A width-changing SUBPIECE/INT_ZEXT route is not covered by affine equality normalization.";
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const auto& frontier) {
         return frontier.reason == "guarded_interprocedural_field_slot_type_constraint_unsupported" &&
             frontier.occurrence == *reader_payload->content_occurrence;
-    })) << "The rejected changed-actual route must remain explicit as a guarded-projection frontier.";
+    })) << "Rejected transformed-selector routes must remain explicit as guarded-projection frontiers.";
     EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
         return (relation.kind == SemanticRelationKind::same_object ||
                 relation.kind == SemanticRelationKind::same_type ||
@@ -2888,25 +3128,14 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
             relation.destination_occurrence == *reader_payload->content_occurrence;
     })) << "Guard implication grants a MAY type-use constraint, never value or nominal identity.";
 
-    const auto scalar_guard_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
-        return span.name == "class_recovery.field_slot_type_constraints";
-    });
-    ASSERT_NE(scalar_guard_span, spans.spans().end());
-    const auto span_count = [&](std::string_view key) -> std::optional<std::int64_t> {
-        const auto attribute = std::ranges::find_if(scalar_guard_span->attributes, [&](const auto& value) {
-            return value.key == key;
-        });
-        if (attribute == scalar_guard_span->attributes.end())
-            return std::nullopt;
-        const auto* number = std::get_if<std::int64_t>(&attribute->value);
-        return number ? std::optional<std::int64_t>{*number} : std::nullopt;
-    };
     EXPECT_GE(span_count("class_recovery.field_slot_type_scalar_guard_call_binding_hop_count").value_or(0), 2);
     EXPECT_EQ(span_count("class_recovery.field_slot_type_scalar_guard_call_binding_missing_count").value_or(-1), 0);
     EXPECT_EQ(span_count("class_recovery.field_slot_type_scalar_guard_call_binding_ambiguous_count").value_or(-1), 0);
     EXPECT_GT(span_count("class_recovery.field_slot_type_scalar_guard_call_binding_lookup_scan_row_count").value_or(0), 0);
     EXPECT_GT(span_count("class_recovery.field_slot_type_scalar_guard_call_binding_equivalent_context_count").value_or(0), 0);
     EXPECT_GT(span_count("class_recovery.field_slot_type_scalar_guard_exact_value_group_normalization_count").value_or(0), 0);
+    EXPECT_GT(span_count("class_recovery.field_slot_type_scalar_guard_affine_expression_step_count").value_or(0), 0);
+    EXPECT_GE(span_count("class_recovery.field_slot_type_scalar_guard_affine_expression_max_depth").value_or(0), 1);
     // The relay's selector formal is both hop one's actual and hop two's formal, so six proof slots deduplicate to
     // five durable occurrence handles.
     EXPECT_GE(span_count("class_recovery.field_slot_type_guard_projection_support_occurrence_count").value_or(0), 5);
@@ -2956,6 +3185,37 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
          "        payload_relay(object, (unsigned int)(unsigned char)(selector_copy >> 8U));\n"
          "    }\n"
          "}"},
+        {affine_caller, affine_graph,
+         "void affine_actual_caller(Object *object, unsigned int selector) {\n"
+         "    if (object->tag == 1 && selector == 6) {\n"
+         "        object->payload = selector + 1;\n"
+         "        /* The call-only relay forwards this full-width INT_ADD result to the reader. */\n"
+         "        payload_relay(object, selector + 1);\n"
+         "    }\n"
+         "}"},
+        {wrapping_affine_caller, graph_for(wrapping_affine_caller.function.key),
+         "void wrapping_affine_actual_caller(Object *object, uint32_t selector) {\n"
+         "    if (object->tag == 1 && selector == UINT32_MAX) {\n"
+         "        object->payload = selector + 1;\n"
+         "        /* The 32-bit call actual wraps: UINT32_MAX + 8 == 7. */\n"
+         "        payload_relay(object, selector + 8);\n"
+         "    }\n"
+         "}"},
+        {subtractive_affine_caller, graph_for(subtractive_affine_caller.function.key),
+         "void subtractive_affine_actual_caller(Object *object, uint32_t selector) {\n"
+         "    if (object->tag == 1 && selector == 8) {\n"
+         "        object->payload = selector + 1;\n"
+         "        payload_relay(object, selector - 1);\n"
+         "    }\n"
+         "}"},
+        {reversed_affine_caller, graph_for(reversed_affine_caller.function.key),
+         "void reversed_affine_actual_caller(Object *object, uint32_t selector) {\n"
+         "    if (object->tag == 1 && selector == 0xfffffffau) {\n"
+         "        object->payload = selector + 1;\n"
+         "        /* This also evaluates to 7 modulo 2^32, but is outside x - constant support. */\n"
+         "        payload_relay(object, 1u - selector);\n"
+         "    }\n"
+         "}"},
     };
     ASSERT_TRUE(std::ranges::all_of(report_functions, [](const auto& function) {
         return static_cast<bool>(function.graph);
@@ -2976,30 +3236,52 @@ TEST(ClassRecoveryTypeCapabilityIntegration, RebasesScalarGuardAcrossCallOnlyRel
     const auto matching_selector_origin = caller_selector_origin(matching_caller);
     const auto changed_selector_origin = caller_selector_origin(changed_caller);
     const auto computed_selector_origin = caller_selector_origin(computed_caller);
+    const auto affine_selector_origin = caller_selector_origin(affine_caller);
+    const auto wrapping_affine_selector_origin = caller_selector_origin(wrapping_affine_caller);
+    const auto subtractive_affine_selector_origin = caller_selector_origin(subtractive_affine_caller);
+    const auto reversed_affine_selector_origin = caller_selector_origin(reversed_affine_caller);
     ASSERT_TRUE(matching_selector_origin)
         << "The matching caller's RDX local entry must be available as a report traversal root.";
     ASSERT_TRUE(changed_selector_origin)
         << "The changed caller's pre-guard RDX local entry must be available as a report traversal root.";
     ASSERT_TRUE(computed_selector_origin)
         << "The computed caller's pre-guard RDX local entry must be available as a report traversal root.";
+    ASSERT_TRUE(affine_selector_origin)
+        << "The affine caller's selector must be available as a report traversal root.";
+    ASSERT_TRUE(wrapping_affine_selector_origin)
+        << "The wrapping caller's selector must be available as a report traversal root.";
+    ASSERT_TRUE(subtractive_affine_selector_origin)
+        << "The subtractive caller's selector must be available as a report traversal root.";
+    ASSERT_TRUE(reversed_affine_selector_origin)
+        << "The reversed-subtraction caller's selector must be available as a report traversal root.";
     const std::vector<GlobalDfgSliceOrigin> selector_traversal_origins{
         {reader.function.key, selector_entry->id, false, reader_graph->graph_version},
         *matching_selector_origin,
         *changed_selector_origin,
         *computed_selector_origin,
+        *affine_selector_origin,
+        *wrapping_affine_selector_origin,
+        *subtractive_affine_selector_origin,
+        *reversed_affine_selector_origin,
     };
     verify_semantic_reports(
         *global_dfg, "ScalarGuardRebasesAcrossCallOnlyRelay",
         "A guarded reader requires both an object discriminator and a scalar ABI selector. One caller passes the "
         "guarded selector unchanged through a call-only relay, another overwrites it, and a third extracts byte one "
-        "and zero-extends it back to the ABI width. Only the exact full-width call-argument route may create a MAY "
-        "field type constraint; the computed route must remain distinct and retain an explicit frontier.",
+        "and zero-extends it back to the ABI width. Exact copy, equality-safe affine +1, 32-bit wrapping +8, and "
+        "same-width selector - 1 routes may create MAY field type constraints. A reversed constant - selector "
+        "expression and partial extraction remain unsupported; the model retains an aggregate frontier for unresolved "
+        "guarded projection. All arithmetic values "
+        "remain computed and carry operation provenance.",
         report_functions, model,
         {"The matching scalar selector is rebased through the caller-to-relay and relay-to-reader argument edges.",
          "The changed actual does not inherit the pre-call selector predicate even though its caller path retains the guard.",
          "SUBPIECE of byte one followed by INT_ZEXT remains in the canonical DFG and does not join the original selector's exact-value group.",
-         "The accepted relation remains MAY type assignability and carries both scalar call-boundary proofs."},
-        {"The changed-selector and computed-selector callers do not receive a projected field-slot type relation."},
+         "Affine actuals are not exact aliases; supported INT_ADD/INT_SUB operations participate only in equality rebasing and are retained as provenance.",
+         "Width-aware modular arithmetic recognizes UINT32_MAX + 8 as selector value 7 at the reader.",
+         "The reversed 1 - selector route is not treated as selector - constant even though this chosen input wraps to 7.",
+         "The accepted relations remain MAY type assignability and carry both scalar call-boundary proofs."},
+        {"The changed-selector and partial-extraction callers do not receive a projected field-slot type relation."},
         {"The fixture does not infer a nominal class identity from the discriminator or the field-slot relation."},
         {}, selector_traversal_origins);
 }

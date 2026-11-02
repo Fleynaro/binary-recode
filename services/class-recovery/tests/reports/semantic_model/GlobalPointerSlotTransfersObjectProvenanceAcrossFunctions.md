@@ -7,8 +7,8 @@ One function stores an object pointer into an absolute global slot; another load
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-pointer-slot-v1` |
-| Model identity | `psm-model-sha256-v24-b5301a72f88438236e9df4131b4902c401a43396359e43229b1fd9e7b7e58e93` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-947bed4946c29fcd17a725cd353be2255bae69d3d4c436311037967cec6383ae` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

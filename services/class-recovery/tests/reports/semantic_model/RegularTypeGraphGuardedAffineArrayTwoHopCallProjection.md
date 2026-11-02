@@ -7,8 +7,8 @@ A caller guards and stores element i, then invokes an unguarded relay with i and
 | Item | Value |
 |---|---|
 | Program identity | `guarded-affine-array-two-hop-v1` |
-| Model identity | `psm-model-sha256-v24-97ed807759176fe1c6ea39478080477b666c565757eca8081d7368a4f5b5f169` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-21c02296f1a95696e8c1708948d337bd464153853e2e4e3bbeb0e8de17741296` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

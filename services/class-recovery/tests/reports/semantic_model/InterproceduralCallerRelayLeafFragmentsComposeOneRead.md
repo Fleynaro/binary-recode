@@ -7,8 +7,8 @@ The caller seeds a dword, the relay replaces byte zero, and the nested leaf repl
 | Item | Value |
 |---|---|
 | Program identity | `caller-relay-leaf-memory-fragments-v1` |
-| Model identity | `psm-model-sha256-v24-5e691fc514f4585ec52e62d04d907a0da8bef9cbe96832eb5eb1df7bd351358c` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-c0538f13e73be7eaa1d32bf31b7675b606f325c034e8faf173e86d3747ff78bc` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

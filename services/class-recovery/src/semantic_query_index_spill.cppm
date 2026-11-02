@@ -121,7 +121,8 @@ export struct SemanticQueryIndexSpillOptions final {
     /// Enables bounded page backing for observed-layout field rows, memberships, packed-bit mappings, array strides,
     /// and value-kind rows. Internal fact views retain lazy row ranges instead of pinning page frames.
     bool page_back_observed_layout_shape_payloads{true};
-    /// Enables bounded page backing for compact object-group headers; flat memberships and origin text remain mapped.
+    /// Enables bounded page backing for compact object-group headers; memberships and origin text have independent
+    /// page policies so callers can tune those payloads separately.
     bool page_back_object_group_rows{true};
     /// Enables bounded page backing for object-group root, field, related-group, and memory-state memberships.
     /// Checked range views stay lazy and copy one selected membership row at a time; this defaults to true.

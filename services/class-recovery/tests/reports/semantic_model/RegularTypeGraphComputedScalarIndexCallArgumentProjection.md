@@ -7,8 +7,8 @@ One helper computes `index + 1` before applying a 0x20-byte PTRADD. The callsite
 | Item | Value |
 |---|---|
 | Program identity | `computed-affine-index-callsite-rebase-v1` |
-| Model identity | `psm-model-sha256-v24-8fda7efad040f9133b56083041f14ee2694a106b07ae3ecbad462c53e553ba27` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-2c9f511879c108d2f6476614b009b0b388f0da7d6e83bdedf644589bd87470ca` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

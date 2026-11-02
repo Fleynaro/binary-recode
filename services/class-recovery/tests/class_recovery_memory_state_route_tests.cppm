@@ -1690,6 +1690,16 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         "class_recovery.store_address_summary_release.interprocedural_writer_function_count");
     const auto store_summary_bytes = store_summary_attribute(
         "class_recovery.store_address_summary_release.estimated_staging_bytes");
+    const auto store_summary_function_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.function_directory_bytes");
+    const auto store_summary_space_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.address_space_directory_bytes");
+    const auto store_summary_range_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.byte_range_directory_bytes");
+    const auto store_summary_flag_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.interprocedural_flag_bytes");
+    const auto store_summary_sort_scratch_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.sort_scratch_peak_bytes");
     const auto store_summary_remaining = store_summary_attribute(
         "class_recovery.store_address_summary_release.remaining_slot_count");
     ASSERT_TRUE(store_summary_spaces);
@@ -1699,6 +1709,11 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     ASSERT_TRUE(store_summary_local_writers);
     ASSERT_TRUE(store_summary_interprocedural_writers);
     ASSERT_TRUE(store_summary_bytes);
+    ASSERT_TRUE(store_summary_function_bytes);
+    ASSERT_TRUE(store_summary_space_bytes);
+    ASSERT_TRUE(store_summary_range_bytes);
+    ASSERT_TRUE(store_summary_flag_bytes);
+    ASSERT_TRUE(store_summary_sort_scratch_bytes);
     ASSERT_TRUE(store_summary_remaining);
     EXPECT_GT(*store_summary_spaces, 0);
     EXPECT_TRUE(*store_summary_ranges > 0 || *store_summary_unknown_spaces > 0 ||
@@ -1708,6 +1723,12 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     EXPECT_EQ(*store_summary_interprocedural_writers, 2)
         << "Only the caller and relay have an interprocedural writer; the leaf writes its own memory directly.";
     EXPECT_GT(*store_summary_bytes, 0);
+    EXPECT_GT(*store_summary_function_bytes, 0);
+    EXPECT_GT(*store_summary_space_bytes, 0);
+    EXPECT_GT(*store_summary_range_bytes, 0);
+    EXPECT_EQ(*store_summary_bytes, *store_summary_function_bytes + *store_summary_space_bytes +
+                                        *store_summary_range_bytes + *store_summary_flag_bytes);
+    EXPECT_GT(*store_summary_sort_scratch_bytes, 0);
     EXPECT_EQ(*store_summary_remaining, 0);
     const auto store_summary_last_consumer = std::ranges::find(
         store_summary_release_span->attributes, "class_recovery.store_address_summary_release.last_consumer",
@@ -1720,7 +1741,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         &telemetry::Field::key);
     ASSERT_NE(store_summary_strategy, store_summary_release_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(store_summary_strategy->value));
-    EXPECT_EQ(std::get<std::string>(store_summary_strategy->value), "swap_after_field_load_scan");
+    EXPECT_EQ(std::get<std::string>(store_summary_strategy->value), "sorted_flat_function_space_ranges");
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Released consumed local STORE address summaries")
@@ -1731,6 +1752,8 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         const auto last_consumer = std::ranges::find(log.fields, "last_consumer", &telemetry::Field::key);
         const auto strategy = std::ranges::find(log.fields, "strategy", &telemetry::Field::key);
         const auto estimate_scope = std::ranges::find(log.fields, "estimate_scope", &telemetry::Field::key);
+        const auto range_bytes = std::ranges::find(log.fields, "byte_range_directory_bytes", &telemetry::Field::key);
+        const auto sort_scratch = std::ranges::find(log.fields, "sort_scratch_peak_bytes", &telemetry::Field::key);
         return spaces != log.fields.end() && std::get_if<std::int64_t>(&spaces->value) != nullptr &&
                *std::get_if<std::int64_t>(&spaces->value) == *store_summary_spaces &&
                estimated != log.fields.end() && std::get_if<std::int64_t>(&estimated->value) != nullptr &&
@@ -1740,10 +1763,14 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                last_consumer != log.fields.end() && std::get_if<std::string>(&last_consumer->value) != nullptr &&
                *std::get_if<std::string>(&last_consumer->value) == "field_memory_source_candidate_filter" &&
                strategy != log.fields.end() && std::get_if<std::string>(&strategy->value) != nullptr &&
-               *std::get_if<std::string>(&strategy->value) == "swap_after_field_load_scan" &&
+               *std::get_if<std::string>(&strategy->value) == "sorted_flat_function_space_ranges" &&
+               range_bytes != log.fields.end() && std::get_if<std::int64_t>(&range_bytes->value) != nullptr &&
+               *std::get_if<std::int64_t>(&range_bytes->value) == *store_summary_range_bytes &&
+               sort_scratch != log.fields.end() && std::get_if<std::int64_t>(&sort_scratch->value) != nullptr &&
+               *std::get_if<std::int64_t>(&sort_scratch->value) == *store_summary_sort_scratch_bytes &&
                estimate_scope != log.fields.end() && std::get_if<std::string>(&estimate_scope->value) != nullptr &&
                *std::get_if<std::string>(&estimate_scope->value) ==
-                   "vector_and_hash_buckets_plus_key_payload_and_map_values_excludes_tree_nodes_and_allocator_overhead";
+                   "flat_vector_capacities_and_interprocedural_boolean_bits_excludes_allocator_metadata_and_shared_space_pool";
     })) << "The lifecycle log must mirror the span after all local STORE summary rows are released.";
     const auto callsite_candidates = read_lookup_count(
         "class_recovery.memory_state.call_site_lookup.candidate_count");

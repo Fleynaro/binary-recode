@@ -138,11 +138,14 @@ not themselves the semantic evidence or the authority for a recovered type.
   wrappers can be reduced to their source, and a relay expression such as `zext(index) + 1` composes into the
   caller's scalar formal, checked byte stride, and field displacement. Missing bindings or signed overflow remain
   explicit frontiers; aggregate span/log counters report expansions and overflow cases.
-  Rule set v45 also lets scalar guard normalization recognize an existing exact-value group after exact call
-  substitutions reach a local value. The value width must be known and equal to the predicate operand width;
-  constants keep their canonical constant identity. Computed dependencies, slices, extensions, and unknown-width
-  values do not gain identity through this rule. Snapshots from v44 and older retain their historical compatibility
-  interpretation, while new models and reports identify the v45 guard semantics.
+  Rule set v45 lets scalar guard normalization recognize an existing exact-value group after exact call substitutions
+  reach a local value. Rule set v46 additionally normalizes only same-width `INT_ADD`/`INT_SUB` chains with one
+  constant operand when comparing an equality/inequality guard against an ordinary bit-vector constant. The bounded
+  chain is interpreted modulo its exact P-code width; each computed operation and source occurrence is retained as
+  MAY-relation provenance, and arithmetic results never join an exact-value group. Comparisons with masks, order
+  predicates, width-changing conversions, mapped-address constants, ambiguous inputs, cycles, and over-budget chains
+  remain opaque. Snapshots from v45 and older retain their historical compatibility interpretation, while new models
+  and reports identify the v46 guard semantics.
   `find_node_views` uses the same separation when reconstructing a caller-to-callee invocation route: when the route
   reaches an already indexed caller object root, incoming `address_expression` and `computed_dependency` relations
   tagged as address calculations explain how the pointer was formed, but are not competing pointer aliases. The route
@@ -170,12 +173,16 @@ not themselves the semantic evidence or the authority for a recovered type.
    summary bit-vectors, and drained work deque before field-source alternatives accumulate. Its span/log record function
    and edge counts, the last consumer, a scoped vector/bit capacity estimate, and zero remaining slots; deque blocks and
    allocator metadata are excluded.
-- The nested per-function local STORE address summaries are released after the field LOAD candidate scan. That scan
-  uses their exact normalized space/base/range data to skip reads proven disjoint from local writes; later stages consume
-  the already-materialized memory-state model rows. The per-function interprocedural-writer count is captured before
-  its final bit-vector is released. `class_recovery.release_consumed_store_address_summaries` reports range/map rows,
-  store-function counts, a scoped bucket/key/value estimate, and zero remaining slots; map/tree-node allocator overhead
-  is excluded.
+- Local STORE address summaries use three deterministic flat directories: one function row, contiguous address-space
+  rows, and a shared sorted byte-range array. Sorting borrows immutable memory-access rows and retains scratch only for
+  the largest function processed so far. A range slice is materialized only when every scoped STORE in that address
+  space has one exact symbolic base and known byte coordinates; unknown addresses and multiple bases stay conservative
+  and do not leave unusable range capacity behind. After the field LOAD candidate scan, the directories are released;
+  later stages consume the already-materialized memory-state model rows. The per-function interprocedural-writer count
+  is captured before its final bit-vector is released. `class_recovery.release_consumed_store_address_summaries`
+  reports exact flat-vector capacity by directory, the one-function sort-scratch high-water mark, store/base/range
+  counts, the last consumer, and zero remaining slots. The estimate excludes allocator metadata and the shared
+  address-space pool.
 - The sparse per-function map that rebases ABI-preserved stack-pointer call effects remains available to address
   resolution, invocation binding, and pointer-adjustment candidate discovery. Immediately after the latter's final
   lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` resets only allocated map owners and reports
@@ -613,10 +620,9 @@ not themselves the semantic evidence or the authority for a recovered type.
 - Exact instruction-byte coverage stays in the source manifest after Global DFG leases are released, but its variable
   ranges no longer live as one nested vector per function. The builder appends one compact range segment per function;
   fixed rows retain absolute/module-relative coordinates and a shared byte arena retains address-space labels and
-  digests. The snapshot codec still writes and reads the established per-function JSON/CBOR array, and query-index
-  spill pages the function-membership and exact-range rows by default while leaving the shared text arena in the
-  primary mapping, preserving the source-range view's stable string lifetime. This compacts the range payload only;
-  the function-manifest vector and other per-function strings remain resident.
+  digests. The snapshot codec still writes and reads the established per-function JSON/CBOR array. Query-index spill
+  pages the function-membership rows, exact-range rows, and shared text arena by default, so source-range views copy
+  only their selected strings across page eviction. Function manifests use their own default-on row-and-text policy.
 - Paged inventory entries are compacted as they arrive into exact fixed identity/revision rows, one shared entity-text
   arena, and an interned address-space dictionary. Graph acquisition reconstructs a temporary `FunctionKey` from one
   row at a time; the full source descriptor vector is never retained beside `FunctionWork`. Final source-revision
@@ -656,8 +662,10 @@ not themselves the semantic evidence or the authority for a recovered type.
   proof-bundle rows, proof occurrence handles, and relation guard/hypothesis/environment text now share the bounded
   fact-page cache with their fixed rows. JSON snapshots and owning query pages retain
   their existing shape. OS page residency is not
-  a hard RSS guarantee; variable object projections, manifests, and some nested proof payloads remain
-  resident. By default, the `page_back_type_evidence`, `page_back_use_observations`, `page_back_pending_dependencies`,
+  a hard RSS guarantee. Every corpus-sized authoritative fact, context, proof, provenance, manifest, layout, and
+  object-membership row family is page-backed by default. The separate source-image manifest is bounded to 4,096
+  modules and 256 bytes per module/address-space identity; scalar generation metadata stays directly owned. By default,
+  the `page_back_type_evidence`, `page_back_use_observations`, `page_back_pending_dependencies`,
   `page_back_points_to_facts`, `page_back_value_relation_indexes`, `page_back_escape_facts`, `page_back_field_observations`, and
   `page_back_relation_facts`, `page_back_node_identities`, `page_back_memory_state_facts`,
   `page_back_context_rows`, `page_back_machine_data_read_rows`, `page_back_source_body_ranges`,
@@ -715,10 +723,11 @@ not themselves the semantic evidence or the authority for a recovered type.
   not allocate a range-sized copy or pin cache frames. The JSON and compact snapshot representations remain unchanged.
   A miss can reclaim unpinned LRU frames
   across live providers through a rotating provider scan; page leases prevent eviction while bytes are in use. The
-  policy covers twenty-three fixed-layout or byte-arena families, including value-relation indexes, field-observation,
-  relation, context, machine-image read, node-identity, and symbolic implicit-entry-port records, while other
-  fact/context/proof tables and variable object projections still use contiguous mapping; it is not a whole-model RSS
-  bound.
+  all corpus-sized fixed-row and byte-arena families in `ProgramSemanticModel` have default-on page policies, including
+  value-relation indexes, field observations, relation proofs, contexts, machine-image reads, node identities, source
+  ranges, manifests, object groups/layouts, and symbolic implicit-entry ports. Their shared frame cache bounds payload
+  residency; this is not a whole-model RSS bound because allocator metadata, bounded root metadata, and operating-system
+  file-cache residency are outside that payload cap.
   Page size, cache capacity, evictions, and read failures are
   available through typed row statistics and aggregate spill telemetry. Digest-only static-image read observations
   use `SemanticMachineDataReadFactTable`; fixed descriptors and address-space/digest text use the bounded page cache
@@ -761,9 +770,10 @@ not themselves the semantic evidence or the authority for a recovered type.
   lookup and canonical row handoff, avoiding copied owning contract strings and map/set tree nodes. The no-write
   directory is released after row insertion, while lifetime ordinals remain until per-operation epoch assignment has
   made its final exact-target lookup. Both release points report their retained/released capacity and last consumer.
-  The observed-layout flat slots, memberships, packed mappings, strides, and type kinds remain mapped so returned
-  spans and strings keep stable storage;
-  broader whole-model residency gates remain open.
+  Observed-layout headers and all flat slot, membership, packed-bit, stride, and value-kind payloads use the shared page
+  cache by default. Lazy range views retain descriptors instead of page leases, so returned ranges remain safe across
+  eviction; compatibility materialization is explicit at owning API boundaries. Broader whole-build residency and
+  large-baseline measurements remain separate gates.
   `SemanticGlobalStorageIdentityTable` stores stable static-range identities in fixed rows, interns address-space and
   module labels, and keeps digest/collision text plus accessed-operation occurrence handles in flat arenas. The text
   arena is page-backed with the other identity segments by default; returned page-backed views copy only their selected

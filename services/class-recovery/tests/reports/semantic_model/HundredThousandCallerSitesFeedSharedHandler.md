@@ -7,8 +7,8 @@ One static handler forwards its RCX input unchanged to RAX. One thousand distinc
 | Item | Value |
 |---|---|
 | Program identity | `scale-hundred-thousand-callsite-fanin-v1` |
-| Model identity | `psm-model-sha256-v24-9b3723650afe57876f8dd45cd0879c45bea6411567819273ab3548ffda36b65b` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-34d9f292d2567d18656a1147534dce1e96c49f6a8eddd2120414bec3ad61aa29` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

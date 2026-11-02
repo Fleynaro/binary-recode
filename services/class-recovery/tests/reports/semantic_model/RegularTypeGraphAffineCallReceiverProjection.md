@@ -7,8 +7,8 @@ The caller selects an element using `base + index * 0x20`, copies that computed 
 | Item | Value |
 |---|---|
 | Program identity | `affine-call-receiver-v1` |
-| Model identity | `psm-model-sha256-v24-526992a22d160ef31e2f55a40e4f1c3b1ff1203c101ae5d169ddc1d24d4f1fa3` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-9140663511b2a8907131231bfdf3feb381e32150ad61643294dc3c64d9f2ac80` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

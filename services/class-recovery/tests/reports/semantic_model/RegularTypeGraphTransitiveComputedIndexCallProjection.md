@@ -7,8 +7,8 @@ A relay widens its 16-bit index and computes `index + 1` before calling a leaf t
 | Item | Value |
 |---|---|
 | Program identity | `transitive-computed-index-call-projection-v1` |
-| Model identity | `psm-model-sha256-v24-e624d2d7b1bbdc87b1a628c177797c9920c645c2a74bb17abd8324127cc5e5f5` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-feb434043f47522038f8fdbc1bd19f5246c8cad017d96d5b4028abba73f0ddb6` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

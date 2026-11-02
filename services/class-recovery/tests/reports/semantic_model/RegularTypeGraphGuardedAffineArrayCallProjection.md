@@ -7,8 +7,8 @@ The caller guards and writes element i, then invokes one helper with i and anoth
 | Item | Value |
 |---|---|
 | Program identity | `guarded-affine-array-call-projection-v1` |
-| Model identity | `psm-model-sha256-v24-bcc7c7b14096729e7e467621f5c689e03f983a5ded42884423d3fb4c5103563f` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-15550d46dd804b7a2c7b33e08c074d7f0b7d48279bbca67cda0f4b1bf7602d32` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

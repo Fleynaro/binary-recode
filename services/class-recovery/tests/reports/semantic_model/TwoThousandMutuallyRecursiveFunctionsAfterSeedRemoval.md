@@ -7,8 +7,8 @@ The only external caller is removed and the model is rebuilt. The sampled report
 | Item | Value |
 |---|---|
 | Program identity | `scale-l5-recursive-support-v1` |
-| Model identity | `psm-model-sha256-v24-2a40e5e714aa0b3181af8302c39d04957604b4790f22323c6062c31d654e2918` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-7801476d068748de137df97df5143ac78c3e0e1245628a21b84caecf000a4e27` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

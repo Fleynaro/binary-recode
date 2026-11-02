@@ -7,8 +7,8 @@ A one-hundred-hop exact pointer-value chain reaches a four-byte leaf observation
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-transfer-depth-100-complete-v1` |
-| Model identity | `psm-model-sha256-v24-3b3a684efbab6599a57ebcec90c770028ae46b6d671a8b53d9bedb9f5621ce2f` |
-| Rule set | `program-semantic-model.rules.v45` |
+| Model identity | `psm-model-sha256-v24-4dfa6bf558135d7aaa67c0fb670eed90fee1a49364af9bb2cd116e20cbc724f2` |
+| Rule set | `program-semantic-model.rules.v46` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
