@@ -1,5 +1,6 @@
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 
 add_library(recode_class_recovery STATIC)
 add_library(ReCode::ClassRecovery ALIAS recode_class_recovery)
@@ -36,6 +37,8 @@ target_link_libraries(recode_class_recovery PUBLIC
     ReCode::RuntimeTelemetry
     nlohmann_json::nlohmann_json
     unofficial::sqlite3::sqlite3
+    PRIVATE
+    ZLIB::ZLIB
 )
 
 if(BUILD_TESTING)

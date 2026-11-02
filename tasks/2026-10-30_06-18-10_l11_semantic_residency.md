@@ -432,3 +432,397 @@ The continuation from VTune inspection to the final density VERIFY took about 39
 #### Final Outcome
 
 The sampler now has a stable baseline, and the six key sequential build spans close at their true boundaries. The latest 10k density VERIFY passes with complete model counts and exact source reload, and its generated artifact contains corrected stage timings. This is instrumentation and test-harness correctness, not proof that 200k fits the memory budget. L11 and the overall Program Semantic Model objective remain active pending a successful 200,000-function representative-density run with complete semantic queries, cold source reload, and paired report verification.
+
+### Post-checkpoint L11 storage-footprint audit
+
+#### Execution Timeline
+
+- 2026-10-30 16:55 UTC: Confirmed commit `c5d4123c` is the clean worktree baseline and re-read the current L11 implementation, prior guarded-run evidence, and the 10k density artifact.
+- 2026-10-30 16:55 UTC: Measured 27.15 GiB available commit, 10.96 GiB available physical RAM, and 10.58 GiB free on C:. An unrelated CMake/Ninja build is active in `C:\RE\wt\gta5-migration-10min\re`; it is left untouched.
+- 2026-10-30 16:55 UTC: Verified L11 currently requires 24 GiB available commit plus 20 GiB temporary-volume space. The prior 200k attempt published all DFG graphs, then safely canceled during semantic construction after 586.179 seconds at 3.49 MiB below its commit floor. This is not a passing L11 run.
+
+#### Implementation Details
+
+The class-recovery query spill currently writes page-backed semantic rows as uncompressed fixed pages. The 10k density sample projects roughly 0.8 GB of backed fixed-table and early identity payload, while the L11 test reserves a 16 GiB logical spill budget and requires 20 GiB free space. Because the available temp volume has only 10.58 GiB, repeating L11 now would deterministically skip at preflight. The next implementation step is to add transparent lossless compression to the ephemeral page-store writer with raw-page fallback, retain the existing logical byte limits and bounded page-cache contract, and report logical/stored page bytes. Validate this through page-store round-trip/eviction tests and a refreshed 10k density run before deciding whether the dense-tier disk preflight can be safely recalibrated. The 24 GiB system-commit guard remains unchanged.
+
+#### Problems and Resolutions
+
+The current host cannot run the dense tier because its temporary volume is below the existing 20 GiB preflight; a previous run also reached the unchanged 24 GiB commit floor during semantic construction. No resource guard is being weakened and no unrelated user build is being stopped. The raw semantic page store is the inspected optimization target; compression savings and any resulting resource-policy adjustment are not yet measured.
+
+#### Validation
+
+- `git status --short` and `git log -1 --format="%h %s"`: clean baseline at `c5d4123c` before this follow-up.
+- Read current plan L11 table, dense fixture guards, page-store writer/reader, and 10k performance report.
+- No tests or builds were run during this audit-only checkpoint.
+
+#### Performance and Process Reflection
+
+This checkpoint took about 2 minutes wall-clock. Source/plan inspection and resource sampling took under 2 minutes; no build or test was launched. The shortest useful next validation is the isolated query-index spill suite, followed by the 10k density VERIFY only after the page-store change compiles. A full dense run remains deferred until measured storage and system headroom meet its unchanged safeguards.
+
+#### Final Outcome
+
+L11 remains open. The new worktree baseline is clean at `c5d4123c`; the immediate actionable gap is uncompressed temporary semantic-page storage, and the current resource measurements explain why another dense retry would skip or cancel. No unrelated worktree or process was modified.
+
+### Compressed semantic fact-page spill follow-up
+
+#### Execution Timeline
+
+- 2026-10-30 17:10 UTC (approximate): Resumed from the committed `c5d4123c` baseline and inspected the active staged worktree. The current edits were an incomplete zlib extent writer: the writer accepted arbitrary offsets, but the reader and directory still used the old sequential-block layout.
+- 2026-10-30 17:10-17:14 UTC (approximate): Replaced block-index reads with checked logical-to-physical extent lookup. Extents are sorted and validated at seal; sparse logical gaps remain zero-filled; compression and decompression scratch are each bounded to one 64 KiB extent. Added a physical-payload check against the reserved logical spill budget and renamed telemetry counters to `compressed_extent_count` / `raw_extent_count`.
+- 2026-10-30 17:14-17:18 UTC (approximate): The first focused VERIFY compiled successfully and ran 17 query-index spill tests. Sixteen passed; `PublicQueriesAndSnapshotReloadRemainStorageIndependent` exposed that early occurrence-identity spill forcibly disabled page backing, contradicting the small-fixture storage-equivalence expectation.
+- 2026-10-30 17:18-17:22 UTC (approximate): Temporarily honored paging unconditionally. The 17-test spill suite passed, but the first 10k density run then failed its intentional contiguous-mapping assertion after 354.68 seconds. The page cache also added avoidable work to the lookup-heavy build.
+- 2026-10-30 17:22-17:31 UTC (approximate): Added a size-bounded early-identity policy: payloads up to 1 MiB honor configured page backing; larger lookup-hot directories use contiguous file mappings, with the choice and reason exposed in the spill span. Updated service/source documentation.
+- 2026-10-30 17:31-17:40 UTC (approximate): The 10k density VERIFY passed in 135.24 seconds. Added fact-page compression totals to the performance artifact and required the representative fixture to prove that physical bytes are below logical bytes. Its first retry failed after 119.19 seconds because the stress span allowlist had not yet retained the new page-copy span.
+- 2026-10-30 17:40-17:46 UTC (approximate): Added only the aggregate fact-page-copy span to the bounded allowlist. The final 10k VERIFY passed in 134.13 seconds and reported 361,765,936 logical spill bytes, 68,591,319 physical bytes, 293,174,617 bytes saved, 5,543 compressed extents, zero raw extents, and a 194,208-byte directory. The post-run sample was 20.21 GiB available commit and 5.92 GiB available physical RAM, below the unchanged L11 system-commit floor.
+
+#### Implementation Details
+
+[semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm) now writes independently compressed, at-most-64-KiB extents and a bounded logical-to-physical directory. The reader finds all extents intersecting a requested logical page, checks raw/compressed lengths, inflates only bounded payloads, and copies exact intersections; unpopulated ranges preserve the zero-filled logical-file behavior. The writer retains raw bytes when zlib would expand an extent, rejects directory overlap/out-of-range encodings before publication, and prevents accumulated physical bytes from exceeding the existing logical spill reservation. Spill spans record logical and physical payload bytes, saved bytes, compressed/raw extent counts, and directory-capacity bytes. `services/class-recovery/CMakeLists.txt` links the existing zlib package through CMake.
+
+[class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) preserves the lookup-hot early-spill path for large identity directories while allowing page-backed early spill for directories through 1 MiB. The 10k scale fixture still receives its contiguous mapping; the small storage-equivalence fixture exercises one-page identity storage. The span records `page_backed`, `contiguous_mapping`, and `contiguous_for_lookup_cost`. The density performance artifact now aggregates the page-file-copy span and asserts measured compression savings.
+
+#### Problems and Resolutions
+
+The incomplete first attempt combined independently written extents with a loader that still expected a dense sequential directory. Sorted-range lookup resolved the serializer's non-monotonic logical writes. A temporary unconditional identity-paging fix made the small storage-equivalence test pass but exposed the 10k test's deliberate contiguous-mapping requirement and took 354.68 seconds before reaching that assertion. Replacing it with a documented 1 MiB size-bounded threshold restored the large lookup path while retaining small page-backed coverage. The first compression-artifact assertion also revealed that the fixture's explicit span allowlist excluded the page-copy span; adding that one aggregate span fixed capture without enabling per-query records. The final 10k VERIFY measured the compression savings. Available commit remains below 24 GiB and the previously sampled temporary volume is below the 20 GiB L11 disk preflight, so the dense 200k gate was not retried.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.* --snapshot-mode=VERIFY`: run twice. The first compiled successfully and passed 16/17 matching tests; the second passed both CTest targets and all 17 matching spill GoogleTests after small identity directories honored paging. Approximate whole-command durations were 205 and 234 seconds, mostly dependent C++ module rebuilds.
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity --snapshot-mode=VERIFY`: run four times. First failed after 354.68 seconds on the intentional large-identity contiguous-mapping assertion under temporary unconditional paging. After the 1 MiB threshold, the test passed in 135.24 seconds. The first metrics-collection retry failed after 119.19 seconds because the named page-copy span was omitted from the bounded capture allowlist. After adding that span, the final VERIFY passed both CTest targets; the 10k case took 134.13 seconds and generated the storage metrics above.
+- Direct `build/services/class-recovery/tests/class_recovery_tests.exe --gtest_filter=ClassRecoveryQueryIndexSpillTest.*`: passed all 17 matching spill tests in 0.298 seconds after the size-bounded page policy was compiled.
+- `git -c core.whitespace=cr-at-eol diff --check`: run twice; both passed. Output contains only the repository's expected LF-to-CRLF working-copy notices. The current vcpkg manifest already lists `zlib`, and the CMake target configures/builds with `find_package(ZLIB REQUIRED)`.
+- Latest density artifact: 10,000 functions, 500,000 Low P-code operations, 1,030,000 occurrences, 1,040,000 relations, zero frontiers, 105,084 ms semantic build, and 113 ms for model queries/source reload. Its 361,765,936 logical fact-page bytes occupy 68,591,319 physical bytes (81.0% saved); it records 5,543 compressed extents and 194,208 directory-capacity bytes.
+- Snapshot VERIFY regenerated and verified the paired [semantic model report](../build/test-reports/class_recovery/semantic_model/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md), [raw Global DFG report](../build/test-reports/class_recovery/global_dfg/control_flow/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md), and [density performance artifact](../build/test-reports/class_recovery/performance/TenThousandFunctionInventoryRepresentativeDensity.performance.md).
+- Latest resource sample: 18.62 GiB available commit and 5.80 GiB free physical RAM; C: has 6.44 GiB free. This does not meet the unchanged 24 GiB commit or 20 GiB temporary-volume L11 preflights. No 200k test was run.
+
+#### Performance and Process Reflection
+
+This continuation took about 36 minutes wall-clock (17:10-17:46 UTC, approximate). About 22 minutes were spent in build/test commands, including two dependent-module rebuilds and four density attempts; the final two density passes together took about 4.5 minutes. The remaining time covered source inspection, implementation, report/documentation updates, and analysis. Four 10k runs were necessary to validate the large-identity storage policy and then expose/repair the bounded span-capture omission; the spill suite ran twice plus one direct repeat. A future iteration should inspect scale-fixture storage assertions and span allowlists before changing a hot storage policy, then add metrics capture before the first long performance run. The full 200k gate remains resource-gated. No processes, other worktrees, or unrelated staged files were changed.
+
+#### Final Outcome
+
+The independent zlib extent store compiles, passes all focused spill tests, and reduces the measured 10k fixture's fact-page payload by 81.0% while retaining exact query/reload results and paired reports. The 200,000-function / 10-million-operation L11 test, full L11 report/scale review, and overall Program Semantic Model completion remain open.
+
+### S1.4 returned-child pointer integration and report traversal
+
+#### Task Statement
+
+Complete the planned interprocedural returned-pointer coverage in `global-isolated-dfg`. Include an unconditional getter
+that returns a pointer loaded from the parent object's `+0` slot, plus a conditional getter returning either the parent
+or that child pointer. Each caller reads a payload at `+8` from the returned RAX value. Assert return resolution,
+branch guards, field offsets, object separation, and traversal in both directions. Generate paired semantic-model and
+raw Global DFG Markdown reports, and verify their Mermaid diagrams and snapshot stability.
+
+#### Execution Timeline
+
+- 2026-11-01 (continuation; exact turn start was not captured): resumed the S1.4 work in the dedicated `global-isolated-dfg`
+  worktree, checked the already-running focused build, and completed the conditional-return version successfully.
+- 2026-11-01: inspected both generated reports and added a third traversal origin at the caller's RAX call-effect so
+  the backward diagram displays both guarded return sources, not only the child LOAD's forward route.
+- 2026-11-01: added value-to-guard assertions and the test README entry. The first assertion run exposed only a mismatch
+  in rendered constant spelling (`0x0` versus the resolver's `const:0:8`); corrected the expected guard fragments.
+- 2026-11-01: final focused VERIFY passed. Installed the pinned report-parser dependencies and parsed all 5,894
+  Mermaid diagrams across 825 reports. During this review, a fresh resource sample rose above the existing L11 floors,
+  so two guarded opt-in L11 attempts were made; both safely skipped at the system-commit floor, as recorded below.
+
+#### Implementation Details
+
+`class_recovery_tests.cppm` now contains two paired helper fixtures: `child_pointer_return_callee`/caller and
+`conditional_child_pointer_return_callee`/caller. The first maps an 8-byte pointer LOAD at parent-relative `+0` through
+RAX and reads the returned pointee at `+8`. The conditional callee uses `RDX != 0` to select between returning the
+loaded child pointer and returning its incoming RCX receiver. The test checks the exact resolved alternatives and
+their respective `RDX == 0`/`RDX != 0` guards; it also checks that the `+0` and `+8` observations stay in separate
+object groups and that no SameObject relation equates parent and child.
+
+The paired artifacts are [S1.4 semantic model](../services/class-recovery/tests/reports/semantic_model/S1_4ReturnedChildPointerRemainsDistinct.md)
+and [S1.4 raw Global DFG](../services/class-recovery/tests/reports/global_dfg/memory/S1_4ReturnedChildPointerRemainsDistinct.md).
+The raw report has three traversal origins. Its third origin is the conditional caller's RAX call effect: backward
+value-flow shows the two distinct return values and guards; forward value-flow follows the computed `RAX + 8` address
+to the payload LOAD. The backward diagram honestly remains partial at the implicit caller-value frontier, while the
+direct `resolve_call_output` query is complete. The README links these reports and explains that frontier.
+
+#### Problems and Resolutions
+
+The first compile after adding the fixture captured `graph` in a non-capturing helper lambda and failed with MSVC
+C3493; the lambda now captures the graph by reference. A later test assertion initially expected `0x0:8`, while the
+resolver's stable guard rendering is `const:0:8`; the expected substrings were corrected, and the final VERIFY passed.
+The reports also revealed that a child-value origin alone did not draw the conditional self-return alternative, even
+though the resolver test covered it. Starting a report traversal at the call-effect value fixed the visualization and
+made both alternatives visible.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryInterproceduralIntegration.KeepsReturnedChildPointerSeparateFromItsParentObject --snapshot-mode=REWRITE`:
+  passed after adding the third traversal origin; both CTest targets passed and the paired report snapshots were
+  rewritten.
+- The matching `--snapshot-mode=VERIFY` command passed after fixing guard spelling; both CTest targets passed, and
+  the selected S1.4 GoogleTest case passed with snapshot verification.
+- One intermediate VERIFY failed only on the newly added expected guard spelling; the loader-identity CTest passed.
+  The test was corrected from `0x0:8` to `const:0:8` and rerun successfully.
+- `npm ci --no-audit --no-fund` completed in 32 seconds. The pinned validator command in
+  `services/class-recovery/tests/mermaid_validation` parsed **5,894 Mermaid blocks across 825 Markdown reports**,
+  including the new S1.4 report; elapsed time was about 44 seconds.
+- `git diff --check` passed twice; only the repository's expected LF-to-CRLF working-copy notices were emitted.
+- The additional guarded L11 attempts are detailed in the following section; CTest's exit code 0 must not be read as
+  a completed L11 pass because GoogleTest reported the selected disabled test as skipped.
+
+#### Performance and Process Reflection
+
+The S1.4 continuation took about 10 minutes wall-clock by accumulated command wait times; the resumed turn's exact start
+timestamp was not recorded. Approximately 7 minutes were spent in five focused C++ build/test invocations (including
+two broad incremental C++ module rebuilds), 32 seconds installing the pinned Mermaid dependencies, and 44 seconds
+parsing reports; the remaining time covered source/report inspection and small code/documentation edits. The focused
+test ran through both registered CTest targets each time; one intermediate VERIFY was intentionally retained in this
+record because it caught a test expectation error. Full default class-recovery suites were not repeated for the
+test-only scenario; the focused gtest, stable report VERIFY, paired artifact inspection, and full report-parser run
+cover the changed behavior and visual output. Builds repeatedly rescanned C++ module dependencies after changing the
+aggregate test module; future fixture edits should be batched before the first snapshot build to avoid duplicate
+rebuilds.
+
+#### Final Outcome
+
+S1.4 unconditional and conditional RAX pointer returns now have focused semantic assertions and paired reports. The
+report traversals show both guarded return alternatives and the caller continuation; Mermaid parsing and focused
+snapshot VERIFY pass. This does not complete the overall Program Semantic Model objective. In particular, the opt-in
+200,000-function/10-million-operation L11 gate and full requirement-by-requirement plan audit remain outstanding.
+
+### L11 dense-tier guarded attempts (2026-11-01)
+
+#### Task Statement
+
+Run the plan's opt-in 200,000-function, 10-million-operation representative-density test and inspect its complete
+semantic/raw reports and memory artifact. Preserve the existing 24 GiB available-commit floor and 20 GiB temporary
+disk floor; do not lower either safety threshold to obtain a passing result.
+
+#### Execution Timeline
+
+- 2026-11-01: a pre-build sample showed 30,888,284,160 bytes of available commit and 65,248,382,976 bytes of free
+  temporary-volume space. The opt-in REWRITE build compiled the focused executable and launched the test with
+  `GTEST_ALSO_RUN_DISABLED_TESTS=1`.
+- First attempt: the selected GoogleTest case ran for 601.993 seconds, then safely skipped during semantic inventory
+  after 166,723 of 200,000 functions (33,277 remaining). Its last commit sample was 25,755,865,088 bytes, 13,938,688
+  bytes below the 24 GiB threshold. It had handed off 8,336,150 of 10,000,000 operations.
+- After cleanup, available commit rose to 29,771,186,176 bytes. The same already-built REWRITE executable was run
+  directly, as the test README documents, to avoid another C++ rebuild.
+- Second attempt: the selected GoogleTest case ran for 880.212 seconds, then safely skipped during node scan. Its last
+  commit sample was 25,733,828,608 bytes, 35,975,168 bytes below the threshold. The test recorded 4,346,388,480 bytes
+  of private-memory delta and 3,728,803,984 bytes of working-set delta; the cancellation happened before its progress
+  counters were available.
+- Post-run sample: 30,693,687,296 bytes of available commit and 63,727,845,376 bytes of free temporary-volume space.
+  This is close to the prior attempt's effective starting headroom and does not justify another identical 15-minute
+  retry while the same safety-floor behavior is expected.
+
+#### Implementation Details
+
+No source, test guard, or threshold was changed during either L11 attempt. The stress fixture keeps its 16 GiB
+semantic spill allowance, 20 GiB temporary-volume preflight, 24 GiB system-commit floor, bounded graph publication,
+and in-build cancellation callback. These guards prevented the runs from crossing into an uncontrolled memory-heavy
+phase. The worktree temporary body-store directories were removed by the fixture's RAII cleanup.
+
+#### Problems and Resolutions
+
+The first CTest command returned exit code 0, but this was **not** a successful dense-tier test: CTest reports a
+GoogleTest `SKIPPED` case as a passed CTest executable. Its log explicitly records the 166,723-function stop point.
+The second direct invocation confirmed the same underlying system-commit limitation at an earlier semantic scan
+stage. No L11 density report or new L11 performance artifact was generated by either skipped attempt; the existing
+`TwoHundredThousandFunctionInventory.performance.md` belongs to the separate per-call-context scenario and is not
+evidence for the dense 10-million-operation run. The system-memory sample is influenced by concurrent user/background
+processes; none were terminated or modified.
+
+#### Validation
+
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity --snapshot-mode=REWRITE`, with `GTEST_ALSO_RUN_DISABLED_TESTS=1`: build succeeded; loader-identity CTest passed; the `class_recovery_tests` CTest executable returned success because the selected GoogleTest case was **skipped**, not passed. Full log: [LastTest.log](../build/Testing/Temporary/LastTest.log).
+- `build/services/class-recovery/tests/class_recovery_tests.exe --gtest_also_run_disabled_tests --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity`:
+  exit code 0 with one GoogleTest case **skipped** after 880.212 seconds; no L11 completion/report assertions ran.
+- The unchanged test guard reports a required 25,769,803,776 bytes of available commit. Both final samples were slightly below this floor, so neither run was reported as an L11 pass.
+- No dense-L11 semantic/raw report or performance artifact exists from these attempts. The existing report-parser run remains valid for the then-current 5,894 diagrams across 825 Markdown reports; no L11 Mermaid blocks were emitted.
+- `git status --short` showed only the pre-existing PSM edits, S1.4 source/docs, and the paired S1.4 reports. `git diff --check` passed with only line-ending notices.
+
+#### Performance and Process Reflection
+
+The two guarded test executions consumed 1,482.205 seconds (24 minutes 42 seconds) of test runtime, excluding the first
+REWRITE build; the second reused the existing executable and required no rebuild. Both attempts were useful to confirm
+the safety callback and identify the exact stop stage, but the first produced detailed partial counts while the second
+used more time and stopped before counters were captured. Repeating at the same available-commit level would add cost
+without a defensible expectation of completion. The next dense run should follow a materially larger available-commit
+sample and continue to use the same guards; any memory-reduction change should first be measured on a focused scale
+fixture. No unrelated build or user process was stopped.
+
+#### Final Outcome
+
+L11 remains incomplete. The 200,000-function inventory, full 10-million-operation model, semantic/raw L11 reports,
+and performance artifact have not been produced. The lower-tier 10k VERIFY remains valid, but it cannot substitute
+for the required dense gate. The overall Program Semantic Model goal and its requirement-by-requirement audit remain
+active.
+
+### L11 guarded retry and plan-gate re-audit (2026-11-02)
+
+#### Task Statement
+
+Continue the full Program Semantic Model objective in the `global-isolated-dfg` worktree. Audit the live design-plan
+gates against their current checkboxes, preserve the system-commit and temporary-disk safeguards, and use a materially
+larger measured memory margin to retry the required 200,000-function/10-million-operation L11 density case. A run is
+complete only if the test reaches its complete semantic model, queries, exact source reload, and paired report gates;
+a guard-triggered GoogleTest skip is not a pass.
+
+#### Execution Timeline
+
+- 2026-11-02 01:39 UTC: confirmed the active worktree is `global-isolated-dfg`, HEAD is `c5d4123c`, and the prior
+  S1.4, compressed spill, and L11 diagnostic edits remain uncommitted in this worktree.
+- 2026-11-02 01:39 UTC: checked the milestone checklist. P2 explicitly leaves bounded whole-build residency and
+  several cold-query/scoped-spill paths open; P4, P5, P8, P10, P11 and P12 also retain unchecked required work.
+- 2026-11-02 01:39 UTC: sampled 33,957,113,856 bytes available system commit and 70,740,312,064 bytes free on the
+  temporary volume. The existing L11 thresholds remain 25,769,803,776 bytes available commit and 21,474,836,480
+  bytes temporary-volume space. This is about 3.1 GB more startup commit than the preceding guarded attempts.
+- 2026-11-02 01:41 UTC: started a direct invocation of the already-built REWRITE test executable with its disabled-test
+  flag and exact L11 filter; no additional build or snapshot-mode changes were needed.
+- 2026-11-02 01:52 UTC: the invocation exited after 698.269 seconds with GoogleTest `SKIPPED`. The unchanged safety
+  callback cancelled during node scan after the last available-commit sample fell to 25,297,637,376 bytes. The model
+  phase reported a 10,793,443,328-byte private-memory delta and an 8,222,912,512-byte working-set delta; no completed
+  function/operation counts or L11 reports were produced. Process exit code 0 is not a test pass.
+
+#### Implementation Details
+
+This continuation makes no implementation or guard change before the retry. The underlying L11 test remains the
+same 200,000-function/50-operation fixture, uses 256-function graph batches, a bounded append-only source-body spool,
+a 16 GiB semantic spill allowance, a 20 GiB temporary-volume floor, and the 24 GiB system-commit floor with in-build
+cancellation. The plan-gate audit prevents this attempt from being mistaken for overall objective completion: even a
+passing L11 result would leave the independently unchecked P2/P4/P5/P8/P10/P11/P12 work to audit.
+
+#### Problems and Resolutions
+
+The previous two L11 attempts were safely skipped by the unchanged commit guard, at 166,723 functions and during node
+scan respectively. This third attempt also stopped during node scan. Its startup margin was higher, but the measured
+model-phase private-memory delta was about 10.8 GB, consuming more than the available safe margin. The guarded retry
+confirmed this is not a transient near-threshold fluke; another identical run is not justified until a source change
+reduces peak residency or a materially larger safe memory budget is available.
+
+#### Validation
+
+- `build/services/class-recovery/tests/class_recovery_tests.exe --gtest_also_run_disabled_tests --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity`:
+  one disabled test was selected and safely skipped after 698.269 seconds. Last sampled available commit was
+  25,297,637,376 bytes, below the 25,769,803,776-byte floor. GoogleTest reported zero passed and one skipped; no L11
+  density verification/report assertions ran.
+- Before the run, an auxiliary resource-sampling command emitted the required resource values but ended with a
+  PowerShell parameter error because this host's `Get-Date` does not support `-AsUTC`; subsequent timestamp sampling
+  used `[DateTime]::UtcNow` successfully. The failed timestamp formatting did not affect the test.
+- A post-exit sample confirmed the test process terminated and available commit returned to 35,810,885,632 bytes.
+- The run emitted one `otlp_http_client.cc:273` exporter warning; it did not fail the test or change its guarded
+  outcome. This run produced no new L11 reports or performance artifact.
+- Source investigation and a memory-focused validation plan are next; no source or guard changes were made in this
+  retry.
+
+#### Performance and Process Reflection
+
+This re-audit and start-up sampling took about 2 minutes wall-clock, and the guarded test took 698.269 seconds
+(11 minutes 38 seconds); no compile time was incurred because the existing filtered REWRITE executable was reused.
+The additional test attempt was justified by a materially larger startup margin but again stopped at the safe floor.
+This confirmed that the next useful action is measuring and reducing node-scan/model residency, not another identical
+retry. No full suite was run; the focused L11 test is the only validation performed in this continuation.
+
+#### Final Outcome
+
+The guarded L11 retry did not pass: it was skipped during node scan by the system-commit guard, so no full-scale model,
+exact reload, density assertions, or L11 reports exist yet. The full Program Semantic Model goal remains active, and
+P2/P4/P5/P8/P10/P11/P12 remain unproven by current evidence. The next action is focused source-level accounting of
+node-scan allocations and a measured residency reduction before any further L11 attempt.
+
+### Exact identity-row reservation follow-up (2026-11-02)
+
+#### Task Statement
+
+Continue the full Program Semantic Model objective only in the `global-isolated-dfg` worktree. Diagnose the L11
+node-scan memory peak and implement a bounded, evidence-driven residency improvement without weakening its 24 GiB
+available-commit or 20 GiB temporary-disk safeguards. Add focused assertions and diagnostics, regenerate any affected
+reports, and rerun L11 only after focused validation establishes that the change is safe and relevant.
+
+#### Execution Timeline
+
+- 2026-11-02 01:52 UTC: recorded the third guarded L11 skip. It stopped during durable node-identity scan with a
+  10,793,443,328-byte private-memory delta, after 698.269 seconds.
+- 2026-11-02: inspected the identity scan, `SemanticNodeIndexTable`, current 10k density performance artifact, and
+  report. The identity row count is already known exactly from graph handoff, but the table grew one row at a time
+  through a geometrically expanding vector. The scan cancellation previously exposed no occurrence/table capacity
+  values, so the measured stop could not distinguish fixed rows, text, and collision scratch.
+- 2026-11-02: changed the identity scan to reserve fixed rows using the accepted handoff's exact occurrence count,
+  record its strategy/capacity in the identity span, and attach scan progress plus row/text/collision capacities to
+  guarded cancellation telemetry.
+- 2026-11-02: extended the representative-density stress fixture to assert the exact count/strategy and print these
+  capacities on a guarded L11 skip; updated the source/tests READMEs.
+- 2026-11-02 02:04 UTC: focused VERIFY build completed successfully. The selected 10k density test and loader-identity
+  CTest entries passed 2/2; the density case took 201.68 seconds.
+- 2026-11-02: regenerated semantic and raw Global DFG density reports matched their checked-in snapshots byte for
+  byte. Mermaid validation parsed 5,894 diagrams across 825 Markdown files. The performance artifact records the
+  exact reservation of 1,030,000 rows / 65,920,000 bytes.
+- 2026-11-02 02:05 UTC: sampled 33,947,475,968 bytes of available commit and 69,979,746,304 bytes free on the
+  temporary volume. Started the exact guarded L11 retry using the just-built executable; both existing safety floors
+  remain unchanged.
+- 2026-11-02 02:07 UTC: the retry was safely skipped before semantic build during Global DFG publication, after
+  57,344 functions and 118.128 seconds. The last guard sample was 25,756,119,040 available-commit bytes. A later
+  system sample showed 24,252,313,600 bytes available; a read-only process sample showed a concurrent
+  `analyzer_cli` process with about 9.25 GiB private memory. The user process was not modified. This skip gives no
+  evidence about the identity-row reservation.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) now reserves only the
+  already-bounded exact number of fixed identity rows before scanning. It reports the reserved count, byte capacity,
+  and strategy, and emits cancellation-stage progress for completed functions, scanned operations/values/rows,
+  occurrence row and text capacities, collision-index capacity, and estimated detached-graph payload.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) now checks
+  the selected identity-row reservation strategy against the actual published operation/value count and includes
+  identity-table measurements in the 200k safety-skip diagnostic. A separate graph-publication guard skip now also
+  records process high-water deltas, graph counts, and compressed body-store sizes. That latest diagnostic edit has
+  not yet been compiled or run.
+- [src/README.md](../services/class-recovery/src/README.md) and
+  [tests/README.md](../services/class-recovery/tests/README.md) explain the measured scope and explicitly leave the
+  text arena and corpus-sized `FunctionWorkGraphProjection` residency as separate unresolved costs.
+
+#### Problems and Resolutions
+
+- The L11 skip diagnostics originally printed `-1` for operation/value counts because the test read only the graph
+  handoff span, while cancellation occurred later in identity scanning. Added identity-span counters rather than
+  inferring scan progress from the completed handoff.
+- An auxiliary resource-sampling command used unsupported `Get-Date -AsUTC` on this PowerShell host and returned a
+  parameter error after printing the other resource values. Subsequent samples used `[DateTime]::UtcNow`; no test or
+  source operation depended on the failed formatter.
+- Exact row preallocation addresses only fixed-row geometric slack and its resize overlap. It does not claim to solve
+  canonical text growth, graph-projection corpus residency, or later semantic fact staging.
+
+#### Validation
+
+- `git diff --check`: passed; only Git's existing LF-to-CRLF working-copy notices were printed.
+- `build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity --snapshot-mode=VERIFY`:
+  build succeeded; CTest passed 2/2 entries, including the selected 10k density case and loader-identity test. The
+  selected test took 201.68 seconds and regenerated the performance artifact and paired reports under
+  `build/test-reports/class_recovery`.
+- `node validate_mermaid_reports.mjs ..\..\..\..\build\test-reports\class_recovery ..\reports ..\..\..\global_dfg\tests\reports ..\..\..\global_dfg\tests\simple_class_recovery\reports`:
+  parsed 5,894 Mermaid diagrams across 825 Markdown reports.
+- SHA-256 comparison of regenerated 10k semantic and raw Global DFG reports against their checked-in snapshots:
+  both pairs are identical. The performance artifact shows 1,030,000 reserved identity rows and exactly 65,920,000
+  bytes of row capacity; the source row-count assertion passed.
+- The guarded L11 retry ended as GoogleTest `SKIPPED` before semantic build, during Global DFG publication after
+  57,344 functions. Its last guard sample was 25,756,119,040 bytes, below the 25,769,803,776-byte floor. The
+  post-test sample was 24,252,313,600 available bytes, and a concurrent non-test `analyzer_cli` process had about
+  9.25 GiB private memory. The temporary volume still had 66,693,267,456 bytes free. The identity scan was never
+  entered, so the retry does not validate the new reservation at L11. No other process was stopped or changed.
+
+#### Performance and Process Reflection
+
+The third L11 test itself took 698.269 seconds (11 minutes 38 seconds) and reused the existing executable. Source
+inspection and targeted telemetry edits took about 12 minutes of wall-clock time. The focused VERIFY rebuild and
+test took about 6 minutes wall-clock, of which CTest reported 202.42 seconds including loader-identity; no unrelated
+full suite was run. Mermaid validation took about 44 seconds and parsed the full configured report roots once. The
+The exact-row L11 retry stopped in 118.128 seconds before the modified identity stage because another process was using
+about 9.25 GiB private memory; no 12-minute semantic build was reached. Do not repeat until the measured available
+commit has recovered with a stable margin. No agent, worktree, or rebase conflicts occurred; all edits remain in the
+requested isolated worktree.
+
+#### Final Outcome
+
+This follow-up is in progress. The exact reservation change compiled and passed the focused 10k density VERIFY. The
+L11 retry was skipped before semantic build during Global DFG publication after 57,344 functions and 118.128
+seconds. Its final guard sample was 25,756,119,040 bytes, below the 25,769,803,776-byte floor. A post-test system
+sample found 24,252,313,600 bytes of available commit and a concurrent `analyzer_cli` process using about 9.25 GiB
+private memory; no user process was changed. The row-reservation change therefore remains unmeasured at L11. Do not
+retry until available commit recovers with adequate stable margin. The overall PSM objective and L11 remain incomplete.

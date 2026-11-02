@@ -225,6 +225,19 @@ TEST(ClassRecoveryQueryIndexSpillTest, IndirectCallAddressSpaceTextUsesBoundedFa
         EXPECT_EQ(text_page_statistics->maximum_resident_pages, 1U);
         EXPECT_LE(text_page_statistics->peak_resident_pages, 1U);
         EXPECT_GT(text_page_statistics->page_evictions, 0U);
+        const auto captured_page_spans = spans.spans();
+        const auto raw_fallback_span = std::ranges::find_if(captured_page_spans, [](const auto& span) {
+            if (span.name != "class_recovery.query_index.spill.fact_page_file_copy")
+                return false;
+            const auto raw_blocks = std::ranges::find(
+                span.attributes, "class_recovery.query_index_spill.fact_page_file.raw_extent_count",
+                &telemetry::Field::key);
+            return raw_blocks != span.attributes.end() &&
+                   std::holds_alternative<std::int64_t>(raw_blocks->value) &&
+                   std::get<std::int64_t>(raw_blocks->value) > 0;
+        });
+        EXPECT_NE(raw_fallback_span, captured_page_spans.end())
+            << "Small incompressible semantic pages must keep their exact raw representation.";
     }
     EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error));
     EXPECT_FALSE(filesystem_error);
@@ -616,6 +629,28 @@ TEST(ClassRecoveryQueryIndexSpillTest, ReclaimsPageFramesAcrossLiveProviders) {
                std::holds_alternative<std::int64_t>(copied_bytes->value) &&
                std::get<std::int64_t>(copied_bytes->value) >= static_cast<std::int64_t>(page_size_bytes);
     })) << "The multi-chunk fact-file test must copy at least 16 MiB through the bounded writer.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.query_index.spill.fact_page_file_copy")
+            return false;
+        const auto integer_attribute = [&](std::string_view name) -> std::optional<std::int64_t> {
+            const auto field = std::ranges::find(span.attributes, name, &telemetry::Field::key);
+            if (field == span.attributes.end())
+                return std::nullopt;
+            if (const auto* value = std::get_if<std::int64_t>(&field->value))
+                return *value;
+            return std::nullopt;
+        };
+        const auto logical_bytes =
+            integer_attribute("class_recovery.query_index_spill.fact_page_file.logical_payload_bytes");
+        const auto physical_bytes =
+            integer_attribute("class_recovery.query_index_spill.fact_page_file.physical_payload_bytes");
+        const auto compressed_blocks =
+            integer_attribute("class_recovery.query_index_spill.fact_page_file.compressed_extent_count");
+        const auto directory_bytes =
+            integer_attribute("class_recovery.query_index_spill.fact_page_file.directory_bytes");
+        return logical_bytes && physical_bytes && compressed_blocks && directory_bytes &&
+               *logical_bytes > *physical_bytes && *compressed_blocks > 0 && *directory_bytes > 0;
+    })) << "Repetitive authoritative rows must compress while keeping their bounded page directory observable.";
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {

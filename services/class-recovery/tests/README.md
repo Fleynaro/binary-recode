@@ -109,6 +109,13 @@ documentation-only oracles and are never passed to the analyzer.
   semantic and raw call-graph reports are
   [OrdinaryFieldStoreAcrossTransitiveCalls](reports/semantic_model/OrdinaryFieldStoreAcrossTransitiveCalls.md) and
   [the interprocedural Global DFG report](reports/global_dfg/interprocedural/OrdinaryFieldStoreAcrossTransitiveCalls.md).
+  `KeepsReturnedChildPointerSeparateFromItsParentObject` adds a complementary return-flow fixture: an unconditional
+  getter returns `parent->next`, and a conditional getter returns either `parent` or `parent->next`. The test checks
+  two guarded RAX alternatives, distinct parent/child object views, and the caller's `+8` read. Its paired reports show
+  the return-to-caller route and both alternatives in the backward traversal from the conditional call's RAX effect,
+  including the remaining implicit caller-value frontier:
+  [semantic model](reports/semantic_model/S1_4ReturnedChildPointerRemainsDistinct.md) and
+  [raw Global DFG](reports/global_dfg/memory/S1_4ReturnedChildPointerRemainsDistinct.md).
   Packed interprocedural cases store one qword in a callee, read only its upper dword in the caller, and then extract
   bits [3,8). They check little-endian source bits [32,64) в†’ dword bits [0,32), plus four separate big-endian byte
   mappings and the corresponding [27,32) physical lane. The little-endian case also round-trips the sliced mapping
@@ -124,7 +131,10 @@ documentation-only oracles and are never passed to the analyzer.
   durable semantic identity. `DerivedQueryPostingsUseBoundedSharedPages` forces all 17 occurrence, context, owner, and
   stable-identity posting tables through one 16-byte cache frame and verifies values after eviction;
   `PublicQueriesAndSnapshotReloadRemainStorageIndependent` checks that binary-search posting queries, public node views,
-  and snapshot reload remain equivalent with one-page backing. The same spill case checks that unified stable-node/occurrence rows, their shared digest/
+  and snapshot reload remain equivalent with one-page backing. The spill tests also verify raw fallback for small
+  extents, compression of repetitive fixed-row payloads, out-of-order logical writes, page-boundary reads after
+  eviction, and telemetry for logical bytes, physical bytes, saved bytes, and directory capacity. The same spill
+  case checks that unified stable-node/occurrence rows, their shared digest/
   preimage arena, and the compact occurrence-to-row permutation are budgeted and mapped together, retain lookup data
   after backing, and detach independently on edit. Digest-only static-image LOAD facts are also checked for fixed-row
   plus shared-text byte accounting, zero-allocation indexed lookup, budget/cancellation atomicity, and copy-on-write
@@ -1019,7 +1029,8 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   It asserts whole-model function/operation/occurrence counts, both field offsets/directions/widths, per-function
   Global DFG address normalization, and exact repeated-COPY relations, while a 128-row report cap keeps the sampled
   semantic relation diagram under Mermaid's parser limit. The telemetry capture uses an exact allowlist for aggregate
-  class-recovery spans; otherwise the report's many bounded query spans would exhaust the test capture before the
+  class-recovery spans, including the bounded fact-page-copy span; otherwise the report's many bounded query spans
+  would exhaust the test capture before the
   handoff and type-transfer summaries complete.
   Its captured graph-handoff span also verifies every source operation guard is retained as one exact guard per
   nonempty block (10,000 rows instead of 500,000 for this one-block-per-function fixture), with no fallback rows.
@@ -1052,7 +1063,9 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   Its paired [semantic model report](reports/semantic_model/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
   and [raw Global DFG report](reports/global_dfg/control_flow/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
   show the first, middle, and last graph. The generated performance artifact measures publication and model-build
-  memory separately. It also captures every `global_dfg.service.build_functions` batch span and requires the call-free
+  memory separately. It now also records compressed semantic fact-page storage: this VERIFY measured 361,765,936
+  logical bytes as 68,591,319 physical bytes (293,174,617 bytes saved), across 5,543 compressed extents with a
+  194,208-byte directory. It also captures every `global_dfg.service.build_functions` batch span and requires the call-free
   density fixture to use the append-only function-entry path with zero no-return eligibility changes; the performance
   artifact records batch count and accumulated span duration. This 10k-density sample complements but does not satisfy
   the 200k-function/10-million-operation gate. The generated performance artifact also records the eight-family
@@ -1060,10 +1073,16 @@ unprocessed values are named by the matching frontier, and each partial outcome 
   VERIFY measured 183,488,890 tracked bytes, including 72,080,000 value bytes, 61,540,000 operation bytes,
   24,000,000 call/local-input bytes, and 2,640,000 memory-access bytes. `ClassRecoveryMutationTest.GraphHandoffCancellationReportsProjectionFamilyBytes`
   verifies the same telemetry on a partial handoff and checks that family totals sum exactly to the cancellation total.
+  If the 200k system-commit guard stops graph publication, its skip diagnostic now records process-private and working-set
+  high-water deltas, sample count, published operation/value/access counts, and compressed body-store bytes. This helps
+  distinguish external system pressure from graph-publication residency before the semantic phase starts.
   The density artifact separately reports operation-type and pointer-access seeding durations. Its test also checks
   that selected sequential stage spans, including machine-data capture, graph handoff, identity indexing, CFG release,
   and both seed passes, sum to less than the enclosing build span; this catches spans accidentally left open through
-  later model stages.
+  later model stages. Durable identity indexing reserves its fixed rows from the exact accepted occurrence count; the
+  test asserts the reservation strategy and reports its row/byte capacity. A guarded 200k skip also prints identity
+  scan progress and row/text/collision-index capacities, separating identity-table growth from retained graph
+  projection residency when diagnosing an interrupted dense run.
   Detached local-input reads now retain only their storage slice because ABI-formal discovery is the sole consumer of
   those rows; the canonical Global DFG keeps the operation and operand ordinal. The density fixture has 500,000 such
   rows and checks the 64-byte source / 16-byte compact row widths and 24,000,000-byte fixed-row reduction; compact

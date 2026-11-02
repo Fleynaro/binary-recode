@@ -5101,6 +5101,146 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v17(std
     return input;
 }
 
+/// Builds a callee that returns the pointer value loaded from the receiver's first pointer-sized field.
+/// @param entry Absolute function entry used to scope local temporaries and the direct-call target.
+/// @param profile Established Windows x64 argument and return locations.
+/// @return Type-agnostic Low P-code that loads `[RCX + 0]` and returns that loaded value in RAX.
+[[nodiscard]] GlobalDfgFunctionInput child_pointer_return_callee(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto child_value = storage("unique", entry + 0x108U, 8U);
+    auto input = function_input("child_pointer_return_callee", "ram", entry, {
+        instruction("child_pointer_return_callee",
+                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
+            operation(recode::core::PcodeOpcode::load, child_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(recode::core::PcodeOpcode::copy, storage("register", 0U, 8U), {child_value}),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a caller that dereferences the exact pointer returned by `child_pointer_return_callee`.
+/// @param entry Caller function entry used for stable local node identities.
+/// @param callee_entry Direct target embedded in its Low P-code CALL.
+/// @param profile Established Windows x64 call and return locations.
+/// @return Low P-code with one direct call followed by an eight-byte read at returned-pointer offset +8.
+[[nodiscard]] GlobalDfgFunctionInput child_pointer_return_caller(
+    std::uint64_t entry, std::uint64_t callee_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto target = storage("const", callee_entry, 8U);
+    const auto child_field_address = storage("unique", entry + 0x100U, 8U);
+    const auto child_field_value = storage("unique", entry + 0x108U, 8U);
+    auto input = function_input("child_pointer_return_caller", "ram", entry, {
+        instruction("child_pointer_return_caller",
+                    recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::call, std::nullopt, {target}),
+            operation(recode::core::PcodeOpcode::int_add, child_field_address,
+                      {storage("register", 0U, 8U), storage("const", 8U, 8U)}),
+            operation(recode::core::PcodeOpcode::load, child_field_value,
+                      {storage("const", 1U, 8U), child_field_address}, memory_space("ram")),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a conditional callee whose RAX value is either the receiver or the pointer loaded from its first slot.
+/// @param entry Function entry that scopes both return branches and the loaded child value.
+/// @param profile Established Windows x64 argument and return locations for RCX, RDX, and RAX.
+/// @return Complete Low P-code with two guarded RETURN blocks and no artificial merge COPY.
+[[nodiscard]] GlobalDfgFunctionInput conditional_child_pointer_return_callee(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto name = std::string{"conditional_child_pointer_return_callee"};
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto child_value = storage("unique", entry + 0x108U, 8U);
+    const auto choose_child = storage("unique", entry + 0x110U, 1U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
+            operation(recode::core::PcodeOpcode::load, child_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(recode::core::PcodeOpcode::int_not_equal, choose_child,
+                      {storage("register", 0x10U, 8U), storage("const", 0U, 8U)}),
+            operation(recode::core::PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), choose_child}),
+        }, conditional_flow("ram", entry + 3U)),
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(recode::core::PcodeOpcode::copy, storage("register", 0U, 8U),
+                      {storage("register", 0x08U, 8U)}),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(recode::core::PcodeOpcode::copy, storage("register", 0U, 8U), {child_value}),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a callsite that dereferences whichever parent-or-child pointer the conditional callee returns in RAX.
+/// @param entry Caller function entry used for stable local identities.
+/// @param callee_entry Direct conditional callee address encoded in the Low P-code call.
+/// @param profile Established Windows x64 argument and return locations.
+/// @return One call followed by a payload read at +8, preserving both possible returned object bases.
+[[nodiscard]] GlobalDfgFunctionInput conditional_child_pointer_return_caller(
+    std::uint64_t entry, std::uint64_t callee_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto name = std::string{"conditional_child_pointer_return_caller"};
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 8U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::call, std::nullopt,
+                      {storage("const", callee_entry, 8U)}),
+            operation(recode::core::PcodeOpcode::int_add, field_address,
+                      {storage("register", 0U, 8U), storage("const", 8U, 8U)}),
+            operation(recode::core::PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
 /// Confirms that a build over an empty but valid DFG corpus yields a complete, queryable generation.
 /// This guards the automatic-discovery contract from requiring caller-selected roots or a non-empty program.
 TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
@@ -18531,6 +18671,366 @@ TEST(ClassRecoveryInterproceduralIntegration, KeepsRepeatedScalarCallsiteInputsA
     }));
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
         return span.name == "global_dfg.query.resolve_call_output";
+    }));
+}
+
+/// Verifies a pointer loaded from a parent object remains a child pointer across RAX and does not merge both layouts.
+/// @post The `+0` pointer slot belongs to the parent view, while the caller's `+8` read belongs to the returned child.
+TEST(ClassRecoveryInterproceduralIntegration, KeepsReturnedChildPointerSeparateFromItsParentObject) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t caller_entry = 0x833000U;
+    constexpr std::uint64_t callee_entry = 0x833100U;
+    constexpr std::uint64_t conditional_caller_entry = 0x833200U;
+    constexpr std::uint64_t conditional_callee_entry = 0x833300U;
+    auto callee = child_pointer_return_callee(callee_entry, profile);
+    auto caller = child_pointer_return_caller(caller_entry, callee_entry, profile);
+    auto conditional_callee = conditional_child_pointer_return_callee(conditional_callee_entry, profile);
+    auto conditional_caller = conditional_child_pointer_return_caller(
+        conditional_caller_entry, conditional_callee_entry, profile);
+    const auto callee_graph = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph) << callee_graph.error().message;
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    const auto conditional_callee_graph = global_dfg->build_function(conditional_callee);
+    ASSERT_TRUE(conditional_callee_graph) << conditional_callee_graph.error().message;
+    const auto conditional_caller_graph = global_dfg->build_function(conditional_caller);
+    ASSERT_TRUE(conditional_caller_graph) << conditional_caller_graph.error().message;
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 1U);
+    const auto& call = (*caller_graph)->call_boundaries.front();
+    ASSERT_EQ(call.direct_target, std::optional<std::uint64_t>{callee_entry});
+    ASSERT_EQ((*conditional_caller_graph)->call_boundaries.size(), 1U);
+    const auto& conditional_call = (*conditional_caller_graph)->call_boundaries.front();
+    ASSERT_EQ(conditional_call.direct_target, std::optional<std::uint64_t>{conditional_callee_entry});
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "s1-4-returned-child-pointer-remains-a-distinct-object";
+    manifest.plan_case_id = "S1.4";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry}, 1U},
+            8U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry}, 2U},
+            8U, false, 8, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{conditional_callee.function.key,
+                                   Address{AddressSpaceId{"ram"}, conditional_callee_entry}, 1U},
+            8U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{conditional_caller.function.key,
+                                   Address{AddressSpaceId{"ram"}, conditional_caller_entry}, 2U},
+            8U, false, 8, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry}, 0U},
+            GlobalDfgCallKind::direct, callee_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{conditional_caller.function.key,
+                                   Address{AddressSpaceId{"ram"}, conditional_caller_entry}, 0U},
+            GlobalDfgCallKind::direct, conditional_callee_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_graphs{
+        {callee.function.key, *callee_graph}, {caller.function.key, *caller_graph},
+        {conditional_callee.function.key, *conditional_callee_graph},
+        {conditional_caller.function.key, *conditional_caller_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, raw_graphs));
+
+    const auto operation_at = [](const GlobalDfgLocalGraph& graph, std::uint32_t ordinal) {
+        return std::ranges::find_if(graph.operations, [&graph, ordinal](const GlobalDfgOperation& operation) {
+            return operation.instruction_address.offset == graph.function.entry.offset &&
+                   operation.pcode_ordinal == ordinal;
+        });
+    };
+    const auto operation_at_address = [](const GlobalDfgLocalGraph& graph, std::uint64_t address,
+                                         std::uint32_t ordinal) {
+        return std::ranges::find_if(graph.operations, [address, ordinal](const GlobalDfgOperation& operation) {
+            return operation.instruction_address.offset == address && operation.pcode_ordinal == ordinal;
+        });
+    };
+    const auto parent_pointer_load = operation_at(**callee_graph, 1U);
+    const auto child_value_return = operation_at(**callee_graph, 2U);
+    const auto child_payload_load = operation_at(**caller_graph, 2U);
+    ASSERT_NE(parent_pointer_load, (*callee_graph)->operations.end());
+    ASSERT_NE(child_value_return, (*callee_graph)->operations.end());
+    ASSERT_NE(child_payload_load, (*caller_graph)->operations.end());
+    ASSERT_TRUE(parent_pointer_load->output);
+    ASSERT_TRUE(child_value_return->output);
+    ASSERT_TRUE(child_payload_load->output);
+    const auto conditional_parent_return = operation_at_address(
+        **conditional_callee_graph, conditional_callee_entry + 1U, 0U);
+    const auto conditional_child_return = operation_at_address(
+        **conditional_callee_graph, conditional_callee_entry + 3U, 0U);
+    const auto conditional_child_load = operation_at_address(
+        **conditional_callee_graph, conditional_callee_entry, 1U);
+    const auto conditional_payload_load = operation_at_address(
+        **conditional_caller_graph, conditional_caller_entry, 2U);
+    ASSERT_NE(conditional_parent_return, (*conditional_callee_graph)->operations.end());
+    ASSERT_NE(conditional_child_return, (*conditional_callee_graph)->operations.end());
+    ASSERT_NE(conditional_child_load, (*conditional_callee_graph)->operations.end());
+    ASSERT_NE(conditional_payload_load, (*conditional_caller_graph)->operations.end());
+    ASSERT_TRUE(conditional_parent_return->output);
+    ASSERT_TRUE(conditional_child_return->output);
+    ASSERT_TRUE(conditional_child_load->output);
+    ASSERT_TRUE(conditional_payload_load->output);
+
+    const auto rax = recode::services::global_dfg::tests::storage("register", 0U, 8U);
+    const auto returned_child = global_dfg->resolve_call_output(call.id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(returned_child) << returned_child.error().message;
+    ASSERT_FALSE(returned_child->has_unresolved_remainder) << returned_child->incomplete_reason;
+    ASSERT_EQ(returned_child->alternatives.size(), 1U);
+    EXPECT_EQ(returned_child->alternatives.front().value.function,
+              std::optional<recode::core::FunctionKey>{callee.function.key});
+    EXPECT_EQ(returned_child->alternatives.front().value.value_id, child_value_return->output)
+        << "The caller's RAX effect must resolve to the callee's return COPY of the loaded child pointer.";
+
+    const auto conditional_returned_child = global_dfg->resolve_call_output(
+        conditional_call.id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(conditional_returned_child) << conditional_returned_child.error().message;
+    ASSERT_FALSE(conditional_returned_child->has_unresolved_remainder)
+        << conditional_returned_child->incomplete_reason;
+    ASSERT_EQ(conditional_returned_child->alternatives.size(), 2U)
+        << "A conditional pointer return must retain the self and child alternatives separately.";
+    const auto has_return_value = [&](GlobalDfgId value_id) {
+        return std::ranges::any_of(conditional_returned_child->alternatives, [&](const auto& alternative) {
+            return alternative.value.function ==
+                       std::optional<recode::core::FunctionKey>{conditional_callee.function.key} &&
+                   alternative.value.value_id == std::optional<GlobalDfgId>{value_id};
+        });
+    };
+    EXPECT_TRUE(has_return_value(*conditional_parent_return->output));
+    EXPECT_TRUE(has_return_value(*conditional_child_return->output));
+    EXPECT_NE(conditional_returned_child->alternatives[0].guard,
+              conditional_returned_child->alternatives[1].guard)
+        << "The conditional self and child returns must retain distinct path predicates.";
+    const auto guarded_self_return = std::ranges::find_if(
+        conditional_returned_child->alternatives, [&](const auto& alternative) {
+            return alternative.value.value_id == conditional_parent_return->output;
+        });
+    const auto guarded_child_return = std::ranges::find_if(
+        conditional_returned_child->alternatives, [&](const auto& alternative) {
+            return alternative.value.value_id == conditional_child_return->output;
+        });
+    ASSERT_NE(guarded_self_return, conditional_returned_child->alternatives.end());
+    ASSERT_NE(guarded_child_return, conditional_returned_child->alternatives.end());
+    EXPECT_NE(guarded_self_return->guard.find("register:16:8 == const:0:8"), std::string::npos)
+        << "Returning the parent must be guarded by choose_next == 0; actual guard: "
+        << guarded_self_return->guard;
+    EXPECT_NE(guarded_child_return->guard.find("register:16:8 != const:0:8"), std::string::npos)
+        << "Returning the loaded child must be guarded by choose_next != 0; actual guard: "
+        << guarded_child_return->guard;
+
+    const auto model_result = service->build(*global_dfg, "returned-child-pointer-distinct-object-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto receiver = recode::services::global_dfg::tests::storage("register", 0x08U, 8U);
+    const auto* parent_pointer_entry = find_graph_value(
+        **callee_graph, GlobalDfgValueKind::local_entry, receiver);
+    ASSERT_NE(parent_pointer_entry, nullptr);
+    const auto parent_load_occurrence = find_model_occurrence(
+        model, callee.function.key, SemanticNodeKind::operation, parent_pointer_load->id);
+    const auto loaded_child_occurrence = find_model_occurrence(
+        model, callee.function.key, SemanticNodeKind::value, *parent_pointer_load->output);
+    const auto child_load_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::operation, child_payload_load->id);
+    const auto conditional_parent_load_occurrence = find_model_occurrence(
+        model, conditional_callee.function.key, SemanticNodeKind::operation, conditional_child_load->id);
+    const auto conditional_child_field_occurrence = find_model_occurrence(
+        model, conditional_caller.function.key, SemanticNodeKind::operation, conditional_payload_load->id);
+    const auto root_pointer_occurrence = find_model_occurrence(
+        model, callee.function.key, SemanticNodeKind::value, parent_pointer_entry->id);
+    ASSERT_TRUE(parent_load_occurrence);
+    ASSERT_TRUE(loaded_child_occurrence);
+    ASSERT_TRUE(child_load_occurrence);
+    ASSERT_TRUE(conditional_parent_load_occurrence);
+    ASSERT_TRUE(conditional_child_field_occurrence);
+    ASSERT_TRUE(root_pointer_occurrence);
+    const auto parent_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *parent_load_occurrence;
+    });
+    const auto child_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *child_load_occurrence;
+    });
+    ASSERT_NE(parent_field, model.fields.end()) << "The pointer slot load must remain a parent field observation.";
+    ASSERT_NE(child_field, model.fields.end()) << "The post-return payload load must remain observable.";
+    EXPECT_EQ(parent_field->byte_offset, 0);
+    EXPECT_EQ(parent_field->access_width_bytes, 8U);
+    EXPECT_EQ(child_field->byte_offset, 8);
+    EXPECT_EQ(child_field->access_width_bytes, 8U);
+    EXPECT_NE(parent_field->owner_group, child_field->owner_group)
+        << "A field value returned from memory denotes a child view, not its container object.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *root_pointer_occurrence &&
+                 relation.destination_occurrence == *loaded_child_occurrence) ||
+                (relation.source_occurrence == *loaded_child_occurrence &&
+                 relation.destination_occurrence == *root_pointer_occurrence));
+    })) << "Loading a child pointer must not claim that the child is the parent object.";
+    const auto conditional_child_value_occurrence = find_model_occurrence(
+        model, conditional_callee.function.key, SemanticNodeKind::value, *conditional_child_load->output);
+    const auto* conditional_parent_entry = find_graph_value(
+        **conditional_callee_graph, GlobalDfgValueKind::local_entry, receiver);
+    ASSERT_TRUE(conditional_child_value_occurrence);
+    ASSERT_NE(conditional_parent_entry, nullptr);
+    const auto conditional_root_occurrence = find_model_occurrence(
+        model, conditional_callee.function.key, SemanticNodeKind::value, conditional_parent_entry->id);
+    ASSERT_TRUE(conditional_root_occurrence);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *conditional_root_occurrence &&
+                 relation.destination_occurrence == *conditional_child_value_occurrence) ||
+                (relation.source_occurrence == *conditional_child_value_occurrence &&
+                 relation.destination_occurrence == *conditional_root_occurrence));
+    })) << "The conditional self/child result must keep the two path values distinct.";
+
+    const auto caller_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == call.id && value.storage == rax;
+    });
+    ASSERT_NE(caller_call_effect, (*caller_graph)->values.end());
+    const auto return_occurrence = find_model_occurrence(
+        model, callee.function.key, SemanticNodeKind::value, *child_value_return->output);
+    const auto call_effect_occurrence = find_model_occurrence(
+        model, caller.function.key, SemanticNodeKind::value, caller_call_effect->id);
+    ASSERT_TRUE(return_occurrence);
+    ASSERT_TRUE(call_effect_occurrence);
+    const auto conditional_call_effect = std::ranges::find_if(
+        (*conditional_caller_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.call_site == conditional_call.id &&
+                   value.storage == rax;
+        });
+    ASSERT_NE(conditional_call_effect, (*conditional_caller_graph)->values.end());
+    const auto conditional_call_effect_occurrence = find_model_occurrence(
+        model, conditional_caller.function.key, SemanticNodeKind::value, conditional_call_effect->id);
+    const auto conditional_parent_return_occurrence = find_model_occurrence(
+        model, conditional_callee.function.key, SemanticNodeKind::value, *conditional_parent_return->output);
+    const auto conditional_child_return_occurrence = find_model_occurrence(
+        model, conditional_callee.function.key, SemanticNodeKind::value, *conditional_child_return->output);
+    ASSERT_TRUE(conditional_call_effect_occurrence);
+    ASSERT_TRUE(conditional_parent_return_occurrence);
+    ASSERT_TRUE(conditional_child_return_occurrence);
+    const auto has_conditional_call_return = [&](std::uint32_t source) {
+        return std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_return && relation.source_occurrence == source &&
+                   relation.destination_occurrence == *conditional_call_effect_occurrence;
+        });
+    };
+    EXPECT_TRUE(has_conditional_call_return(*conditional_parent_return_occurrence));
+    EXPECT_TRUE(has_conditional_call_return(*conditional_child_return_occurrence));
+    const auto conditional_caller_field = std::ranges::find_if(
+        model.fields, [&](const SemanticFieldObservation& field) {
+            return field.operation_occurrence == *conditional_child_field_occurrence &&
+                   field.byte_offset == 8 && field.access_width_bytes == 8U;
+        });
+    const auto conditional_parent_field = std::ranges::find_if(
+        model.fields, [&](const SemanticFieldObservation& field) {
+            return field.operation_occurrence == *conditional_parent_load_occurrence &&
+                   field.byte_offset == 0 && field.access_width_bytes == 8U;
+        });
+    ASSERT_NE(conditional_caller_field, model.fields.end());
+    ASSERT_NE(conditional_parent_field, model.fields.end());
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry}, 1U},
+            0, 8U, std::nullopt, false, parent_field->strength},
+        FixtureExpectedField{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry}, 2U},
+            8, 8U, std::nullopt, false, child_field->strength},
+        FixtureExpectedField{
+            FixtureOperationAnchor{conditional_callee.function.key,
+                                   Address{AddressSpaceId{"ram"}, conditional_callee_entry}, 1U},
+            0, 8U, std::nullopt, false,
+            conditional_parent_field->strength},
+        FixtureExpectedField{
+            FixtureOperationAnchor{conditional_caller.function.key,
+                                   Address{AddressSpaceId{"ram"}, conditional_caller_entry}, 2U},
+            8, 8U, std::nullopt, false, conditional_caller_field->strength},
+    };
+    manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, *child_value_return->output},
+            FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, caller_call_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, parent_pointer_entry->id},
+            FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value,
+                              *parent_pointer_load->output},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{conditional_callee.function.key, SemanticNodeKind::value,
+                              *conditional_child_return->output},
+            FixtureNodeAnchor{conditional_caller.function.key, SemanticNodeKind::value,
+                              conditional_call_effect->id},
+            SemanticRelationKind::call_return, FixtureOracleCertainty::may,
+            SemanticEvidenceStrength::may, false, SemanticTransformationKind::call_return},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{conditional_callee.function.key, SemanticNodeKind::value,
+                              conditional_parent_entry->id},
+            FixtureNodeAnchor{conditional_callee.function.key, SemanticNodeKind::value,
+                              *conditional_child_load->output},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+    };
+    verify_fixture_semantic_manifest(manifest, model, raw_graphs);
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {callee, *callee_graph,
+         "struct fx_Node { fx_Node *next; unsigned long long value; };\n"
+         "fx_Node *fx_get_next(fx_Node *p) { return p->next; }"},
+        {caller, *caller_graph,
+         "unsigned long long fx_read_next_value(fx_Node *p) {\n"
+         "    return fx_get_next(p)->value;\n"
+         "}"},
+        {conditional_callee, *conditional_callee_graph,
+         "fx_Node *fx_get_next_or_self(fx_Node *p, bool choose_next) {\n"
+         "    return choose_next ? p->next : p;\n"
+         "}"},
+        {conditional_caller, *conditional_caller_graph,
+         "unsigned long long fx_read_conditional_value(fx_Node *p, bool choose_next) {\n"
+         "    return fx_get_next_or_self(p, choose_next)->value;\n"
+         "}"},
+    };
+    const std::vector flow_origins{
+        GlobalDfgValueFlowOrigin{callee.function.key, *parent_pointer_load->output,
+                                 (*callee_graph)->graph_version, {}},
+        GlobalDfgValueFlowOrigin{conditional_callee.function.key, *conditional_child_load->output,
+                                 (*conditional_callee_graph)->graph_version, {}},
+        // Start at the caller's RAX effect as well so the backward diagram shows both guarded return sources.
+        GlobalDfgValueFlowOrigin{conditional_caller.function.key, conditional_call_effect->id,
+                                 (*conditional_caller_graph)->graph_version, {}},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S1_4ReturnedChildPointerRemainsDistinct",
+        "The unconditional getter returns the pointer loaded from the parent's +0 slot, while the conditional getter "
+        "returns either that child pointer or the parent itself. Both caller continuations read +8. The reports must "
+        "retain each return alternative, path condition, and object owner.",
+        report_functions, model,
+        {"The callee's eight-byte LOAD is anchored at parent-relative offset +0.",
+         "The caller's eight-byte LOAD is reached through the matching RAX return and is anchored at child-relative "
+         "offset +8.",
+         "The conditional return exposes two distinct RAX source values, one for the parent and one for the loaded "
+         "child pointer."},
+        {"The call-return relations keep both guarded alternatives and their provenance."},
+        {"The parent pointer slot and the returned pointee are separate object views; connectivity does not prove "
+         "SameObject.",
+         "The conditional self-return does not collapse the child-return path into the same object."},
+        flow_origins);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.forward_value_flow";
     }));
 }
 

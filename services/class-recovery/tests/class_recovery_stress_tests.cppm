@@ -12764,6 +12764,7 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     std::array<std::shared_ptr<const GlobalDfgLocalGraph>, report_count> report_graphs;
     std::uint64_t published_function_count{};
     std::uint64_t published_operation_count{};
+    std::uint64_t published_value_count{};
     std::uint64_t published_memory_access_count{};
     telemetry::SpanCaptureScope graph_publication_spans;
 
@@ -12825,6 +12826,7 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         for (const auto& graph : *graph_batch) {
             ASSERT_TRUE(graph);
             published_operation_count += graph->operations.size();
+            published_value_count += graph->values.size();
             published_memory_access_count += graph->memory_accesses.size();
             ASSERT_EQ(graph->operations.size(), operations_per_function);
             ASSERT_EQ(graph->memory_accesses.size(), memory_accesses_per_function);
@@ -12857,7 +12859,20 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         // of batches after system commit has already fallen below the guard, delaying a safe skip without helping
         // the measured workload.
         if (const auto reason = insufficient_dense_scale_headroom("graph publication", batch_end); reason) {
-            GTEST_SKIP() << *reason;
+            const auto graph_phase_peak = graph_phase_sampler.stop_and_snapshot();
+            const auto graph_phase_samples = graph_phase_sampler.sample_count();
+            GTEST_SKIP() << *reason
+                         << " Graph-phase peak private-memory delta: "
+                         << graph_phase_peak.private_bytes - graph_phase_before->private_bytes
+                         << " bytes; working-set delta: "
+                         << graph_phase_peak.working_set_bytes - graph_phase_before->working_set_bytes
+                         << " bytes; memory samples: " << graph_phase_samples
+                         << "; published functions / operations / values / memory accesses: "
+                         << published_function_count << "/" << published_operation_count << "/"
+                         << published_value_count << "/" << published_memory_access_count
+                         << "; body-store records / encoded bytes / compressed bytes: "
+                         << scale_body_store->record_count() << "/" << scale_body_store->encoded_byte_count()
+                         << "/" << scale_body_store->stored_byte_count();
             return;
         }
         batch_begin = batch_end;
@@ -12945,6 +12960,7 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     const std::array retained_handoff_span_names{
         std::string_view{"class_recovery.build"},
         std::string_view{"class_recovery.early_occurrence_identity_spill"},
+        std::string_view{"class_recovery.query_index.spill.fact_page_file_copy"},
         std::string_view{"class_recovery.compact_graph_handoff"},
         std::string_view{"class_recovery.release_consumed_graph_projections"},
         std::string_view{"class_recovery.transfer_source_manifest_to_model"},
@@ -13128,6 +13144,27 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         const auto projection_string_payload_bytes = read_span_integer(
             "class_recovery.compact_graph_handoff",
             "class_recovery.graph_handoff.cancelled.projection_string_payload_bytes");
+        const auto identity_scan_function_count = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_completed_function_count");
+        const auto identity_scan_operation_count = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_operation_count");
+        const auto identity_scan_value_count = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_value_count");
+        const auto identity_scan_occurrence_count = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_occurrence_row_count");
+        const auto identity_scan_row_capacity_bytes = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_occurrence_row_capacity_bytes");
+        const auto identity_scan_text_capacity_bytes = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_occurrence_text_capacity_bytes");
+        const auto identity_scan_collision_capacity_bytes = read_span_integer(
+            "class_recovery.build_durable_identity_index",
+            "class_recovery.identity.scan_collision_index_capacity_bytes");
         const auto cancellation_stage = std::ranges::find_if(
             captured_handoff_spans, [](const telemetry::CapturedSpanRecord& captured) {
                 return captured.name == "class_recovery.build" && captured.outcome == "error";
@@ -13182,6 +13219,15 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                      << projection_call_and_local_input_bytes.value_or(-1) << "/"
                      << projection_profile_and_guard_bytes.value_or(-1) << "/"
                      << projection_string_payload_bytes.value_or(-1)
+                     << "; identity scan functions/operations/values/rows: "
+                     << identity_scan_function_count.value_or(-1) << "/"
+                     << identity_scan_operation_count.value_or(-1) << "/"
+                     << identity_scan_value_count.value_or(-1) << "/"
+                     << identity_scan_occurrence_count.value_or(-1)
+                     << "; identity row/text/collision capacity bytes: "
+                     << identity_scan_row_capacity_bytes.value_or(-1) << "/"
+                     << identity_scan_text_capacity_bytes.value_or(-1) << "/"
+                     << identity_scan_collision_capacity_bytes.value_or(-1)
                      << "; storage-bearing values: " << storage_range_count.value_or(-1)
                      << "; fixed storage bytes saved: " << storage_fixed_bytes_saved.value_or(-1)
                      << "; interned address spaces: " << storage_space_count.value_or(-1)
@@ -13265,6 +13311,36 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         << field_provenance_diagnostic.str();
     EXPECT_TRUE(model.frontiers.empty());
     EXPECT_EQ(model.occurrences.size(), model.statistics.operations_scanned + model.statistics.values_scanned);
+    const auto identity_index_span = std::ranges::find_if(handoff_spans.spans(), [](const auto& captured) {
+        return captured.name == "class_recovery.build_durable_identity_index" && captured.outcome == "ok";
+    });
+    ASSERT_NE(identity_index_span, handoff_spans.spans().end());
+    const auto identity_span_integer = [&](std::string_view name) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(identity_index_span->attributes, name, &telemetry::Field::key);
+        if (attribute == identity_index_span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute->value))
+            return *value;
+        return std::nullopt;
+    };
+    const auto reserved_identity_rows =
+        identity_span_integer("class_recovery.identity.reserved_occurrence_row_count");
+    const auto reserved_identity_row_bytes =
+        identity_span_integer("class_recovery.identity.reserved_occurrence_row_capacity_bytes");
+    const auto identity_row_reservation_strategy = std::ranges::find(
+        identity_index_span->attributes, "class_recovery.identity.row_reservation_strategy",
+        &telemetry::Field::key);
+    ASSERT_TRUE(reserved_identity_rows.has_value());
+    ASSERT_TRUE(reserved_identity_row_bytes.has_value());
+    ASSERT_NE(identity_row_reservation_strategy, identity_index_span->attributes.end());
+    const auto* identity_row_reservation_strategy_value =
+        std::get_if<std::string>(&identity_row_reservation_strategy->value);
+    ASSERT_NE(identity_row_reservation_strategy_value, nullptr);
+    EXPECT_EQ(*identity_row_reservation_strategy_value, "exact_graph_handoff_occurrence_count");
+    EXPECT_EQ(*reserved_identity_rows,
+              static_cast<std::int64_t>(published_operation_count + published_value_count));
+    EXPECT_GT(*reserved_identity_row_bytes, 0)
+        << "Known identity-row volume must be reserved before the dense scan begins.";
     const auto graph_handoff_span = std::ranges::find_if(handoff_spans.spans(), [](const auto& captured) {
         return captured.name == "class_recovery.compact_graph_handoff" && captured.outcome == "ok";
     });
@@ -13322,6 +13398,45 @@ void run_representative_density_inventory(const std::size_t function_count, cons
         model_storage_integer("class_recovery.model_storage.occurrences_index_capacity_bytes");
     const auto model_occurrence_backed_bytes =
         model_storage_integer("class_recovery.model_storage.occurrences_backed_bytes");
+
+    std::uint64_t fact_page_logical_payload_bytes{};
+    std::uint64_t fact_page_physical_payload_bytes{};
+    std::uint64_t fact_page_compressed_extent_count{};
+    std::uint64_t fact_page_raw_extent_count{};
+    std::uint64_t fact_page_directory_bytes{};
+    std::size_t fact_page_file_copy_span_count{};
+    const auto add_page_file_metric = [](const telemetry::CapturedSpanRecord& captured,
+                                         std::string_view name,
+                                         std::uint64_t& total) -> bool {
+        const auto attribute = std::ranges::find(captured.attributes, name, &telemetry::Field::key);
+        if (attribute == captured.attributes.end())
+            return false;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        if (value == nullptr || *value < 0)
+            return false;
+        total += static_cast<std::uint64_t>(*value);
+        return true;
+    };
+    for (const auto& captured : handoff_spans.spans()) {
+        if (captured.name != "class_recovery.query_index.spill.fact_page_file_copy")
+            continue;
+        ++fact_page_file_copy_span_count;
+        EXPECT_TRUE(add_page_file_metric(
+            captured, "class_recovery.query_index_spill.fact_page_file.logical_payload_bytes",
+            fact_page_logical_payload_bytes));
+        EXPECT_TRUE(add_page_file_metric(
+            captured, "class_recovery.query_index_spill.fact_page_file.physical_payload_bytes",
+            fact_page_physical_payload_bytes));
+        EXPECT_TRUE(add_page_file_metric(
+            captured, "class_recovery.query_index_spill.fact_page_file.compressed_extent_count",
+            fact_page_compressed_extent_count));
+        EXPECT_TRUE(add_page_file_metric(
+            captured, "class_recovery.query_index_spill.fact_page_file.raw_extent_count",
+            fact_page_raw_extent_count));
+        EXPECT_TRUE(add_page_file_metric(
+            captured, "class_recovery.query_index_spill.fact_page_file.directory_bytes",
+            fact_page_directory_bytes));
+    }
 
     const auto operation_type_seed_span = std::ranges::find_if(
         handoff_spans.spans(), [](const auto& captured) {
@@ -13394,6 +13509,14 @@ void run_representative_density_inventory(const std::size_t function_count, cons
     ASSERT_TRUE(model_occurrence_text_capacity_bytes.has_value());
     ASSERT_TRUE(model_occurrence_index_capacity_bytes.has_value());
     ASSERT_TRUE(model_occurrence_backed_bytes.has_value());
+    ASSERT_GT(fact_page_file_copy_span_count, 0U)
+        << "The density build must expose page-store compression metrics in aggregate spans.";
+    EXPECT_GT(fact_page_logical_payload_bytes, 0U);
+    EXPECT_GT(fact_page_physical_payload_bytes, 0U);
+    EXPECT_LT(fact_page_physical_payload_bytes, fact_page_logical_payload_bytes)
+        << "The representative density fixture must demonstrate actual lossless page-payload savings.";
+    EXPECT_GT(fact_page_compressed_extent_count, 0U);
+    EXPECT_GT(fact_page_directory_bytes, 0U);
     EXPECT_EQ(*model_field_fact_row_count, static_cast<std::int64_t>(expected_memory_access_count));
     EXPECT_GT(*model_field_fact_fixed_row_bytes, 0);
     EXPECT_GE(*model_outer_capacity_bytes, 0);
@@ -13897,6 +14020,15 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << *model_query_index_capacity_bytes << " |\n"
                        << "| Fixed-table payload spilled to backing storage (bytes) | "
                        << *model_fixed_table_spill_bytes << " |\n"
+                       << "| Semantic fact-page logical payload bytes | "
+                       << fact_page_logical_payload_bytes << " |\n"
+                       << "| Semantic fact-page physical payload bytes | "
+                       << fact_page_physical_payload_bytes << " |\n"
+                       << "| Semantic fact-page bytes saved | "
+                       << fact_page_logical_payload_bytes - fact_page_physical_payload_bytes << " |\n"
+                       << "| Compressed / raw semantic page extents | " << fact_page_compressed_extent_count << " / "
+                       << fact_page_raw_extent_count << " |\n"
+                       << "| Semantic page extent directory capacity bytes | " << fact_page_directory_bytes << " |\n"
                        << "| Early finalized occurrence identity spill (bytes) | "
                        << *model_early_occurrence_spill_bytes << " |\n"
                        << "| Exact canonical identity text intern hits | " << *model_identity_text_intern_hits << " |\n"
@@ -13909,6 +14041,9 @@ void run_representative_density_inventory(const std::size_t function_count, cons
                        << " / " << *model_field_fact_backed_bytes << " |\n"
                        << "| Occurrence table resident capacity (bytes) | " << *model_occurrence_capacity_bytes
                        << " |\n"
+                       << "| Identity row reservation (rows / capacity bytes) | " << *reserved_identity_rows
+                       << " / " << *reserved_identity_row_bytes << " |\n"
+                       << "| Identity row reservation strategy | exact graph-handoff occurrence count |\n"
                        << "| Occurrence row / text / index capacity (bytes) | " << *model_occurrence_row_capacity_bytes
                        << " / " << *model_occurrence_text_capacity_bytes << " / "
                        << *model_occurrence_index_capacity_bytes << " |\n"

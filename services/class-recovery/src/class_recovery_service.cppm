@@ -11310,12 +11310,19 @@ public:
         // must not turn the coarse whole-function checkpoint into an unbounded cancellation delay.
         constexpr std::uint64_t identity_scan_cancellation_interval = 256U;
         std::uint64_t identity_scan_work_items{};
+        std::uint64_t identity_scan_functions_completed{};
+        std::uint64_t identity_scan_current_function_index{};
         std::uint64_t identity_manifest_string_count_moved{};
         std::uint64_t identity_manifest_string_payload_bytes_moved{};
         SemanticNodeIdentityCollisionIndex node_identity_collision_index;
         const auto collision_index_reserve_count = std::min<std::uint64_t>(
             graph_handoff_occurrence_count,
             static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()));
+        // The accepted graph handoff already counted every operation and SSA value. Reserve the fixed identity rows
+        // once at that exact bound instead of allowing vector growth to retain oversized capacities and briefly keep
+        // both old and replacement buffers alive during a large reallocation.
+        auto& occurrence_identity_rows = model->occurrences.row_segment();
+        occurrence_identity_rows.reserve(static_cast<std::size_t>(collision_index_reserve_count));
         node_identity_collision_index.reserve(static_cast<std::size_t>(collision_index_reserve_count));
         std::optional<telemetry::Span> identity_span_storage;
         identity_span_storage.emplace("class_recovery.build_durable_identity_index",
@@ -11324,6 +11331,14 @@ public:
         auto& identity_span = *identity_span_storage;
         identity_span.attribute("class_recovery.identity_function_count",
                                 static_cast<std::int64_t>(work.size()));
+        identity_span.attribute("class_recovery.identity.reserved_occurrence_row_count",
+                                bounded_handoff_count(collision_index_reserve_count));
+        identity_span.attribute("class_recovery.identity.row_reservation_strategy",
+                                "exact_graph_handoff_occurrence_count");
+        identity_span.attribute(
+            "class_recovery.identity.reserved_occurrence_row_capacity_bytes",
+            bounded_handoff_count(static_cast<std::uint64_t>(occurrence_identity_rows.capacity()) *
+                                  sizeof(SemanticNodeIndexRow)));
         /// Records the durable manifest string payload that will move out of FunctionWork instead of being copied.
         /// @param value Identity string whose characters become owned by the output function manifest.
         /// @sideeffects Saturatingly increments the aggregate move count and payload-byte telemetry.
@@ -11337,6 +11352,26 @@ public:
         const auto identity_scan_cancelled = [&]() -> std::optional<Error> {
             if (!poll_build_cancellation())
                 return std::nullopt;
+            identity_span.attribute("class_recovery.identity.scan_completed_function_count",
+                                    bounded_handoff_count(identity_scan_functions_completed));
+            identity_span.attribute("class_recovery.identity.scan_current_function_index",
+                                    bounded_handoff_count(identity_scan_current_function_index));
+            identity_span.attribute("class_recovery.identity.scan_operation_count",
+                                    bounded_handoff_count(model->statistics.operations_scanned));
+            identity_span.attribute("class_recovery.identity.scan_value_count",
+                                    bounded_handoff_count(model->statistics.values_scanned));
+            identity_span.attribute("class_recovery.identity.scan_occurrence_row_count",
+                                    bounded_handoff_count(model->occurrences.size()));
+            identity_span.attribute("class_recovery.identity.scan_occurrence_row_capacity_bytes",
+                                    bounded_handoff_count(model->occurrences.row_capacity_bytes()));
+            identity_span.attribute("class_recovery.identity.scan_occurrence_text_capacity_bytes",
+                                    bounded_handoff_count(model->occurrences.text_capacity_bytes()));
+            identity_span.attribute("class_recovery.identity.scan_collision_index_capacity_bytes",
+                                    bounded_handoff_count(node_identity_collision_index.capacity_bytes()));
+            identity_span.attribute("class_recovery.identity.scan_work_item_checkpoint_count",
+                                    bounded_handoff_count(identity_scan_work_items));
+            identity_span.attribute("class_recovery.identity.scan_graph_projection_estimate_bytes",
+                                    bounded_handoff_count(graph_handoff_estimated_projection_payload_bytes));
             const auto error = Error::make(DiagnosticCode::cancelled,
                                            "Class recovery was cancelled while indexing graph nodes");
             identity_span.fail(error, "cancelled_during_node_scan");
@@ -11346,13 +11381,9 @@ public:
             return error;
         };
         for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
-            if (poll_build_cancellation()) {
-                const auto error = Error::make(DiagnosticCode::cancelled,
-                                               "Class recovery was cancelled while indexing graph nodes");
-                identity_span.fail(error, "cancelled_during_node_scan");
-                span.fail(error, "cancelled_during_node_scan");
-                return std::unexpected(error);
-            }
+            if (const auto error = identity_scan_cancelled())
+                return std::unexpected(*error);
+            identity_scan_current_function_index = static_cast<std::uint64_t>(function_index);
             auto& item = work[function_index];
             item.function_index = static_cast<std::uint32_t>(function_index);
             const auto& graph = *item.graph;
@@ -11468,7 +11499,22 @@ public:
                 ++model->statistics.values_scanned;
                 ++consumed_work;
             }
+            ++identity_scan_functions_completed;
         }
+        identity_span.attribute("class_recovery.identity.scan_completed_function_count",
+                                bounded_handoff_count(identity_scan_functions_completed));
+        identity_span.attribute("class_recovery.identity.scan_operation_count",
+                                bounded_handoff_count(model->statistics.operations_scanned));
+        identity_span.attribute("class_recovery.identity.scan_value_count",
+                                bounded_handoff_count(model->statistics.values_scanned));
+        identity_span.attribute("class_recovery.identity.scan_occurrence_row_count",
+                                bounded_handoff_count(model->occurrences.size()));
+        identity_span.attribute("class_recovery.identity.scan_occurrence_row_capacity_bytes",
+                                bounded_handoff_count(model->occurrences.row_capacity_bytes()));
+        identity_span.attribute("class_recovery.identity.scan_occurrence_text_capacity_bytes",
+                                bounded_handoff_count(model->occurrences.text_capacity_bytes()));
+        identity_span.attribute("class_recovery.identity.scan_collision_index_capacity_bytes",
+                                bounded_handoff_count(node_identity_collision_index.capacity_bytes()));
         model->occurrences.sort();
         if (!model->occurrences.rebuild_occurrence_index()) {
             const auto error = Error::make(
@@ -18527,9 +18573,15 @@ public:
             occurrence_identity_resident_bytes > semantic_table_spill_options_.maximum_resident_bytes) {
             auto occurrence_spill_options = semantic_table_spill_options_;
             occurrence_spill_options.maximum_resident_bytes = 0U;
-            // The build performs many identity reads after this point. Contiguous file-backed rows avoid allocating
-            // one string bundle per lookup while still letting the operating system evict cold mapped pages.
-            occurrence_spill_options.page_back_node_identities = false;
+            // Small identity directories honor explicit page backing. Large directories stay contiguous while the
+            // build performs repeated random identity lookups; this avoids routing every hot lookup through the
+            // bounded page cache while still releasing their vector capacity to an OS-managed file mapping.
+            constexpr std::uint64_t maximum_early_paged_identity_bytes = 1024U * 1024U;
+            const bool occurrence_identity_uses_pages = occurrence_spill_options.page_back_node_identities &&
+                occurrence_identity_resident_bytes <= maximum_early_paged_identity_bytes;
+            const bool occurrence_identity_kept_contiguous_for_lookup_cost =
+                occurrence_spill_options.page_back_node_identities && !occurrence_identity_uses_pages;
+            occurrence_spill_options.page_back_node_identities = occurrence_identity_uses_pages;
             telemetry::Span occurrence_spill_span{
                 "class_recovery.early_occurrence_identity_spill", telemetry::current_operation_id(),
                 telemetry::SpanKind::internal, "class_recovery"};
@@ -18552,13 +18604,20 @@ public:
                                             bounded_telemetry_count(model->occurrences.backed_bytes()));
             occurrence_spill_span.attribute("class_recovery.occurrence_identity.resident_bytes_after",
                                             bounded_telemetry_count(model->occurrences.resident_capacity_bytes()));
-            occurrence_spill_span.attribute("class_recovery.occurrence_identity.contiguous_mapping", true);
-            occurrence_spill_span.result("spilled");
+            occurrence_spill_span.attribute("class_recovery.occurrence_identity.page_backed",
+                                            occurrence_identity_uses_pages);
+            occurrence_spill_span.attribute("class_recovery.occurrence_identity.contiguous_for_lookup_cost",
+                                            occurrence_identity_kept_contiguous_for_lookup_cost);
+            occurrence_spill_span.attribute("class_recovery.occurrence_identity.contiguous_mapping",
+                                            !occurrence_identity_uses_pages);
+            occurrence_spill_span.result(occurrence_identity_uses_pages ? "page_backed" : "mapped");
             span.attribute("class_recovery.model_storage.early_occurrence_spill_bytes",
                            bounded_telemetry_count(early_occurrence_identity_spill_bytes));
             telemetry::log_required(
                 telemetry::Severity::info, "class_recovery",
-                "Released finalized occurrence identity rows to contiguous file-backed storage",
+                occurrence_identity_uses_pages
+                    ? "Released finalized occurrence identity rows to bounded semantic pages"
+                    : "Released finalized occurrence identity rows to contiguous file-backed storage",
                 std::array{telemetry::Field{"row_count", bounded_telemetry_count(model->occurrences.size())},
                            telemetry::Field{"resident_bytes_before",
                                             bounded_telemetry_count(occurrence_identity_resident_bytes)},
@@ -18568,7 +18627,9 @@ public:
                                             bounded_telemetry_count(model->occurrences.backed_bytes())},
                            telemetry::Field{"new_spill_bytes",
                                             bounded_telemetry_count(early_occurrence_identity_spill_bytes)},
-                           telemetry::Field{"storage", "contiguous_file_mapping"}});
+                           telemetry::Field{"storage", occurrence_identity_uses_pages
+                                                             ? "bounded_semantic_pages"
+                                                             : "contiguous_file_mapping"}});
         }
         std::optional<telemetry::Span> identity_cross_table_span;
         identity_cross_table_span.emplace(

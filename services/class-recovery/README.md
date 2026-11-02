@@ -199,6 +199,13 @@ occurrence-to-sorted-row permutation preserves append-order handles after identi
 former per-node `SemanticOccurrence` row and avoids duplicating its function/kind/local-ID fields in a second identity
 row. The identity rows, text arena, and reverse permutation enter the same resident threshold, per-model spill quota,
 and process page-cache reservation; their resident and backed byte counts are reported independently.
+Page-backed temporary files encode disjoint serializer write ranges as independent, checked zlib extents no larger
+than 64 KiB, and retain raw extents when compression would expand them. Logical write order may vary; sealing sorts
+and validates the extent directory, sparse ranges read as zeroes, and compressed-file bytes stay within the reserved
+logical spill budget. Spill telemetry exposes logical and physical payload sizes, saved bytes, raw/compressed extent
+counts, and directory capacity. Early occurrence-identity release pages directories up to 1 MiB when paging is
+enabled; larger lookup-hot directories use a contiguous file mapping to avoid a page-cache miss and owning text copy
+for every random identity lookup. The spill span reports this bounded lookup-cost exception explicitly.
 Snapshot schema v49 introduced this canonical `node_index` representation and omitted the duplicate top-level
 `occurrences` array. Decoding schemas v20-v48 still joins their occurrence-membership rows to the canonical identity
 directory by dense handle, then rebuilds the reverse permutation before validation and spill. The persisted lookup key

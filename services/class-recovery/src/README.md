@@ -23,6 +23,13 @@ not themselves the semantic evidence or the authority for a recovered type.
   another owning map of those strings. The builder later merges sorted demand-created entry-port handles against the
   same exact anchor order. Temporary payload is 12 bytes per graph-backed node on 64-bit builds, excluding vector
   capacity slack; the 200,000-function sparse test measured 6.1 MiB for 800,000 lexical keys.
+- `class_recovery_service.cppm` reserves the durable identity table's fixed rows from the exact accepted graph-handoff
+  occurrence count before scanning nodes. The `class_recovery.build_durable_identity_index` span records that bound,
+  selected strategy, and row/text/collision-index capacities; a memory-guard cancellation also records scanned
+  functions, operations, values, and occurrence rows so a stopped scale run identifies its resident identity payload.
+  This removes geometric-growth slack and reallocation overlap for the fixed row buffer. The canonical identity text
+  arena and whole-build `FunctionWorkGraphProjection` corpus remain independent residency costs and are not implied to
+  be bounded by this row reservation.
 - [semantic_source_manifest.cppm](semantic_source_manifest.cppm) converts PE loader results into validated PSM source
   identities and bounded Global DFG machine-data snapshots. Source identities use length-framed SHA-256 material,
   exclude load bases from content identities, require an explicit exhaustive-inventory attestation, and withhold
@@ -631,7 +638,8 @@ not themselves the semantic evidence or the authority for a recovered type.
 - [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
 - [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec
   consumed by this module.
-- [Source CMake target](../CMakeLists.txt) compiles these modules as C++23 and links Core, Global DFG, and telemetry.
+- [Source CMake target](../CMakeLists.txt) compiles these modules as C++23 and links Core, Global DFG, telemetry,
+  nlohmann-json, SQLite, and zlib for checked lossless fact-page spill compression.
 - [Service tests](../tests/README.md) define the fixtures that validate this implementation.
 - [semantic_query_index_spill.cppm](semantic_query_index_spill.cppm) provides the file-backed storage policy for
   rebuildable postings and canonical fact rows/payload arenas. It bounds ordinary row/arena vector capacity at 64 MiB per
@@ -662,6 +670,14 @@ not themselves the semantic evidence or the authority for a recovered type.
   The program-data-manifest policy also pages its text arenas along with its rows; setting one family flag to false
   keeps that family in the primary mapping. The
   writer mapping is flushed and released before reads.
+  Page-backed files store the serializer's disjoint logical write extents as independently checked zlib payloads,
+  with a raw fallback whenever compression does not reduce the bytes. Extents are capped at 64 KiB, may be written
+  out of logical order, and are sorted and range-checked before reads; uncovered logical ranges read as zeroes. The
+  reusable compression/decompression scratch stays bounded to one extent, the physical payload cannot exceed the
+  reserved logical spill budget, and `fact_page_file_copy` reports logical/physical bytes, savings, raw/compressed
+  extent counts, and extent-directory capacity. Early occurrence-identity spilling uses the configured page cache
+  through 1 MiB of identity payload; larger lookup-hot directories stay in a contiguous file mapping to avoid a
+  page-cache miss and owning text copy for every random identity lookup. The early-spill span reports this choice.
   All family switches share one page-cache selection predicate, so enabling only a late-added family still uses the
   requested page size and per-model frame limit instead of falling back to default values.
   `SemanticRowTable` then returns row copies from a pin-safe LRU: the default

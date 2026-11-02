@@ -16,6 +16,7 @@ module;
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <zlib.h>
 
 export module recode.service.class_recovery.query_index_spill;
 
@@ -324,6 +325,17 @@ public:
         file->streamed_fact_page_store_ = participates_in_page_cache;
         file->process_budget_reservation_held_ = true;
         budget_lease.release();
+        if (participates_in_page_cache) {
+            try {
+                constexpr std::size_t maximum_compressed_extent_bytes = 64U * 1024U;
+                const auto compression_input_bytes = std::min(byte_count, maximum_compressed_extent_bytes);
+                file->page_compression_buffer_.resize(
+                    static_cast<std::size_t>(compressBound(static_cast<uLong>(compression_input_bytes))));
+            } catch (const std::exception&) {
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "The semantic fact-page compression buffers cannot be allocated"));
+            }
+        }
 #if defined(_WIN32)
         static std::atomic<std::uint64_t> next_file_ordinal{};
         for (std::uint32_t attempt = 0U; attempt < 32U; ++attempt) {
@@ -346,13 +358,13 @@ public:
         if (file->file_handle_ == INVALID_HANDLE_VALUE)
             return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
                                                "A unique temporary query-index spill file cannot be allocated"));
-        LARGE_INTEGER length{};
-        length.QuadPart = static_cast<LONGLONG>(byte_count);
-        if (!SetFilePointerEx(static_cast<HANDLE>(file->file_handle_), length, nullptr, FILE_BEGIN) ||
-            !SetEndOfFile(static_cast<HANDLE>(file->file_handle_)))
-            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                               "The temporary query-index spill file cannot be sized"));
         if (!participates_in_page_cache) {
+            LARGE_INTEGER length{};
+            length.QuadPart = static_cast<LONGLONG>(byte_count);
+            if (!SetFilePointerEx(static_cast<HANDLE>(file->file_handle_), length, nullptr, FILE_BEGIN) ||
+                !SetEndOfFile(static_cast<HANDLE>(file->file_handle_)))
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "The temporary query-index spill file cannot be sized"));
             const auto mapping = CreateFileMappingW(static_cast<HANDLE>(file->file_handle_), nullptr, PAGE_READWRITE,
                                                     static_cast<DWORD>(static_cast<std::uint64_t>(byte_count) >> 32U),
                                                     static_cast<DWORD>(byte_count), nullptr);
@@ -385,10 +397,10 @@ public:
             return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
                                                "The temporary query-index spill file cannot be prepared"));
         }
-        if (ftruncate(descriptor, static_cast<off_t>(byte_count)) != 0)
-            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                               "The temporary query-index spill file cannot be prepared"));
         if (!participates_in_page_cache) {
+            if (ftruncate(descriptor, static_cast<off_t>(byte_count)) != 0)
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "The temporary query-index spill file cannot be prepared"));
             file->view_ = mmap(nullptr, byte_count, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
             if (file->view_ == MAP_FAILED) {
                 file->view_ = nullptr;
@@ -450,6 +462,26 @@ public:
     /// @return Full mapping length for contiguous backing or zero for streamed fact-page files.
     [[nodiscard]] std::size_t writable_mapping_bytes() const noexcept { return view_ ? byte_count_ : 0U; }
 
+    /// Reports the physical bytes written by the compressed page store, excluding the in-memory page directory.
+    /// @return On-disk page payload bytes, or zero for a mapped non-page file.
+    [[nodiscard]] std::size_t physical_page_payload_bytes() const noexcept {
+        return streamed_fact_page_store_ ? physical_page_payload_bytes_ : 0U;
+    }
+
+    /// Reports the directory's bounded in-memory footprint for compressed logical extents.
+    /// @return Number of bytes retained by the page-to-file offset directory.
+    [[nodiscard]] std::size_t compressed_page_directory_bytes() const noexcept {
+        return compressed_page_extents_.capacity() * sizeof(CompressedPageExtent);
+    }
+
+    /// Reports pages whose serialized payload is smaller than the original logical page.
+    /// @return Number of losslessly compressed pages.
+    [[nodiscard]] std::size_t compressed_extent_count() const noexcept { return compressed_extent_count_; }
+
+    /// Reports pages stored verbatim because compression would not reduce their size.
+    /// @return Number of raw fallback pages.
+    [[nodiscard]] std::size_t raw_extent_count() const noexcept { return raw_extent_count_; }
+
     /// Writes one bounded chunk into the temporary file without mapping its complete page-store payload.
     /// Page-store writers call this serially before sealing; immutable page reads begin only after sealing.
     /// @param byte_offset First destination byte in this file.
@@ -463,37 +495,7 @@ public:
                                                "The semantic fact page write range is invalid"));
         if (source.empty())
             return {};
-#if defined(_WIN32)
-        LARGE_INTEGER position{};
-        position.QuadPart = static_cast<LONGLONG>(byte_offset);
-        if (!SetFilePointerEx(static_cast<HANDLE>(file_handle_), position, nullptr, FILE_BEGIN))
-            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                               "The semantic fact page write position cannot be selected"));
-        std::size_t copied{};
-        while (copied < source.size()) {
-            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(
-                source.size() - copied, std::numeric_limits<DWORD>::max()));
-            DWORD bytes_written{};
-            if (!WriteFile(static_cast<HANDLE>(file_handle_), source.data() + copied, chunk, &bytes_written, nullptr) ||
-                bytes_written == 0U)
-                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                                   "A semantic fact page chunk cannot be written"));
-            copied += bytes_written;
-        }
-#else
-        std::size_t copied{};
-        while (copied < source.size()) {
-            const auto bytes_written = pwrite(file_descriptor_, source.data() + copied, source.size() - copied,
-                                              static_cast<off_t>(byte_offset + copied));
-            if (bytes_written < 0 && errno == EINTR)
-                continue;
-            if (bytes_written <= 0)
-                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                                   "A semantic fact page chunk cannot be written"));
-            copied += static_cast<std::size_t>(bytes_written);
-        }
-#endif
-        return {};
+        return append_page_store_bytes(byte_offset, source);
     }
 
     /// Returns the exact allocated mapping length.
@@ -516,6 +518,28 @@ public:
     [[nodiscard]] Result<void> seal_for_page_reads() {
         if (sealed_for_page_reads_)
             return {};
+        if (streamed_fact_page_store_) {
+            std::ranges::sort(compressed_page_extents_, {}, &CompressedPageExtent::logical_offset);
+            std::uint64_t previous_logical_end{};
+            for (const auto& extent : compressed_page_extents_) {
+                const auto logical_limit = static_cast<std::uint64_t>(byte_count_);
+                if (extent.logical_offset > logical_limit ||
+                    extent.logical_size_bytes > logical_limit - extent.logical_offset ||
+                    extent.logical_offset < previous_logical_end)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Semantic fact-page extents overlap or escape their logical backing range"));
+                if (extent.stored_size_bytes == 0U || extent.logical_size_bytes == 0U ||
+                    extent.physical_offset > physical_page_payload_bytes_ ||
+                    extent.stored_size_bytes > physical_page_payload_bytes_ - extent.physical_offset ||
+                    (extent.is_compressed() && extent.stored_size_bytes >= extent.logical_size_bytes) ||
+                    (!extent.is_compressed() && extent.stored_size_bytes != extent.logical_size_bytes))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "A semantic fact-page extent has an invalid physical encoding"));
+                previous_logical_end = extent.logical_offset + extent.logical_size_bytes;
+            }
+        }
 #if defined(_WIN32)
         if ((view_ && !FlushViewOfFile(view_, byte_count_)) ||
             !FlushFileBuffers(static_cast<HANDLE>(file_handle_)))
@@ -578,7 +602,7 @@ public:
 
         const auto page_start = page_index * page_size_bytes_;
         const auto page_bytes = std::min(page_size_bytes_, byte_count_ - page_start);
-        auto frame = load_page(page_start, page_bytes);
+        auto frame = load_page(page_index, page_start, page_bytes);
         if (!frame) {
             ++page_statistics_.rejected_pins;
             log_page_store_failure("semantic_page_cache_load", frame.error());
@@ -739,11 +763,125 @@ private:
         return released_bytes;
     }
 
+    /// Maps one bounded logical write extent to its lossless physical encoding.
+    struct CompressedPageExtent final {
+        /// First logical byte covered by this extent.
+        std::uint64_t logical_offset{};
+        /// Physical file offset of the raw or compressed extent bytes.
+        std::uint64_t physical_offset{};
+        /// Number of bytes stored in the temporary file.
+        std::uint32_t stored_size_bytes{};
+        /// Number of logical bytes reconstructed by the extent.
+        std::uint32_t logical_size_bytes{};
+
+        /// True when stored bytes must be inflated before they are copied into a logical page frame.
+        [[nodiscard]] bool is_compressed() const noexcept { return stored_size_bytes < logical_size_bytes; }
+    };
+    static_assert(sizeof(CompressedPageExtent) == 24U);
+
+    /// Compresses an arbitrary logical range into bounded independent extents appended to the physical file.
+    /// @param byte_offset First logical destination byte; writes may arrive in any order.
+    /// @param source Canonical immutable bytes to preserve.
+    /// @return No value after each extent and its logical-to-physical descriptor are retained.
+    [[nodiscard]] Result<void> append_page_store_bytes(std::size_t byte_offset,
+                                                       std::span<const std::byte> source) {
+        if (byte_offset > byte_count_ || source.size() > byte_count_ - byte_offset)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "The semantic fact-page extent escapes its logical backing range"));
+        constexpr std::size_t maximum_extent_bytes = 64U * 1024U;
+        std::size_t copied{};
+        while (copied < source.size()) {
+            const auto extent_bytes = std::min(source.size() - copied, maximum_extent_bytes);
+            const auto logical = source.subspan(copied, extent_bytes);
+            uLongf compressed_size = static_cast<uLongf>(page_compression_buffer_.size());
+            const auto compression_status = compress2(
+                reinterpret_cast<Bytef*>(page_compression_buffer_.data()), &compressed_size,
+                reinterpret_cast<const Bytef*>(logical.data()), static_cast<uLong>(logical.size()), Z_BEST_SPEED);
+            if (compression_status != Z_OK)
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "A semantic fact extent could not be compressed"));
+            const bool use_compressed = compressed_size < logical.size();
+            const auto stored = use_compressed
+                ? std::span<const std::byte>{
+                      page_compression_buffer_.data(), static_cast<std::size_t>(compressed_size)}
+                : logical;
+            if (physical_page_payload_bytes_ > byte_count_ ||
+                stored.size() > byte_count_ - physical_page_payload_bytes_)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::resource_unavailable,
+                    "Repeated semantic fact-page writes exceed the reserved logical spill-byte budget"));
+            auto written = write_physical_file_bytes(physical_page_payload_bytes_, stored);
+            if (!written)
+                return written;
+            try {
+                compressed_page_extents_.push_back(CompressedPageExtent{
+                    static_cast<std::uint64_t>(byte_offset + copied),
+                    static_cast<std::uint64_t>(physical_page_payload_bytes_),
+                    static_cast<std::uint32_t>(stored.size()),
+                    static_cast<std::uint32_t>(logical.size())});
+            } catch (const std::exception&) {
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "The semantic fact-page extent index cannot grow"));
+            }
+            physical_page_payload_bytes_ += stored.size();
+            if (use_compressed)
+                ++compressed_extent_count_;
+            else
+                ++raw_extent_count_;
+            copied += extent_bytes;
+        }
+        return {};
+    }
+
+    /// Writes one encoded page payload at its append-only physical offset.
+    /// @param byte_offset Destination offset within the compressed backing file.
+    /// @param source Raw fallback or zlib-compressed page bytes.
+    /// @return No value when the full payload has been written.
+    [[nodiscard]] Result<void> write_physical_file_bytes(std::size_t byte_offset,
+                                                         std::span<const std::byte> source) {
+        if (byte_offset > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) ||
+            source.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) - byte_offset)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The compressed semantic fact file offset is not representable"));
+#if defined(_WIN32)
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(byte_offset);
+        if (!SetFilePointerEx(static_cast<HANDLE>(file_handle_), position, nullptr, FILE_BEGIN))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The compressed semantic fact file position cannot be selected"));
+        std::size_t copied{};
+        while (copied < source.size()) {
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(
+                source.size() - copied, std::numeric_limits<DWORD>::max()));
+            DWORD bytes_written{};
+            if (!WriteFile(static_cast<HANDLE>(file_handle_), source.data() + copied, chunk, &bytes_written, nullptr) ||
+                bytes_written == 0U)
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "A compressed semantic fact page cannot be written"));
+            copied += bytes_written;
+        }
+#else
+        std::size_t copied{};
+        while (copied < source.size()) {
+            const auto bytes_written = pwrite(file_descriptor_, source.data() + copied, source.size() - copied,
+                                              static_cast<off_t>(byte_offset + copied));
+            if (bytes_written < 0 && errno == EINTR)
+                continue;
+            if (bytes_written <= 0)
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "A compressed semantic fact page cannot be written"));
+            copied += static_cast<std::size_t>(bytes_written);
+        }
+#endif
+        return {};
+    }
+
     /// Loads a page after obtaining process-wide capacity; failures return reservations without leaking memory.
     /// @param byte_offset First file byte represented by the page.
     /// @param byte_count Exact number of bytes in the page payload.
     /// @return Shared frame owner or a storage diagnostic.
-    [[nodiscard]] Result<std::shared_ptr<PageFrame>> load_page(std::size_t byte_offset,
+    [[nodiscard]] Result<std::shared_ptr<PageFrame>> load_page(std::size_t page_index,
+                                                               std::size_t byte_offset,
                                                                std::size_t byte_count) const {
         while (!reserve_process_page_bytes(byte_count)) {
             if (!evict_one_unpinned_page())
@@ -764,9 +902,62 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
                                                "A semantic fact page frame could not be allocated"));
         }
-        if (!read_file_bytes(byte_offset, frame->bytes))
+        if (streamed_fact_page_store_) {
+            std::vector<std::byte> stored_bytes;
+            std::vector<std::byte> decoded_extent;
+            const auto logical_page_start = static_cast<std::uint64_t>(page_index * page_size_bytes_);
+            const auto logical_page_end = logical_page_start + byte_count;
+            try {
+                stored_bytes.reserve(64U * 1024U);
+                decoded_extent.reserve(64U * 1024U);
+            } catch (const std::exception&) {
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "Compressed semantic fact extents cannot be read into bounded scratch"));
+            }
+            const auto first_extent = std::ranges::lower_bound(
+                compressed_page_extents_, logical_page_start, {}, &CompressedPageExtent::logical_offset);
+            auto extent = first_extent;
+            if (extent != compressed_page_extents_.begin()) {
+                const auto& previous = *std::prev(extent);
+                if (previous.logical_offset + previous.logical_size_bytes > logical_page_start)
+                    --extent;
+            }
+            for (; extent != compressed_page_extents_.end() && extent->logical_offset < logical_page_end; ++extent) {
+                const auto extent_end = extent->logical_offset + extent->logical_size_bytes;
+                if (extent_end <= logical_page_start)
+                    continue;
+                const auto intersection_begin = std::max(extent->logical_offset, logical_page_start);
+                const auto intersection_end = std::min(extent_end, logical_page_end);
+                stored_bytes.resize(extent->stored_size_bytes);
+                if (!read_file_bytes(static_cast<std::size_t>(extent->physical_offset), stored_bytes))
+                    return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                       "A semantic fact extent could not be read from its spill file"));
+                const std::byte* logical_extent = stored_bytes.data();
+                if (extent->is_compressed()) {
+                    decoded_extent.resize(extent->logical_size_bytes);
+                    uLongf output_size = static_cast<uLongf>(decoded_extent.size());
+                    const auto status = uncompress(
+                        reinterpret_cast<Bytef*>(decoded_extent.data()), &output_size,
+                        reinterpret_cast<const Bytef*>(stored_bytes.data()),
+                        static_cast<uLong>(stored_bytes.size()));
+                    if (status != Z_OK || output_size != decoded_extent.size())
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::resource_unavailable,
+                            "A compressed semantic fact extent failed checked decompression"));
+                    logical_extent = decoded_extent.data();
+                } else if (stored_bytes.size() != extent->logical_size_bytes) {
+                    return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                       "A raw semantic fact extent has an invalid stored size"));
+                }
+                const auto source_offset = static_cast<std::size_t>(intersection_begin - extent->logical_offset);
+                const auto destination_offset = static_cast<std::size_t>(intersection_begin - logical_page_start);
+                const auto copy_bytes = static_cast<std::size_t>(intersection_end - intersection_begin);
+                std::memcpy(frame->bytes.data() + destination_offset, logical_extent + source_offset, copy_bytes);
+            }
+        } else if (!read_file_bytes(byte_offset, frame->bytes)) {
             return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
                                                "A semantic fact page could not be read from its spill file"));
+        }
         return frame;
     }
 
@@ -848,6 +1039,16 @@ private:
     bool sealed_for_page_reads_{};
     /// True when this owner deliberately keeps the complete fact-page file unmapped and streams writes to disk.
     bool streamed_fact_page_store_{};
+    /// Logical-to-physical offsets for disjoint independently compressed write extents.
+    std::vector<CompressedPageExtent> compressed_page_extents_;
+    /// One zlib output buffer reused for every logical page.
+    std::vector<std::byte> page_compression_buffer_;
+    /// Physical bytes appended to the temporary page file.
+    std::size_t physical_page_payload_bytes_{};
+    /// Number of logical extents stored in compressed form.
+    std::size_t compressed_extent_count_{};
+    /// Number of logical extents stored verbatim after an unprofitable compression attempt.
+    std::size_t raw_extent_count_{};
     /// Windows file handle; the final close deletes the temporary path.
     void* file_handle_{
 #if defined(_WIN32)
@@ -3355,6 +3556,24 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                                       detail::telemetry_count(page_file_copied_bytes));
         page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.explicit_buffer_peak_bytes",
                                       detail::telemetry_count(page_file_copy_peak_buffer_bytes));
+        const auto logical_page_payload_bytes = fact_page_file->size_bytes();
+        const auto physical_page_payload_bytes = fact_page_file->physical_page_payload_bytes();
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.logical_payload_bytes",
+                                      detail::telemetry_count(logical_page_payload_bytes));
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.physical_payload_bytes",
+                                      detail::telemetry_count(physical_page_payload_bytes));
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.bytes_saved",
+                                      detail::telemetry_count(
+                                          logical_page_payload_bytes > physical_page_payload_bytes
+                                              ? logical_page_payload_bytes - physical_page_payload_bytes
+                                              : 0U));
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.compressed_extent_count",
+                                      detail::telemetry_count(fact_page_file->compressed_extent_count()));
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.raw_extent_count",
+                                      detail::telemetry_count(fact_page_file->raw_extent_count()));
+        page_file_copy_span.attribute("class_recovery.query_index_spill.fact_page_file.directory_bytes",
+                                      detail::telemetry_count(
+                                          fact_page_file->compressed_page_directory_bytes()));
         page_file_copy_span.result("complete");
         active_fact_page_copy_span = nullptr;
         const auto page_store = std::static_pointer_cast<const ISemanticRowPageStore>(fact_page_file);
