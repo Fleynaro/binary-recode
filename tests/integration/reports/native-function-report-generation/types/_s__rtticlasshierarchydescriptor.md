@@ -40,22 +40,10 @@ struct _s__RTTIClassHierarchyDescriptor;
 #define RECODE_TYPE_DECL_ee6280ce58c7f0ec
 #pragma pack(push, 1)
 struct alignas(4) _s__RTTIClassHierarchyDescriptor {
-    union {
-        uint4 signature;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 attributes;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 numBaseClasses;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        _s__RTTIBaseClassArray *pBaseClassArray;
-        std::uint8_t recode_padding_3[8];
-    };
+    uint4 signature; // offset 0 | No comment
+    uint4 attributes; // offset 4 | No comment
+    uint4 numBaseClasses; // offset 8 | No comment
+    _s__RTTIBaseClassArray *pBaseClassArray; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

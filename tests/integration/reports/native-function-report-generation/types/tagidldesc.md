@@ -37,15 +37,9 @@ struct tagIDLDESC;
 #define RECODE_TYPE_DECL_9f3765ca6e01789a
 #pragma pack(push, 1)
 struct alignas(8) tagIDLDESC {
-    union {
-        uint8 dwReserved;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint2 wIDLFlags;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[6]; // trailing layout gap (synthetic)
+    uint8 dwReserved; // offset 0 | No comment
+    uint2 wIDLFlags; // offset 8 | No comment
+    std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

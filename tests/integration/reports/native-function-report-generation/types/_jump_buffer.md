@@ -61,102 +61,30 @@ struct _SETJMP_FLOAT128;
 #define RECODE_TYPE_DECL_fe7e7915d21021ab
 #pragma pack(push, 1)
 struct alignas(8) _JUMP_BUFFER {
-    union {
-        uint8 Frame;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 Rbx;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        uint8 Rsp;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 Rbp;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint8 Rsi;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint8 Rdi;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint8 R12;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        uint8 R13;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        uint8 R14;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        uint8 R15;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        uint8 Rip;
-        std::uint8_t recode_padding_10[8];
-    };
-    union {
-        uint4 MxCsr;
-        std::uint8_t recode_padding_11[4];
-    };
-    union {
-        uint2 FpCsr;
-        std::uint8_t recode_padding_12[2];
-    };
-    union {
-        uint2 Spare;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm6;
-        std::uint8_t recode_padding_14[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm7;
-        std::uint8_t recode_padding_15[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm8;
-        std::uint8_t recode_padding_16[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm9;
-        std::uint8_t recode_padding_17[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm10;
-        std::uint8_t recode_padding_18[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm11;
-        std::uint8_t recode_padding_19[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm12;
-        std::uint8_t recode_padding_20[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm13;
-        std::uint8_t recode_padding_21[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm14;
-        std::uint8_t recode_padding_22[16];
-    };
-    union {
-        _SETJMP_FLOAT128 Xmm15;
-        std::uint8_t recode_padding_23[16];
-    };
+    uint8 Frame; // offset 0 | No comment
+    uint8 Rbx; // offset 8 | No comment
+    uint8 Rsp; // offset 16 | No comment
+    uint8 Rbp; // offset 24 | No comment
+    uint8 Rsi; // offset 32 | No comment
+    uint8 Rdi; // offset 40 | No comment
+    uint8 R12; // offset 48 | No comment
+    uint8 R13; // offset 56 | No comment
+    uint8 R14; // offset 64 | No comment
+    uint8 R15; // offset 72 | No comment
+    uint8 Rip; // offset 80 | No comment
+    uint4 MxCsr; // offset 88 | No comment
+    uint2 FpCsr; // offset 92 | No comment
+    uint2 Spare; // offset 94 | No comment
+    _SETJMP_FLOAT128 Xmm6; // offset 96 | No comment
+    _SETJMP_FLOAT128 Xmm7; // offset 112 | No comment
+    _SETJMP_FLOAT128 Xmm8; // offset 128 | No comment
+    _SETJMP_FLOAT128 Xmm9; // offset 144 | No comment
+    _SETJMP_FLOAT128 Xmm10; // offset 160 | No comment
+    _SETJMP_FLOAT128 Xmm11; // offset 176 | No comment
+    _SETJMP_FLOAT128 Xmm12; // offset 192 | No comment
+    _SETJMP_FLOAT128 Xmm13; // offset 208 | No comment
+    _SETJMP_FLOAT128 Xmm14; // offset 224 | No comment
+    _SETJMP_FLOAT128 Xmm15; // offset 240 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -41,22 +41,10 @@ struct PdbNestedType_7673;
 #define RECODE_TYPE_DECL_f85ce462ebc468f3
 #pragma pack(push, 1)
 struct alignas(4) PdbNestedType_7673 {
-    union {
-        uint4 BeginAddress;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 EndAddress;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 HandlerAddress;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 JumpTarget;
-        std::uint8_t recode_padding_3[4];
-    };
+    uint4 BeginAddress; // offset 0 | No comment
+    uint4 EndAddress; // offset 4 | No comment
+    uint4 HandlerAddress; // offset 8 | No comment
+    uint4 JumpTarget; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

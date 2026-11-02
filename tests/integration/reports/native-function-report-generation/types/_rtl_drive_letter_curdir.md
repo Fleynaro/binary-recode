@@ -41,22 +41,10 @@ struct _STRING;
 #define RECODE_TYPE_DECL_e879a126953d0bc4
 #pragma pack(push, 1)
 struct alignas(8) _RTL_DRIVE_LETTER_CURDIR {
-    union {
-        uint2 Flags;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 Length;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint4 TimeStamp;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        _STRING DosPath;
-        std::uint8_t recode_padding_3[16];
-    };
+    uint2 Flags; // offset 0 | No comment
+    uint2 Length; // offset 2 | No comment
+    uint4 TimeStamp; // offset 4 | No comment
+    _STRING DosPath; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

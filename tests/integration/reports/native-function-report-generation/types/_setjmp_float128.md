@@ -36,10 +36,7 @@ struct _SETJMP_FLOAT128;
 #define RECODE_TYPE_DECL_14500b6c57c255ae
 #pragma pack(push, 1)
 struct alignas(8) _SETJMP_FLOAT128 {
-    union {
-        uint8 Part[2];
-        std::uint8_t recode_padding_0[16];
-    };
+    uint8 Part[2]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

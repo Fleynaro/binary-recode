@@ -46,44 +46,17 @@ struct _PEB_LDR_DATA;
 #define RECODE_TYPE_DECL_120c186303bf870d
 #pragma pack(push, 1)
 struct alignas(8) _PEB_LDR_DATA {
-    union {
-        uint4 Length;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint1 Initialized;
-        std::uint8_t recode_padding_1[1];
-    };
-    std::uint8_t recode_padding_2[3]; // layout gap (synthetic)
-    union {
-        void_t *SsHandle;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        _LIST_ENTRY InLoadOrderModuleList;
-        std::uint8_t recode_padding_4[16];
-    };
-    union {
-        _LIST_ENTRY InMemoryOrderModuleList;
-        std::uint8_t recode_padding_5[16];
-    };
-    union {
-        _LIST_ENTRY InInitializationOrderModuleList;
-        std::uint8_t recode_padding_6[16];
-    };
-    union {
-        void_t *EntryInProgress;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        uint1 ShutdownInProgress;
-        std::uint8_t recode_padding_8[1];
-    };
-    std::uint8_t recode_padding_9[7]; // layout gap (synthetic)
-    union {
-        void_t *ShutdownThreadId;
-        std::uint8_t recode_padding_10[8];
-    };
+    uint4 Length; // offset 0 | No comment
+    uint1 Initialized; // offset 4 | No comment
+    std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
+    void_t *SsHandle; // offset 8 | No comment
+    _LIST_ENTRY InLoadOrderModuleList; // offset 16 | No comment
+    _LIST_ENTRY InMemoryOrderModuleList; // offset 32 | No comment
+    _LIST_ENTRY InInitializationOrderModuleList; // offset 48 | No comment
+    void_t *EntryInProgress; // offset 64 | No comment
+    uint1 ShutdownInProgress; // offset 72 | No comment
+    std::uint8_t recode_padding_1[7]; // layout gap (synthetic)
+    void_t *ShutdownThreadId; // offset 80 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

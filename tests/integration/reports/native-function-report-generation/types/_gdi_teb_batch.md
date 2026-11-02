@@ -53,14 +53,8 @@ struct alignas(8) _GDI_TEB_BATCH {
         };
     };
     std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint8 HDC;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint4 Buffer[310];
-        std::uint8_t recode_padding_3[1240];
-    };
+    uint8 HDC; // offset 8 | No comment
+    uint4 Buffer[310]; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

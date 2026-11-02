@@ -38,14 +38,8 @@ struct _UNWIND_HISTORY_TABLE_ENTRY;
 #define RECODE_TYPE_DECL_3dc0a465795cf5b2
 #pragma pack(push, 1)
 struct alignas(8) _UNWIND_HISTORY_TABLE_ENTRY {
-    union {
-        uint8 ImageBase;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry;
-        std::uint8_t recode_padding_1[8];
-    };
+    uint8 ImageBase; // offset 0 | No comment
+    _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

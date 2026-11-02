@@ -44,44 +44,20 @@ struct _NT_TIB;
 #define RECODE_TYPE_DECL_378d35142eff10e3
 #pragma pack(push, 1)
 struct alignas(8) _NT_TIB {
-    union {
-        _EXCEPTION_REGISTRATION_RECORD *ExceptionList;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *StackBase;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        void_t *StackLimit;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        void_t *SubSystemTib;
-        std::uint8_t recode_padding_3[8];
-    };
+    _EXCEPTION_REGISTRATION_RECORD *ExceptionList; // offset 0 | No comment
+    void_t *StackBase; // offset 8 | No comment
+    void_t *StackLimit; // offset 16 | No comment
+    void_t *SubSystemTib; // offset 24 | No comment
     union {
         struct {
-            union {
-                void_t *FiberData;
-                std::uint8_t recode_padding_4[8];
-            };
+            void_t *FiberData; // offset 32 | No comment
         };
         struct {
-            union {
-                uint4 Version;
-                std::uint8_t recode_padding_5[4];
-            };
+            uint4 Version; // offset 32 | No comment
         };
     };
-    union {
-        void_t *ArbitraryUserPointer;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        _NT_TIB *Self;
-        std::uint8_t recode_padding_7[8];
-    };
+    void_t *ArbitraryUserPointer; // offset 40 | No comment
+    _NT_TIB *Self; // offset 48 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

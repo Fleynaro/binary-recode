@@ -37,10 +37,7 @@ struct pDNameNode;
 #pragma pack(push, 1)
 struct alignas(4) pDNameNode {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        DName *me;
-        std::uint8_t recode_padding_1[8];
-    };
+    DName *me; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

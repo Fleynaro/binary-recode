@@ -37,10 +37,7 @@ struct __type_info_node;
 #define RECODE_TYPE_DECL_3b008c5a16b21389
 #pragma pack(push, 1)
 struct alignas(8) __type_info_node {
-    union {
-        _SLIST_HEADER _Header;
-        std::uint8_t recode_padding_0[16];
-    };
+    _SLIST_HEADER _Header; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

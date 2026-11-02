@@ -39,22 +39,10 @@ struct _CONSOLE_READCONSOLE_CONTROL;
 #define RECODE_TYPE_DECL_4eb2476c5fec9900
 #pragma pack(push, 1)
 struct alignas(4) _CONSOLE_READCONSOLE_CONTROL {
-    union {
-        uint4 nLength;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 nInitialChars;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 dwCtrlWakeupMask;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 dwControlKeyState;
-        std::uint8_t recode_padding_3[4];
-    };
+    uint4 nLength; // offset 0 | No comment
+    uint4 nInitialChars; // offset 4 | No comment
+    uint4 dwCtrlWakeupMask; // offset 8 | No comment
+    uint4 dwControlKeyState; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

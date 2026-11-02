@@ -40,19 +40,10 @@ struct tagVARDESC;
 #define RECODE_TYPE_DECL_63271c6aa47f9400
 #pragma pack(push, 1)
 union alignas(8) tagBINDPTR {
-    union {
-        tagFUNCDESC *lpfuncdesc;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        ITypeComp *lptcomp;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        tagVARDESC *lpvardesc;
-        std::uint8_t recode_padding_2[8];
-    };
-    std::uint8_t recode_padding_3[8]; // union storage extent (synthetic)
+    tagFUNCDESC *lpfuncdesc; // offset 0 | No comment
+    ITypeComp *lptcomp; // offset 0 | No comment
+    tagVARDESC *lpvardesc; // offset 0 | No comment
+    std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

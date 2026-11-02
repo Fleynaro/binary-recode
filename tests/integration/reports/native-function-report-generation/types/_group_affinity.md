@@ -38,18 +38,9 @@ struct _GROUP_AFFINITY;
 #define RECODE_TYPE_DECL_56ba329c9a847d62
 #pragma pack(push, 1)
 struct alignas(8) _GROUP_AFFINITY {
-    union {
-        uint8 Mask;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint2 Group;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint2 Reserved[3];
-        std::uint8_t recode_padding_2[6];
-    };
+    uint8 Mask; // offset 0 | No comment
+    uint2 Group; // offset 8 | No comment
+    uint2 Reserved[3]; // offset 10 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

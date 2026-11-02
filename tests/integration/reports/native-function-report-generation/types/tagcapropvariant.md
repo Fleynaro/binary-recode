@@ -38,15 +38,9 @@ struct tagPROPVARIANT;
 #define RECODE_TYPE_DECL_891dc85dac1ecb7e
 #pragma pack(push, 1)
 struct alignas(8) tagCAPROPVARIANT {
-    union {
-        uint4 cElems;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        tagPROPVARIANT *pElems;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 cElems; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    tagPROPVARIANT *pElems; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -36,10 +36,7 @@ struct HWND__;
 #define RECODE_TYPE_DECL_ab47779f2384f2d3
 #pragma pack(push, 1)
 struct alignas(4) HWND__ {
-    union {
-        int4 unused;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 unused; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

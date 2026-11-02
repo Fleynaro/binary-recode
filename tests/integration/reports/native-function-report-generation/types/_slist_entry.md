@@ -35,11 +35,8 @@ struct _SLIST_ENTRY;
 #define RECODE_TYPE_DECL_e9537448f3f463eb
 #pragma pack(push, 1)
 struct alignas(1) _SLIST_ENTRY {
-    union {
-        _SLIST_ENTRY *Next;
-        std::uint8_t recode_padding_0[8];
-    };
-    std::uint8_t recode_padding_1[8]; // trailing layout gap (synthetic)
+    _SLIST_ENTRY *Next; // offset 0 | No comment
+    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

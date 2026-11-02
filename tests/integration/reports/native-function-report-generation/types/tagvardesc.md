@@ -47,42 +47,21 @@ enum class tagVARKIND : std::int32_t;
 #define RECODE_TYPE_DECL_15f26dd2cfab17df
 #pragma pack(push, 1)
 struct alignas(8) tagVARDESC {
-    union {
-        int4 memid;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        wchar_t *lpstrSchema;
-        std::uint8_t recode_padding_2[8];
-    };
+    int4 memid; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    wchar_t *lpstrSchema; // offset 8 | No comment
     union {
         struct {
-            union {
-                tagVARIANT *lpvarValue;
-                std::uint8_t recode_padding_3[8];
-            };
+            tagVARIANT *lpvarValue; // offset 16 | No comment
         };
         struct {
-            union {
-                uint4 oInst;
-                std::uint8_t recode_padding_4[4];
-            };
+            uint4 oInst; // offset 16 | No comment
         };
     };
-    union {
-        tagELEMDESC elemdescVar;
-        std::uint8_t recode_padding_5[32];
-    };
-    union {
-        uint2 wVarFlags;
-        std::uint8_t recode_padding_6[2];
-    };
-    std::uint8_t recode_padding_7[2]; // layout gap (synthetic)
-    union {
-        tagVARKIND varkind;
-        std::uint8_t recode_padding_8[4];
-    };
+    tagELEMDESC elemdescVar; // offset 24 | No comment
+    uint2 wVarFlags; // offset 56 | No comment
+    std::uint8_t recode_padding_1[2]; // layout gap (synthetic)
+    tagVARKIND varkind; // offset 60 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

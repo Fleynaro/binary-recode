@@ -48,46 +48,16 @@ struct _xDISPATCHER_CONTEXT;
 #define RECODE_TYPE_DECL_2a000e09317f8f3d
 #pragma pack(push, 1)
 struct alignas(8) _xDISPATCHER_CONTEXT {
-    union {
-        int8 ControlPc;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int8 ImageBase;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 EstablisherFrame;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint8 TargetIp;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        _CONTEXT *ContextRecord;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        void_t *LanguageHandler;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        void_t *HandlerData;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        _UNWIND_HISTORY_TABLE *HistoryTable;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        uint4 ScopeIndex;
-        std::uint8_t recode_padding_9[4];
-    };
+    int8 ControlPc; // offset 0 | No comment
+    int8 ImageBase; // offset 8 | No comment
+    _IMAGE_RUNTIME_FUNCTION_ENTRY *FunctionEntry; // offset 16 | No comment
+    uint8 EstablisherFrame; // offset 24 | No comment
+    uint8 TargetIp; // offset 32 | No comment
+    _CONTEXT *ContextRecord; // offset 40 | No comment
+    void_t *LanguageHandler; // offset 48 | No comment
+    void_t *HandlerData; // offset 56 | No comment
+    _UNWIND_HISTORY_TABLE *HistoryTable; // offset 64 | No comment
+    uint4 ScopeIndex; // offset 72 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

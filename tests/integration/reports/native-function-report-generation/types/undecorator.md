@@ -38,14 +38,8 @@ struct UnDecorator;
 #define RECODE_TYPE_DECL_ac32fa441aabd720
 #pragma pack(push, 1)
 struct alignas(4) UnDecorator {
-    union {
-        Replicator ArgList;
-        std::uint8_t recode_padding_0[88];
-    };
-    union {
-        Replicator ZNameList;
-        std::uint8_t recode_padding_1[88];
-    };
+    Replicator ArgList; // offset 0 | No comment
+    Replicator ZNameList; // offset 88 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

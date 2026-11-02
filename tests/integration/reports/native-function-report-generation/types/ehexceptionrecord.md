@@ -45,27 +45,12 @@ struct _EXCEPTION_RECORD;
 #define RECODE_TYPE_DECL_5b53a6a8f3d14315
 #pragma pack(push, 1)
 struct alignas(8) EHExceptionRecord {
-    union {
-        uint4 ExceptionCode;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 ExceptionFlags;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        _EXCEPTION_RECORD *ExceptionRecord;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        void_t *ExceptionAddress;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint4 NumberParameters;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // layout gap (synthetic)
+    uint4 ExceptionCode; // offset 0 | No comment
+    uint4 ExceptionFlags; // offset 4 | No comment
+    _EXCEPTION_RECORD *ExceptionRecord; // offset 8 | No comment
+    void_t *ExceptionAddress; // offset 16 | No comment
+    uint4 NumberParameters; // offset 24 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
     std::uint8_t params[32]; // offset 32 | No comment
 };
 #pragma pack(pop)

@@ -40,26 +40,11 @@ struct _s_HandlerType;
 #define RECODE_TYPE_DECL_60a3c60014ca855e
 #pragma pack(push, 1)
 struct alignas(4) _s_HandlerType {
-    union {
-        uint4 adjectives;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 dispType;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 dispCatchObj;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 dispOfHandler;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 dispFrame;
-        std::uint8_t recode_padding_4[4];
-    };
+    uint4 adjectives; // offset 0 | No comment
+    int4 dispType; // offset 4 | No comment
+    int4 dispCatchObj; // offset 8 | No comment
+    int4 dispOfHandler; // offset 12 | No comment
+    int4 dispFrame; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -39,22 +39,10 @@ struct __crt_locale_refcount;
 #define RECODE_TYPE_DECL_37f79cd7864bde20
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_refcount {
-    union {
-        int1 *locale;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        wchar_t *wlocale;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        int4 *refcount;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 *wrefcount;
-        std::uint8_t recode_padding_3[8];
-    };
+    int1 *locale; // offset 0 | No comment
+    wchar_t *wlocale; // offset 8 | No comment
+    int4 *refcount; // offset 16 | No comment
+    int4 *wrefcount; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

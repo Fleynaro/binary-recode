@@ -42,30 +42,12 @@ struct _RTL_CRITICAL_SECTION_DEBUG;
 #define RECODE_TYPE_DECL_b7e2691f24dc6b43
 #pragma pack(push, 1)
 struct alignas(8) _RTL_CRITICAL_SECTION {
-    union {
-        _RTL_CRITICAL_SECTION_DEBUG *DebugInfo;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 LockCount;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 RecursionCount;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        void_t *OwningThread;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        void_t *LockSemaphore;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint8 SpinCount;
-        std::uint8_t recode_padding_5[8];
-    };
+    _RTL_CRITICAL_SECTION_DEBUG *DebugInfo; // offset 0 | No comment
+    int4 LockCount; // offset 8 | No comment
+    int4 RecursionCount; // offset 12 | No comment
+    void_t *OwningThread; // offset 16 | No comment
+    void_t *LockSemaphore; // offset 24 | No comment
+    uint8 SpinCount; // offset 32 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

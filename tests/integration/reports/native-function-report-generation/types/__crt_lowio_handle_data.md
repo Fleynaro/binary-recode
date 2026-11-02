@@ -49,30 +49,12 @@ enum class __crt_lowio_text_mode : std::int8_t;
 #define RECODE_TYPE_DECL_34766916bcd7429c
 #pragma pack(push, 1)
 struct alignas(8) __crt_lowio_handle_data {
-    union {
-        _RTL_CRITICAL_SECTION lock;
-        std::uint8_t recode_padding_0[40];
-    };
-    union {
-        int8 osfhnd;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        int8 startpos;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint1 osfile;
-        std::uint8_t recode_padding_3[1];
-    };
-    union {
-        __crt_lowio_text_mode textmode;
-        std::uint8_t recode_padding_4[1];
-    };
-    union {
-        int1 _pipe_lookahead[3];
-        std::uint8_t recode_padding_5[3];
-    };
+    _RTL_CRITICAL_SECTION lock; // offset 0 | No comment
+    int8 osfhnd; // offset 40 | No comment
+    int8 startpos; // offset 48 | No comment
+    uint1 osfile; // offset 56 | No comment
+    __crt_lowio_text_mode textmode; // offset 57 | No comment
+    int1 _pipe_lookahead[3]; // offset 58 | No comment
     union {
         struct {
             union {
@@ -81,15 +63,12 @@ struct alignas(8) __crt_lowio_handle_data {
                     std::uint8_t utf8translations : 1; // offset 61 | bit offset 1 | No comment
                     std::uint8_t dbcsBufferUsed : 1; // offset 61 | bit offset 2 | No comment
                 };
-                std::uint8_t recode_padding_6[1];
+                std::uint8_t recode_padding_0[1];
             };
         };
     };
-    union {
-        int1 mbBuffer[5];
-        std::uint8_t recode_padding_7[5];
-    };
-    std::uint8_t recode_padding_8[5]; // trailing layout gap (synthetic)
+    int1 mbBuffer[5]; // offset 62 | No comment
+    std::uint8_t recode_padding_1[5]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

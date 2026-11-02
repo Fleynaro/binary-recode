@@ -40,22 +40,10 @@ struct tagVARIANT;
 #define RECODE_TYPE_DECL_93cd065519fdbec2
 #pragma pack(push, 1)
 struct alignas(8) tagDISPPARAMS {
-    union {
-        tagVARIANT *rgvarg;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 *rgdispidNamedArgs;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        uint4 cArgs;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 cNamedArgs;
-        std::uint8_t recode_padding_3[4];
-    };
+    tagVARIANT *rgvarg; // offset 0 | No comment
+    int4 *rgdispidNamedArgs; // offset 8 | No comment
+    uint4 cArgs; // offset 16 | No comment
+    uint4 cNamedArgs; // offset 20 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

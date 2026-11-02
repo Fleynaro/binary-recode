@@ -73,118 +73,37 @@ struct tm;
 #define RECODE_TYPE_DECL_a426faeeb96f1805
 #pragma pack(push, 1)
 struct alignas(8) __acrt_ptd {
-    union {
-        __crt_signal_action_t *_pxcptacttab;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        _EXCEPTION_POINTERS *_tpxcptinfoptrs;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        int4 _tfpecode;
-        std::uint8_t recode_padding_2[4];
-    };
+    __crt_signal_action_t *_pxcptacttab; // offset 0 | No comment
+    _EXCEPTION_POINTERS *_tpxcptinfoptrs; // offset 8 | No comment
+    int4 _tfpecode; // offset 16 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    PdbFunctionType_4196 _terminate; // offset 24 | No comment
+    int4 _terrno; // offset 32 | No comment
+    uint4 _tdoserrno; // offset 36 | No comment
+    uint4 _rand_state; // offset 40 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    int1 *_strtok_token; // offset 48 | No comment
+    uint1 *_mbstok_token; // offset 56 | No comment
+    wchar_t *_wcstok_token; // offset 64 | No comment
+    int1 *_tmpnam_narrow_buffer; // offset 72 | No comment
+    wchar_t *_tmpnam_wide_buffer; // offset 80 | No comment
+    int1 *_asctime_buffer; // offset 88 | No comment
+    wchar_t *_wasctime_buffer; // offset 96 | No comment
+    tm *_gmtime_buffer; // offset 104 | No comment
+    int1 *_cvtbuf; // offset 112 | No comment
+    int1 *_strerror_buffer; // offset 120 | No comment
+    wchar_t *_wcserror_buffer; // offset 128 | No comment
+    __crt_multibyte_data *_multibyte_info; // offset 136 | No comment
+    __crt_locale_data *_locale_info; // offset 144 | No comment
+    __crt_qualified_locale_data _setloc_data; // offset 152 | No comment
+    __crt_qualified_locale_data_downlevel *_setloc_downlevel_data; // offset 928 | No comment
+    int4 _own_locale; // offset 936 | No comment
+    uint1 _putch_buffer[5]; // offset 940 | No comment
+    std::uint8_t recode_padding_2[1]; // layout gap (synthetic)
+    uint2 _putch_buffer_used; // offset 946 | No comment
     std::uint8_t recode_padding_3[4]; // layout gap (synthetic)
-    union {
-        PdbFunctionType_4196 _terminate;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        int4 _terrno;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 _tdoserrno;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 _rand_state;
-        std::uint8_t recode_padding_7[4];
-    };
-    std::uint8_t recode_padding_8[4]; // layout gap (synthetic)
-    union {
-        int1 *_strtok_token;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        uint1 *_mbstok_token;
-        std::uint8_t recode_padding_10[8];
-    };
-    union {
-        wchar_t *_wcstok_token;
-        std::uint8_t recode_padding_11[8];
-    };
-    union {
-        int1 *_tmpnam_narrow_buffer;
-        std::uint8_t recode_padding_12[8];
-    };
-    union {
-        wchar_t *_tmpnam_wide_buffer;
-        std::uint8_t recode_padding_13[8];
-    };
-    union {
-        int1 *_asctime_buffer;
-        std::uint8_t recode_padding_14[8];
-    };
-    union {
-        wchar_t *_wasctime_buffer;
-        std::uint8_t recode_padding_15[8];
-    };
-    union {
-        tm *_gmtime_buffer;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        int1 *_cvtbuf;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        int1 *_strerror_buffer;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        wchar_t *_wcserror_buffer;
-        std::uint8_t recode_padding_19[8];
-    };
-    union {
-        __crt_multibyte_data *_multibyte_info;
-        std::uint8_t recode_padding_20[8];
-    };
-    union {
-        __crt_locale_data *_locale_info;
-        std::uint8_t recode_padding_21[8];
-    };
-    union {
-        __crt_qualified_locale_data _setloc_data;
-        std::uint8_t recode_padding_22[776];
-    };
-    union {
-        __crt_qualified_locale_data_downlevel *_setloc_downlevel_data;
-        std::uint8_t recode_padding_23[8];
-    };
-    union {
-        int4 _own_locale;
-        std::uint8_t recode_padding_24[4];
-    };
-    union {
-        uint1 _putch_buffer[5];
-        std::uint8_t recode_padding_25[5];
-    };
-    std::uint8_t recode_padding_26[1]; // layout gap (synthetic)
-    union {
-        uint2 _putch_buffer_used;
-        std::uint8_t recode_padding_27[2];
-    };
-    std::uint8_t recode_padding_28[4]; // layout gap (synthetic)
-    union {
-        PdbFunctionType_4257 _thread_local_iph;
-        std::uint8_t recode_padding_29[8];
-    };
-    union {
-        __acrt_thread_parameter *_beginthread_context;
-        std::uint8_t recode_padding_30[8];
-    };
+    PdbFunctionType_4257 _thread_local_iph; // offset 952 | No comment
+    __acrt_thread_parameter *_beginthread_context; // offset 960 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

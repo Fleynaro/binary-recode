@@ -42,26 +42,11 @@ struct _s_CatchableType;
 #define RECODE_TYPE_DECL_2cad4d7aeb9a4bbd
 #pragma pack(push, 1)
 struct alignas(4) _s_CatchableType {
-    union {
-        uint4 properties;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 pType;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        PMD thisDisplacement;
-        std::uint8_t recode_padding_2[12];
-    };
-    union {
-        int4 sizeOrOffset;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 copyFunction;
-        std::uint8_t recode_padding_4[4];
-    };
+    uint4 properties; // offset 0 | No comment
+    int4 pType; // offset 4 | No comment
+    PMD thisDisplacement; // offset 8 | No comment
+    int4 sizeOrOffset; // offset 20 | No comment
+    int4 copyFunction; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

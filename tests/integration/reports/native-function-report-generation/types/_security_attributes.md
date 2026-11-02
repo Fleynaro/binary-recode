@@ -38,20 +38,11 @@ struct _SECURITY_ATTRIBUTES;
 #define RECODE_TYPE_DECL_561702fdad695591
 #pragma pack(push, 1)
 struct alignas(8) _SECURITY_ATTRIBUTES {
-    union {
-        uint4 nLength;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        void_t *lpSecurityDescriptor;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 bInheritHandle;
-        std::uint8_t recode_padding_3[4];
-    };
-    std::uint8_t recode_padding_4[4]; // trailing layout gap (synthetic)
+    uint4 nLength; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *lpSecurityDescriptor; // offset 8 | No comment
+    int4 bInheritHandle; // offset 16 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

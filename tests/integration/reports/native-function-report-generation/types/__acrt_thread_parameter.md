@@ -41,27 +41,12 @@ struct __acrt_thread_parameter;
 #define RECODE_TYPE_DECL_02cf2e82c1a0c63a
 #pragma pack(push, 1)
 struct alignas(8) __acrt_thread_parameter {
-    union {
-        void_t *_procedure;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *_context;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        void_t *_thread_handle;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        HINSTANCE__ *_module_handle;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        bool _initialized_apartment;
-        std::uint8_t recode_padding_4[1];
-    };
-    std::uint8_t recode_padding_5[7]; // trailing layout gap (synthetic)
+    void_t *_procedure; // offset 0 | No comment
+    void_t *_context; // offset 8 | No comment
+    void_t *_thread_handle; // offset 16 | No comment
+    HINSTANCE__ *_module_handle; // offset 24 | No comment
+    bool _initialized_apartment; // offset 32 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

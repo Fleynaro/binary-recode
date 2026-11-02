@@ -37,15 +37,9 @@ struct tagBLOB;
 #define RECODE_TYPE_DECL_1500f0676d8f974c
 #pragma pack(push, 1)
 struct alignas(8) tagBLOB {
-    union {
-        uint4 cbSize;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint1 *pBlobData;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 cbSize; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint1 *pBlobData; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

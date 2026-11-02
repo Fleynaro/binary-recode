@@ -41,27 +41,12 @@ struct EnginePlayer;
 #define RECODE_TYPE_DECL_3e825e55dba14e38
 #pragma pack(push, 1)
 struct alignas(8) EnginePlayer {
-    union {
-        void_t *vfptr;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 id;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        int1 *name;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        int4 health;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 selected_weapon;
-        std::uint8_t recode_padding_5[4];
-    };
+    void_t *vfptr; // offset 0 | Inherited pointer to the virtual method table
+    int4 id; // offset 8 | Inherited entity identifier
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *name; // offset 16 | Inherited pointer to the entity name bytes
+    int4 health; // offset 24 | Inherited health
+    uint4 selected_weapon; // offset 28 | Selected weapon handle
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -38,15 +38,9 @@ struct Asset;
 #define RECODE_TYPE_DECL_e9f60c86ced775e3
 #pragma pack(push, 1)
 struct alignas(8) Asset {
-    union {
-        void_t *vfptr;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint4 id;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    void_t *vfptr; // offset 0 | Pointer to the virtual method table
+    uint4 id; // offset 8 | Resource identifier
+    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -107,11 +101,8 @@ namespace engine {
 #pragma pack(push, 1)
 struct alignas(4) Asset {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        uint4 id;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    uint4 id; // offset 8 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

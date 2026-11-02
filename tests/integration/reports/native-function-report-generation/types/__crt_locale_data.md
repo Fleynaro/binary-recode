@@ -57,70 +57,22 @@ struct lconv;
 #define RECODE_TYPE_DECL_3d8c84b842deeb2d
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_data {
-    union {
-        __crt_locale_data_public _public;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        int4 refcount;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 lc_collate_cp;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 lc_time_cp;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 lc_clike;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        __crt_locale_refcount lc_category[6];
-        std::uint8_t recode_padding_5[192];
-    };
-    union {
-        int4 *lconv_intl_refcount;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        int4 *lconv_num_refcount;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        int4 *lconv_mon_refcount;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        lconv *lconv;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        int4 *ctype1_refcount;
-        std::uint8_t recode_padding_10[8];
-    };
-    union {
-        uint2 *ctype1;
-        std::uint8_t recode_padding_11[8];
-    };
-    union {
-        uint1 *pclmap;
-        std::uint8_t recode_padding_12[8];
-    };
-    union {
-        uint1 *pcumap;
-        std::uint8_t recode_padding_13[8];
-    };
-    union {
-        __crt_lc_time_data *lc_time_curr;
-        std::uint8_t recode_padding_14[8];
-    };
-    union {
-        wchar_t *locale_name[6];
-        std::uint8_t recode_padding_15[48];
-    };
+    __crt_locale_data_public _public; // offset 0 | No comment
+    int4 refcount; // offset 16 | No comment
+    uint4 lc_collate_cp; // offset 20 | No comment
+    uint4 lc_time_cp; // offset 24 | No comment
+    int4 lc_clike; // offset 28 | No comment
+    __crt_locale_refcount lc_category[6]; // offset 32 | No comment
+    int4 *lconv_intl_refcount; // offset 224 | No comment
+    int4 *lconv_num_refcount; // offset 232 | No comment
+    int4 *lconv_mon_refcount; // offset 240 | No comment
+    lconv *lconv; // offset 248 | No comment
+    int4 *ctype1_refcount; // offset 256 | No comment
+    uint2 *ctype1; // offset 264 | No comment
+    uint1 *pclmap; // offset 272 | No comment
+    uint1 *pcumap; // offset 280 | No comment
+    __crt_lc_time_data *lc_time_curr; // offset 288 | No comment
+    wchar_t *locale_name[6]; // offset 296 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

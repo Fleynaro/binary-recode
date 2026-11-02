@@ -38,18 +38,9 @@ struct tagCLIPDATA;
 #define RECODE_TYPE_DECL_d3437cb3487d67d1
 #pragma pack(push, 1)
 struct alignas(8) tagCLIPDATA {
-    union {
-        uint4 cbSize;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 ulClipFmt;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint1 *pClipData;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 cbSize; // offset 0 | No comment
+    int4 ulClipFmt; // offset 4 | No comment
+    uint1 *pClipData; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -35,10 +35,7 @@ struct _CRT_DOUBLE;
 #define RECODE_TYPE_DECL_7af1cf9839cc20c5
 #pragma pack(push, 1)
 struct alignas(8) _CRT_DOUBLE {
-    union {
-        double x;
-        std::uint8_t recode_padding_0[8];
-    };
+    double x; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

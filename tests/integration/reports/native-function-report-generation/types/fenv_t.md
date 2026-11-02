@@ -37,14 +37,8 @@ struct fenv_t;
 #define RECODE_TYPE_DECL_620557ba7b76dd08
 #pragma pack(push, 1)
 struct alignas(4) fenv_t {
-    union {
-        uint4 _Fe_ctl;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 _Fe_stat;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 _Fe_ctl; // offset 0 | No comment
+    uint4 _Fe_stat; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

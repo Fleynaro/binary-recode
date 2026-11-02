@@ -37,14 +37,8 @@ struct _s_ESTypeList;
 #define RECODE_TYPE_DECL_382ee6242941fc36
 #pragma pack(push, 1)
 struct alignas(4) _s_ESTypeList {
-    union {
-        int4 nCount;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 dispTypeArray;
-        std::uint8_t recode_padding_1[4];
-    };
+    int4 nCount; // offset 0 | No comment
+    int4 dispTypeArray; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

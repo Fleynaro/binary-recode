@@ -43,30 +43,12 @@ struct _s__RTTICompleteObjectLocator2;
 #define RECODE_TYPE_DECL_da7db3fe03f84c09
 #pragma pack(push, 1)
 struct alignas(8) _s__RTTICompleteObjectLocator2 {
-    union {
-        uint4 signature;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 offset;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 cdOffset;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        _TypeDescriptor *pTypeDescriptor;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        _s__RTTIClassHierarchyDescriptor *pClassDescriptor;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        _s__RTTICompleteObjectLocator2 *pSelf;
-        std::uint8_t recode_padding_5[8];
-    };
+    uint4 signature; // offset 0 | No comment
+    uint4 offset; // offset 4 | No comment
+    uint4 cdOffset; // offset 8 | No comment
+    _TypeDescriptor *pTypeDescriptor; // offset 12 | No comment
+    _s__RTTIClassHierarchyDescriptor *pClassDescriptor; // offset 20 | No comment
+    _s__RTTICompleteObjectLocator2 *pSelf; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -52,74 +52,26 @@ struct __vcrt_ptd;
 #define RECODE_TYPE_DECL_a1937ba843e2aa40
 #pragma pack(push, 1)
 struct alignas(8) __vcrt_ptd {
-    union {
-        uint4 _NLG_dwCode;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint4 _NLG_dwCode; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    PdbFunctionType_4196 _unexpected; // offset 8 | No comment
+    void_t *_translator; // offset 16 | No comment
+    void_t *_purecall; // offset 24 | No comment
+    void_t *_curexception; // offset 32 | No comment
+    void_t *_curcontext; // offset 40 | No comment
+    int4 _ProcessingThrow; // offset 48 | No comment
     std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        PdbFunctionType_4196 _unexpected;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        void_t *_translator;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        void_t *_purecall;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        void_t *_curexception;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        void_t *_curcontext;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        int4 _ProcessingThrow;
-        std::uint8_t recode_padding_7[4];
-    };
-    std::uint8_t recode_padding_8[4]; // layout gap (synthetic)
-    union {
-        void_t *_curexcspec;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        int4 _cxxReThrow;
-        std::uint8_t recode_padding_10[4];
-    };
-    std::uint8_t recode_padding_11[4]; // layout gap (synthetic)
-    union {
-        void_t *_pExitContext;
-        std::uint8_t recode_padding_12[8];
-    };
-    union {
-        void_t *_pUnwindContext;
-        std::uint8_t recode_padding_13[8];
-    };
-    union {
-        void_t *_pFrameInfoChain;
-        std::uint8_t recode_padding_14[8];
-    };
-    union {
-        uint8 _ImageBase;
-        std::uint8_t recode_padding_15[8];
-    };
-    union {
-        uint8 _ThrowImageBase;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        void_t *_pForeignException;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        int4 _CatchStateInParent;
-        std::uint8_t recode_padding_18[4];
-    };
-    std::uint8_t recode_padding_19[4]; // trailing layout gap (synthetic)
+    void_t *_curexcspec; // offset 56 | No comment
+    int4 _cxxReThrow; // offset 64 | No comment
+    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
+    void_t *_pExitContext; // offset 72 | No comment
+    void_t *_pUnwindContext; // offset 80 | No comment
+    void_t *_pFrameInfoChain; // offset 88 | No comment
+    uint8 _ImageBase; // offset 96 | No comment
+    uint8 _ThrowImageBase; // offset 104 | No comment
+    void_t *_pForeignException; // offset 112 | No comment
+    int4 _CatchStateInParent; // offset 120 | No comment
+    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

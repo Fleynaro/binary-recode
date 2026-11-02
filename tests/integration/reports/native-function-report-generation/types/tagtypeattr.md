@@ -61,78 +61,24 @@ enum class tagTYPEKIND : std::int32_t;
 #define RECODE_TYPE_DECL_ed4f911cecb6c390
 #pragma pack(push, 1)
 struct alignas(8) tagTYPEATTR {
-    union {
-        _GUID guid;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        uint4 lcid;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 dwReserved;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 memidConstructor;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 memidDestructor;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        wchar_t *lpstrSchema;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint4 cbSizeInstance;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        tagTYPEKIND typekind;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint2 cFuncs;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        uint2 cVars;
-        std::uint8_t recode_padding_9[2];
-    };
-    union {
-        uint2 cImplTypes;
-        std::uint8_t recode_padding_10[2];
-    };
-    union {
-        uint2 cbSizeVft;
-        std::uint8_t recode_padding_11[2];
-    };
-    union {
-        uint2 cbAlignment;
-        std::uint8_t recode_padding_12[2];
-    };
-    union {
-        uint2 wTypeFlags;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        uint2 wMajorVerNum;
-        std::uint8_t recode_padding_14[2];
-    };
-    union {
-        uint2 wMinorVerNum;
-        std::uint8_t recode_padding_15[2];
-    };
-    union {
-        tagTYPEDESC tdescAlias;
-        std::uint8_t recode_padding_16[16];
-    };
-    union {
-        tagIDLDESC idldescType;
-        std::uint8_t recode_padding_17[16];
-    };
+    _GUID guid; // offset 0 | No comment
+    uint4 lcid; // offset 16 | No comment
+    uint4 dwReserved; // offset 20 | No comment
+    int4 memidConstructor; // offset 24 | No comment
+    int4 memidDestructor; // offset 28 | No comment
+    wchar_t *lpstrSchema; // offset 32 | No comment
+    uint4 cbSizeInstance; // offset 40 | No comment
+    tagTYPEKIND typekind; // offset 44 | No comment
+    uint2 cFuncs; // offset 48 | No comment
+    uint2 cVars; // offset 50 | No comment
+    uint2 cImplTypes; // offset 52 | No comment
+    uint2 cbSizeVft; // offset 54 | No comment
+    uint2 cbAlignment; // offset 56 | No comment
+    uint2 wTypeFlags; // offset 58 | No comment
+    uint2 wMajorVerNum; // offset 60 | No comment
+    uint2 wMinorVerNum; // offset 62 | No comment
+    tagTYPEDESC tdescAlias; // offset 64 | No comment
+    tagIDLDESC idldescType; // offset 80 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

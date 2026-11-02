@@ -37,15 +37,9 @@ struct StringLiteral;
 #define RECODE_TYPE_DECL_34201a0078174677
 #pragma pack(push, 1)
 struct alignas(4) StringLiteral {
-    union {
-        int1 *str;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 len;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
+    int1 *str; // offset 0 | No comment
+    int4 len; // offset 8 | No comment
+    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

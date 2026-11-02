@@ -38,19 +38,10 @@ struct _STRING;
 #define RECODE_TYPE_DECL_c5f81d522af26570
 #pragma pack(push, 1)
 struct alignas(8) _STRING {
-    union {
-        uint2 Length;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 MaximumLength;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        int1 *Buffer;
-        std::uint8_t recode_padding_3[8];
-    };
+    uint2 Length; // offset 0 | No comment
+    uint2 MaximumLength; // offset 2 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *Buffer; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

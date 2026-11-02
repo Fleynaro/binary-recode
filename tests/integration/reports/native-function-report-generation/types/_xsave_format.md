@@ -53,70 +53,22 @@ struct _XSAVE_FORMAT;
 #define RECODE_TYPE_DECL_1b8b9ed5cbd7787c
 #pragma pack(push, 1)
 struct alignas(8) _XSAVE_FORMAT {
-    union {
-        uint2 ControlWord;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 StatusWord;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint1 TagWord;
-        std::uint8_t recode_padding_2[1];
-    };
-    union {
-        uint1 Reserved1;
-        std::uint8_t recode_padding_3[1];
-    };
-    union {
-        uint2 ErrorOpcode;
-        std::uint8_t recode_padding_4[2];
-    };
-    union {
-        uint4 ErrorOffset;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint2 ErrorSelector;
-        std::uint8_t recode_padding_6[2];
-    };
-    union {
-        uint2 Reserved2;
-        std::uint8_t recode_padding_7[2];
-    };
-    union {
-        uint4 DataOffset;
-        std::uint8_t recode_padding_8[4];
-    };
-    union {
-        uint2 DataSelector;
-        std::uint8_t recode_padding_9[2];
-    };
-    union {
-        uint2 Reserved3;
-        std::uint8_t recode_padding_10[2];
-    };
-    union {
-        uint4 MxCsr;
-        std::uint8_t recode_padding_11[4];
-    };
-    union {
-        uint4 MxCsr_Mask;
-        std::uint8_t recode_padding_12[4];
-    };
-    union {
-        _M128A FloatRegisters[8];
-        std::uint8_t recode_padding_13[128];
-    };
-    union {
-        _M128A XmmRegisters[16];
-        std::uint8_t recode_padding_14[256];
-    };
-    union {
-        uint1 Reserved4[96];
-        std::uint8_t recode_padding_15[96];
-    };
+    uint2 ControlWord; // offset 0 | No comment
+    uint2 StatusWord; // offset 2 | No comment
+    uint1 TagWord; // offset 4 | No comment
+    uint1 Reserved1; // offset 5 | No comment
+    uint2 ErrorOpcode; // offset 6 | No comment
+    uint4 ErrorOffset; // offset 8 | No comment
+    uint2 ErrorSelector; // offset 12 | No comment
+    uint2 Reserved2; // offset 14 | No comment
+    uint4 DataOffset; // offset 16 | No comment
+    uint2 DataSelector; // offset 20 | No comment
+    uint2 Reserved3; // offset 22 | No comment
+    uint4 MxCsr; // offset 24 | No comment
+    uint4 MxCsr_Mask; // offset 28 | No comment
+    _M128A FloatRegisters[8]; // offset 32 | No comment
+    _M128A XmmRegisters[16]; // offset 160 | No comment
+    uint1 Reserved4[96]; // offset 416 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -36,10 +36,7 @@ struct _iobuf;
 #define RECODE_TYPE_DECL_f94833bb7899ce3c
 #pragma pack(push, 1)
 struct alignas(8) _iobuf {
-    union {
-        void_t *_Placeholder;
-        std::uint8_t recode_padding_0[8];
-    };
+    void_t *_Placeholder; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

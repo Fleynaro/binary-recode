@@ -43,19 +43,10 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_a69d52adf3b0a3b2
 #pragma pack(push, 1)
 struct alignas(8) UWMap4 {
-    union {
-        int4 _numEntries;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint1 *_bufferStart;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        FH4::UnwindMapEntry4 _UWEntry;
-        std::uint8_t recode_padding_3[16];
-    };
+    int4 _numEntries; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint1 *_bufferStart; // offset 8 | No comment
+    FH4::UnwindMapEntry4 _UWEntry; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

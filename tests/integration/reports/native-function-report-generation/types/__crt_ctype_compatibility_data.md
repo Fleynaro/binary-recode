@@ -37,14 +37,8 @@ struct __crt_ctype_compatibility_data;
 #define RECODE_TYPE_DECL_73f7cdc2eb543b5b
 #pragma pack(push, 1)
 struct alignas(4) __crt_ctype_compatibility_data {
-    union {
-        uint4 id;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 is_clike;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 id; // offset 0 | No comment
+    int4 is_clike; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

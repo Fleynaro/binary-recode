@@ -43,54 +43,30 @@ struct tagDEC;
 #define RECODE_TYPE_DECL_75fe07ab84820225
 #pragma pack(push, 1)
 struct alignas(8) tagDEC {
-    union {
-        uint2 wReserved;
-        std::uint8_t recode_padding_0[2];
-    };
+    uint2 wReserved; // offset 0 | No comment
     union {
         struct {
-            union {
-                uint1 scale;
-                std::uint8_t recode_padding_1[1];
-            };
+            uint1 scale; // offset 2 | No comment
         };
         struct {
-            union {
-                uint2 signscale;
-                std::uint8_t recode_padding_2[2];
-            };
+            uint2 signscale; // offset 2 | No comment
         };
         struct {
-            std::uint8_t recode_padding_3[1];
-            union {
-                uint1 sign;
-                std::uint8_t recode_padding_4[1];
-            };
+            std::uint8_t recode_padding_0[1];
+            uint1 sign; // offset 3 | No comment
         };
     };
-    union {
-        uint4 Hi32;
-        std::uint8_t recode_padding_5[4];
-    };
+    uint4 Hi32; // offset 4 | No comment
     union {
         struct {
-            union {
-                uint4 Lo32;
-                std::uint8_t recode_padding_6[4];
-            };
+            uint4 Lo32; // offset 8 | No comment
         };
         struct {
-            union {
-                uint8 Lo64;
-                std::uint8_t recode_padding_7[8];
-            };
+            uint8 Lo64; // offset 8 | No comment
         };
         struct {
-            std::uint8_t recode_padding_8[4];
-            union {
-                uint4 Mid32;
-                std::uint8_t recode_padding_9[4];
-            };
+            std::uint8_t recode_padding_1[4];
+            uint4 Mid32; // offset 12 | No comment
         };
     };
 };

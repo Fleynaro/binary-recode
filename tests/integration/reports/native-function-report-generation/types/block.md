@@ -40,14 +40,8 @@ namespace _HeapManager {
 #define RECODE_TYPE_DECL_acfc196e1b0b94fd
 #pragma pack(push, 1)
 struct alignas(1) Block {
-    union {
-        _HeapManager::Block *next;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int1 memBlock[4096];
-        std::uint8_t recode_padding_1[4096];
-    };
+    _HeapManager::Block *next; // offset 0 | No comment
+    int1 memBlock[4096]; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

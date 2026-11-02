@@ -37,15 +37,9 @@ struct _TEB_ACTIVE_FRAME_CONTEXT;
 #define RECODE_TYPE_DECL_3bf286b91e350646
 #pragma pack(push, 1)
 struct alignas(4) _TEB_ACTIVE_FRAME_CONTEXT {
-    union {
-        uint4 Flags;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        int1 *FrameName;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 Flags; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *FrameName; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

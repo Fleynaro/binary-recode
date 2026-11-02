@@ -37,14 +37,8 @@ struct SnapshotFileTime;
 #define RECODE_TYPE_DECL_c8766585ada3b27a
 #pragma pack(push, 1)
 struct alignas(4) SnapshotFileTime {
-    union {
-        uint4 low_date_time;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 high_date_time;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 low_date_time; // offset 0 | No comment
+    uint4 high_date_time; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

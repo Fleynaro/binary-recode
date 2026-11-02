@@ -40,26 +40,11 @@ struct _s_TryBlockMapEntry;
 #define RECODE_TYPE_DECL_bf989df3d17924dc
 #pragma pack(push, 1)
 struct alignas(4) _s_TryBlockMapEntry {
-    union {
-        int4 tryLow;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 tryHigh;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 catchHigh;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 nCatches;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 dispHandlerArray;
-        std::uint8_t recode_padding_4[4];
-    };
+    int4 tryLow; // offset 0 | No comment
+    int4 tryHigh; // offset 4 | No comment
+    int4 catchHigh; // offset 8 | No comment
+    int4 nCatches; // offset 12 | No comment
+    int4 dispHandlerArray; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -80,165 +80,48 @@ struct _UNICODE_STRING;
 #define RECODE_TYPE_DECL_33fd267aaa4060b6
 #pragma pack(push, 1)
 struct alignas(8) _RTL_USER_PROCESS_PARAMETERS {
-    union {
-        uint4 MaximumLength;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 Length;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 Flags;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 DebugFlags;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        void_t *ConsoleHandle;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint4 ConsoleFlags;
-        std::uint8_t recode_padding_5[4];
-    };
-    std::uint8_t recode_padding_6[4]; // layout gap (synthetic)
-    union {
-        void_t *StandardInput;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        void_t *StandardOutput;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        void_t *StandardError;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        _CURDIR CurrentDirectory;
-        std::uint8_t recode_padding_10[24];
-    };
-    union {
-        _UNICODE_STRING DllPath;
-        std::uint8_t recode_padding_11[16];
-    };
-    union {
-        _UNICODE_STRING ImagePathName;
-        std::uint8_t recode_padding_12[16];
-    };
-    union {
-        _UNICODE_STRING CommandLine;
-        std::uint8_t recode_padding_13[16];
-    };
-    union {
-        void_t *Environment;
-        std::uint8_t recode_padding_14[8];
-    };
-    union {
-        uint4 StartingX;
-        std::uint8_t recode_padding_15[4];
-    };
-    union {
-        uint4 StartingY;
-        std::uint8_t recode_padding_16[4];
-    };
-    union {
-        uint4 CountX;
-        std::uint8_t recode_padding_17[4];
-    };
-    union {
-        uint4 CountY;
-        std::uint8_t recode_padding_18[4];
-    };
-    union {
-        uint4 CountCharsX;
-        std::uint8_t recode_padding_19[4];
-    };
-    union {
-        uint4 CountCharsY;
-        std::uint8_t recode_padding_20[4];
-    };
-    union {
-        uint4 FillAttribute;
-        std::uint8_t recode_padding_21[4];
-    };
-    union {
-        uint4 WindowFlags;
-        std::uint8_t recode_padding_22[4];
-    };
-    union {
-        uint4 ShowWindowFlags;
-        std::uint8_t recode_padding_23[4];
-    };
-    std::uint8_t recode_padding_24[4]; // layout gap (synthetic)
-    union {
-        _UNICODE_STRING WindowTitle;
-        std::uint8_t recode_padding_25[16];
-    };
-    union {
-        _UNICODE_STRING DesktopInfo;
-        std::uint8_t recode_padding_26[16];
-    };
-    union {
-        _UNICODE_STRING ShellInfo;
-        std::uint8_t recode_padding_27[16];
-    };
-    union {
-        _UNICODE_STRING RuntimeData;
-        std::uint8_t recode_padding_28[16];
-    };
-    union {
-        _RTL_DRIVE_LETTER_CURDIR CurrentDirectores[32];
-        std::uint8_t recode_padding_29[768];
-    };
-    union {
-        uint8 EnvironmentSize;
-        std::uint8_t recode_padding_30[8];
-    };
-    union {
-        uint8 EnvironmentVersion;
-        std::uint8_t recode_padding_31[8];
-    };
-    union {
-        void_t *PackageDependencyData;
-        std::uint8_t recode_padding_32[8];
-    };
-    union {
-        uint4 ProcessGroupId;
-        std::uint8_t recode_padding_33[4];
-    };
-    union {
-        uint4 LoaderThreads;
-        std::uint8_t recode_padding_34[4];
-    };
-    union {
-        _UNICODE_STRING RedirectionDllName;
-        std::uint8_t recode_padding_35[16];
-    };
-    union {
-        _UNICODE_STRING HeapPartitionName;
-        std::uint8_t recode_padding_36[16];
-    };
-    union {
-        uint8 *DefaultThreadpoolCpuSetMasks;
-        std::uint8_t recode_padding_37[8];
-    };
-    union {
-        uint4 DefaultThreadpoolCpuSetMaskCount;
-        std::uint8_t recode_padding_38[4];
-    };
-    union {
-        uint4 DefaultThreadpoolThreadMaximum;
-        std::uint8_t recode_padding_39[4];
-    };
-    union {
-        uint4 HeapMemoryTypeMask;
-        std::uint8_t recode_padding_40[4];
-    };
-    std::uint8_t recode_padding_41[4]; // trailing layout gap (synthetic)
+    uint4 MaximumLength; // offset 0 | No comment
+    uint4 Length; // offset 4 | No comment
+    uint4 Flags; // offset 8 | No comment
+    uint4 DebugFlags; // offset 12 | No comment
+    void_t *ConsoleHandle; // offset 16 | No comment
+    uint4 ConsoleFlags; // offset 24 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *StandardInput; // offset 32 | No comment
+    void_t *StandardOutput; // offset 40 | No comment
+    void_t *StandardError; // offset 48 | No comment
+    _CURDIR CurrentDirectory; // offset 56 | No comment
+    _UNICODE_STRING DllPath; // offset 80 | No comment
+    _UNICODE_STRING ImagePathName; // offset 96 | No comment
+    _UNICODE_STRING CommandLine; // offset 112 | No comment
+    void_t *Environment; // offset 128 | No comment
+    uint4 StartingX; // offset 136 | No comment
+    uint4 StartingY; // offset 140 | No comment
+    uint4 CountX; // offset 144 | No comment
+    uint4 CountY; // offset 148 | No comment
+    uint4 CountCharsX; // offset 152 | No comment
+    uint4 CountCharsY; // offset 156 | No comment
+    uint4 FillAttribute; // offset 160 | No comment
+    uint4 WindowFlags; // offset 164 | No comment
+    uint4 ShowWindowFlags; // offset 168 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    _UNICODE_STRING WindowTitle; // offset 176 | No comment
+    _UNICODE_STRING DesktopInfo; // offset 192 | No comment
+    _UNICODE_STRING ShellInfo; // offset 208 | No comment
+    _UNICODE_STRING RuntimeData; // offset 224 | No comment
+    _RTL_DRIVE_LETTER_CURDIR CurrentDirectores[32]; // offset 240 | No comment
+    uint8 EnvironmentSize; // offset 1008 | No comment
+    uint8 EnvironmentVersion; // offset 1016 | No comment
+    void_t *PackageDependencyData; // offset 1024 | No comment
+    uint4 ProcessGroupId; // offset 1032 | No comment
+    uint4 LoaderThreads; // offset 1036 | No comment
+    _UNICODE_STRING RedirectionDllName; // offset 1040 | No comment
+    _UNICODE_STRING HeapPartitionName; // offset 1056 | No comment
+    uint8 *DefaultThreadpoolCpuSetMasks; // offset 1072 | No comment
+    uint4 DefaultThreadpoolCpuSetMaskCount; // offset 1080 | No comment
+    uint4 DefaultThreadpoolThreadMaximum; // offset 1084 | No comment
+    uint4 HeapMemoryTypeMask; // offset 1088 | No comment
+    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

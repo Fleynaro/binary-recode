@@ -43,38 +43,14 @@ struct _SYSTEMTIME;
 #define RECODE_TYPE_DECL_9a96b431f04080b4
 #pragma pack(push, 1)
 struct alignas(2) _SYSTEMTIME {
-    union {
-        uint2 wYear;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 wMonth;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint2 wDayOfWeek;
-        std::uint8_t recode_padding_2[2];
-    };
-    union {
-        uint2 wDay;
-        std::uint8_t recode_padding_3[2];
-    };
-    union {
-        uint2 wHour;
-        std::uint8_t recode_padding_4[2];
-    };
-    union {
-        uint2 wMinute;
-        std::uint8_t recode_padding_5[2];
-    };
-    union {
-        uint2 wSecond;
-        std::uint8_t recode_padding_6[2];
-    };
-    union {
-        uint2 wMilliseconds;
-        std::uint8_t recode_padding_7[2];
-    };
+    uint2 wYear; // offset 0 | No comment
+    uint2 wMonth; // offset 2 | No comment
+    uint2 wDayOfWeek; // offset 4 | No comment
+    uint2 wDay; // offset 6 | No comment
+    uint2 wHour; // offset 8 | No comment
+    uint2 wMinute; // offset 10 | No comment
+    uint2 wSecond; // offset 12 | No comment
+    uint2 wMilliseconds; // offset 14 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

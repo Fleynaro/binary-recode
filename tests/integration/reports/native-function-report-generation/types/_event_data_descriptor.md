@@ -41,40 +41,22 @@ struct _EVENT_DATA_DESCRIPTOR;
 #define RECODE_TYPE_DECL_489efd3094f1180e
 #pragma pack(push, 1)
 struct alignas(8) _EVENT_DATA_DESCRIPTOR {
-    union {
-        uint8 Ptr;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint4 Size;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint8 Ptr; // offset 0 | No comment
+    uint4 Size; // offset 8 | No comment
     union {
         struct {
-            union {
-                uint4 Reserved;
-                std::uint8_t recode_padding_2[4];
-            };
+            uint4 Reserved; // offset 12 | No comment
         };
         struct {
-            union {
-                uint1 Type;
-                std::uint8_t recode_padding_3[1];
-            };
+            uint1 Type; // offset 12 | No comment
         };
         struct {
-            std::uint8_t recode_padding_4[1];
-            union {
-                uint1 Reserved1;
-                std::uint8_t recode_padding_5[1];
-            };
+            std::uint8_t recode_padding_0[1];
+            uint1 Reserved1; // offset 13 | No comment
         };
         struct {
-            std::uint8_t recode_padding_6[2];
-            union {
-                uint2 Reserved2;
-                std::uint8_t recode_padding_7[2];
-            };
+            std::uint8_t recode_padding_1[2];
+            uint2 Reserved2; // offset 14 | No comment
         };
     };
 };

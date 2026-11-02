@@ -39,15 +39,9 @@ struct tagVARIANT;
 #define RECODE_TYPE_DECL_28d86e0ae18fd11c
 #pragma pack(push, 1)
 struct alignas(8) tagPARAMDESCEX {
-    union {
-        uint4 cBytes;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        tagVARIANT varDefaultValue;
-        std::uint8_t recode_padding_2[24];
-    };
+    uint4 cBytes; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    tagVARIANT varDefaultValue; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -38,18 +38,9 @@ struct __crt_qualified_locale_data_downlevel;
 #define RECODE_TYPE_DECL_a4df4be8f3811e2b
 #pragma pack(push, 1)
 struct alignas(4) __crt_qualified_locale_data_downlevel {
-    union {
-        int4 iLcidState;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 lcidLanguage;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 lcidCountry;
-        std::uint8_t recode_padding_2[4];
-    };
+    int4 iLcidState; // offset 0 | No comment
+    uint4 lcidLanguage; // offset 4 | No comment
+    uint4 lcidCountry; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

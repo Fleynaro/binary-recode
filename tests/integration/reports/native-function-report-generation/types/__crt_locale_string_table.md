@@ -36,14 +36,8 @@ struct __crt_locale_string_table;
 #define RECODE_TYPE_DECL_e6e33f08643d525d
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_string_table {
-    union {
-        wchar_t *szName;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        wchar_t chAbbrev[4];
-        std::uint8_t recode_padding_1[8];
-    };
+    wchar_t *szName; // offset 0 | No comment
+    wchar_t chAbbrev[4]; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

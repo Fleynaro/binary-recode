@@ -38,15 +38,9 @@ union tagCY;
 #define RECODE_TYPE_DECL_4b77c3f34e0484eb
 #pragma pack(push, 1)
 struct alignas(8) tagCACY {
-    union {
-        uint4 cElems;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        tagCY *pElems;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 cElems; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    tagCY *pElems; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

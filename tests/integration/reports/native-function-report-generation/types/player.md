@@ -43,25 +43,13 @@ namespace engine {
 #pragma pack(push, 1)
 struct alignas(4) Player {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        int4 id;
-        std::uint8_t recode_padding_1[4];
-    };
+    int4 id; // offset 8 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    int1 *name; // offset 16 | No comment
+    int4 health; // offset 24 | No comment
     std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        int1 *name;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        int4 health;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // layout gap (synthetic)
-    union {
-        uint4 selected_weapon;
-        std::uint8_t recode_padding_6[4];
-    };
-    std::uint8_t recode_padding_7[4]; // trailing layout gap (synthetic)
+    uint4 selected_weapon; // offset 32 | No comment
+    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -123,15 +111,9 @@ enum class PlayerKind : std::uint32_t;
 #define RECODE_TYPE_DECL_96a3f0447b323f84
 #pragma pack(push, 1)
 struct alignas(8) Player {
-    union {
-        uint32_t id;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint32_t id; // offset 0 | Stable player ID
     std::uint8_t kind[4]; // offset 4 | Player category
-    union {
-        uint64_t health;
-        std::uint8_t recode_padding_1[8];
-    };
+    uint64_t health; // offset 8 | Health points
 };
 #pragma pack(pop)
 // </recode-type>

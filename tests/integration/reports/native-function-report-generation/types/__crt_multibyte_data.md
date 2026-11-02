@@ -42,35 +42,14 @@ struct __crt_multibyte_data;
 #define RECODE_TYPE_DECL_26fb36f3e076715c
 #pragma pack(push, 1)
 struct alignas(4) __crt_multibyte_data {
-    union {
-        int4 refcount;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 mbcodepage;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 ismbcodepage;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint2 mbulinfo[6];
-        std::uint8_t recode_padding_3[12];
-    };
-    union {
-        uint1 mbctype[257];
-        std::uint8_t recode_padding_4[257];
-    };
-    union {
-        uint1 mbcasemap[256];
-        std::uint8_t recode_padding_5[256];
-    };
-    std::uint8_t recode_padding_6[7]; // layout gap (synthetic)
-    union {
-        wchar_t *mblocalename;
-        std::uint8_t recode_padding_7[8];
-    };
+    int4 refcount; // offset 0 | No comment
+    int4 mbcodepage; // offset 4 | No comment
+    int4 ismbcodepage; // offset 8 | No comment
+    uint2 mbulinfo[6]; // offset 12 | No comment
+    uint1 mbctype[257]; // offset 24 | No comment
+    uint1 mbcasemap[256]; // offset 281 | No comment
+    std::uint8_t recode_padding_0[7]; // layout gap (synthetic)
+    wchar_t *mblocalename; // offset 544 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -46,44 +46,17 @@ struct _s_ThrowInfo;
 #define RECODE_TYPE_DECL_07ec4718027220a2
 #pragma pack(push, 1)
 struct alignas(8) WinRTExceptionInfo {
-    union {
-        void_t *description;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *restrictedErrorString;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        void_t *restrictedErrorReference;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        void_t *capabilitySid;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        int4 hr;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // layout gap (synthetic)
-    union {
-        void_t *restrictedInfo;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        _s_ThrowInfo *throwInfo;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        uint4 size;
-        std::uint8_t recode_padding_8[4];
-    };
-    std::uint8_t recode_padding_9[4]; // layout gap (synthetic)
-    union {
-        PdbFunctionType_4722 PrepareThrow;
-        std::uint8_t recode_padding_10[8];
-    };
+    void_t *description; // offset 0 | No comment
+    void_t *restrictedErrorString; // offset 8 | No comment
+    void_t *restrictedErrorReference; // offset 16 | No comment
+    void_t *capabilitySid; // offset 24 | No comment
+    int4 hr; // offset 32 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *restrictedInfo; // offset 40 | No comment
+    _s_ThrowInfo *throwInfo; // offset 48 | No comment
+    uint4 size; // offset 56 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    PdbFunctionType_4722 PrepareThrow; // offset 64 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

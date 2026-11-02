@@ -47,43 +47,16 @@ struct _RTL_CRITICAL_SECTION_DEBUG;
 #define RECODE_TYPE_DECL_bd2e7292f5891270
 #pragma pack(push, 1)
 struct alignas(4) _RTL_CRITICAL_SECTION_DEBUG {
-    union {
-        uint2 Type;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 CreatorBackTraceIndex;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        _RTL_CRITICAL_SECTION *CriticalSection;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        _LIST_ENTRY ProcessLocksList;
-        std::uint8_t recode_padding_4[16];
-    };
-    union {
-        uint4 EntryCount;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 ContentionCount;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 Flags;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint2 CreatorBackTraceIndexHigh;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        uint2 Identifier;
-        std::uint8_t recode_padding_9[2];
-    };
+    uint2 Type; // offset 0 | No comment
+    uint2 CreatorBackTraceIndex; // offset 2 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    _RTL_CRITICAL_SECTION *CriticalSection; // offset 8 | No comment
+    _LIST_ENTRY ProcessLocksList; // offset 16 | No comment
+    uint4 EntryCount; // offset 32 | No comment
+    uint4 ContentionCount; // offset 36 | No comment
+    uint4 Flags; // offset 40 | No comment
+    uint2 CreatorBackTraceIndexHigh; // offset 44 | No comment
+    uint2 Identifier; // offset 46 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -43,14 +43,8 @@ namespace Compress {
 #define RECODE_TYPE_DECL_9be97ee774a53b77
 #pragma pack(push, 1)
 struct alignas(4) RVAoffsets {
-    union {
-        uint4 count;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 values[4];
-        std::uint8_t recode_padding_1[16];
-    };
+    uint4 count; // offset 0 | No comment
+    uint4 values[4]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

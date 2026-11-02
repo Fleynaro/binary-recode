@@ -55,57 +55,21 @@ enum class tagINVOKEKIND : std::int32_t;
 #define RECODE_TYPE_DECL_a4b196f21bed612d
 #pragma pack(push, 1)
 struct alignas(8) tagFUNCDESC {
-    union {
-        int4 memid;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 memid; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int4 *lprgscode; // offset 8 | No comment
+    tagELEMDESC *lprgelemdescParam; // offset 16 | No comment
+    tagFUNCKIND funckind; // offset 24 | No comment
+    tagINVOKEKIND invkind; // offset 28 | No comment
+    tagCALLCONV callconv; // offset 32 | No comment
+    int2 cParams; // offset 36 | No comment
+    int2 cParamsOpt; // offset 38 | No comment
+    int2 oVft; // offset 40 | No comment
+    int2 cScodes; // offset 42 | No comment
     std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        int4 *lprgscode;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        tagELEMDESC *lprgelemdescParam;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        tagFUNCKIND funckind;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        tagINVOKEKIND invkind;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        tagCALLCONV callconv;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        int2 cParams;
-        std::uint8_t recode_padding_7[2];
-    };
-    union {
-        int2 cParamsOpt;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        int2 oVft;
-        std::uint8_t recode_padding_9[2];
-    };
-    union {
-        int2 cScodes;
-        std::uint8_t recode_padding_10[2];
-    };
-    std::uint8_t recode_padding_11[4]; // layout gap (synthetic)
-    union {
-        tagELEMDESC elemdescFunc;
-        std::uint8_t recode_padding_12[32];
-    };
-    union {
-        uint2 wFuncFlags;
-        std::uint8_t recode_padding_13[2];
-    };
-    std::uint8_t recode_padding_14[6]; // trailing layout gap (synthetic)
+    tagELEMDESC elemdescFunc; // offset 48 | No comment
+    uint2 wFuncFlags; // offset 80 | No comment
+    std::uint8_t recode_padding_2[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

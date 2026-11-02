@@ -37,14 +37,8 @@ struct FrameInfo;
 #define RECODE_TYPE_DECL_853d4d5163808377
 #pragma pack(push, 1)
 struct alignas(8) FrameInfo {
-    union {
-        void_t *pExceptionObject;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        FrameInfo *pNext;
-        std::uint8_t recode_padding_1[8];
-    };
+    void_t *pExceptionObject; // offset 0 | No comment
+    FrameInfo *pNext; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

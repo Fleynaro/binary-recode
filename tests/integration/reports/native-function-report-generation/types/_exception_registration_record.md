@@ -37,14 +37,8 @@ struct _EXCEPTION_REGISTRATION_RECORD;
 #define RECODE_TYPE_DECL_793efc47e5983534
 #pragma pack(push, 1)
 struct alignas(1) _EXCEPTION_REGISTRATION_RECORD {
-    union {
-        _EXCEPTION_REGISTRATION_RECORD *Next;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        PdbFunctionType_4459 Handler;
-        std::uint8_t recode_padding_1[8];
-    };
+    _EXCEPTION_REGISTRATION_RECORD *Next; // offset 0 | No comment
+    PdbFunctionType_4459 Handler; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

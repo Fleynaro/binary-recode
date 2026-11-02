@@ -38,18 +38,9 @@ struct tagUSEROBJECTFLAGS;
 #define RECODE_TYPE_DECL_dcc266fe938f7b44
 #pragma pack(push, 1)
 struct alignas(4) tagUSEROBJECTFLAGS {
-    union {
-        int4 fInherit;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 fReserved;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 dwFlags;
-        std::uint8_t recode_padding_2[4];
-    };
+    int4 fInherit; // offset 0 | No comment
+    int4 fReserved; // offset 4 | No comment
+    uint4 dwFlags; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

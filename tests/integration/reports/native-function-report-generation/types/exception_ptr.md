@@ -40,14 +40,8 @@ namespace std {
 #define RECODE_TYPE_DECL_58897cb8829b5d8a
 #pragma pack(push, 1)
 struct alignas(8) exception_ptr {
-    union {
-        void_t *_Data1;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *_Data2;
-        std::uint8_t recode_padding_1[8];
-    };
+    void_t *_Data1; // offset 0 | No comment
+    void_t *_Data2; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

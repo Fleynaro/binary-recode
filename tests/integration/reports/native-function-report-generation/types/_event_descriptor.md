@@ -42,34 +42,13 @@ struct _EVENT_DESCRIPTOR;
 #define RECODE_TYPE_DECL_7a781e580925c353
 #pragma pack(push, 1)
 struct alignas(8) _EVENT_DESCRIPTOR {
-    union {
-        uint2 Id;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint1 Version;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 Channel;
-        std::uint8_t recode_padding_2[1];
-    };
-    union {
-        uint1 Level;
-        std::uint8_t recode_padding_3[1];
-    };
-    union {
-        uint1 Opcode;
-        std::uint8_t recode_padding_4[1];
-    };
-    union {
-        uint2 Task;
-        std::uint8_t recode_padding_5[2];
-    };
-    union {
-        uint8 Keyword;
-        std::uint8_t recode_padding_6[8];
-    };
+    uint2 Id; // offset 0 | No comment
+    uint1 Version; // offset 2 | No comment
+    uint1 Channel; // offset 3 | No comment
+    uint1 Level; // offset 4 | No comment
+    uint1 Opcode; // offset 5 | No comment
+    uint2 Task; // offset 6 | No comment
+    uint8 Keyword; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

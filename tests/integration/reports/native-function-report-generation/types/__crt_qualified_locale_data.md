@@ -48,51 +48,18 @@ struct __crt_qualified_locale_data;
 #define RECODE_TYPE_DECL_7c8a3020c028c2a3
 #pragma pack(push, 1)
 struct alignas(4) __crt_qualified_locale_data {
-    union {
-        wchar_t *pchLanguage;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        wchar_t *pchCountry;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        int4 iLocState;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 iPrimaryLen;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 bAbbrevLanguage;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        int4 bAbbrevCountry;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 _cachecp;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        wchar_t _cachein[131];
-        std::uint8_t recode_padding_7[262];
-    };
-    union {
-        wchar_t _cacheout[131];
-        std::uint8_t recode_padding_8[262];
-    };
-    union {
-        __crt_ctype_compatibility_data _Loc_c[5];
-        std::uint8_t recode_padding_9[40];
-    };
-    union {
-        wchar_t _cacheLocaleName[85];
-        std::uint8_t recode_padding_10[170];
-    };
-    std::uint8_t recode_padding_11[6]; // trailing layout gap (synthetic)
+    wchar_t *pchLanguage; // offset 0 | No comment
+    wchar_t *pchCountry; // offset 8 | No comment
+    int4 iLocState; // offset 16 | No comment
+    int4 iPrimaryLen; // offset 20 | No comment
+    int4 bAbbrevLanguage; // offset 24 | No comment
+    int4 bAbbrevCountry; // offset 28 | No comment
+    uint4 _cachecp; // offset 32 | No comment
+    wchar_t _cachein[131]; // offset 36 | No comment
+    wchar_t _cacheout[131]; // offset 298 | No comment
+    __crt_ctype_compatibility_data _Loc_c[5]; // offset 560 | No comment
+    wchar_t _cacheLocaleName[85]; // offset 600 | No comment
+    std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

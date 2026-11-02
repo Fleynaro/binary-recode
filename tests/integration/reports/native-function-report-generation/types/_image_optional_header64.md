@@ -67,126 +67,36 @@ struct _IMAGE_OPTIONAL_HEADER64;
 #define RECODE_TYPE_DECL_d7a2e3f2adedbae5
 #pragma pack(push, 1)
 struct alignas(8) _IMAGE_OPTIONAL_HEADER64 {
-    union {
-        uint2 Magic;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint1 MajorLinkerVersion;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 MinorLinkerVersion;
-        std::uint8_t recode_padding_2[1];
-    };
-    union {
-        uint4 SizeOfCode;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        uint4 SizeOfInitializedData;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 SizeOfUninitializedData;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 AddressOfEntryPoint;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 BaseOfCode;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint8 ImageBase;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        uint4 SectionAlignment;
-        std::uint8_t recode_padding_9[4];
-    };
-    union {
-        uint4 FileAlignment;
-        std::uint8_t recode_padding_10[4];
-    };
-    union {
-        uint2 MajorOperatingSystemVersion;
-        std::uint8_t recode_padding_11[2];
-    };
-    union {
-        uint2 MinorOperatingSystemVersion;
-        std::uint8_t recode_padding_12[2];
-    };
-    union {
-        uint2 MajorImageVersion;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        uint2 MinorImageVersion;
-        std::uint8_t recode_padding_14[2];
-    };
-    union {
-        uint2 MajorSubsystemVersion;
-        std::uint8_t recode_padding_15[2];
-    };
-    union {
-        uint2 MinorSubsystemVersion;
-        std::uint8_t recode_padding_16[2];
-    };
-    union {
-        uint4 Win32VersionValue;
-        std::uint8_t recode_padding_17[4];
-    };
-    union {
-        uint4 SizeOfImage;
-        std::uint8_t recode_padding_18[4];
-    };
-    union {
-        uint4 SizeOfHeaders;
-        std::uint8_t recode_padding_19[4];
-    };
-    union {
-        uint4 CheckSum;
-        std::uint8_t recode_padding_20[4];
-    };
-    union {
-        uint2 Subsystem;
-        std::uint8_t recode_padding_21[2];
-    };
-    union {
-        uint2 DllCharacteristics;
-        std::uint8_t recode_padding_22[2];
-    };
-    union {
-        uint8 SizeOfStackReserve;
-        std::uint8_t recode_padding_23[8];
-    };
-    union {
-        uint8 SizeOfStackCommit;
-        std::uint8_t recode_padding_24[8];
-    };
-    union {
-        uint8 SizeOfHeapReserve;
-        std::uint8_t recode_padding_25[8];
-    };
-    union {
-        uint8 SizeOfHeapCommit;
-        std::uint8_t recode_padding_26[8];
-    };
-    union {
-        uint4 LoaderFlags;
-        std::uint8_t recode_padding_27[4];
-    };
-    union {
-        uint4 NumberOfRvaAndSizes;
-        std::uint8_t recode_padding_28[4];
-    };
-    union {
-        _IMAGE_DATA_DIRECTORY DataDirectory[16];
-        std::uint8_t recode_padding_29[128];
-    };
+    uint2 Magic; // offset 0 | No comment
+    uint1 MajorLinkerVersion; // offset 2 | No comment
+    uint1 MinorLinkerVersion; // offset 3 | No comment
+    uint4 SizeOfCode; // offset 4 | No comment
+    uint4 SizeOfInitializedData; // offset 8 | No comment
+    uint4 SizeOfUninitializedData; // offset 12 | No comment
+    uint4 AddressOfEntryPoint; // offset 16 | No comment
+    uint4 BaseOfCode; // offset 20 | No comment
+    uint8 ImageBase; // offset 24 | No comment
+    uint4 SectionAlignment; // offset 32 | No comment
+    uint4 FileAlignment; // offset 36 | No comment
+    uint2 MajorOperatingSystemVersion; // offset 40 | No comment
+    uint2 MinorOperatingSystemVersion; // offset 42 | No comment
+    uint2 MajorImageVersion; // offset 44 | No comment
+    uint2 MinorImageVersion; // offset 46 | No comment
+    uint2 MajorSubsystemVersion; // offset 48 | No comment
+    uint2 MinorSubsystemVersion; // offset 50 | No comment
+    uint4 Win32VersionValue; // offset 52 | No comment
+    uint4 SizeOfImage; // offset 56 | No comment
+    uint4 SizeOfHeaders; // offset 60 | No comment
+    uint4 CheckSum; // offset 64 | No comment
+    uint2 Subsystem; // offset 68 | No comment
+    uint2 DllCharacteristics; // offset 70 | No comment
+    uint8 SizeOfStackReserve; // offset 72 | No comment
+    uint8 SizeOfStackCommit; // offset 80 | No comment
+    uint8 SizeOfHeapReserve; // offset 88 | No comment
+    uint8 SizeOfHeapCommit; // offset 96 | No comment
+    uint4 LoaderFlags; // offset 104 | No comment
+    uint4 NumberOfRvaAndSizes; // offset 108 | No comment
+    _IMAGE_DATA_DIRECTORY DataDirectory[16]; // offset 112 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -38,14 +38,8 @@ struct __crt_multibyte_data;
 #define RECODE_TYPE_DECL_b4707ad97f663d3d
 #pragma pack(push, 1)
 struct alignas(8) __crt_locale_pointers {
-    union {
-        __crt_locale_data *locinfo;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        __crt_multibyte_data *mbcinfo;
-        std::uint8_t recode_padding_1[8];
-    };
+    __crt_locale_data *locinfo; // offset 0 | No comment
+    __crt_multibyte_data *mbcinfo; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

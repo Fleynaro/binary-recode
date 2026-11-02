@@ -37,14 +37,8 @@ struct TypeDescriptor;
 #define RECODE_TYPE_DECL_be0464f168bc43f4
 #pragma pack(push, 1)
 struct alignas(8) TypeDescriptor {
-    union {
-        void_t *pVFTable;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *spare;
-        std::uint8_t recode_padding_1[8];
-    };
+    void_t *pVFTable; // offset 0 | No comment
+    void_t *spare; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

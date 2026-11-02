@@ -40,19 +40,10 @@ enum class _bcp47_section_delimiter : std::int32_t;
 #define RECODE_TYPE_DECL_28df6f598ff17db1
 #pragma pack(push, 1)
 struct alignas(8) _bcp47_section {
-    union {
-        wchar_t *ptr;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 length;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        _bcp47_section_delimiter delimiter;
-        std::uint8_t recode_padding_2[4];
-    };
-    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
+    wchar_t *ptr; // offset 0 | No comment
+    uint8 length; // offset 8 | No comment
+    _bcp47_section_delimiter delimiter; // offset 16 | No comment
+    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

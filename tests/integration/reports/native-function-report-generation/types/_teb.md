@@ -191,439 +191,136 @@ struct _UNICODE_STRING;
 #define RECODE_TYPE_DECL_e9123531b5402222
 #pragma pack(push, 1)
 struct alignas(8) _TEB {
-    union {
-        _NT_TIB NtTib;
-        std::uint8_t recode_padding_0[56];
-    };
-    union {
-        void_t *EnvironmentPointer;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        _CLIENT_ID ClientId;
-        std::uint8_t recode_padding_2[16];
-    };
-    union {
-        void_t *ActiveRpcHandle;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        void_t *ThreadLocalStoragePointer;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        _PEB *ProcessEnvironmentBlock;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint4 LastErrorValue;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 CountOfOwnedCriticalSections;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        void_t *CsrClientThread;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        void_t *Win32ThreadInfo;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        uint4 User32Reserved[26];
-        std::uint8_t recode_padding_10[104];
-    };
-    union {
-        uint4 UserReserved[5];
-        std::uint8_t recode_padding_11[20];
-    };
-    std::uint8_t recode_padding_12[4]; // layout gap (synthetic)
-    union {
-        void_t *WOW32Reserved;
-        std::uint8_t recode_padding_13[8];
-    };
-    union {
-        uint4 CurrentLocale;
-        std::uint8_t recode_padding_14[4];
-    };
-    union {
-        uint4 FpSoftwareStatusRegister;
-        std::uint8_t recode_padding_15[4];
-    };
-    union {
-        void_t *ReservedForDebuggerInstrumentation[16];
-        std::uint8_t recode_padding_16[128];
-    };
-    union {
-        void_t *SystemReserved1[25];
-        std::uint8_t recode_padding_17[200];
-    };
-    union {
-        void_t *HeapFlsData;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        uint8 RngState[4];
-        std::uint8_t recode_padding_19[32];
-    };
-    union {
-        int1 PlaceholderCompatibilityMode;
-        std::uint8_t recode_padding_20[1];
-    };
-    union {
-        uint1 PlaceholderHydrationAlwaysExplicit;
-        std::uint8_t recode_padding_21[1];
-    };
-    union {
-        int1 PlaceholderReserved[10];
-        std::uint8_t recode_padding_22[10];
-    };
-    union {
-        uint4 ProxiedProcessId;
-        std::uint8_t recode_padding_23[4];
-    };
-    union {
-        _ACTIVATION_CONTEXT_STACK _ActivationStack;
-        std::uint8_t recode_padding_24[40];
-    };
-    union {
-        uint1 WorkingOnBehalfTicket[8];
-        std::uint8_t recode_padding_25[8];
-    };
-    union {
-        int4 ExceptionCode;
-        std::uint8_t recode_padding_26[4];
-    };
-    union {
-        uint1 Padding0[4];
-        std::uint8_t recode_padding_27[4];
-    };
-    union {
-        _ACTIVATION_CONTEXT_STACK *ActivationContextStackPointer;
-        std::uint8_t recode_padding_28[8];
-    };
-    union {
-        uint8 InstrumentationCallbackSp;
-        std::uint8_t recode_padding_29[8];
-    };
-    union {
-        uint8 InstrumentationCallbackPreviousPc;
-        std::uint8_t recode_padding_30[8];
-    };
-    union {
-        uint8 InstrumentationCallbackPreviousSp;
-        std::uint8_t recode_padding_31[8];
-    };
-    union {
-        uint4 TxFsContext;
-        std::uint8_t recode_padding_32[4];
-    };
-    union {
-        uint1 InstrumentationCallbackDisabled;
-        std::uint8_t recode_padding_33[1];
-    };
-    union {
-        uint1 UnalignedLoadStoreExceptions;
-        std::uint8_t recode_padding_34[1];
-    };
-    union {
-        uint1 Padding1[2];
-        std::uint8_t recode_padding_35[2];
-    };
-    union {
-        _GDI_TEB_BATCH GdiTebBatch;
-        std::uint8_t recode_padding_36[1256];
-    };
-    union {
-        _CLIENT_ID RealClientId;
-        std::uint8_t recode_padding_37[16];
-    };
-    union {
-        void_t *GdiCachedProcessHandle;
-        std::uint8_t recode_padding_38[8];
-    };
-    union {
-        uint4 GdiClientPID;
-        std::uint8_t recode_padding_39[4];
-    };
-    union {
-        uint4 GdiClientTID;
-        std::uint8_t recode_padding_40[4];
-    };
-    union {
-        void_t *GdiThreadLocalInfo;
-        std::uint8_t recode_padding_41[8];
-    };
-    union {
-        uint8 Win32ClientInfo[62];
-        std::uint8_t recode_padding_42[496];
-    };
-    union {
-        void_t *glDispatchTable[233];
-        std::uint8_t recode_padding_43[1864];
-    };
-    union {
-        uint8 glReserved1[29];
-        std::uint8_t recode_padding_44[232];
-    };
-    union {
-        void_t *glReserved2;
-        std::uint8_t recode_padding_45[8];
-    };
-    union {
-        void_t *glSectionInfo;
-        std::uint8_t recode_padding_46[8];
-    };
-    union {
-        void_t *glSection;
-        std::uint8_t recode_padding_47[8];
-    };
-    union {
-        void_t *glTable;
-        std::uint8_t recode_padding_48[8];
-    };
-    union {
-        void_t *glCurrentRC;
-        std::uint8_t recode_padding_49[8];
-    };
-    union {
-        void_t *glContext;
-        std::uint8_t recode_padding_50[8];
-    };
-    union {
-        uint4 LastStatusValue;
-        std::uint8_t recode_padding_51[4];
-    };
-    union {
-        uint1 Padding2[4];
-        std::uint8_t recode_padding_52[4];
-    };
-    union {
-        _UNICODE_STRING StaticUnicodeString;
-        std::uint8_t recode_padding_53[16];
-    };
-    union {
-        wchar_t StaticUnicodeBuffer[261];
-        std::uint8_t recode_padding_54[522];
-    };
-    union {
-        uint1 Padding3[6];
-        std::uint8_t recode_padding_55[6];
-    };
-    union {
-        void_t *DeallocationStack;
-        std::uint8_t recode_padding_56[8];
-    };
-    union {
-        void_t *TlsSlots[64];
-        std::uint8_t recode_padding_57[512];
-    };
-    union {
-        _LIST_ENTRY TlsLinks;
-        std::uint8_t recode_padding_58[16];
-    };
-    union {
-        void_t *Vdm;
-        std::uint8_t recode_padding_59[8];
-    };
-    union {
-        void_t *ReservedForNtRpc;
-        std::uint8_t recode_padding_60[8];
-    };
-    union {
-        void_t *DbgSsReserved[2];
-        std::uint8_t recode_padding_61[16];
-    };
-    union {
-        uint4 HardErrorMode;
-        std::uint8_t recode_padding_62[4];
-    };
-    union {
-        uint1 Padding4[4];
-        std::uint8_t recode_padding_63[4];
-    };
-    union {
-        void_t *Instrumentation[11];
-        std::uint8_t recode_padding_64[88];
-    };
-    union {
-        _GUID ActivityId;
-        std::uint8_t recode_padding_65[16];
-    };
-    union {
-        void_t *SubProcessTag;
-        std::uint8_t recode_padding_66[8];
-    };
-    union {
-        void_t *PerflibData;
-        std::uint8_t recode_padding_67[8];
-    };
-    union {
-        void_t *EtwTraceData;
-        std::uint8_t recode_padding_68[8];
-    };
-    union {
-        void_t *WinSockData;
-        std::uint8_t recode_padding_69[8];
-    };
-    union {
-        uint4 GdiBatchCount;
-        std::uint8_t recode_padding_70[4];
-    };
+    _NT_TIB NtTib; // offset 0 | No comment
+    void_t *EnvironmentPointer; // offset 56 | No comment
+    _CLIENT_ID ClientId; // offset 64 | No comment
+    void_t *ActiveRpcHandle; // offset 80 | No comment
+    void_t *ThreadLocalStoragePointer; // offset 88 | No comment
+    _PEB *ProcessEnvironmentBlock; // offset 96 | No comment
+    uint4 LastErrorValue; // offset 104 | No comment
+    uint4 CountOfOwnedCriticalSections; // offset 108 | No comment
+    void_t *CsrClientThread; // offset 112 | No comment
+    void_t *Win32ThreadInfo; // offset 120 | No comment
+    uint4 User32Reserved[26]; // offset 128 | No comment
+    uint4 UserReserved[5]; // offset 232 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *WOW32Reserved; // offset 256 | No comment
+    uint4 CurrentLocale; // offset 264 | No comment
+    uint4 FpSoftwareStatusRegister; // offset 268 | No comment
+    void_t *ReservedForDebuggerInstrumentation[16]; // offset 272 | No comment
+    void_t *SystemReserved1[25]; // offset 400 | No comment
+    void_t *HeapFlsData; // offset 600 | No comment
+    uint8 RngState[4]; // offset 608 | No comment
+    int1 PlaceholderCompatibilityMode; // offset 640 | No comment
+    uint1 PlaceholderHydrationAlwaysExplicit; // offset 641 | No comment
+    int1 PlaceholderReserved[10]; // offset 642 | No comment
+    uint4 ProxiedProcessId; // offset 652 | No comment
+    _ACTIVATION_CONTEXT_STACK _ActivationStack; // offset 656 | No comment
+    uint1 WorkingOnBehalfTicket[8]; // offset 696 | No comment
+    int4 ExceptionCode; // offset 704 | No comment
+    uint1 Padding0[4]; // offset 708 | No comment
+    _ACTIVATION_CONTEXT_STACK *ActivationContextStackPointer; // offset 712 | No comment
+    uint8 InstrumentationCallbackSp; // offset 720 | No comment
+    uint8 InstrumentationCallbackPreviousPc; // offset 728 | No comment
+    uint8 InstrumentationCallbackPreviousSp; // offset 736 | No comment
+    uint4 TxFsContext; // offset 744 | No comment
+    uint1 InstrumentationCallbackDisabled; // offset 748 | No comment
+    uint1 UnalignedLoadStoreExceptions; // offset 749 | No comment
+    uint1 Padding1[2]; // offset 750 | No comment
+    _GDI_TEB_BATCH GdiTebBatch; // offset 752 | No comment
+    _CLIENT_ID RealClientId; // offset 2008 | No comment
+    void_t *GdiCachedProcessHandle; // offset 2024 | No comment
+    uint4 GdiClientPID; // offset 2032 | No comment
+    uint4 GdiClientTID; // offset 2036 | No comment
+    void_t *GdiThreadLocalInfo; // offset 2040 | No comment
+    uint8 Win32ClientInfo[62]; // offset 2048 | No comment
+    void_t *glDispatchTable[233]; // offset 2544 | No comment
+    uint8 glReserved1[29]; // offset 4408 | No comment
+    void_t *glReserved2; // offset 4640 | No comment
+    void_t *glSectionInfo; // offset 4648 | No comment
+    void_t *glSection; // offset 4656 | No comment
+    void_t *glTable; // offset 4664 | No comment
+    void_t *glCurrentRC; // offset 4672 | No comment
+    void_t *glContext; // offset 4680 | No comment
+    uint4 LastStatusValue; // offset 4688 | No comment
+    uint1 Padding2[4]; // offset 4692 | No comment
+    _UNICODE_STRING StaticUnicodeString; // offset 4696 | No comment
+    wchar_t StaticUnicodeBuffer[261]; // offset 4712 | No comment
+    uint1 Padding3[6]; // offset 5234 | No comment
+    void_t *DeallocationStack; // offset 5240 | No comment
+    void_t *TlsSlots[64]; // offset 5248 | No comment
+    _LIST_ENTRY TlsLinks; // offset 5760 | No comment
+    void_t *Vdm; // offset 5776 | No comment
+    void_t *ReservedForNtRpc; // offset 5784 | No comment
+    void_t *DbgSsReserved[2]; // offset 5792 | No comment
+    uint4 HardErrorMode; // offset 5808 | No comment
+    uint1 Padding4[4]; // offset 5812 | No comment
+    void_t *Instrumentation[11]; // offset 5816 | No comment
+    _GUID ActivityId; // offset 5904 | No comment
+    void_t *SubProcessTag; // offset 5920 | No comment
+    void_t *PerflibData; // offset 5928 | No comment
+    void_t *EtwTraceData; // offset 5936 | No comment
+    void_t *WinSockData; // offset 5944 | No comment
+    uint4 GdiBatchCount; // offset 5952 | No comment
     union {
         struct {
-            union {
-                _PROCESSOR_NUMBER CurrentIdealProcessor;
-                std::uint8_t recode_padding_71[4];
-            };
+            _PROCESSOR_NUMBER CurrentIdealProcessor; // offset 5956 | No comment
         };
         struct {
-            union {
-                uint4 IdealProcessorValue;
-                std::uint8_t recode_padding_72[4];
-            };
+            uint4 IdealProcessorValue; // offset 5956 | No comment
         };
         struct {
-            union {
-                uint1 ReservedPad0;
-                std::uint8_t recode_padding_73[1];
-            };
+            uint1 ReservedPad0; // offset 5956 | No comment
         };
         struct {
-            std::uint8_t recode_padding_74[1];
-            union {
-                uint1 ReservedPad1;
-                std::uint8_t recode_padding_75[1];
-            };
+            std::uint8_t recode_padding_1[1];
+            uint1 ReservedPad1; // offset 5957 | No comment
         };
         struct {
-            std::uint8_t recode_padding_76[2];
-            union {
-                uint1 ReservedPad2;
-                std::uint8_t recode_padding_77[1];
-            };
+            std::uint8_t recode_padding_2[2];
+            uint1 ReservedPad2; // offset 5958 | No comment
         };
         struct {
-            std::uint8_t recode_padding_78[3];
-            union {
-                uint1 IdealProcessor;
-                std::uint8_t recode_padding_79[1];
-            };
+            std::uint8_t recode_padding_3[3];
+            uint1 IdealProcessor; // offset 5959 | No comment
         };
     };
-    union {
-        uint4 GuaranteedStackBytes;
-        std::uint8_t recode_padding_80[4];
-    };
-    union {
-        uint1 Padding5[4];
-        std::uint8_t recode_padding_81[4];
-    };
-    union {
-        void_t *ReservedForPerf;
-        std::uint8_t recode_padding_82[8];
-    };
-    union {
-        void_t *ReservedForOle;
-        std::uint8_t recode_padding_83[8];
-    };
-    union {
-        uint4 WaitingOnLoaderLock;
-        std::uint8_t recode_padding_84[4];
-    };
-    union {
-        uint1 Padding6[4];
-        std::uint8_t recode_padding_85[4];
-    };
-    union {
-        void_t *SavedPriorityState;
-        std::uint8_t recode_padding_86[8];
-    };
-    union {
-        uint8 ReservedForCodeCoverage;
-        std::uint8_t recode_padding_87[8];
-    };
-    union {
-        void_t *ThreadPoolData;
-        std::uint8_t recode_padding_88[8];
-    };
-    union {
-        void_t **TlsExpansionSlots;
-        std::uint8_t recode_padding_89[8];
-    };
-    std::uint8_t recode_padding_90[8]; // layout gap (synthetic)
-    union {
-        void_t *Unused;
-        std::uint8_t recode_padding_91[8];
-    };
-    union {
-        uint4 MuiGeneration;
-        std::uint8_t recode_padding_92[4];
-    };
-    union {
-        uint4 IsImpersonating;
-        std::uint8_t recode_padding_93[4];
-    };
-    union {
-        void_t *NlsCache;
-        std::uint8_t recode_padding_94[8];
-    };
-    union {
-        void_t *pShimData;
-        std::uint8_t recode_padding_95[8];
-    };
-    union {
-        uint4 HeapData;
-        std::uint8_t recode_padding_96[4];
-    };
-    union {
-        uint1 Padding7[4];
-        std::uint8_t recode_padding_97[4];
-    };
-    union {
-        void_t *CurrentTransactionHandle;
-        std::uint8_t recode_padding_98[8];
-    };
-    union {
-        _TEB_ACTIVE_FRAME *ActiveFrame;
-        std::uint8_t recode_padding_99[8];
-    };
-    union {
-        void_t *FlsData;
-        std::uint8_t recode_padding_100[8];
-    };
-    union {
-        void_t *PreferredLanguages;
-        std::uint8_t recode_padding_101[8];
-    };
-    union {
-        void_t *UserPrefLanguages;
-        std::uint8_t recode_padding_102[8];
-    };
-    union {
-        void_t *MergedPrefLanguages;
-        std::uint8_t recode_padding_103[8];
-    };
-    union {
-        uint4 MuiImpersonation;
-        std::uint8_t recode_padding_104[4];
-    };
+    uint4 GuaranteedStackBytes; // offset 5960 | No comment
+    uint1 Padding5[4]; // offset 5964 | No comment
+    void_t *ReservedForPerf; // offset 5968 | No comment
+    void_t *ReservedForOle; // offset 5976 | No comment
+    uint4 WaitingOnLoaderLock; // offset 5984 | No comment
+    uint1 Padding6[4]; // offset 5988 | No comment
+    void_t *SavedPriorityState; // offset 5992 | No comment
+    uint8 ReservedForCodeCoverage; // offset 6000 | No comment
+    void_t *ThreadPoolData; // offset 6008 | No comment
+    void_t **TlsExpansionSlots; // offset 6016 | No comment
+    std::uint8_t recode_padding_4[8]; // layout gap (synthetic)
+    void_t *Unused; // offset 6032 | No comment
+    uint4 MuiGeneration; // offset 6040 | No comment
+    uint4 IsImpersonating; // offset 6044 | No comment
+    void_t *NlsCache; // offset 6048 | No comment
+    void_t *pShimData; // offset 6056 | No comment
+    uint4 HeapData; // offset 6064 | No comment
+    uint1 Padding7[4]; // offset 6068 | No comment
+    void_t *CurrentTransactionHandle; // offset 6072 | No comment
+    _TEB_ACTIVE_FRAME *ActiveFrame; // offset 6080 | No comment
+    void_t *FlsData; // offset 6088 | No comment
+    void_t *PreferredLanguages; // offset 6096 | No comment
+    void_t *UserPrefLanguages; // offset 6104 | No comment
+    void_t *MergedPrefLanguages; // offset 6112 | No comment
+    uint4 MuiImpersonation; // offset 6120 | No comment
     union {
         struct {
             union {
                 struct {
                     std::uint16_t SpareCrossTebBits : 16; // offset 6124 | bit offset 0 | No comment
                 };
-                std::uint8_t recode_padding_105[2];
+                std::uint8_t recode_padding_5[2];
             };
         };
         struct {
-            union {
-                uint2 CrossTebFlags;
-                std::uint8_t recode_padding_106[2];
-            };
+            uint2 CrossTebFlags; // offset 6124 | No comment
         };
     };
     union {
@@ -647,84 +344,30 @@ struct alignas(8) _TEB {
                     std::uint16_t SkipLoaderInit : 1; // offset 6126 | bit offset 14 | No comment
                     std::uint16_t SkipFileAPIBrokering : 1; // offset 6126 | bit offset 15 | No comment
                 };
-                std::uint8_t recode_padding_107[2];
+                std::uint8_t recode_padding_6[2];
             };
         };
         struct {
-            union {
-                uint2 SameTebFlags;
-                std::uint8_t recode_padding_108[2];
-            };
+            uint2 SameTebFlags; // offset 6126 | No comment
         };
     };
-    union {
-        void_t *TxnScopeEnterCallback;
-        std::uint8_t recode_padding_109[8];
-    };
-    union {
-        void_t *TxnScopeExitCallback;
-        std::uint8_t recode_padding_110[8];
-    };
-    union {
-        void_t *TxnScopeContext;
-        std::uint8_t recode_padding_111[8];
-    };
-    union {
-        uint4 LockCount;
-        std::uint8_t recode_padding_112[4];
-    };
-    union {
-        int4 WowTebOffset;
-        std::uint8_t recode_padding_113[4];
-    };
-    union {
-        void_t *ResourceRetValue;
-        std::uint8_t recode_padding_114[8];
-    };
-    union {
-        void_t *ReservedForWdf;
-        std::uint8_t recode_padding_115[8];
-    };
-    union {
-        uint8 ReservedForCrt;
-        std::uint8_t recode_padding_116[8];
-    };
-    union {
-        _GUID EffectiveContainerId;
-        std::uint8_t recode_padding_117[16];
-    };
-    union {
-        uint8 LastSleepCounter;
-        std::uint8_t recode_padding_118[8];
-    };
-    union {
-        uint4 SpinCallCount;
-        std::uint8_t recode_padding_119[4];
-    };
-    union {
-        uint1 Padding8[4];
-        std::uint8_t recode_padding_120[4];
-    };
-    union {
-        uint8 ExtendedFeatureDisableMask;
-        std::uint8_t recode_padding_121[8];
-    };
-    union {
-        void_t *SchedulerSharedDataSlot;
-        std::uint8_t recode_padding_122[8];
-    };
-    union {
-        void_t *HeapWalkContext;
-        std::uint8_t recode_padding_123[8];
-    };
-    union {
-        _GROUP_AFFINITY PrimaryGroupAffinity;
-        std::uint8_t recode_padding_124[16];
-    };
-    union {
-        uint4 Rcu[2];
-        std::uint8_t recode_padding_125[8];
-    };
+    void_t *TxnScopeEnterCallback; // offset 6128 | No comment
+    void_t *TxnScopeExitCallback; // offset 6136 | No comment
+    void_t *TxnScopeContext; // offset 6144 | No comment
+    uint4 LockCount; // offset 6152 | No comment
+    int4 WowTebOffset; // offset 6156 | No comment
+    void_t *ResourceRetValue; // offset 6160 | No comment
+    void_t *ReservedForWdf; // offset 6168 | No comment
+    uint8 ReservedForCrt; // offset 6176 | No comment
+    _GUID EffectiveContainerId; // offset 6184 | No comment
+    uint8 LastSleepCounter; // offset 6200 | No comment
+    uint4 SpinCallCount; // offset 6208 | No comment
+    uint1 Padding8[4]; // offset 6212 | No comment
+    uint8 ExtendedFeatureDisableMask; // offset 6216 | No comment
+    void_t *SchedulerSharedDataSlot; // offset 6224 | No comment
+    void_t *HeapWalkContext; // offset 6232 | No comment
+    _GROUP_AFFINITY PrimaryGroupAffinity; // offset 6240 | No comment
+    uint4 Rcu[2]; // offset 6256 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

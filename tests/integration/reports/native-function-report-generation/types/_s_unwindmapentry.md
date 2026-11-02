@@ -37,14 +37,8 @@ struct _s_UnwindMapEntry;
 #define RECODE_TYPE_DECL_22f4969fe9a658b3
 #pragma pack(push, 1)
 struct alignas(4) _s_UnwindMapEntry {
-    union {
-        int4 toState;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 action;
-        std::uint8_t recode_padding_1[4];
-    };
+    int4 toState; // offset 0 | No comment
+    int4 action; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

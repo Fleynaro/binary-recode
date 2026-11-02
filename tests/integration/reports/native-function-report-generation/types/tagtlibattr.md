@@ -45,31 +45,13 @@ struct tagTLIBATTR;
 #define RECODE_TYPE_DECL_d9812903844ff1dc
 #pragma pack(push, 1)
 struct alignas(4) tagTLIBATTR {
-    union {
-        _GUID guid;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        uint4 lcid;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        tagSYSKIND syskind;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint2 wMajorVerNum;
-        std::uint8_t recode_padding_3[2];
-    };
-    union {
-        uint2 wMinorVerNum;
-        std::uint8_t recode_padding_4[2];
-    };
-    union {
-        uint2 wLibFlags;
-        std::uint8_t recode_padding_5[2];
-    };
-    std::uint8_t recode_padding_6[2]; // trailing layout gap (synthetic)
+    _GUID guid; // offset 0 | No comment
+    uint4 lcid; // offset 16 | No comment
+    tagSYSKIND syskind; // offset 20 | No comment
+    uint2 wMajorVerNum; // offset 24 | No comment
+    uint2 wMinorVerNum; // offset 26 | No comment
+    uint2 wLibFlags; // offset 28 | No comment
+    std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

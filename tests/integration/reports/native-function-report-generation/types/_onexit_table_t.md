@@ -38,18 +38,9 @@ struct _onexit_table_t;
 #define RECODE_TYPE_DECL_ad8f8abc25ee04bb
 #pragma pack(push, 1)
 struct alignas(1) _onexit_table_t {
-    union {
-        PdbFunctionType_4196 *_first;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        PdbFunctionType_4196 *_last;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        PdbFunctionType_4196 *_end;
-        std::uint8_t recode_padding_2[8];
-    };
+    PdbFunctionType_4196 *_first; // offset 0 | No comment
+    PdbFunctionType_4196 *_last; // offset 8 | No comment
+    PdbFunctionType_4196 *_end; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

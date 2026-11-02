@@ -44,23 +44,11 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_3ec054ccf270360e
 #pragma pack(push, 1)
 struct alignas(8) TryBlockMap4 {
-    union {
-        uint4 _numTryBlocks;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint1 *_buffer;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint1 *_bufferStart;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        FH4::TryBlockMapEntry4 _tryBlock;
-        std::uint8_t recode_padding_4[16];
-    };
+    uint4 _numTryBlocks; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint1 *_buffer; // offset 8 | No comment
+    uint1 *_bufferStart; // offset 16 | No comment
+    FH4::TryBlockMapEntry4 _tryBlock; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -38,18 +38,9 @@ struct _strflt;
 #define RECODE_TYPE_DECL_1055a269a5fed3f2
 #pragma pack(push, 1)
 struct alignas(8) _strflt {
-    union {
-        int4 sign;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 decpt;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int1 *mantissa;
-        std::uint8_t recode_padding_2[8];
-    };
+    int4 sign; // offset 0 | No comment
+    int4 decpt; // offset 4 | No comment
+    int1 *mantissa; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

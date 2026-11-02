@@ -40,14 +40,8 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_b77eb1c2a8f68167
 #pragma pack(push, 1)
 struct alignas(4) SepIPtoStateMapEntry4 {
-    union {
-        int4 addrStartRVA;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 dispOfIPMap;
-        std::uint8_t recode_padding_1[4];
-    };
+    int4 addrStartRVA; // offset 0 | No comment
+    int4 dispOfIPMap; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

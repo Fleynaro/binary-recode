@@ -44,42 +44,15 @@ struct CsFrame;
 #define RECODE_TYPE_DECL_7eee277057c98f55
 #pragma pack(push, 1)
 struct alignas(1) CsFrame {
-    union {
-        uint8 P1Home;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 P2Home;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        uint8 P3Home;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 P4Home;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint8 Alignment;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint8 Return;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint8 Handler;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        uint8 Establisher;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        uint4 NlgCode;
-        std::uint8_t recode_padding_8[4];
-    };
+    uint8 P1Home; // offset 0 | No comment
+    uint8 P2Home; // offset 8 | No comment
+    uint8 P3Home; // offset 16 | No comment
+    uint8 P4Home; // offset 24 | No comment
+    uint8 Alignment; // offset 32 | No comment
+    uint8 Return; // offset 40 | No comment
+    uint8 Handler; // offset 48 | No comment
+    uint8 Establisher; // offset 56 | No comment
+    uint4 NlgCode; // offset 64 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

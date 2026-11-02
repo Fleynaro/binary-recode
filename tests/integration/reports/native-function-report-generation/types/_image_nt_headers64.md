@@ -42,18 +42,9 @@ struct _IMAGE_OPTIONAL_HEADER64;
 #define RECODE_TYPE_DECL_7a1798240dcc3a49
 #pragma pack(push, 1)
 struct alignas(8) _IMAGE_NT_HEADERS64 {
-    union {
-        uint4 Signature;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        _IMAGE_FILE_HEADER FileHeader;
-        std::uint8_t recode_padding_1[20];
-    };
-    union {
-        _IMAGE_OPTIONAL_HEADER64 OptionalHeader;
-        std::uint8_t recode_padding_2[240];
-    };
+    uint4 Signature; // offset 0 | No comment
+    _IMAGE_FILE_HEADER FileHeader; // offset 4 | No comment
+    _IMAGE_OPTIONAL_HEADER64 OptionalHeader; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

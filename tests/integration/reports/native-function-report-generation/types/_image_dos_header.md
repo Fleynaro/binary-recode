@@ -54,82 +54,25 @@ struct _IMAGE_DOS_HEADER;
 #define RECODE_TYPE_DECL_88165f30f8e7fe53
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_DOS_HEADER {
-    union {
-        uint2 e_magic;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 e_cblp;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint2 e_cp;
-        std::uint8_t recode_padding_2[2];
-    };
-    union {
-        uint2 e_crlc;
-        std::uint8_t recode_padding_3[2];
-    };
-    union {
-        uint2 e_cparhdr;
-        std::uint8_t recode_padding_4[2];
-    };
-    union {
-        uint2 e_minalloc;
-        std::uint8_t recode_padding_5[2];
-    };
-    union {
-        uint2 e_maxalloc;
-        std::uint8_t recode_padding_6[2];
-    };
-    union {
-        uint2 e_ss;
-        std::uint8_t recode_padding_7[2];
-    };
-    union {
-        uint2 e_sp;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        uint2 e_csum;
-        std::uint8_t recode_padding_9[2];
-    };
-    union {
-        uint2 e_ip;
-        std::uint8_t recode_padding_10[2];
-    };
-    union {
-        uint2 e_cs;
-        std::uint8_t recode_padding_11[2];
-    };
-    union {
-        uint2 e_lfarlc;
-        std::uint8_t recode_padding_12[2];
-    };
-    union {
-        uint2 e_ovno;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        uint2 e_res[4];
-        std::uint8_t recode_padding_14[8];
-    };
-    union {
-        uint2 e_oemid;
-        std::uint8_t recode_padding_15[2];
-    };
-    union {
-        uint2 e_oeminfo;
-        std::uint8_t recode_padding_16[2];
-    };
-    union {
-        uint2 e_res2[10];
-        std::uint8_t recode_padding_17[20];
-    };
-    union {
-        int4 e_lfanew;
-        std::uint8_t recode_padding_18[4];
-    };
+    uint2 e_magic; // offset 0 | No comment
+    uint2 e_cblp; // offset 2 | No comment
+    uint2 e_cp; // offset 4 | No comment
+    uint2 e_crlc; // offset 6 | No comment
+    uint2 e_cparhdr; // offset 8 | No comment
+    uint2 e_minalloc; // offset 10 | No comment
+    uint2 e_maxalloc; // offset 12 | No comment
+    uint2 e_ss; // offset 14 | No comment
+    uint2 e_sp; // offset 16 | No comment
+    uint2 e_csum; // offset 18 | No comment
+    uint2 e_ip; // offset 20 | No comment
+    uint2 e_cs; // offset 22 | No comment
+    uint2 e_lfarlc; // offset 24 | No comment
+    uint2 e_ovno; // offset 26 | No comment
+    uint2 e_res[4]; // offset 28 | No comment
+    uint2 e_oemid; // offset 36 | No comment
+    uint2 e_oeminfo; // offset 38 | No comment
+    uint2 e_res2[10]; // offset 40 | No comment
+    int4 e_lfanew; // offset 60 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -51,51 +51,21 @@ struct _iobuf;
 struct alignas(8) __crt_stdio_stream_data {
     union {
         struct {
-            union {
-                int1 *_ptr;
-                std::uint8_t recode_padding_0[8];
-            };
+            int1 *_ptr; // offset 0 | No comment
         };
         struct {
-            union {
-                _iobuf _public_file;
-                std::uint8_t recode_padding_1[8];
-            };
+            _iobuf _public_file; // offset 0 | No comment
         };
     };
-    union {
-        int1 *_base;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 _cnt;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 _flags;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        int4 _file;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        int4 _charbuf;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        int4 _bufsiz;
-        std::uint8_t recode_padding_7[4];
-    };
-    std::uint8_t recode_padding_8[4]; // layout gap (synthetic)
-    union {
-        int1 *_tmpfname;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        _RTL_CRITICAL_SECTION _lock;
-        std::uint8_t recode_padding_10[40];
-    };
+    int1 *_base; // offset 8 | No comment
+    int4 _cnt; // offset 16 | No comment
+    int4 _flags; // offset 20 | No comment
+    int4 _file; // offset 24 | No comment
+    int4 _charbuf; // offset 28 | No comment
+    int4 _bufsiz; // offset 32 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *_tmpfname; // offset 40 | No comment
+    _RTL_CRITICAL_SECTION _lock; // offset 48 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

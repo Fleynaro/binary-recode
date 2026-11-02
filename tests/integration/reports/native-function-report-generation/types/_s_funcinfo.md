@@ -57,42 +57,15 @@ struct alignas(4) _s_FuncInfo {
             };
         };
     };
-    union {
-        int4 maxState;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 dispUnwindMap;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 nTryBlocks;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 dispTryBlockMap;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 nIPMapEntries;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        int4 dispIPtoStateMap;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        int4 dispUwindHelp;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        int4 dispESTypeList;
-        std::uint8_t recode_padding_8[4];
-    };
-    union {
-        int4 EHFlags;
-        std::uint8_t recode_padding_9[4];
-    };
+    int4 maxState; // offset 4 | No comment
+    int4 dispUnwindMap; // offset 8 | No comment
+    uint4 nTryBlocks; // offset 12 | No comment
+    int4 dispTryBlockMap; // offset 16 | No comment
+    uint4 nIPMapEntries; // offset 20 | No comment
+    int4 dispIPtoStateMap; // offset 24 | No comment
+    int4 dispUwindHelp; // offset 28 | No comment
+    int4 dispESTypeList; // offset 32 | No comment
+    int4 EHFlags; // offset 36 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

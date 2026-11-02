@@ -37,14 +37,8 @@ struct tagSAFEARRAYBOUND;
 #define RECODE_TYPE_DECL_5f61e2b8ae5a9d7e
 #pragma pack(push, 1)
 struct alignas(4) tagSAFEARRAYBOUND {
-    union {
-        uint4 cElements;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 lLbound;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 cElements; // offset 0 | No comment
+    int4 lLbound; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

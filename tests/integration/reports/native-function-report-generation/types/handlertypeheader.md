@@ -60,10 +60,7 @@ struct alignas(1) HandlerTypeHeader {
             };
         };
         struct {
-            union {
-                uint1 value;
-                std::uint8_t recode_padding_1[1];
-            };
+            uint1 value; // offset 0 | No comment
         };
     };
 };

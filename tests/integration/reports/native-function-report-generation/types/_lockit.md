@@ -39,10 +39,7 @@ namespace std {
 #define RECODE_TYPE_DECL_6e326110e0eba601
 #pragma pack(push, 1)
 struct alignas(4) _Lockit {
-    union {
-        int4 _Locktype;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 _Locktype; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

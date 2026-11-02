@@ -41,26 +41,14 @@ union _ULARGE_INTEGER;
 #define RECODE_TYPE_DECL_c50756e129b3c069
 #pragma pack(push, 1)
 union alignas(8) _ULARGE_INTEGER {
-    union {
-        uint4 LowPart;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint8 QuadPart;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        PdbNestedType_7034 u;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 LowPart; // offset 0 | No comment
+    uint8 QuadPart; // offset 0 | No comment
+    PdbNestedType_7034 u; // offset 0 | No comment
     struct {
-        std::uint8_t recode_padding_3[4]; // union member offset (synthetic)
-        union {
-            uint4 HighPart;
-            std::uint8_t recode_padding_4[4];
-        };
+        std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
+        uint4 HighPart; // offset 4 | No comment
     };
-    std::uint8_t recode_padding_5[8]; // union storage extent (synthetic)
+    std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -43,23 +43,11 @@ namespace EHExceptionRecord {
 #define RECODE_TYPE_DECL_ee7ea48227d77f39
 #pragma pack(push, 1)
 struct alignas(8) EHParameters {
-    union {
-        uint4 magicNumber;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        void_t *pExceptionObject;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        _s_ThrowInfo *pThrowInfo;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        void_t *pThrowImageBase;
-        std::uint8_t recode_padding_4[8];
-    };
+    uint4 magicNumber; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *pExceptionObject; // offset 8 | No comment
+    _s_ThrowInfo *pThrowInfo; // offset 16 | No comment
+    void_t *pThrowImageBase; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

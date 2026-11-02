@@ -37,15 +37,9 @@ struct tagCABSTR;
 #define RECODE_TYPE_DECL_0404273fee25f07d
 #pragma pack(push, 1)
 struct alignas(8) tagCABSTR {
-    union {
-        uint4 cElems;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        wchar_t **pElems;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 cElems; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    wchar_t **pElems; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

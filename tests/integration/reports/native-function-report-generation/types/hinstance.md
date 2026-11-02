@@ -36,10 +36,7 @@ struct HINSTANCE__;
 #define RECODE_TYPE_DECL_f61b111582aad2ce
 #pragma pack(push, 1)
 struct alignas(4) HINSTANCE__ {
-    union {
-        int4 unused;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 unused; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

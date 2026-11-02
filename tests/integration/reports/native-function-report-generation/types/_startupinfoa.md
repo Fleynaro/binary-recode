@@ -53,80 +53,26 @@ struct _STARTUPINFOA;
 #define RECODE_TYPE_DECL_590096848c47e100
 #pragma pack(push, 1)
 struct alignas(8) _STARTUPINFOA {
-    union {
-        uint4 cb;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint4 cb; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *lpReserved; // offset 8 | No comment
+    int1 *lpDesktop; // offset 16 | No comment
+    int1 *lpTitle; // offset 24 | No comment
+    uint4 dwX; // offset 32 | No comment
+    uint4 dwY; // offset 36 | No comment
+    uint4 dwXSize; // offset 40 | No comment
+    uint4 dwYSize; // offset 44 | No comment
+    uint4 dwXCountChars; // offset 48 | No comment
+    uint4 dwYCountChars; // offset 52 | No comment
+    uint4 dwFillAttribute; // offset 56 | No comment
+    uint4 dwFlags; // offset 60 | No comment
+    uint2 wShowWindow; // offset 64 | No comment
+    uint2 cbReserved2; // offset 66 | No comment
     std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        int1 *lpReserved;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int1 *lpDesktop;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        int1 *lpTitle;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint4 dwX;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 dwY;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 dwXSize;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint4 dwYSize;
-        std::uint8_t recode_padding_8[4];
-    };
-    union {
-        uint4 dwXCountChars;
-        std::uint8_t recode_padding_9[4];
-    };
-    union {
-        uint4 dwYCountChars;
-        std::uint8_t recode_padding_10[4];
-    };
-    union {
-        uint4 dwFillAttribute;
-        std::uint8_t recode_padding_11[4];
-    };
-    union {
-        uint4 dwFlags;
-        std::uint8_t recode_padding_12[4];
-    };
-    union {
-        uint2 wShowWindow;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        uint2 cbReserved2;
-        std::uint8_t recode_padding_14[2];
-    };
-    std::uint8_t recode_padding_15[4]; // layout gap (synthetic)
-    union {
-        uint1 *lpReserved2;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        void_t *hStdInput;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        void_t *hStdOutput;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        void_t *hStdError;
-        std::uint8_t recode_padding_19[8];
-    };
+    uint1 *lpReserved2; // offset 72 | No comment
+    void_t *hStdInput; // offset 80 | No comment
+    void_t *hStdOutput; // offset 88 | No comment
+    void_t *hStdError; // offset 96 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

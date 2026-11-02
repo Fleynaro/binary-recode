@@ -39,19 +39,10 @@ struct Entity;
 #define RECODE_TYPE_DECL_2ef4b9688f8605e2
 #pragma pack(push, 1)
 struct alignas(8) Entity {
-    union {
-        void_t *vfptr;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 id;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        int1 *name;
-        std::uint8_t recode_padding_3[8];
-    };
+    void_t *vfptr; // offset 0 | Pointer to the virtual method table
+    int4 id; // offset 8 | Stable entity identifier
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *name; // offset 16 | Pointer to the entity name bytes
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -114,15 +105,9 @@ namespace engine {
 #pragma pack(push, 1)
 struct alignas(4) Entity {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        int4 id;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        int1 *name;
-        std::uint8_t recode_padding_3[8];
-    };
+    int4 id; // offset 8 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    int1 *name; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

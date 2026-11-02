@@ -36,10 +36,7 @@ struct _U32ARRAY;
 #define RECODE_TYPE_DECL_b001025fe15f42bc
 #pragma pack(push, 1)
 struct alignas(4) _U32ARRAY {
-    union {
-        uint4 W[4];
-        std::uint8_t recode_padding_0[16];
-    };
+    uint4 W[4]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

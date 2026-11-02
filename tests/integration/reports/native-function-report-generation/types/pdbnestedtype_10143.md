@@ -38,11 +38,8 @@ union PdbNestedType_10143;
 #define RECODE_TYPE_DECL_59ab6b8306918a72
 #pragma pack(push, 1)
 union alignas(4) PdbNestedType_10143 {
-    union {
-        int4 CookieOffset;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // union storage extent (synthetic)
+    int4 CookieOffset; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

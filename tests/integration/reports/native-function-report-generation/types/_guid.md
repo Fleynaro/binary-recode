@@ -39,22 +39,10 @@ struct _GUID;
 #define RECODE_TYPE_DECL_daad3a33e6aad0ab
 #pragma pack(push, 1)
 struct alignas(4) _GUID {
-    union {
-        uint4 Data1;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint2 Data2;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint2 Data3;
-        std::uint8_t recode_padding_2[2];
-    };
-    union {
-        uint1 Data4[8];
-        std::uint8_t recode_padding_3[8];
-    };
+    uint4 Data1; // offset 0 | No comment
+    uint2 Data2; // offset 4 | No comment
+    uint2 Data3; // offset 6 | No comment
+    uint1 Data4[8]; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -47,18 +47,9 @@ namespace __l2 {
 #define RECODE_TYPE_DECL_b854e7296785989b
 #pragma pack(push, 1)
 struct alignas(2) unpack_index {
-    union {
-        uint2 _offset;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint1 _zeroes;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 _size;
-        std::uint8_t recode_padding_2[1];
-    };
+    uint2 _offset; // offset 0 | No comment
+    uint1 _zeroes; // offset 2 | No comment
+    uint1 _size; // offset 3 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

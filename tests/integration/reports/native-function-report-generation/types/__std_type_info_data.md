@@ -37,15 +37,9 @@ struct __std_type_info_data;
 #define RECODE_TYPE_DECL_48452c07db11e07d
 #pragma pack(push, 1)
 struct alignas(1) __std_type_info_data {
-    union {
-        int1 *_UndecoratedName;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int1 _DecoratedName[1];
-        std::uint8_t recode_padding_1[1];
-    };
-    std::uint8_t recode_padding_2[7]; // trailing layout gap (synthetic)
+    int1 *_UndecoratedName; // offset 0 | No comment
+    int1 _DecoratedName[1]; // offset 8 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

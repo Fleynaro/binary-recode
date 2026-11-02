@@ -39,22 +39,10 @@ struct _s_ThrowInfo;
 #define RECODE_TYPE_DECL_913259aabc0d102d
 #pragma pack(push, 1)
 struct alignas(4) _s_ThrowInfo {
-    union {
-        uint4 attributes;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 pmfnUnwind;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 pForwardCompat;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 pCatchableTypeArray;
-        std::uint8_t recode_padding_3[4];
-    };
+    uint4 attributes; // offset 0 | No comment
+    int4 pmfnUnwind; // offset 4 | No comment
+    int4 pForwardCompat; // offset 8 | No comment
+    int4 pCatchableTypeArray; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

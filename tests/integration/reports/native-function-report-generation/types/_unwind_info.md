@@ -55,14 +55,8 @@ struct alignas(2) _UNWIND_INFO {
             };
         };
     };
-    union {
-        uint1 SizeOfProlog;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 CountOfCodes;
-        std::uint8_t recode_padding_2[1];
-    };
+    uint1 SizeOfProlog; // offset 1 | No comment
+    uint1 CountOfCodes; // offset 2 | No comment
     union {
         struct {
             union {
@@ -70,14 +64,11 @@ struct alignas(2) _UNWIND_INFO {
                     std::uint8_t FrameRegister : 4; // offset 3 | bit offset 0 | No comment
                     std::uint8_t FrameOffset : 4; // offset 3 | bit offset 4 | No comment
                 };
-                std::uint8_t recode_padding_3[1];
+                std::uint8_t recode_padding_1[1];
             };
         };
     };
-    union {
-        _UNWIND_CODE UnwindCode[1];
-        std::uint8_t recode_padding_4[2];
-    };
+    _UNWIND_CODE UnwindCode[1]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

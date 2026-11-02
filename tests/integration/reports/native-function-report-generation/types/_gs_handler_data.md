@@ -40,18 +40,9 @@ struct _GS_HANDLER_DATA;
 #define RECODE_TYPE_DECL_9942b2db23dc6398
 #pragma pack(push, 1)
 struct alignas(4) _GS_HANDLER_DATA {
-    union {
-        PdbNestedType_10143 u;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 AlignedBaseOffset;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 Alignment;
-        std::uint8_t recode_padding_2[4];
-    };
+    PdbNestedType_10143 u; // offset 0 | No comment
+    int4 AlignedBaseOffset; // offset 4 | No comment
+    int4 Alignment; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

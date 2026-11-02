@@ -39,14 +39,8 @@ struct tagVersionedStream;
 #define RECODE_TYPE_DECL_139049943c74b652
 #pragma pack(push, 1)
 struct alignas(4) tagVersionedStream {
-    union {
-        _GUID guidVersion;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        IStream *pStream;
-        std::uint8_t recode_padding_1[8];
-    };
+    _GUID guidVersion; // offset 0 | No comment
+    IStream *pStream; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

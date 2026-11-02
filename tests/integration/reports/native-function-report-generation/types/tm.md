@@ -44,42 +44,15 @@ struct tm;
 #define RECODE_TYPE_DECL_778d2a01830aaae7
 #pragma pack(push, 1)
 struct alignas(4) tm {
-    union {
-        int4 tm_sec;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 tm_min;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 tm_hour;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 tm_mday;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 tm_mon;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        int4 tm_year;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        int4 tm_wday;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        int4 tm_yday;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        int4 tm_isdst;
-        std::uint8_t recode_padding_8[4];
-    };
+    int4 tm_sec; // offset 0 | No comment
+    int4 tm_min; // offset 4 | No comment
+    int4 tm_hour; // offset 8 | No comment
+    int4 tm_mday; // offset 12 | No comment
+    int4 tm_mon; // offset 16 | No comment
+    int4 tm_year; // offset 20 | No comment
+    int4 tm_wday; // offset 24 | No comment
+    int4 tm_yday; // offset 28 | No comment
+    int4 tm_isdst; // offset 32 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

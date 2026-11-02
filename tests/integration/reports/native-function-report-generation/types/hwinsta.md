@@ -36,10 +36,7 @@ struct HWINSTA__;
 #define RECODE_TYPE_DECL_82974de750654916
 #pragma pack(push, 1)
 struct alignas(4) HWINSTA__ {
-    union {
-        int4 unused;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 unused; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

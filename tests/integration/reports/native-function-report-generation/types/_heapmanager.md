@@ -45,26 +45,11 @@ struct Block;
 #define RECODE_TYPE_DECL_dc912782fec46e71
 #pragma pack(push, 1)
 struct alignas(8) _HeapManager {
-    union {
-        PdbFunctionType_5473 pOpNew;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        PdbFunctionType_4722 pOpDelete;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        _HeapManager::Block *head;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        _HeapManager::Block *tail;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint8 blockLeft;
-        std::uint8_t recode_padding_4[8];
-    };
+    PdbFunctionType_5473 pOpNew; // offset 0 | No comment
+    PdbFunctionType_4722 pOpDelete; // offset 8 | No comment
+    _HeapManager::Block *head; // offset 16 | No comment
+    _HeapManager::Block *tail; // offset 24 | No comment
+    uint8 blockLeft; // offset 32 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

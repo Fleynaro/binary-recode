@@ -38,15 +38,9 @@ struct tagPARAMDESCEX;
 #define RECODE_TYPE_DECL_f13c733a0449b99a
 #pragma pack(push, 1)
 struct alignas(8) tagPARAMDESC {
-    union {
-        tagPARAMDESCEX *pparamdescex;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint2 wParamFlags;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[6]; // trailing layout gap (synthetic)
+    tagPARAMDESCEX *pparamdescex; // offset 0 | No comment
+    uint2 wParamFlags; // offset 8 | No comment
+    std::uint8_t recode_padding_0[6]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

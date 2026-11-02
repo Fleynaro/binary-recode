@@ -39,19 +39,10 @@ struct _iobuf;
 #define RECODE_TYPE_DECL_9a59006cd6d786c6
 #pragma pack(push, 1)
 struct alignas(8) __acrt_stdio_temporary_buffering_guard {
-    union {
-        _iobuf *_stream;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        __crt_cached_ptd_host *_ptd;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        bool _flag;
-        std::uint8_t recode_padding_2[1];
-    };
-    std::uint8_t recode_padding_3[7]; // trailing layout gap (synthetic)
+    _iobuf *_stream; // offset 0 | No comment
+    __crt_cached_ptd_host *_ptd; // offset 8 | No comment
+    bool _flag; // offset 16 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

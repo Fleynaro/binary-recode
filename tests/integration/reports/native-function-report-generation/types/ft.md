@@ -39,15 +39,9 @@ struct _FILETIME;
 #define RECODE_TYPE_DECL_ca111df5e5b68614
 #pragma pack(push, 1)
 union alignas(8) FT {
-    union {
-        uint8 ft_scalar;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        _FILETIME ft_struct;
-        std::uint8_t recode_padding_1[8];
-    };
-    std::uint8_t recode_padding_2[8]; // union storage extent (synthetic)
+    uint8 ft_scalar; // offset 0 | No comment
+    _FILETIME ft_struct; // offset 0 | No comment
+    std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

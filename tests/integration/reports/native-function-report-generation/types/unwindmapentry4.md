@@ -45,19 +45,10 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_a9044449d9bce0b7
 #pragma pack(push, 1)
 struct alignas(4) UnwindMapEntry4 {
-    union {
-        uint4 nextOffset;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint4 nextOffset; // offset 0 | No comment
     std::uint8_t type[4]; // offset 4 | No comment
-    union {
-        int4 action;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 object;
-        std::uint8_t recode_padding_2[4];
-    };
+    int4 action; // offset 8 | No comment
+    uint4 object; // offset 12 | No comment
 };
 #pragma pack(pop)
 // </recode-type>

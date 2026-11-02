@@ -38,18 +38,9 @@ struct code_page_info;
 #define RECODE_TYPE_DECL_d4412c356b855302
 #pragma pack(push, 1)
 struct alignas(4) code_page_info {
-    union {
-        int4 code_page;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint2 mbulinfo[6];
-        std::uint8_t recode_padding_1[12];
-    };
-    union {
-        uint1 rgrange[4][8];
-        std::uint8_t recode_padding_2[32];
-    };
+    int4 code_page; // offset 0 | No comment
+    uint2 mbulinfo[6]; // offset 4 | No comment
+    uint1 rgrange[4][8]; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

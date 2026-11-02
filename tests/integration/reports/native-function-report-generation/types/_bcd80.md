@@ -36,10 +36,7 @@ struct _BCD80;
 #define RECODE_TYPE_DECL_0f01bc22a615eb37
 #pragma pack(push, 1)
 struct alignas(2) _BCD80 {
-    union {
-        uint2 W[5];
-        std::uint8_t recode_padding_0[10];
-    };
+    uint2 W[5]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

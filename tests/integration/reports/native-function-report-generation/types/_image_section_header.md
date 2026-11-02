@@ -44,43 +44,16 @@ struct _IMAGE_SECTION_HEADER;
 #define RECODE_TYPE_DECL_e01b77f4027b0b8e
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_SECTION_HEADER {
-    union {
-        uint1 Name[8];
-        std::uint8_t recode_padding_0[8];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint4 VirtualAddress;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 SizeOfRawData;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        uint4 PointerToRawData;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 PointerToRelocations;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 PointerToLinenumbers;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint2 NumberOfRelocations;
-        std::uint8_t recode_padding_7[2];
-    };
-    union {
-        uint2 NumberOfLinenumbers;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        uint4 Characteristics;
-        std::uint8_t recode_padding_9[4];
-    };
+    uint1 Name[8]; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint4 VirtualAddress; // offset 12 | No comment
+    uint4 SizeOfRawData; // offset 16 | No comment
+    uint4 PointerToRawData; // offset 20 | No comment
+    uint4 PointerToRelocations; // offset 24 | No comment
+    uint4 PointerToLinenumbers; // offset 28 | No comment
+    uint2 NumberOfRelocations; // offset 32 | No comment
+    uint2 NumberOfLinenumbers; // offset 34 | No comment
+    uint4 Characteristics; // offset 36 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

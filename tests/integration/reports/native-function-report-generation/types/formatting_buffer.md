@@ -40,15 +40,9 @@ namespace __crt_stdio_output {
 #define RECODE_TYPE_DECL_229cc16f0d9672b5
 #pragma pack(push, 1)
 struct alignas(8) formatting_buffer {
-    union {
-        int1 _member_buffer[1024];
-        std::uint8_t recode_padding_0[1024];
-    };
-    union {
-        uint8 _dynamic_buffer_size;
-        std::uint8_t recode_padding_1[8];
-    };
-    std::uint8_t recode_padding_2[8]; // trailing layout gap (synthetic)
+    int1 _member_buffer[1024]; // offset 0 | No comment
+    uint8 _dynamic_buffer_size; // offset 1024 | No comment
+    std::uint8_t recode_padding_0[8]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

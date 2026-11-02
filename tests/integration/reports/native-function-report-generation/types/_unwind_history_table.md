@@ -45,38 +45,14 @@ struct _UNWIND_HISTORY_TABLE_ENTRY;
 #define RECODE_TYPE_DECL_bffc4d2c44bd1655
 #pragma pack(push, 1)
 struct alignas(8) _UNWIND_HISTORY_TABLE {
-    union {
-        uint4 Count;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint1 LocalHint;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 GlobalHint;
-        std::uint8_t recode_padding_2[1];
-    };
-    union {
-        uint1 Search;
-        std::uint8_t recode_padding_3[1];
-    };
-    union {
-        uint1 Once;
-        std::uint8_t recode_padding_4[1];
-    };
-    union {
-        uint8 LowAddress;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint8 HighAddress;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        _UNWIND_HISTORY_TABLE_ENTRY Entry[12];
-        std::uint8_t recode_padding_7[192];
-    };
+    uint4 Count; // offset 0 | No comment
+    uint1 LocalHint; // offset 4 | No comment
+    uint1 GlobalHint; // offset 5 | No comment
+    uint1 Search; // offset 6 | No comment
+    uint1 Once; // offset 7 | No comment
+    uint8 LowAddress; // offset 8 | No comment
+    uint8 HighAddress; // offset 16 | No comment
+    _UNWIND_HISTORY_TABLE_ENTRY Entry[12]; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

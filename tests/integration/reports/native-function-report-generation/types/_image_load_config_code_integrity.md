@@ -39,22 +39,10 @@ struct _IMAGE_LOAD_CONFIG_CODE_INTEGRITY;
 #define RECODE_TYPE_DECL_09a67cba9315cd03
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_LOAD_CONFIG_CODE_INTEGRITY {
-    union {
-        uint2 Flags;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 Catalog;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint4 CatalogOffset;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 Reserved;
-        std::uint8_t recode_padding_3[4];
-    };
+    uint2 Flags; // offset 0 | No comment
+    uint2 Catalog; // offset 2 | No comment
+    uint4 CatalogOffset; // offset 4 | No comment
+    uint4 Reserved; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

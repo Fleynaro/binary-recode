@@ -38,18 +38,9 @@ struct __crt_locale_data_public;
 #define RECODE_TYPE_DECL_1f67b9d16f5726b9
 #pragma pack(push, 1)
 struct alignas(4) __crt_locale_data_public {
-    union {
-        uint2 *_locale_pctype;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 _locale_mb_cur_max;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 _locale_lc_codepage;
-        std::uint8_t recode_padding_2[4];
-    };
+    uint2 *_locale_pctype; // offset 0 | No comment
+    int4 _locale_mb_cur_max; // offset 8 | No comment
+    uint4 _locale_lc_codepage; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

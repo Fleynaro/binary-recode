@@ -97,365 +97,209 @@ struct tagVARIANT;
 struct alignas(8) tagVARIANT {
     union {
         struct {
-            union {
-                tagDEC decVal;
-                std::uint8_t recode_padding_0[16];
-            };
+            tagDEC decVal; // offset 0 | No comment
         };
         struct {
-            union {
-                uint2 vt;
-                std::uint8_t recode_padding_1[2];
-            };
+            uint2 vt; // offset 0 | No comment
         };
         struct {
-            std::uint8_t recode_padding_2[2];
-            union {
-                uint2 wReserved1;
-                std::uint8_t recode_padding_3[2];
-            };
+            std::uint8_t recode_padding_0[2];
+            uint2 wReserved1; // offset 2 | No comment
         };
         struct {
-            std::uint8_t recode_padding_4[4];
-            union {
-                uint2 wReserved2;
-                std::uint8_t recode_padding_5[2];
-            };
+            std::uint8_t recode_padding_1[4];
+            uint2 wReserved2; // offset 4 | No comment
         };
         struct {
-            std::uint8_t recode_padding_6[6];
-            union {
-                uint2 wReserved3;
-                std::uint8_t recode_padding_7[2];
-            };
+            std::uint8_t recode_padding_2[6];
+            uint2 wReserved3; // offset 6 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_3[8];
+            int2 __OBSOLETE__VARIANT_BOOL; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_4[8];
+            int2 *__OBSOLETE__VARIANT_PBOOL; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_5[8];
+            uint1 bVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_6[8];
+            int2 boolVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_7[8];
+            wchar_t *bstrVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_8[8];
-            union {
-                int2 __OBSOLETE__VARIANT_BOOL;
-                std::uint8_t recode_padding_9[2];
-            };
+            void_t *byref; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_9[8];
+            int1 cVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_10[8];
-            union {
-                int2 *__OBSOLETE__VARIANT_PBOOL;
-                std::uint8_t recode_padding_11[8];
-            };
+            tagCY cyVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_11[8];
+            double date; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_12[8];
-            union {
-                uint1 bVal;
-                std::uint8_t recode_padding_13[1];
-            };
+            double dblVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_13[8];
+            float fltVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_14[8];
-            union {
-                int2 boolVal;
-                std::uint8_t recode_padding_15[2];
-            };
+            int2 iVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_15[8];
+            int4 intVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_16[8];
-            union {
-                wchar_t *bstrVal;
-                std::uint8_t recode_padding_17[8];
-            };
+            int4 lVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_17[8];
+            int8 llVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_18[8];
-            union {
-                void_t *byref;
-                std::uint8_t recode_padding_19[8];
-            };
+            tagSAFEARRAY *parray; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_19[8];
+            uint1 *pbVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_20[8];
-            union {
-                int1 cVal;
-                std::uint8_t recode_padding_21[1];
-            };
+            int2 *pboolVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_21[8];
+            wchar_t **pbstrVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_22[8];
-            union {
-                tagCY cyVal;
-                std::uint8_t recode_padding_23[8];
-            };
+            int1 *pcVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_23[8];
+            tagCY *pcyVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_24[8];
-            union {
-                double date;
-                std::uint8_t recode_padding_25[8];
-            };
+            double *pdate; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_25[8];
+            double *pdblVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_26[8];
-            union {
-                double dblVal;
-                std::uint8_t recode_padding_27[8];
-            };
+            tagDEC *pdecVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_27[8];
+            IDispatch *pdispVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_28[8];
-            union {
-                float fltVal;
-                std::uint8_t recode_padding_29[4];
-            };
+            float *pfltVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_29[8];
+            int2 *piVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_30[8];
-            union {
-                int2 iVal;
-                std::uint8_t recode_padding_31[2];
-            };
+            int4 *pintVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_31[8];
+            int4 *plVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_32[8];
-            union {
-                int4 intVal;
-                std::uint8_t recode_padding_33[4];
-            };
+            int8 *pllVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_33[8];
+            tagSAFEARRAY **pparray; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_34[8];
-            union {
-                int4 lVal;
-                std::uint8_t recode_padding_35[4];
-            };
+            IDispatch **ppdispVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_35[8];
+            IUnknown **ppunkVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_36[8];
-            union {
-                int8 llVal;
-                std::uint8_t recode_padding_37[8];
-            };
+            int4 *pscode; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_37[8];
+            uint2 *puiVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_38[8];
-            union {
-                tagSAFEARRAY *parray;
-                std::uint8_t recode_padding_39[8];
-            };
+            uint4 *puintVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_39[8];
+            uint4 *pulVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_40[8];
-            union {
-                uint1 *pbVal;
-                std::uint8_t recode_padding_41[8];
-            };
+            uint8 *pullVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_41[8];
+            IUnknown *punkVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_42[8];
-            union {
-                int2 *pboolVal;
-                std::uint8_t recode_padding_43[8];
-            };
+            void_t *pvRecord; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_43[8];
+            tagVARIANT *pvarVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_44[8];
-            union {
-                wchar_t **pbstrVal;
-                std::uint8_t recode_padding_45[8];
-            };
+            int4 scode; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_45[8];
+            uint2 uiVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_46[8];
-            union {
-                int1 *pcVal;
-                std::uint8_t recode_padding_47[8];
-            };
+            uint4 uintVal; // offset 8 | No comment
+        };
+        struct {
+            std::uint8_t recode_padding_47[8];
+            uint4 ulVal; // offset 8 | No comment
         };
         struct {
             std::uint8_t recode_padding_48[8];
-            union {
-                tagCY *pcyVal;
-                std::uint8_t recode_padding_49[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_50[8];
-            union {
-                double *pdate;
-                std::uint8_t recode_padding_51[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_52[8];
-            union {
-                double *pdblVal;
-                std::uint8_t recode_padding_53[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_54[8];
-            union {
-                tagDEC *pdecVal;
-                std::uint8_t recode_padding_55[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_56[8];
-            union {
-                IDispatch *pdispVal;
-                std::uint8_t recode_padding_57[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_58[8];
-            union {
-                float *pfltVal;
-                std::uint8_t recode_padding_59[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_60[8];
-            union {
-                int2 *piVal;
-                std::uint8_t recode_padding_61[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_62[8];
-            union {
-                int4 *pintVal;
-                std::uint8_t recode_padding_63[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_64[8];
-            union {
-                int4 *plVal;
-                std::uint8_t recode_padding_65[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_66[8];
-            union {
-                int8 *pllVal;
-                std::uint8_t recode_padding_67[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_68[8];
-            union {
-                tagSAFEARRAY **pparray;
-                std::uint8_t recode_padding_69[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_70[8];
-            union {
-                IDispatch **ppdispVal;
-                std::uint8_t recode_padding_71[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_72[8];
-            union {
-                IUnknown **ppunkVal;
-                std::uint8_t recode_padding_73[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_74[8];
-            union {
-                int4 *pscode;
-                std::uint8_t recode_padding_75[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_76[8];
-            union {
-                uint2 *puiVal;
-                std::uint8_t recode_padding_77[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_78[8];
-            union {
-                uint4 *puintVal;
-                std::uint8_t recode_padding_79[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_80[8];
-            union {
-                uint4 *pulVal;
-                std::uint8_t recode_padding_81[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_82[8];
-            union {
-                uint8 *pullVal;
-                std::uint8_t recode_padding_83[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_84[8];
-            union {
-                IUnknown *punkVal;
-                std::uint8_t recode_padding_85[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_86[8];
-            union {
-                void_t *pvRecord;
-                std::uint8_t recode_padding_87[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_88[8];
-            union {
-                tagVARIANT *pvarVal;
-                std::uint8_t recode_padding_89[8];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_90[8];
-            union {
-                int4 scode;
-                std::uint8_t recode_padding_91[4];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_92[8];
-            union {
-                uint2 uiVal;
-                std::uint8_t recode_padding_93[2];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_94[8];
-            union {
-                uint4 uintVal;
-                std::uint8_t recode_padding_95[4];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_96[8];
-            union {
-                uint4 ulVal;
-                std::uint8_t recode_padding_97[4];
-            };
-        };
-        struct {
-            std::uint8_t recode_padding_98[8];
-            union {
-                uint8 ullVal;
-                std::uint8_t recode_padding_99[8];
-            };
+            uint8 ullVal; // offset 8 | No comment
         };
     };
-    union {
-        IRecordInfo *pRecInfo;
-        std::uint8_t recode_padding_100[8];
-    };
+    IRecordInfo *pRecInfo; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

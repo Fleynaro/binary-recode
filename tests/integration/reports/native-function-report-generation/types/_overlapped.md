@@ -41,39 +41,21 @@ struct _OVERLAPPED;
 #define RECODE_TYPE_DECL_1428427d1a94efad
 #pragma pack(push, 1)
 struct alignas(8) _OVERLAPPED {
-    union {
-        uint8 Internal;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 InternalHigh;
-        std::uint8_t recode_padding_1[8];
-    };
+    uint8 Internal; // offset 0 | No comment
+    uint8 InternalHigh; // offset 8 | No comment
     union {
         struct {
-            union {
-                uint4 Offset;
-                std::uint8_t recode_padding_2[4];
-            };
+            uint4 Offset; // offset 16 | No comment
         };
         struct {
-            union {
-                void_t *Pointer;
-                std::uint8_t recode_padding_3[8];
-            };
+            void_t *Pointer; // offset 16 | No comment
         };
         struct {
-            std::uint8_t recode_padding_4[4];
-            union {
-                uint4 OffsetHigh;
-                std::uint8_t recode_padding_5[4];
-            };
+            std::uint8_t recode_padding_0[4];
+            uint4 OffsetHigh; // offset 20 | No comment
         };
     };
-    union {
-        void_t *hEvent;
-        std::uint8_t recode_padding_6[8];
-    };
+    void_t *hEvent; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

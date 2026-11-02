@@ -40,22 +40,13 @@ union _SLIST_HEADER;
 #define RECODE_TYPE_DECL_b3bcbce553f04151
 #pragma pack(push, 1)
 union alignas(8) _SLIST_HEADER {
-    union {
-        uint8 Alignment;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        PdbNestedType_7025 HeaderX64;
-        std::uint8_t recode_padding_1[16];
-    };
+    uint8 Alignment; // offset 0 | No comment
+    PdbNestedType_7025 HeaderX64; // offset 0 | No comment
     struct {
-        std::uint8_t recode_padding_2[8]; // union member offset (synthetic)
-        union {
-            uint8 Region;
-            std::uint8_t recode_padding_3[8];
-        };
+        std::uint8_t recode_padding_0[8]; // union member offset (synthetic)
+        uint8 Region; // offset 8 | No comment
     };
-    std::uint8_t recode_padding_4[16]; // union storage extent (synthetic)
+    std::uint8_t recode_padding_1[16]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

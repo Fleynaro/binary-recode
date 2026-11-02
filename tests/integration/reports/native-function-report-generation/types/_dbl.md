@@ -37,15 +37,9 @@ union _dbl;
 #define RECODE_TYPE_DECL_829e5058ae670948
 #pragma pack(push, 1)
 union alignas(8) _dbl {
-    union {
-        double dbl;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int4 lng[2];
-        std::uint8_t recode_padding_1[8];
-    };
-    std::uint8_t recode_padding_2[8]; // union storage extent (synthetic)
+    double dbl; // offset 0 | No comment
+    int4 lng[2]; // offset 0 | No comment
+    std::uint8_t recode_padding_0[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -40,19 +40,10 @@ struct _s__ThrowInfo;
 #define RECODE_TYPE_DECL_c2ec7ed0602b5ea9
 #pragma pack(push, 1)
 struct alignas(4) _s__ThrowInfo {
-    union {
-        uint4 attributes;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        PdbFunctionType_4722 pmfnUnwind;
-        std::uint8_t recode_padding_1[8];
-    };
-    std::uint8_t recode_padding_2[8]; // layout gap (synthetic)
-    union {
-        _s__CatchableTypeArray *pCatchableTypeArray;
-        std::uint8_t recode_padding_3[8];
-    };
+    uint4 attributes; // offset 0 | No comment
+    PdbFunctionType_4722 pmfnUnwind; // offset 4 | No comment
+    std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
+    _s__CatchableTypeArray *pCatchableTypeArray; // offset 20 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

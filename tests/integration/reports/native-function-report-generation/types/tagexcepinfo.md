@@ -45,45 +45,18 @@ struct tagEXCEPINFO;
 #define RECODE_TYPE_DECL_1e7149fd34a0858f
 #pragma pack(push, 1)
 struct alignas(8) tagEXCEPINFO {
-    union {
-        uint2 wCode;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 wReserved;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        wchar_t *bstrSource;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        wchar_t *bstrDescription;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        wchar_t *bstrHelpFile;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint4 dwHelpContext;
-        std::uint8_t recode_padding_6[4];
-    };
-    std::uint8_t recode_padding_7[4]; // layout gap (synthetic)
-    union {
-        void_t *pvReserved;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        PdbFunctionType_8198 pfnDeferredFillIn;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        int4 scode;
-        std::uint8_t recode_padding_10[4];
-    };
-    std::uint8_t recode_padding_11[4]; // trailing layout gap (synthetic)
+    uint2 wCode; // offset 0 | No comment
+    uint2 wReserved; // offset 2 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    wchar_t *bstrSource; // offset 8 | No comment
+    wchar_t *bstrDescription; // offset 16 | No comment
+    wchar_t *bstrHelpFile; // offset 24 | No comment
+    uint4 dwHelpContext; // offset 32 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    void_t *pvReserved; // offset 40 | No comment
+    PdbFunctionType_8198 pfnDeferredFillIn; // offset 48 | No comment
+    int4 scode; // offset 56 | No comment
+    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

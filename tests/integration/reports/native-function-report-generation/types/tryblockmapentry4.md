@@ -42,22 +42,10 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_7ef7efbaaf7a3043
 #pragma pack(push, 1)
 struct alignas(4) TryBlockMapEntry4 {
-    union {
-        int4 tryLow;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 tryHigh;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 catchHigh;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 dispHandlerArray;
-        std::uint8_t recode_padding_3[4];
-    };
+    int4 tryLow; // offset 0 | No comment
+    int4 tryHigh; // offset 4 | No comment
+    int4 catchHigh; // offset 8 | No comment
+    int4 dispHandlerArray; // offset 12 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

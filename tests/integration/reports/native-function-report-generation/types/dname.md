@@ -49,10 +49,7 @@ enum class DNameStatus : std::int32_t;
 #define RECODE_TYPE_DECL_9db1621bd9e598e8
 #pragma pack(push, 1)
 struct alignas(4) DName {
-    union {
-        DNameNode *node;
-        std::uint8_t recode_padding_0[8];
-    };
+    DNameNode *node; // offset 0 | No comment
     union {
         struct {
             union {
@@ -67,17 +64,14 @@ struct alignas(4) DName {
                     std::uint32_t comArray : 1; // offset 8 | bit offset 14 | No comment
                     std::uint32_t vcallThunk : 1; // offset 8 | bit offset 15 | No comment
                 };
-                std::uint8_t recode_padding_1[4];
+                std::uint8_t recode_padding_0[4];
             };
         };
         struct {
-            union {
-                uint4 value;
-                std::uint8_t recode_padding_2[4];
-            };
+            uint4 value; // offset 8 | No comment
         };
     };
-    std::uint8_t recode_padding_3[4]; // trailing layout gap (synthetic)
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

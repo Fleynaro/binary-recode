@@ -52,51 +52,18 @@ struct tagSTATSTG;
 #define RECODE_TYPE_DECL_b83210197ca407aa
 #pragma pack(push, 1)
 struct alignas(8) tagSTATSTG {
-    union {
-        wchar_t *pwcsName;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint4 type;
-        std::uint8_t recode_padding_1[4];
-    };
-    std::uint8_t recode_padding_2[4]; // layout gap (synthetic)
-    union {
-        _ULARGE_INTEGER cbSize;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        _FILETIME mtime;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        _FILETIME ctime;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        _FILETIME atime;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        uint4 grfMode;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint4 grfLocksSupported;
-        std::uint8_t recode_padding_8[4];
-    };
-    union {
-        _GUID clsid;
-        std::uint8_t recode_padding_9[16];
-    };
-    union {
-        uint4 grfStateBits;
-        std::uint8_t recode_padding_10[4];
-    };
-    union {
-        uint4 reserved;
-        std::uint8_t recode_padding_11[4];
-    };
+    wchar_t *pwcsName; // offset 0 | No comment
+    uint4 type; // offset 8 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    _ULARGE_INTEGER cbSize; // offset 16 | No comment
+    _FILETIME mtime; // offset 24 | No comment
+    _FILETIME ctime; // offset 32 | No comment
+    _FILETIME atime; // offset 40 | No comment
+    uint4 grfMode; // offset 48 | No comment
+    uint4 grfLocksSupported; // offset 52 | No comment
+    _GUID clsid; // offset 56 | No comment
+    uint4 grfStateBits; // offset 72 | No comment
+    uint4 reserved; // offset 76 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

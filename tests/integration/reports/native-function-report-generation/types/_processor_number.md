@@ -38,18 +38,9 @@ struct _PROCESSOR_NUMBER;
 #define RECODE_TYPE_DECL_648241f9c3e3261c
 #pragma pack(push, 1)
 struct alignas(2) _PROCESSOR_NUMBER {
-    union {
-        uint2 Group;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint1 Number;
-        std::uint8_t recode_padding_1[1];
-    };
-    union {
-        uint1 Reserved;
-        std::uint8_t recode_padding_2[1];
-    };
+    uint2 Group; // offset 0 | No comment
+    uint1 Number; // offset 2 | No comment
+    uint1 Reserved; // offset 3 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

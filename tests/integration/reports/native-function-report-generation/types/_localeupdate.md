@@ -40,19 +40,10 @@ struct __crt_locale_pointers;
 #define RECODE_TYPE_DECL_c044bba3526418b2
 #pragma pack(push, 1)
 struct alignas(8) _LocaleUpdate {
-    union {
-        __acrt_ptd *_ptd;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        __crt_locale_pointers _locale_pointers;
-        std::uint8_t recode_padding_1[16];
-    };
-    union {
-        bool _updated;
-        std::uint8_t recode_padding_2[1];
-    };
-    std::uint8_t recode_padding_3[7]; // trailing layout gap (synthetic)
+    __acrt_ptd *_ptd; // offset 0 | No comment
+    __crt_locale_pointers _locale_pointers; // offset 8 | No comment
+    bool _updated; // offset 24 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

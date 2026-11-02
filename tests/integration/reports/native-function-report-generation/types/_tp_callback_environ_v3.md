@@ -43,29 +43,14 @@ enum class _TP_CALLBACK_PRIORITY : std::int32_t;
 #define RECODE_TYPE_DECL_0578774d489bf6fa
 #pragma pack(push, 1)
 struct alignas(8) _TP_CALLBACK_ENVIRON_V3 {
-    union {
-        uint4 Version;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint4 Version; // offset 0 | No comment
+    std::uint8_t recode_padding_0[20]; // layout gap (synthetic)
+    PdbFunctionType_7588 CleanupGroupCancelCallback; // offset 24 | No comment
+    void_t *RaceDll; // offset 32 | No comment
     std::uint8_t recode_padding_1[20]; // layout gap (synthetic)
-    union {
-        PdbFunctionType_7588 CleanupGroupCancelCallback;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        void_t *RaceDll;
-        std::uint8_t recode_padding_3[8];
-    };
-    std::uint8_t recode_padding_4[20]; // layout gap (synthetic)
-    union {
-        _TP_CALLBACK_PRIORITY CallbackPriority;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 Size;
-        std::uint8_t recode_padding_6[4];
-    };
-    std::uint8_t recode_padding_7[4]; // trailing layout gap (synthetic)
+    _TP_CALLBACK_PRIORITY CallbackPriority; // offset 60 | No comment
+    uint4 Size; // offset 64 | No comment
+    std::uint8_t recode_padding_2[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

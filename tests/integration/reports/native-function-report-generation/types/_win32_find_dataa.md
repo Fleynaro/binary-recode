@@ -47,47 +47,17 @@ struct _WIN32_FIND_DATAA;
 #define RECODE_TYPE_DECL_2fc20985c933c149
 #pragma pack(push, 1)
 struct alignas(4) _WIN32_FIND_DATAA {
-    union {
-        uint4 dwFileAttributes;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        _FILETIME ftCreationTime;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        _FILETIME ftLastAccessTime;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        _FILETIME ftLastWriteTime;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint4 nFileSizeHigh;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 nFileSizeLow;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 dwReserved0;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 dwReserved1;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        int1 cFileName[260];
-        std::uint8_t recode_padding_8[260];
-    };
-    union {
-        int1 cAlternateFileName[14];
-        std::uint8_t recode_padding_9[14];
-    };
-    std::uint8_t recode_padding_10[2]; // trailing layout gap (synthetic)
+    uint4 dwFileAttributes; // offset 0 | No comment
+    _FILETIME ftCreationTime; // offset 4 | No comment
+    _FILETIME ftLastAccessTime; // offset 12 | No comment
+    _FILETIME ftLastWriteTime; // offset 20 | No comment
+    uint4 nFileSizeHigh; // offset 28 | No comment
+    uint4 nFileSizeLow; // offset 32 | No comment
+    uint4 dwReserved0; // offset 36 | No comment
+    uint4 dwReserved1; // offset 40 | No comment
+    int1 cFileName[260]; // offset 44 | No comment
+    int1 cAlternateFileName[14]; // offset 304 | No comment
+    std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

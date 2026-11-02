@@ -42,26 +42,11 @@ struct _nlsversioninfo;
 #define RECODE_TYPE_DECL_49a980cd00e0f77d
 #pragma pack(push, 1)
 struct alignas(4) _nlsversioninfo {
-    union {
-        uint4 dwNLSVersionInfoSize;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 dwNLSVersion;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint4 dwDefinedVersion;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 dwEffectiveId;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        _GUID guidCustomVersion;
-        std::uint8_t recode_padding_4[16];
-    };
+    uint4 dwNLSVersionInfoSize; // offset 0 | No comment
+    uint4 dwNLSVersion; // offset 4 | No comment
+    uint4 dwDefinedVersion; // offset 8 | No comment
+    uint4 dwEffectiveId; // offset 12 | No comment
+    _GUID guidCustomVersion; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

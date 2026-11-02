@@ -37,14 +37,8 @@ struct _ldiv_t;
 #define RECODE_TYPE_DECL_9854c8643f6b4c00
 #pragma pack(push, 1)
 struct alignas(4) _ldiv_t {
-    union {
-        int4 quot;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 rem;
-        std::uint8_t recode_padding_1[4];
-    };
+    int4 quot; // offset 0 | No comment
+    int4 rem; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

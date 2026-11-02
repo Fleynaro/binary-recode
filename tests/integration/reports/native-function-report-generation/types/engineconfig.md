@@ -40,24 +40,12 @@ struct EngineConfig;
 #define RECODE_TYPE_DECL_8a006d68f89b33d2
 #pragma pack(push, 1)
 struct alignas(8) EngineConfig {
-    union {
-        uint4 world_id;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        int1 *display_name;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 *difficulty_levels;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint4 difficulty_count;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // trailing layout gap (synthetic)
+    uint4 world_id; // offset 0 | Stable world identifier
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *display_name; // offset 8 | Pointer to the display name bytes
+    int4 *difficulty_levels; // offset 16 | Pointer to signed difficulty values
+    uint4 difficulty_count; // offset 24 | Number of difficulty values
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
@@ -119,24 +107,12 @@ struct EngineConfig;
 #define RECODE_TYPE_DECL_3dc4fe10a0b54737
 #pragma pack(push, 1)
 struct alignas(4) EngineConfig {
-    union {
-        uint4 world_id;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        int1 *display_name;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 *difficulty_levels;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint4 difficulty_count;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // trailing layout gap (synthetic)
+    uint4 world_id; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    int1 *display_name; // offset 8 | No comment
+    int4 *difficulty_levels; // offset 16 | No comment
+    uint4 difficulty_count; // offset 24 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

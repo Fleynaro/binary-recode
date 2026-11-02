@@ -46,32 +46,14 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_2a8addcd72ed6585
 #pragma pack(push, 1)
 struct alignas(8) HandlerType4 {
-    union {
-        FH4::HandlerTypeHeader header;
-        std::uint8_t recode_padding_0[1];
-    };
-    std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
-    union {
-        uint4 adjectives;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 dispType;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        uint4 dispCatchObj;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        int4 dispOfHandler;
-        std::uint8_t recode_padding_5[4];
-    };
-    std::uint8_t recode_padding_6[4]; // layout gap (synthetic)
-    union {
-        uint8 continuationAddress[2];
-        std::uint8_t recode_padding_7[16];
-    };
+    FH4::HandlerTypeHeader header; // offset 0 | No comment
+    std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
+    uint4 adjectives; // offset 4 | No comment
+    int4 dispType; // offset 8 | No comment
+    uint4 dispCatchObj; // offset 12 | No comment
+    int4 dispOfHandler; // offset 16 | No comment
+    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
+    uint8 continuationAddress[2]; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

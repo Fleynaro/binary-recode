@@ -39,10 +39,7 @@ namespace std {
 #define RECODE_TYPE_DECL_3bd980598fb7cc30
 #pragma pack(push, 1)
 struct alignas(1) weak_ordering {
-    union {
-        int1 _Value;
-        std::uint8_t recode_padding_0[1];
-    };
+    int1 _Value; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -39,18 +39,9 @@ struct __crt_signal_action_t;
 #define RECODE_TYPE_DECL_2bc1dc8d8f279319
 #pragma pack(push, 1)
 struct alignas(4) __crt_signal_action_t {
-    union {
-        uint4 _exception_number;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 _signal_number;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        PdbFunctionType_4414 _action;
-        std::uint8_t recode_padding_2[8];
-    };
+    uint4 _exception_number; // offset 0 | No comment
+    int4 _signal_number; // offset 4 | No comment
+    PdbFunctionType_4414 _action; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

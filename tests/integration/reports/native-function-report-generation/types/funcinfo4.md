@@ -46,31 +46,13 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_27e8614b53374c68
 #pragma pack(push, 1)
 struct alignas(4) FuncInfo4 {
-    union {
-        FH4::FuncInfoHeader header;
-        std::uint8_t recode_padding_0[1];
-    };
-    std::uint8_t recode_padding_1[3]; // layout gap (synthetic)
-    union {
-        uint4 bbtFlags;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        int4 dispUnwindMap;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        int4 dispTryBlockMap;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        int4 dispIPtoStateMap;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 dispFrame;
-        std::uint8_t recode_padding_6[4];
-    };
+    FH4::FuncInfoHeader header; // offset 0 | No comment
+    std::uint8_t recode_padding_0[3]; // layout gap (synthetic)
+    uint4 bbtFlags; // offset 4 | No comment
+    int4 dispUnwindMap; // offset 8 | No comment
+    int4 dispTryBlockMap; // offset 12 | No comment
+    int4 dispIPtoStateMap; // offset 16 | No comment
+    uint4 dispFrame; // offset 20 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

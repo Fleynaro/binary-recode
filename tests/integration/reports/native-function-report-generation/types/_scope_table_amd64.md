@@ -39,14 +39,8 @@ struct _SCOPE_TABLE_AMD64;
 #define RECODE_TYPE_DECL_04e8fc2eff490b30
 #pragma pack(push, 1)
 struct alignas(4) _SCOPE_TABLE_AMD64 {
-    union {
-        uint4 Count;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        PdbNestedType_7673 ScopeRecord[1];
-        std::uint8_t recode_padding_1[16];
-    };
+    uint4 Count; // offset 0 | No comment
+    PdbNestedType_7673 ScopeRecord[1]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

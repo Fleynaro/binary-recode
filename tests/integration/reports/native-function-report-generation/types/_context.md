@@ -103,319 +103,127 @@ struct _XSAVE_FORMAT;
 #define RECODE_TYPE_DECL_39382ac05b64a62b
 #pragma pack(push, 1)
 struct alignas(8) _CONTEXT {
-    union {
-        uint8 P1Home;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 P2Home;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        uint8 P3Home;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 P4Home;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint8 P5Home;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        uint8 P6Home;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        uint4 ContextFlags;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint4 MxCsr;
-        std::uint8_t recode_padding_7[4];
-    };
-    union {
-        uint2 SegCs;
-        std::uint8_t recode_padding_8[2];
-    };
-    union {
-        uint2 SegDs;
-        std::uint8_t recode_padding_9[2];
-    };
-    union {
-        uint2 SegEs;
-        std::uint8_t recode_padding_10[2];
-    };
-    union {
-        uint2 SegFs;
-        std::uint8_t recode_padding_11[2];
-    };
-    union {
-        uint2 SegGs;
-        std::uint8_t recode_padding_12[2];
-    };
-    union {
-        uint2 SegSs;
-        std::uint8_t recode_padding_13[2];
-    };
-    union {
-        uint4 EFlags;
-        std::uint8_t recode_padding_14[4];
-    };
-    union {
-        uint8 Dr0;
-        std::uint8_t recode_padding_15[8];
-    };
-    union {
-        uint8 Dr1;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        uint8 Dr2;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        uint8 Dr3;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        uint8 Dr6;
-        std::uint8_t recode_padding_19[8];
-    };
-    union {
-        uint8 Dr7;
-        std::uint8_t recode_padding_20[8];
-    };
-    union {
-        uint8 Rax;
-        std::uint8_t recode_padding_21[8];
-    };
-    union {
-        uint8 Rcx;
-        std::uint8_t recode_padding_22[8];
-    };
-    union {
-        uint8 Rdx;
-        std::uint8_t recode_padding_23[8];
-    };
-    union {
-        uint8 Rbx;
-        std::uint8_t recode_padding_24[8];
-    };
-    union {
-        uint8 Rsp;
-        std::uint8_t recode_padding_25[8];
-    };
-    union {
-        uint8 Rbp;
-        std::uint8_t recode_padding_26[8];
-    };
-    union {
-        uint8 Rsi;
-        std::uint8_t recode_padding_27[8];
-    };
-    union {
-        uint8 Rdi;
-        std::uint8_t recode_padding_28[8];
-    };
-    union {
-        uint8 R8;
-        std::uint8_t recode_padding_29[8];
-    };
-    union {
-        uint8 R9;
-        std::uint8_t recode_padding_30[8];
-    };
-    union {
-        uint8 R10;
-        std::uint8_t recode_padding_31[8];
-    };
-    union {
-        uint8 R11;
-        std::uint8_t recode_padding_32[8];
-    };
-    union {
-        uint8 R12;
-        std::uint8_t recode_padding_33[8];
-    };
-    union {
-        uint8 R13;
-        std::uint8_t recode_padding_34[8];
-    };
-    union {
-        uint8 R14;
-        std::uint8_t recode_padding_35[8];
-    };
-    union {
-        uint8 R15;
-        std::uint8_t recode_padding_36[8];
-    };
-    union {
-        uint8 Rip;
-        std::uint8_t recode_padding_37[8];
-    };
+    uint8 P1Home; // offset 0 | No comment
+    uint8 P2Home; // offset 8 | No comment
+    uint8 P3Home; // offset 16 | No comment
+    uint8 P4Home; // offset 24 | No comment
+    uint8 P5Home; // offset 32 | No comment
+    uint8 P6Home; // offset 40 | No comment
+    uint4 ContextFlags; // offset 48 | No comment
+    uint4 MxCsr; // offset 52 | No comment
+    uint2 SegCs; // offset 56 | No comment
+    uint2 SegDs; // offset 58 | No comment
+    uint2 SegEs; // offset 60 | No comment
+    uint2 SegFs; // offset 62 | No comment
+    uint2 SegGs; // offset 64 | No comment
+    uint2 SegSs; // offset 66 | No comment
+    uint4 EFlags; // offset 68 | No comment
+    uint8 Dr0; // offset 72 | No comment
+    uint8 Dr1; // offset 80 | No comment
+    uint8 Dr2; // offset 88 | No comment
+    uint8 Dr3; // offset 96 | No comment
+    uint8 Dr6; // offset 104 | No comment
+    uint8 Dr7; // offset 112 | No comment
+    uint8 Rax; // offset 120 | No comment
+    uint8 Rcx; // offset 128 | No comment
+    uint8 Rdx; // offset 136 | No comment
+    uint8 Rbx; // offset 144 | No comment
+    uint8 Rsp; // offset 152 | No comment
+    uint8 Rbp; // offset 160 | No comment
+    uint8 Rsi; // offset 168 | No comment
+    uint8 Rdi; // offset 176 | No comment
+    uint8 R8; // offset 184 | No comment
+    uint8 R9; // offset 192 | No comment
+    uint8 R10; // offset 200 | No comment
+    uint8 R11; // offset 208 | No comment
+    uint8 R12; // offset 216 | No comment
+    uint8 R13; // offset 224 | No comment
+    uint8 R14; // offset 232 | No comment
+    uint8 R15; // offset 240 | No comment
+    uint8 Rip; // offset 248 | No comment
     union {
         struct {
-            union {
-                _XSAVE_FORMAT FltSave;
-                std::uint8_t recode_padding_38[512];
-            };
+            _XSAVE_FORMAT FltSave; // offset 256 | No comment
         };
         struct {
-            union {
-                _M128A Header[2];
-                std::uint8_t recode_padding_39[32];
-            };
+            _M128A Header[2]; // offset 256 | No comment
         };
         struct {
-            std::uint8_t recode_padding_40[32];
-            union {
-                _M128A Legacy[8];
-                std::uint8_t recode_padding_41[128];
-            };
+            std::uint8_t recode_padding_0[32];
+            _M128A Legacy[8]; // offset 288 | No comment
         };
         struct {
-            std::uint8_t recode_padding_42[160];
-            union {
-                _M128A Xmm0;
-                std::uint8_t recode_padding_43[16];
-            };
+            std::uint8_t recode_padding_1[160];
+            _M128A Xmm0; // offset 416 | No comment
         };
         struct {
-            std::uint8_t recode_padding_44[176];
-            union {
-                _M128A Xmm1;
-                std::uint8_t recode_padding_45[16];
-            };
+            std::uint8_t recode_padding_2[176];
+            _M128A Xmm1; // offset 432 | No comment
         };
         struct {
-            std::uint8_t recode_padding_46[192];
-            union {
-                _M128A Xmm2;
-                std::uint8_t recode_padding_47[16];
-            };
+            std::uint8_t recode_padding_3[192];
+            _M128A Xmm2; // offset 448 | No comment
         };
         struct {
-            std::uint8_t recode_padding_48[208];
-            union {
-                _M128A Xmm3;
-                std::uint8_t recode_padding_49[16];
-            };
+            std::uint8_t recode_padding_4[208];
+            _M128A Xmm3; // offset 464 | No comment
         };
         struct {
-            std::uint8_t recode_padding_50[224];
-            union {
-                _M128A Xmm4;
-                std::uint8_t recode_padding_51[16];
-            };
+            std::uint8_t recode_padding_5[224];
+            _M128A Xmm4; // offset 480 | No comment
         };
         struct {
-            std::uint8_t recode_padding_52[240];
-            union {
-                _M128A Xmm5;
-                std::uint8_t recode_padding_53[16];
-            };
+            std::uint8_t recode_padding_6[240];
+            _M128A Xmm5; // offset 496 | No comment
         };
         struct {
-            std::uint8_t recode_padding_54[256];
-            union {
-                _M128A Xmm6;
-                std::uint8_t recode_padding_55[16];
-            };
+            std::uint8_t recode_padding_7[256];
+            _M128A Xmm6; // offset 512 | No comment
         };
         struct {
-            std::uint8_t recode_padding_56[272];
-            union {
-                _M128A Xmm7;
-                std::uint8_t recode_padding_57[16];
-            };
+            std::uint8_t recode_padding_8[272];
+            _M128A Xmm7; // offset 528 | No comment
         };
         struct {
-            std::uint8_t recode_padding_58[288];
-            union {
-                _M128A Xmm8;
-                std::uint8_t recode_padding_59[16];
-            };
+            std::uint8_t recode_padding_9[288];
+            _M128A Xmm8; // offset 544 | No comment
         };
         struct {
-            std::uint8_t recode_padding_60[304];
-            union {
-                _M128A Xmm9;
-                std::uint8_t recode_padding_61[16];
-            };
+            std::uint8_t recode_padding_10[304];
+            _M128A Xmm9; // offset 560 | No comment
         };
         struct {
-            std::uint8_t recode_padding_62[320];
-            union {
-                _M128A Xmm10;
-                std::uint8_t recode_padding_63[16];
-            };
+            std::uint8_t recode_padding_11[320];
+            _M128A Xmm10; // offset 576 | No comment
         };
         struct {
-            std::uint8_t recode_padding_64[336];
-            union {
-                _M128A Xmm11;
-                std::uint8_t recode_padding_65[16];
-            };
+            std::uint8_t recode_padding_12[336];
+            _M128A Xmm11; // offset 592 | No comment
         };
         struct {
-            std::uint8_t recode_padding_66[352];
-            union {
-                _M128A Xmm12;
-                std::uint8_t recode_padding_67[16];
-            };
+            std::uint8_t recode_padding_13[352];
+            _M128A Xmm12; // offset 608 | No comment
         };
         struct {
-            std::uint8_t recode_padding_68[368];
-            union {
-                _M128A Xmm13;
-                std::uint8_t recode_padding_69[16];
-            };
+            std::uint8_t recode_padding_14[368];
+            _M128A Xmm13; // offset 624 | No comment
         };
         struct {
-            std::uint8_t recode_padding_70[384];
-            union {
-                _M128A Xmm14;
-                std::uint8_t recode_padding_71[16];
-            };
+            std::uint8_t recode_padding_15[384];
+            _M128A Xmm14; // offset 640 | No comment
         };
         struct {
-            std::uint8_t recode_padding_72[400];
-            union {
-                _M128A Xmm15;
-                std::uint8_t recode_padding_73[16];
-            };
+            std::uint8_t recode_padding_16[400];
+            _M128A Xmm15; // offset 656 | No comment
         };
     };
-    union {
-        _M128A VectorRegister[26];
-        std::uint8_t recode_padding_74[416];
-    };
-    union {
-        uint8 VectorControl;
-        std::uint8_t recode_padding_75[8];
-    };
-    union {
-        uint8 DebugControl;
-        std::uint8_t recode_padding_76[8];
-    };
-    union {
-        uint8 LastBranchToRip;
-        std::uint8_t recode_padding_77[8];
-    };
-    union {
-        uint8 LastBranchFromRip;
-        std::uint8_t recode_padding_78[8];
-    };
-    union {
-        uint8 LastExceptionToRip;
-        std::uint8_t recode_padding_79[8];
-    };
-    union {
-        uint8 LastExceptionFromRip;
-        std::uint8_t recode_padding_80[8];
-    };
+    _M128A VectorRegister[26]; // offset 768 | No comment
+    uint8 VectorControl; // offset 1184 | No comment
+    uint8 DebugControl; // offset 1192 | No comment
+    uint8 LastBranchToRip; // offset 1200 | No comment
+    uint8 LastBranchFromRip; // offset 1208 | No comment
+    uint8 LastExceptionToRip; // offset 1216 | No comment
+    uint8 LastExceptionFromRip; // offset 1224 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

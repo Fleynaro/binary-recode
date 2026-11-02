@@ -60,30 +60,12 @@ struct alignas(4) _FPIEEE_RECORD {
             };
         };
     };
-    union {
-        _FPIEEE_EXCEPTION_FLAGS Cause;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        _FPIEEE_EXCEPTION_FLAGS Enable;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        _FPIEEE_EXCEPTION_FLAGS Status;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        _FPIEEE_VALUE Operand1;
-        std::uint8_t recode_padding_4[32];
-    };
-    union {
-        _FPIEEE_VALUE Operand2;
-        std::uint8_t recode_padding_5[32];
-    };
-    union {
-        _FPIEEE_VALUE Result;
-        std::uint8_t recode_padding_6[32];
-    };
+    _FPIEEE_EXCEPTION_FLAGS Cause; // offset 4 | No comment
+    _FPIEEE_EXCEPTION_FLAGS Enable; // offset 8 | No comment
+    _FPIEEE_EXCEPTION_FLAGS Status; // offset 12 | No comment
+    _FPIEEE_VALUE Operand1; // offset 16 | No comment
+    _FPIEEE_VALUE Operand2; // offset 48 | No comment
+    _FPIEEE_VALUE Result; // offset 80 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

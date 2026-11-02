@@ -42,24 +42,12 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_cbde5b7f9cf604c5
 #pragma pack(push, 1)
 struct alignas(8) IPtoStateMap4 {
-    union {
-        uint4 _numEntries;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint1 *_bufferStart;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 _imageBase;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        uint4 _funcStart;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // trailing layout gap (synthetic)
+    uint4 _numEntries; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint1 *_bufferStart; // offset 8 | No comment
+    uint8 _imageBase; // offset 16 | No comment
+    uint4 _funcStart; // offset 24 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

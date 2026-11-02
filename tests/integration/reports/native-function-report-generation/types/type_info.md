@@ -38,10 +38,7 @@ struct type_info;
 #pragma pack(push, 1)
 struct alignas(1) type_info {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        __std_type_info_data _Data;
-        std::uint8_t recode_padding_1[16];
-    };
+    __std_type_info_data _Data; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

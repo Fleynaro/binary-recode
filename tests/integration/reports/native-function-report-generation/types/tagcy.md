@@ -38,22 +38,13 @@ union tagCY;
 #define RECODE_TYPE_DECL_501675dd029e5f1b
 #pragma pack(push, 1)
 union alignas(8) tagCY {
-    union {
-        uint4 Lo;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int8 int64;
-        std::uint8_t recode_padding_1[8];
-    };
+    uint4 Lo; // offset 0 | No comment
+    int8 int64; // offset 0 | No comment
     struct {
-        std::uint8_t recode_padding_2[4]; // union member offset (synthetic)
-        union {
-            int4 Hi;
-            std::uint8_t recode_padding_3[4];
-        };
+        std::uint8_t recode_padding_0[4]; // union member offset (synthetic)
+        int4 Hi; // offset 4 | No comment
     };
-    std::uint8_t recode_padding_4[8]; // union storage extent (synthetic)
+    std::uint8_t recode_padding_1[8]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

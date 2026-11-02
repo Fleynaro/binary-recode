@@ -40,14 +40,8 @@ namespace __crt_strtox {
 #define RECODE_TYPE_DECL_05aa1d47cfb41144
 #pragma pack(push, 1)
 struct alignas(4) big_integer {
-    union {
-        uint4 _used;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 _data[115];
-        std::uint8_t recode_padding_1[460];
-    };
+    uint4 _used; // offset 0 | No comment
+    uint4 _data[115]; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

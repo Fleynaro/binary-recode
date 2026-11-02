@@ -39,26 +39,14 @@ struct _IMAGE_RUNTIME_FUNCTION_ENTRY;
 #define RECODE_TYPE_DECL_0d5c9d77e2f31fb3
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_RUNTIME_FUNCTION_ENTRY {
-    union {
-        uint4 BeginAddress;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 EndAddress;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 BeginAddress; // offset 0 | No comment
+    uint4 EndAddress; // offset 4 | No comment
     union {
         struct {
-            union {
-                uint4 UnwindData;
-                std::uint8_t recode_padding_2[4];
-            };
+            uint4 UnwindData; // offset 8 | No comment
         };
         struct {
-            union {
-                uint4 UnwindInfoAddress;
-                std::uint8_t recode_padding_3[4];
-            };
+            uint4 UnwindInfoAddress; // offset 8 | No comment
         };
     };
 };

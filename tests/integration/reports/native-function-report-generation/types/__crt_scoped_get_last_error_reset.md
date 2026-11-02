@@ -36,10 +36,7 @@ struct __crt_scoped_get_last_error_reset;
 #define RECODE_TYPE_DECL_36cd1318ebe6679e
 #pragma pack(push, 1)
 struct alignas(4) __crt_scoped_get_last_error_reset {
-    union {
-        uint4 _old_last_error;
-        std::uint8_t recode_padding_0[4];
-    };
+    uint4 _old_last_error; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

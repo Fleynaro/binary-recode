@@ -38,18 +38,9 @@ struct PMD;
 #define RECODE_TYPE_DECL_3a2a6be955ff0f49
 #pragma pack(push, 1)
 struct alignas(4) PMD {
-    union {
-        int4 mdisp;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 pdisp;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        int4 vdisp;
-        std::uint8_t recode_padding_2[4];
-    };
+    int4 mdisp; // offset 0 | No comment
+    int4 pdisp; // offset 4 | No comment
+    int4 vdisp; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

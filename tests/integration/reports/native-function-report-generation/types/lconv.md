@@ -61,110 +61,32 @@ struct lconv;
 #define RECODE_TYPE_DECL_2caac505d9e762ea
 #pragma pack(push, 1)
 struct alignas(8) lconv {
-    union {
-        int1 *decimal_point;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        int1 *thousands_sep;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        int1 *grouping;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int1 *int_curr_symbol;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        int1 *currency_symbol;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        int1 *mon_decimal_point;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        int1 *mon_thousands_sep;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        int1 *mon_grouping;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        int1 *positive_sign;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        int1 *negative_sign;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        int1 int_frac_digits;
-        std::uint8_t recode_padding_10[1];
-    };
-    union {
-        int1 frac_digits;
-        std::uint8_t recode_padding_11[1];
-    };
-    union {
-        int1 p_cs_precedes;
-        std::uint8_t recode_padding_12[1];
-    };
-    union {
-        int1 p_sep_by_space;
-        std::uint8_t recode_padding_13[1];
-    };
-    union {
-        int1 n_cs_precedes;
-        std::uint8_t recode_padding_14[1];
-    };
-    union {
-        int1 n_sep_by_space;
-        std::uint8_t recode_padding_15[1];
-    };
-    union {
-        int1 p_sign_posn;
-        std::uint8_t recode_padding_16[1];
-    };
-    union {
-        int1 n_sign_posn;
-        std::uint8_t recode_padding_17[1];
-    };
-    union {
-        wchar_t *_W_decimal_point;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        wchar_t *_W_thousands_sep;
-        std::uint8_t recode_padding_19[8];
-    };
-    union {
-        wchar_t *_W_int_curr_symbol;
-        std::uint8_t recode_padding_20[8];
-    };
-    union {
-        wchar_t *_W_currency_symbol;
-        std::uint8_t recode_padding_21[8];
-    };
-    union {
-        wchar_t *_W_mon_decimal_point;
-        std::uint8_t recode_padding_22[8];
-    };
-    union {
-        wchar_t *_W_mon_thousands_sep;
-        std::uint8_t recode_padding_23[8];
-    };
-    union {
-        wchar_t *_W_positive_sign;
-        std::uint8_t recode_padding_24[8];
-    };
-    union {
-        wchar_t *_W_negative_sign;
-        std::uint8_t recode_padding_25[8];
-    };
+    int1 *decimal_point; // offset 0 | No comment
+    int1 *thousands_sep; // offset 8 | No comment
+    int1 *grouping; // offset 16 | No comment
+    int1 *int_curr_symbol; // offset 24 | No comment
+    int1 *currency_symbol; // offset 32 | No comment
+    int1 *mon_decimal_point; // offset 40 | No comment
+    int1 *mon_thousands_sep; // offset 48 | No comment
+    int1 *mon_grouping; // offset 56 | No comment
+    int1 *positive_sign; // offset 64 | No comment
+    int1 *negative_sign; // offset 72 | No comment
+    int1 int_frac_digits; // offset 80 | No comment
+    int1 frac_digits; // offset 81 | No comment
+    int1 p_cs_precedes; // offset 82 | No comment
+    int1 p_sep_by_space; // offset 83 | No comment
+    int1 n_cs_precedes; // offset 84 | No comment
+    int1 n_sep_by_space; // offset 85 | No comment
+    int1 p_sign_posn; // offset 86 | No comment
+    int1 n_sign_posn; // offset 87 | No comment
+    wchar_t *_W_decimal_point; // offset 88 | No comment
+    wchar_t *_W_thousands_sep; // offset 96 | No comment
+    wchar_t *_W_int_curr_symbol; // offset 104 | No comment
+    wchar_t *_W_currency_symbol; // offset 112 | No comment
+    wchar_t *_W_mon_decimal_point; // offset 120 | No comment
+    wchar_t *_W_mon_thousands_sep; // offset 128 | No comment
+    wchar_t *_W_positive_sign; // offset 136 | No comment
+    wchar_t *_W_negative_sign; // offset 144 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -40,19 +40,10 @@ struct pairNode;
 #pragma pack(push, 1)
 struct alignas(4) pairNode {
     std::uint8_t recode_padding_0[8]; // layout gap (synthetic)
-    union {
-        DNameNode *left;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        DNameNode *right;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        int4 myLen;
-        std::uint8_t recode_padding_3[4];
-    };
-    std::uint8_t recode_padding_4[4]; // trailing layout gap (synthetic)
+    DNameNode *left; // offset 8 | No comment
+    DNameNode *right; // offset 16 | No comment
+    int4 myLen; // offset 24 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

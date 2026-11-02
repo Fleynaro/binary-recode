@@ -44,26 +44,11 @@ struct _s__RTTIClassHierarchyDescriptor;
 #define RECODE_TYPE_DECL_b5cee15a37fed831
 #pragma pack(push, 1)
 struct alignas(8) _s__RTTIBaseClassDescriptor {
-    union {
-        _TypeDescriptor *pTypeDescriptor;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint4 numContainedBases;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        _PMD where;
-        std::uint8_t recode_padding_2[12];
-    };
-    union {
-        uint4 attributes;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        _s__RTTIClassHierarchyDescriptor *pClassDescriptor;
-        std::uint8_t recode_padding_4[8];
-    };
+    _TypeDescriptor *pTypeDescriptor; // offset 0 | No comment
+    uint4 numContainedBases; // offset 8 | No comment
+    _PMD where; // offset 12 | No comment
+    uint4 attributes; // offset 24 | No comment
+    _s__RTTIClassHierarchyDescriptor *pClassDescriptor; // offset 28 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

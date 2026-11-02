@@ -38,15 +38,9 @@ struct Replicator;
 #define RECODE_TYPE_DECL_ff4a9e806c009313
 #pragma pack(push, 1)
 struct alignas(4) Replicator {
-    union {
-        int4 index;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        DName *dNameBuffer[10];
-        std::uint8_t recode_padding_2[80];
-    };
+    int4 index; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    DName *dNameBuffer[10]; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

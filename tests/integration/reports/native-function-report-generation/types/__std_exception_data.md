@@ -37,15 +37,9 @@ struct __std_exception_data;
 #define RECODE_TYPE_DECL_b289026b34a607c1
 #pragma pack(push, 1)
 struct alignas(1) __std_exception_data {
-    union {
-        int1 *_What;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        bool _DoFree;
-        std::uint8_t recode_padding_1[1];
-    };
-    std::uint8_t recode_padding_2[7]; // trailing layout gap (synthetic)
+    int1 *_What; // offset 0 | No comment
+    bool _DoFree; // offset 8 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

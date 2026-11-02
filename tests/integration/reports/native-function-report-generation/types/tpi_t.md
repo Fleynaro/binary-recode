@@ -36,11 +36,8 @@ union TPI_t;
 #define RECODE_TYPE_DECL_0dc13a6608df1b83
 #pragma pack(push, 1)
 union alignas(4) TPI_t {
-    union {
-        uint4 index_;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // union storage extent (synthetic)
+    uint4 index_; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

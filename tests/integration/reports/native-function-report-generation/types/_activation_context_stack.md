@@ -43,27 +43,12 @@ struct _RTL_ACTIVATION_CONTEXT_STACK_FRAME;
 #define RECODE_TYPE_DECL_eb32c923a7eace02
 #pragma pack(push, 1)
 struct alignas(4) _ACTIVATION_CONTEXT_STACK {
-    union {
-        _RTL_ACTIVATION_CONTEXT_STACK_FRAME *ActiveFrame;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        _LIST_ENTRY FrameListCache;
-        std::uint8_t recode_padding_1[16];
-    };
-    union {
-        uint4 Flags;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 NextCookieSequenceNumber;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        uint4 StackId;
-        std::uint8_t recode_padding_4[4];
-    };
-    std::uint8_t recode_padding_5[4]; // trailing layout gap (synthetic)
+    _RTL_ACTIVATION_CONTEXT_STACK_FRAME *ActiveFrame; // offset 0 | No comment
+    _LIST_ENTRY FrameListCache; // offset 8 | No comment
+    uint4 Flags; // offset 24 | No comment
+    uint4 NextCookieSequenceNumber; // offset 28 | No comment
+    uint4 StackId; // offset 32 | No comment
+    std::uint8_t recode_padding_0[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

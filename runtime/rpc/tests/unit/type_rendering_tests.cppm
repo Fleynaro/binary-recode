@@ -672,6 +672,7 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     const auto ped_source_name = source::TypeRendering::source_name(ped);
     EXPECT_NE(type_header.find("struct alignas(1) " + ped_source_name + " {"), std::string::npos) << type_header;
     EXPECT_NE(type_header.find("int4 health;"), std::string::npos) << type_header;
+    EXPECT_EQ(type_header.find("union {"), std::string::npos) << type_header;
 
     core::FunctionSnapshot function;
     function.name = "snapshot_damage";
@@ -1078,6 +1079,7 @@ TEST(RuntimeRpcTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilable
     EXPECT_NE(header.find("union {"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 wide;"), std::string::npos) << header;
     EXPECT_NE(header.find("uint4 narrow;"), std::string::npos) << header;
+    EXPECT_NE(header.find("std::uint8_t recode_padding_0[8];"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t void_storage[1];"), std::string::npos) << header;
     EXPECT_NE(header.find("std::uint8_t unresolved_storage[1];"), std::string::npos) << header;
     EXPECT_EQ(header.find("void void_storage;"), std::string::npos) << header;

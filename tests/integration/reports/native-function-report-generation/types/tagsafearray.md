@@ -43,31 +43,13 @@ struct tagSAFEARRAYBOUND;
 #define RECODE_TYPE_DECL_5402bbb0130c06ec
 #pragma pack(push, 1)
 struct alignas(8) tagSAFEARRAY {
-    union {
-        uint2 cDims;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 fFeatures;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint4 cbElements;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 cLocks;
-        std::uint8_t recode_padding_3[4];
-    };
-    std::uint8_t recode_padding_4[4]; // layout gap (synthetic)
-    union {
-        void_t *pvData;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        tagSAFEARRAYBOUND rgsabound[1];
-        std::uint8_t recode_padding_6[8];
-    };
+    uint2 cDims; // offset 0 | No comment
+    uint2 fFeatures; // offset 2 | No comment
+    uint4 cbElements; // offset 4 | No comment
+    uint4 cLocks; // offset 8 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    void_t *pvData; // offset 16 | No comment
+    tagSAFEARRAYBOUND rgsabound[1]; // offset 24 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

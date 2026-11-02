@@ -40,23 +40,11 @@ struct _expandlocale_locale_name_cache;
 #define RECODE_TYPE_DECL_341d48914b649630
 #pragma pack(push, 1)
 struct alignas(8) _expandlocale_locale_name_cache {
-    union {
-        wchar_t *_localeNameOutput;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        uint8 _localeNameSizeInChars;
-        std::uint8_t recode_padding_1[8];
-    };
-    union {
-        __crt_qualified_locale_data *_psetloc_data;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        bool _committed;
-        std::uint8_t recode_padding_3[1];
-    };
-    std::uint8_t recode_padding_4[7]; // trailing layout gap (synthetic)
+    wchar_t *_localeNameOutput; // offset 0 | No comment
+    uint8 _localeNameSizeInChars; // offset 8 | No comment
+    __crt_qualified_locale_data *_psetloc_data; // offset 16 | No comment
+    bool _committed; // offset 24 | No comment
+    std::uint8_t recode_padding_0[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

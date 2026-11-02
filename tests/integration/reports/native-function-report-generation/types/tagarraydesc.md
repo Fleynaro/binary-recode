@@ -42,20 +42,11 @@ struct tagTYPEDESC;
 #define RECODE_TYPE_DECL_f95e8d2a2faaccb2
 #pragma pack(push, 1)
 struct alignas(4) tagARRAYDESC {
-    union {
-        tagTYPEDESC tdescElem;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        uint2 cDims;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[2]; // layout gap (synthetic)
-    union {
-        tagSAFEARRAYBOUND rgbounds[1];
-        std::uint8_t recode_padding_3[8];
-    };
-    std::uint8_t recode_padding_4[4]; // trailing layout gap (synthetic)
+    tagTYPEDESC tdescElem; // offset 0 | No comment
+    uint2 cDims; // offset 16 | No comment
+    std::uint8_t recode_padding_0[2]; // layout gap (synthetic)
+    tagSAFEARRAYBOUND rgbounds[1]; // offset 20 | No comment
+    std::uint8_t recode_padding_1[4]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

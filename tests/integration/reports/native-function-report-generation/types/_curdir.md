@@ -39,14 +39,8 @@ struct _UNICODE_STRING;
 #define RECODE_TYPE_DECL_5976b7280e89bb0e
 #pragma pack(push, 1)
 struct alignas(8) _CURDIR {
-    union {
-        _UNICODE_STRING DosPath;
-        std::uint8_t recode_padding_0[16];
-    };
-    union {
-        void_t *Handle;
-        std::uint8_t recode_padding_1[8];
-    };
+    _UNICODE_STRING DosPath; // offset 0 | No comment
+    void_t *Handle; // offset 16 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

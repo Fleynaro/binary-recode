@@ -667,7 +667,13 @@ public:
                         const auto* field_type = context.find_type(field->type_id);
                         std::set<std::string> active;
                         const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
-                        if (!invalid_type && field->length != 0U) {
+                        // Keep an explicit byte overlay only when the recovered field extent differs from the
+                        // declared member type size. For ordinary fields the union is redundant and obscures
+                        // the recovered source without changing layout.
+                        const bool needs_storage_overlay =
+                            !invalid_type && field->length != 0U &&
+                            (!field_type || field_type->size != field->length);
+                        if (needs_storage_overlay) {
                             result += std::string{indent} + "union {\n" + std::string{indent} + "    " + declaration +
                                       ";\n" + std::string{indent} + "    std::uint8_t " + next_padding_name() + "[" +
                                       std::to_string(field->length) + "];\n" + std::string{indent} + "};\n";

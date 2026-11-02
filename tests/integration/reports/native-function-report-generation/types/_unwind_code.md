@@ -37,15 +37,9 @@ union _UNWIND_CODE;
 #define RECODE_TYPE_DECL_c610ffe8eb8d7158
 #pragma pack(push, 1)
 union alignas(2) _UNWIND_CODE {
-    union {
-        uint1 CodeOffset;
-        std::uint8_t recode_padding_0[1];
-    };
-    union {
-        uint2 FrameOffset;
-        std::uint8_t recode_padding_1[2];
-    };
-    std::uint8_t recode_padding_2[2]; // union storage extent (synthetic)
+    uint1 CodeOffset; // offset 0 | No comment
+    uint2 FrameOffset; // offset 0 | No comment
+    std::uint8_t recode_padding_0[2]; // union storage extent (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

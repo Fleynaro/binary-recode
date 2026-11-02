@@ -36,10 +36,7 @@ struct _FPQ64;
 #define RECODE_TYPE_DECL_8661997437f4f900
 #pragma pack(push, 1)
 struct alignas(8) _FPQ64 {
-    union {
-        int8 W[2];
-        std::uint8_t recode_padding_0[16];
-    };
+    int8 W[2]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

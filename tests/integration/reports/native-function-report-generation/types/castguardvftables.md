@@ -36,10 +36,7 @@ struct CastGuardVftables;
 #define RECODE_TYPE_DECL_451e87149a319b95
 #pragma pack(push, 1)
 struct alignas(1) CastGuardVftables {
-    union {
-        int1 padding[128];
-        std::uint8_t recode_padding_0[128];
-    };
+    int1 padding[128]; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

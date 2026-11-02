@@ -86,202 +86,55 @@ struct _RS5_IMAGE_LOAD_CONFIG_DIRECTORY64;
 #define RECODE_TYPE_DECL_335c9d26ef4c3674
 #pragma pack(push, 1)
 struct alignas(8) _RS5_IMAGE_LOAD_CONFIG_DIRECTORY64 {
-    union {
-        uint4 Size;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 TimeDateStamp;
-        std::uint8_t recode_padding_1[4];
-    };
-    union {
-        uint2 MajorVersion;
-        std::uint8_t recode_padding_2[2];
-    };
-    union {
-        uint2 MinorVersion;
-        std::uint8_t recode_padding_3[2];
-    };
-    union {
-        uint4 GlobalFlagsClear;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint4 GlobalFlagsSet;
-        std::uint8_t recode_padding_5[4];
-    };
-    union {
-        uint4 CriticalSectionDefaultTimeout;
-        std::uint8_t recode_padding_6[4];
-    };
-    union {
-        uint8 DeCommitFreeBlockThreshold;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        uint8 DeCommitTotalFreeThreshold;
-        std::uint8_t recode_padding_8[8];
-    };
-    union {
-        uint8 LockPrefixTable;
-        std::uint8_t recode_padding_9[8];
-    };
-    union {
-        uint8 MaximumAllocationSize;
-        std::uint8_t recode_padding_10[8];
-    };
-    union {
-        uint8 VirtualMemoryThreshold;
-        std::uint8_t recode_padding_11[8];
-    };
-    union {
-        uint8 ProcessAffinityMask;
-        std::uint8_t recode_padding_12[8];
-    };
-    union {
-        uint4 ProcessHeapFlags;
-        std::uint8_t recode_padding_13[4];
-    };
-    union {
-        uint2 CSDVersion;
-        std::uint8_t recode_padding_14[2];
-    };
-    union {
-        uint2 DependentLoadFlags;
-        std::uint8_t recode_padding_15[2];
-    };
-    union {
-        uint8 EditList;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        uint8 SecurityCookie;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        uint8 SEHandlerTable;
-        std::uint8_t recode_padding_18[8];
-    };
-    union {
-        uint8 SEHandlerCount;
-        std::uint8_t recode_padding_19[8];
-    };
-    union {
-        uint8 GuardCFCheckFunctionPointer;
-        std::uint8_t recode_padding_20[8];
-    };
-    union {
-        uint8 GuardCFDispatchFunctionPointer;
-        std::uint8_t recode_padding_21[8];
-    };
-    union {
-        uint8 GuardCFFunctionTable;
-        std::uint8_t recode_padding_22[8];
-    };
-    union {
-        uint8 GuardCFFunctionCount;
-        std::uint8_t recode_padding_23[8];
-    };
-    union {
-        uint4 GuardFlags;
-        std::uint8_t recode_padding_24[4];
-    };
-    union {
-        _IMAGE_LOAD_CONFIG_CODE_INTEGRITY CodeIntegrity;
-        std::uint8_t recode_padding_25[12];
-    };
-    union {
-        uint8 GuardAddressTakenIatEntryTable;
-        std::uint8_t recode_padding_26[8];
-    };
-    union {
-        uint8 GuardAddressTakenIatEntryCount;
-        std::uint8_t recode_padding_27[8];
-    };
-    union {
-        uint8 GuardLongJumpTargetTable;
-        std::uint8_t recode_padding_28[8];
-    };
-    union {
-        uint8 GuardLongJumpTargetCount;
-        std::uint8_t recode_padding_29[8];
-    };
-    union {
-        uint8 DynamicValueRelocTable;
-        std::uint8_t recode_padding_30[8];
-    };
-    union {
-        uint8 CHPEMetadataPointer;
-        std::uint8_t recode_padding_31[8];
-    };
-    union {
-        uint8 GuardRFFailureRoutine;
-        std::uint8_t recode_padding_32[8];
-    };
-    union {
-        uint8 GuardRFFailureRoutineFunctionPointer;
-        std::uint8_t recode_padding_33[8];
-    };
-    union {
-        uint4 DynamicValueRelocTableOffset;
-        std::uint8_t recode_padding_34[4];
-    };
-    union {
-        uint2 DynamicValueRelocTableSection;
-        std::uint8_t recode_padding_35[2];
-    };
-    union {
-        uint2 Reserved2;
-        std::uint8_t recode_padding_36[2];
-    };
-    union {
-        uint8 GuardRFVerifyStackPointerFunctionPointer;
-        std::uint8_t recode_padding_37[8];
-    };
-    union {
-        uint4 HotPatchTableOffset;
-        std::uint8_t recode_padding_38[4];
-    };
-    union {
-        uint4 Reserved3;
-        std::uint8_t recode_padding_39[4];
-    };
-    union {
-        uint8 EnclaveConfigurationPointer;
-        std::uint8_t recode_padding_40[8];
-    };
-    union {
-        uint8 VolatileMetadataPointer;
-        std::uint8_t recode_padding_41[8];
-    };
-    union {
-        uint8 GuardEHContinuationTable;
-        std::uint8_t recode_padding_42[8];
-    };
-    union {
-        uint8 GuardEHContinuationCount;
-        std::uint8_t recode_padding_43[8];
-    };
-    union {
-        uint8 GuardXFGCheckFunctionPointer;
-        std::uint8_t recode_padding_44[8];
-    };
-    union {
-        uint8 GuardXFGDispatchFunctionPointer;
-        std::uint8_t recode_padding_45[8];
-    };
-    union {
-        uint8 GuardXFGTableDispatchFunctionPointer;
-        std::uint8_t recode_padding_46[8];
-    };
-    union {
-        uint8 CastGuardOsDeterminedFailureMode;
-        std::uint8_t recode_padding_47[8];
-    };
-    union {
-        uint8 GuardMemcpyFunctionPointer;
-        std::uint8_t recode_padding_48[8];
-    };
+    uint4 Size; // offset 0 | No comment
+    uint4 TimeDateStamp; // offset 4 | No comment
+    uint2 MajorVersion; // offset 8 | No comment
+    uint2 MinorVersion; // offset 10 | No comment
+    uint4 GlobalFlagsClear; // offset 12 | No comment
+    uint4 GlobalFlagsSet; // offset 16 | No comment
+    uint4 CriticalSectionDefaultTimeout; // offset 20 | No comment
+    uint8 DeCommitFreeBlockThreshold; // offset 24 | No comment
+    uint8 DeCommitTotalFreeThreshold; // offset 32 | No comment
+    uint8 LockPrefixTable; // offset 40 | No comment
+    uint8 MaximumAllocationSize; // offset 48 | No comment
+    uint8 VirtualMemoryThreshold; // offset 56 | No comment
+    uint8 ProcessAffinityMask; // offset 64 | No comment
+    uint4 ProcessHeapFlags; // offset 72 | No comment
+    uint2 CSDVersion; // offset 76 | No comment
+    uint2 DependentLoadFlags; // offset 78 | No comment
+    uint8 EditList; // offset 80 | No comment
+    uint8 SecurityCookie; // offset 88 | No comment
+    uint8 SEHandlerTable; // offset 96 | No comment
+    uint8 SEHandlerCount; // offset 104 | No comment
+    uint8 GuardCFCheckFunctionPointer; // offset 112 | No comment
+    uint8 GuardCFDispatchFunctionPointer; // offset 120 | No comment
+    uint8 GuardCFFunctionTable; // offset 128 | No comment
+    uint8 GuardCFFunctionCount; // offset 136 | No comment
+    uint4 GuardFlags; // offset 144 | No comment
+    _IMAGE_LOAD_CONFIG_CODE_INTEGRITY CodeIntegrity; // offset 148 | No comment
+    uint8 GuardAddressTakenIatEntryTable; // offset 160 | No comment
+    uint8 GuardAddressTakenIatEntryCount; // offset 168 | No comment
+    uint8 GuardLongJumpTargetTable; // offset 176 | No comment
+    uint8 GuardLongJumpTargetCount; // offset 184 | No comment
+    uint8 DynamicValueRelocTable; // offset 192 | No comment
+    uint8 CHPEMetadataPointer; // offset 200 | No comment
+    uint8 GuardRFFailureRoutine; // offset 208 | No comment
+    uint8 GuardRFFailureRoutineFunctionPointer; // offset 216 | No comment
+    uint4 DynamicValueRelocTableOffset; // offset 224 | No comment
+    uint2 DynamicValueRelocTableSection; // offset 228 | No comment
+    uint2 Reserved2; // offset 230 | No comment
+    uint8 GuardRFVerifyStackPointerFunctionPointer; // offset 232 | No comment
+    uint4 HotPatchTableOffset; // offset 240 | No comment
+    uint4 Reserved3; // offset 244 | No comment
+    uint8 EnclaveConfigurationPointer; // offset 248 | No comment
+    uint8 VolatileMetadataPointer; // offset 256 | No comment
+    uint8 GuardEHContinuationTable; // offset 264 | No comment
+    uint8 GuardEHContinuationCount; // offset 272 | No comment
+    uint8 GuardXFGCheckFunctionPointer; // offset 280 | No comment
+    uint8 GuardXFGDispatchFunctionPointer; // offset 288 | No comment
+    uint8 GuardXFGTableDispatchFunctionPointer; // offset 296 | No comment
+    uint8 CastGuardOsDeterminedFailureMode; // offset 304 | No comment
+    uint8 GuardMemcpyFunctionPointer; // offset 312 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -34,6 +34,10 @@ native ABI text while still correcting a known project name. Function headers
 omit the decompiler's `default` label when it represents an unknown calling
 convention, keeping declarations valid C++ while the native ABI model remains
 responsible for call behavior.
+Generated structure fields are emitted as direct members when their recovered
+storage extent matches the member type's declared size. Byte overlays remain
+only for size mismatches; anonymous unions remain for recovered field overlaps
+and union types.
 `GeneratedFunctionArtifactBuilder` turns a completed
 decompilation into generated source and mapping values. Backend
 `decompile_function` tasks keep their queue row running after the native artifact

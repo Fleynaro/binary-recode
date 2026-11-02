@@ -39,14 +39,8 @@ struct PdbNestedType_7034;
 #define RECODE_TYPE_DECL_888e16d92c907e98
 #pragma pack(push, 1)
 struct alignas(4) PdbNestedType_7034 {
-    union {
-        uint4 LowPart;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 HighPart;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 LowPart; // offset 0 | No comment
+    uint4 HighPart; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

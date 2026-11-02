@@ -37,14 +37,8 @@ struct _CLIENT_ID;
 #define RECODE_TYPE_DECL_37e40ff2f6010aea
 #pragma pack(push, 1)
 struct alignas(8) _CLIENT_ID {
-    union {
-        void_t *UniqueProcess;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        void_t *UniqueThread;
-        std::uint8_t recode_padding_1[8];
-    };
+    void_t *UniqueProcess; // offset 0 | No comment
+    void_t *UniqueThread; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

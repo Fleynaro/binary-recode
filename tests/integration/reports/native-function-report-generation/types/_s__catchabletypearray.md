@@ -36,10 +36,7 @@ struct _s__CatchableTypeArray;
 #define RECODE_TYPE_DECL_32ad687032df0548
 #pragma pack(push, 1)
 struct alignas(4) _s__CatchableTypeArray {
-    union {
-        int4 nCatchableTypes;
-        std::uint8_t recode_padding_0[4];
-    };
+    int4 nCatchableTypes; // offset 0 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

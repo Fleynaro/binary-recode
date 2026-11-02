@@ -37,14 +37,8 @@ struct _FILETIME;
 #define RECODE_TYPE_DECL_d4891fb4e4cbfde2
 #pragma pack(push, 1)
 struct alignas(4) _FILETIME {
-    union {
-        uint4 dwLowDateTime;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 dwHighDateTime;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 dwLowDateTime; // offset 0 | No comment
+    uint4 dwHighDateTime; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

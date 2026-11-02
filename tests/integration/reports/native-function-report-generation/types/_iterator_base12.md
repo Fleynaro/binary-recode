@@ -40,14 +40,8 @@ namespace std {
 #define RECODE_TYPE_DECL_42b99e8c73735e82
 #pragma pack(push, 1)
 struct alignas(1) _Iterator_base12 {
-    union {
-        std::_Container_proxy *_Myproxy;
-        std::uint8_t recode_padding_0[8];
-    };
-    union {
-        std::_Iterator_base12 *_Mynextiter;
-        std::uint8_t recode_padding_1[8];
-    };
+    std::_Container_proxy *_Myproxy; // offset 0 | No comment
+    std::_Iterator_base12 *_Mynextiter; // offset 8 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

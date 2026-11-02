@@ -38,22 +38,10 @@ struct __crt_locale_strings;
 #define RECODE_TYPE_DECL_e69899b9f91be212
 #pragma pack(push, 1)
 struct alignas(2) __crt_locale_strings {
-    union {
-        wchar_t szLanguage[64];
-        std::uint8_t recode_padding_0[128];
-    };
-    union {
-        wchar_t szCountry[64];
-        std::uint8_t recode_padding_1[128];
-    };
-    union {
-        wchar_t szCodePage[16];
-        std::uint8_t recode_padding_2[32];
-    };
-    union {
-        wchar_t szLocaleName[85];
-        std::uint8_t recode_padding_3[170];
-    };
+    wchar_t szLanguage[64]; // offset 0 | No comment
+    wchar_t szCountry[64]; // offset 128 | No comment
+    wchar_t szCodePage[16]; // offset 256 | No comment
+    wchar_t szLocaleName[85]; // offset 288 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

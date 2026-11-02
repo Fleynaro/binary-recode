@@ -45,28 +45,13 @@ namespace FH4 {
 #define RECODE_TYPE_DECL_5e81f9f979f21973
 #pragma pack(push, 1)
 struct alignas(8) SepIPtoStateMap4 {
-    union {
-        uint4 _numEntries;
-        std::uint8_t recode_padding_0[4];
-    };
-    std::uint8_t recode_padding_1[4]; // layout gap (synthetic)
-    union {
-        uint1 *_bufferStart;
-        std::uint8_t recode_padding_2[8];
-    };
-    union {
-        uint8 _imageBase;
-        std::uint8_t recode_padding_3[8];
-    };
-    union {
-        FH4::SepIPtoStateMapEntry4 singleEntry;
-        std::uint8_t recode_padding_4[8];
-    };
-    union {
-        bool isSingle;
-        std::uint8_t recode_padding_5[1];
-    };
-    std::uint8_t recode_padding_6[7]; // trailing layout gap (synthetic)
+    uint4 _numEntries; // offset 0 | No comment
+    std::uint8_t recode_padding_0[4]; // layout gap (synthetic)
+    uint1 *_bufferStart; // offset 8 | No comment
+    uint8 _imageBase; // offset 16 | No comment
+    FH4::SepIPtoStateMapEntry4 singleEntry; // offset 24 | No comment
+    bool isSingle; // offset 32 | No comment
+    std::uint8_t recode_padding_1[7]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -42,34 +42,13 @@ struct _IMAGE_FILE_HEADER;
 #define RECODE_TYPE_DECL_386d1f648cd5e0f5
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_FILE_HEADER {
-    union {
-        uint2 Machine;
-        std::uint8_t recode_padding_0[2];
-    };
-    union {
-        uint2 NumberOfSections;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint4 TimeDateStamp;
-        std::uint8_t recode_padding_2[4];
-    };
-    union {
-        uint4 PointerToSymbolTable;
-        std::uint8_t recode_padding_3[4];
-    };
-    union {
-        uint4 NumberOfSymbols;
-        std::uint8_t recode_padding_4[4];
-    };
-    union {
-        uint2 SizeOfOptionalHeader;
-        std::uint8_t recode_padding_5[2];
-    };
-    union {
-        uint2 Characteristics;
-        std::uint8_t recode_padding_6[2];
-    };
+    uint2 Machine; // offset 0 | No comment
+    uint2 NumberOfSections; // offset 2 | No comment
+    uint4 TimeDateStamp; // offset 4 | No comment
+    uint4 PointerToSymbolTable; // offset 8 | No comment
+    uint4 NumberOfSymbols; // offset 12 | No comment
+    uint2 SizeOfOptionalHeader; // offset 16 | No comment
+    uint2 Characteristics; // offset 18 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

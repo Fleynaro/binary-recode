@@ -37,14 +37,8 @@ struct IptoStateMapEntry;
 #define RECODE_TYPE_DECL_88ccb5cc3a8daf1a
 #pragma pack(push, 1)
 struct alignas(4) IptoStateMapEntry {
-    union {
-        uint4 Ip;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        int4 State;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 Ip; // offset 0 | No comment
+    int4 State; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

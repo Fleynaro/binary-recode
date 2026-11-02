@@ -37,14 +37,8 @@ struct _IMAGE_DATA_DIRECTORY;
 #define RECODE_TYPE_DECL_4e2af55dadbc0e63
 #pragma pack(push, 1)
 struct alignas(4) _IMAGE_DATA_DIRECTORY {
-    union {
-        uint4 VirtualAddress;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint4 Size;
-        std::uint8_t recode_padding_1[4];
-    };
+    uint4 VirtualAddress; // offset 0 | No comment
+    uint4 Size; // offset 4 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

@@ -43,22 +43,13 @@ struct tagTYPEDESC;
 #define RECODE_TYPE_DECL_92d3be8991b0e4ac
 #pragma pack(push, 1)
 struct alignas(8) tagELEMDESC {
-    union {
-        tagTYPEDESC tdesc;
-        std::uint8_t recode_padding_0[16];
-    };
+    tagTYPEDESC tdesc; // offset 0 | No comment
     union {
         struct {
-            union {
-                tagIDLDESC idldesc;
-                std::uint8_t recode_padding_1[16];
-            };
+            tagIDLDESC idldesc; // offset 16 | No comment
         };
         struct {
-            union {
-                tagPARAMDESC paramdesc;
-                std::uint8_t recode_padding_2[16];
-            };
+            tagPARAMDESC paramdesc; // offset 16 | No comment
         };
     };
 };

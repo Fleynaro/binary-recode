@@ -38,18 +38,9 @@ struct _Mbstatet;
 #define RECODE_TYPE_DECL_bb92e1a24fa9432c
 #pragma pack(push, 1)
 struct alignas(4) _Mbstatet {
-    union {
-        uint4 _Wchar;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint2 _Byte;
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint2 _State;
-        std::uint8_t recode_padding_2[2];
-    };
+    uint4 _Wchar; // offset 0 | No comment
+    uint2 _Byte; // offset 4 | No comment
+    uint2 _State; // offset 6 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

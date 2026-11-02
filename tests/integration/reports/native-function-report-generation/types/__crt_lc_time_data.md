@@ -54,82 +54,25 @@ struct __crt_lc_time_data;
 #define RECODE_TYPE_DECL_e4f3372107d5a912
 #pragma pack(push, 1)
 struct alignas(8) __crt_lc_time_data {
-    union {
-        int1 *wday_abbr[7];
-        std::uint8_t recode_padding_0[56];
-    };
-    union {
-        int1 *wday[7];
-        std::uint8_t recode_padding_1[56];
-    };
-    union {
-        int1 *month_abbr[12];
-        std::uint8_t recode_padding_2[96];
-    };
-    union {
-        int1 *month[12];
-        std::uint8_t recode_padding_3[96];
-    };
-    union {
-        int1 *ampm[2];
-        std::uint8_t recode_padding_4[16];
-    };
-    union {
-        int1 *ww_sdatefmt;
-        std::uint8_t recode_padding_5[8];
-    };
-    union {
-        int1 *ww_ldatefmt;
-        std::uint8_t recode_padding_6[8];
-    };
-    union {
-        int1 *ww_timefmt;
-        std::uint8_t recode_padding_7[8];
-    };
-    union {
-        int4 ww_caltype;
-        std::uint8_t recode_padding_8[4];
-    };
-    union {
-        int4 refcount;
-        std::uint8_t recode_padding_9[4];
-    };
-    union {
-        wchar_t *_W_wday_abbr[7];
-        std::uint8_t recode_padding_10[56];
-    };
-    union {
-        wchar_t *_W_wday[7];
-        std::uint8_t recode_padding_11[56];
-    };
-    union {
-        wchar_t *_W_month_abbr[12];
-        std::uint8_t recode_padding_12[96];
-    };
-    union {
-        wchar_t *_W_month[12];
-        std::uint8_t recode_padding_13[96];
-    };
-    union {
-        wchar_t *_W_ampm[2];
-        std::uint8_t recode_padding_14[16];
-    };
-    union {
-        wchar_t *_W_ww_sdatefmt;
-        std::uint8_t recode_padding_15[8];
-    };
-    union {
-        wchar_t *_W_ww_ldatefmt;
-        std::uint8_t recode_padding_16[8];
-    };
-    union {
-        wchar_t *_W_ww_timefmt;
-        std::uint8_t recode_padding_17[8];
-    };
-    union {
-        wchar_t *_W_ww_locale_name;
-        std::uint8_t recode_padding_18[8];
-    };
+    int1 *wday_abbr[7]; // offset 0 | No comment
+    int1 *wday[7]; // offset 56 | No comment
+    int1 *month_abbr[12]; // offset 112 | No comment
+    int1 *month[12]; // offset 208 | No comment
+    int1 *ampm[2]; // offset 304 | No comment
+    int1 *ww_sdatefmt; // offset 320 | No comment
+    int1 *ww_ldatefmt; // offset 328 | No comment
+    int1 *ww_timefmt; // offset 336 | No comment
+    int4 ww_caltype; // offset 344 | No comment
+    int4 refcount; // offset 348 | No comment
+    wchar_t *_W_wday_abbr[7]; // offset 352 | No comment
+    wchar_t *_W_wday[7]; // offset 408 | No comment
+    wchar_t *_W_month_abbr[12]; // offset 464 | No comment
+    wchar_t *_W_month[12]; // offset 560 | No comment
+    wchar_t *_W_ampm[2]; // offset 656 | No comment
+    wchar_t *_W_ww_sdatefmt; // offset 672 | No comment
+    wchar_t *_W_ww_ldatefmt; // offset 680 | No comment
+    wchar_t *_W_ww_timefmt; // offset 688 | No comment
+    wchar_t *_W_ww_locale_name; // offset 696 | No comment
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT

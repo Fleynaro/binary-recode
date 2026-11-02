@@ -38,19 +38,10 @@ struct _cpinfo;
 #define RECODE_TYPE_DECL_2020bb412245bda1
 #pragma pack(push, 1)
 struct alignas(4) _cpinfo {
-    union {
-        uint4 MaxCharSize;
-        std::uint8_t recode_padding_0[4];
-    };
-    union {
-        uint1 DefaultChar[2];
-        std::uint8_t recode_padding_1[2];
-    };
-    union {
-        uint1 LeadByte[12];
-        std::uint8_t recode_padding_2[12];
-    };
-    std::uint8_t recode_padding_3[2]; // trailing layout gap (synthetic)
+    uint4 MaxCharSize; // offset 0 | No comment
+    uint1 DefaultChar[2]; // offset 4 | No comment
+    uint1 LeadByte[12]; // offset 6 | No comment
+    std::uint8_t recode_padding_0[2]; // trailing layout gap (synthetic)
 };
 #pragma pack(pop)
 #ifdef RECODE_VALIDATE_IMPORTED_TYPE_LAYOUT
