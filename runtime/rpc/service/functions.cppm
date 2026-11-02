@@ -8,6 +8,7 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.type_rendering;
 import recode.runtime.rpc.protocol.error;
 import recode.observability.telemetry;
 import std;
@@ -23,6 +24,7 @@ using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
@@ -170,6 +172,10 @@ public:
                 throw RpcError{-32602, "functionIds must identify local functions in the active project"};
             if (limit && selected.size() > *limit)
                 selected.resize(*limit);
+            const auto referenced_type_ids = function_report_type_ids(selected);
+            const auto type_names = resolve_function_report_type_names(referenced_type_ids);
+            span.attribute("recode.function_report.referenced_type_count",
+                           static_cast<std::int64_t>(type_names.size()));
             const auto call_relationships = build_function_call_relationships();
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
@@ -236,7 +242,7 @@ public:
                                    *function, selected_function_indices[index],
                                    relationships == call_relationships.end() ? no_call_relationships
                                                                              : relationships->second,
-                                   exported_function_ids));
+                                   exported_function_ids, type_names));
                 }
             } else if (worker_count > 1U) {
                 // Each slot holds one in-flight report; modulo reuse is allowed only after the main thread consumes it.
@@ -287,7 +293,7 @@ public:
                                 *function, selected_function_indices[index],
                                 relationships == call_relationships.end() ? no_call_relationships
                                                                           : relationships->second,
-                                exported_function_ids, std::addressof(instruction_query_mutex));
+                                exported_function_ids, type_names, std::addressof(instruction_query_mutex));
                         } catch (...) {
                             {
                                 const std::scoped_lock lock{report_window_mutex};
@@ -1398,6 +1404,93 @@ private:
         std::vector<const core::Instruction*> instructions;
     };
 
+    /// Maps one current type identity to the signature or variable roles that use it.
+    using FunctionTypeUsageMap = std::map<std::string, std::set<std::string>, std::less<>>;
+
+    /// Maps current type identities to indexed display names and kinds resolved for one report batch.
+    using FunctionTypeNameMap =
+        std::map<std::string, core::contracts::ProjectModelDataTypeName, std::less<>>;
+
+    /// Collects return, parameter, and variable type uses for one function report.
+    /// @param function Current function snapshot whose signature and variable facts define direct type use.
+    /// @return Stable type-ID order with unique human-readable roles for each referenced type.
+    [[nodiscard]] static FunctionTypeUsageMap function_report_type_usages(const core::FunctionSnapshot& function) {
+        FunctionTypeUsageMap usages;
+        if (function.signature) {
+            if (!function.signature->return_type.empty())
+                usages[function.signature->return_type.value()].emplace("Return type");
+            for (const auto& parameter : function.signature->parameters) {
+                if (parameter.type.empty())
+                    continue;
+                const auto role = parameter.name.empty() ? std::string{"Parameter"}
+                                                         : "Parameter " + report_inline_code(parameter.name);
+                usages[parameter.type.value()].emplace(role);
+            }
+        }
+        for (const auto& variable : function.variables) {
+            if (variable.type.empty())
+                continue;
+            const auto role = variable.name.empty() ? std::string{"Variable"}
+                                                    : "Variable " + report_inline_code(variable.name);
+            usages[variable.type.value()].emplace(role);
+        }
+        return usages;
+    }
+
+    /// Gathers unique direct type identities needed by the selected function report batch.
+    /// @param functions Local functions retained after function-ID and report-limit selection.
+    /// @return Sorted distinct non-empty type IDs used by those functions' signatures and variables.
+    [[nodiscard]] static std::set<std::string> function_report_type_ids(
+        const std::vector<const core::FunctionSnapshot*>& functions) {
+        std::set<std::string> identities;
+        for (const auto* function : functions) {
+            if (function->signature) {
+                if (!function->signature->return_type.empty())
+                    identities.emplace(function->signature->return_type.value());
+                for (const auto& parameter : function->signature->parameters)
+                    if (!parameter.type.empty())
+                        identities.emplace(parameter.type.value());
+            }
+            for (const auto& variable : function->variables)
+                if (!variable.type.empty())
+                    identities.emplace(variable.type.value());
+        }
+        return identities;
+    }
+
+    /// Resolves names only for the selected reports' direct types through bounded indexed batches.
+    /// @param type_ids Distinct type identities referenced by the selected functions.
+    /// @return Existing names and kinds; unavailable names remain as a generic label without exposing stable IDs.
+    /// @throws RpcError when the project query reports a non-compatibility storage failure.
+    [[nodiscard]] FunctionTypeNameMap resolve_function_report_type_names(const std::set<std::string>& type_ids) const {
+        FunctionTypeNameMap names;
+        if (type_ids.empty())
+            return names;
+        const auto query = context_.project_query ? context_.project_query
+                                                  : context_.facade ? context_.facade->query() : nullptr;
+        if (!query)
+            return names;
+
+        constexpr std::size_t lookup_batch_limit{core::contracts::maximum_project_model_type_name_lookup_count};
+        std::vector<std::string> batch;
+        batch.reserve(std::min(type_ids.size(), lookup_batch_limit));
+        for (auto type_id = type_ids.begin(); type_id != type_ids.end();) {
+            batch.clear();
+            for (std::size_t count{}; type_id != type_ids.end() && count < lookup_batch_limit; ++count, ++type_id)
+                batch.push_back(*type_id);
+            const auto resolved = query->data_type_names_checked(batch);
+            if (!resolved) {
+                // Older focused providers may not implement the compact name query; keep labels readable and unlinked.
+                if (resolved.error().code == core::DiagnosticCode::unsupported)
+                    return {};
+                throw RpcError{-32001, "Unable to resolve function report type names: " + resolved.error().message};
+            }
+            for (const auto& type : *resolved)
+                names.emplace(type.type_id, type);
+        }
+        return names;
+    }
+
     /// Selects immutable instruction references from the bounded snapshot or reads only this function's body ranges.
     /// Listing rows are intentionally absent from `refresh_model`; report and call-graph work therefore falls back to
     /// the indexed SQLite/chunk query instead of silently treating an empty RAM cache as an empty function.
@@ -1722,11 +1815,13 @@ private:
     /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @param call_relationships Unique local callers and callees detected for the selected function.
     /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
+    /// @param type_names Names for current directly referenced types, resolved once for the complete report batch.
     /// @return Markdown and instruction counters used by the batch response and telemetry.
     [[nodiscard]] RenderedFunctionReport render_function_report(
         const core::FunctionSnapshot& function, std::size_t function_index,
         const FunctionCallRelationships& call_relationships,
         const std::set<std::string>& exported_function_ids,
+        const FunctionTypeNameMap& type_names,
         std::mutex* instruction_query_mutex = nullptr) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
@@ -1855,7 +1950,34 @@ private:
             lines.push_back(report_code_fence(operation_text, "text"));
             lines.emplace_back("");
         }
-        lines.insert(lines.end(), {"</details>", "", "## Decompiled C", ""});
+        lines.insert(lines.end(), {"</details>", "", "## Types", ""});
+        const auto type_usages = function_report_type_usages(function);
+        if (type_usages.empty()) {
+            lines.emplace_back("No current types are assigned to this function.");
+        } else {
+            lines.insert(lines.end(), {"| Usage | Type |", "| --- | --- |"});
+            for (const auto& [type_id, roles] : type_usages) {
+                const auto resolved_name = type_names.find(type_id);
+                const bool type_is_current = resolved_name != type_names.end();
+                const auto type_name = type_is_current
+                                           ? TypeRendering::report_display_name(resolved_name->second.name)
+                                           : std::string{"Unknown type"};
+                const bool has_standalone_report = type_is_current && resolved_name->second.kind != "pointer" &&
+                                                   resolved_name->second.kind != "array";
+                const auto reference = has_standalone_report
+                                           ? "[" + report_inline_code(type_name) + "](types/" +
+                                                 TypeRendering::report_filename(type_name) + ")"
+                                           : report_inline_code(type_name);
+                std::string usage_text;
+                for (const auto& role : roles) {
+                    if (!usage_text.empty())
+                        usage_text += "<br>";
+                    usage_text += role;
+                }
+                lines.push_back("| " + report_markdown_cell(usage_text) + " | " + reference + " |");
+            }
+        }
+        lines.insert(lines.end(), {"", "## Decompiled C", ""});
         std::string decompiled_source;
         try {
             if (!context_.generated_source)

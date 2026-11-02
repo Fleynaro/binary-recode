@@ -116,6 +116,7 @@ struct MethodMetadata final {
         MethodMetadata{"type/impact"},
         MethodMetadata{"type/update", true, true},
         MethodMetadata{"types/get"},
+        MethodMetadata{"types/reports/generate"},
         MethodMetadata{"workspace/initialize", true},
         MethodMetadata{"workspace/load"},
     };

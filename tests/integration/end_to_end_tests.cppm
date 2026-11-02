@@ -514,8 +514,163 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto generated_directory = std::filesystem::path{RECODE_INTEGRATION_NATIVE_REPORT_PATH};
     const auto snapshot_directory = repository_root / "tests" / "integration" / "reports" /
                                     "native-function-report-generation";
+    const auto generated_types_directory = generated_directory / "types";
+    const auto snapshot_types_directory = snapshot_directory / "types";
+    std::set<std::string> type_report_filenames;
+    std::set<std::string> type_page_references;
+    std::map<std::string, std::string, std::less<>> type_report_markdown_by_filename;
+    std::map<std::string, std::size_t, std::less<>> type_filename_member_counts;
+    std::ostringstream type_report_index;
+    std::optional<std::size_t> total_type_count;
+    std::size_t type_report_offset{};
+    std::size_t enumerated_type_total{};
+    std::size_t generated_type_total{};
+    std::size_t type_report_page_count{};
+    std::chrono::nanoseconds type_report_page_duration{};
+    std::chrono::nanoseconds maximum_type_report_page_duration{};
+    bool has_more_type_reports{true};
+
+    // Paging keeps the E2E generator on the same bounded contract used by large project type catalogs.
+    while (has_more_type_reports) {
+        constexpr std::int64_t type_report_page_size{64};
+        const auto type_report_page_started_at = std::chrono::steady_clock::now();
+        const auto page = service().handle(
+            "types/reports/generate",
+            object({{"offset", static_cast<std::int64_t>(type_report_offset)}, {"limit", type_report_page_size}}));
+        const auto type_report_page_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - type_report_page_started_at);
+        EXPECT_LT(type_report_page_elapsed, std::chrono::seconds{3})
+            << "A bounded type-report page must complete within the 3-second RPC limit";
+        type_report_page_duration += type_report_page_elapsed;
+        maximum_type_report_page_duration = std::max(maximum_type_report_page_duration, type_report_page_elapsed);
+        ++type_report_page_count;
+        EXPECT_EQ(page.at("offset").integer(), static_cast<std::int64_t>(type_report_offset));
+        if (!total_type_count)
+            total_type_count = static_cast<std::size_t>(page.at("totalTypeCount").integer());
+        EXPECT_EQ(page.at("totalTypeCount").integer(), static_cast<std::int64_t>(*total_type_count));
+        EXPECT_EQ(page.at("generatedTypeCount").integer(),
+                  static_cast<std::int64_t>(page.at("reports").array().size()));
+        const auto next_type_report_offset = static_cast<std::size_t>(page.at("nextOffset").integer());
+        ASSERT_TRUE(next_type_report_offset > type_report_offset || !page.at("hasMore").boolean())
+            << "A type-report page with more results must advance across the indexed type page";
+        enumerated_type_total += next_type_report_offset - type_report_offset;
+
+        for (std::size_t index{}; index < page.at("reports").array().size(); ++index) {
+            const auto& report = page.at("reports").array()[index];
+            const auto& filename = report.at("filename").string();
+            const std::filesystem::path relative_filename{filename};
+            ASSERT_EQ(relative_filename.filename().string(), filename)
+                << "Type reports must use one safe sibling filename";
+            ASSERT_EQ(relative_filename.extension().string(), ".md") << filename;
+            EXPECT_FALSE(filename.starts_with("TYPE_")) << filename;
+            EXPECT_TRUE(std::ranges::all_of(filename, [](char value) {
+                return (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') || value == '_' ||
+                       value == '.';
+            })) << filename;
+            const auto kind = report.at("kind").string();
+            EXPECT_NE(kind, "pointer") << filename;
+            EXPECT_NE(kind, "array") << filename;
+
+            const auto& markdown = report.at("markdown").string();
+            EXPECT_EQ(markdown.find("- **Revision:**"), std::string::npos) << filename;
+            EXPECT_EQ(markdown.find("## Referenced types"), std::string::npos) << filename;
+            const auto generated_code_section = markdown.rfind("## Generated C++\n");
+            EXPECT_NE(generated_code_section, std::string::npos) << filename;
+            if (generated_code_section != std::string::npos) {
+                EXPECT_NE(markdown.find("```cpp\n", generated_code_section), std::string::npos) << filename;
+                const auto marker = "// <recode-type id=\"" + report.at("typeId").string() + "\">";
+                const auto& type_name = report.at("name").string();
+                const bool intrinsic_cpp_type = type_name == "bool" || type_name == "float" ||
+                                                type_name == "double" || type_name == "wchar_t" ||
+                                                type_name == "char8_t" || type_name == "char16_t" ||
+                                                type_name == "char32_t";
+                if (!intrinsic_cpp_type)
+                    EXPECT_NE(markdown.find(marker, generated_code_section), std::string::npos)
+                        << "The final section must use the generated type-artifact renderer: " << filename;
+            }
+            const auto fields_section = markdown.find("## Fields\n");
+            if (fields_section != std::string::npos) {
+                const auto fields_end = markdown.find("\n## ", fields_section + 1U);
+                const auto fields_text = std::string_view{markdown}.substr(
+                    fields_section, fields_end == std::string::npos ? std::string::npos : fields_end - fields_section);
+                EXPECT_EQ(fields_text.find(") `type."), std::string_view::npos) << filename;
+            }
+            const auto signature_section = markdown.find("## Function signature\n");
+            if (signature_section != std::string::npos) {
+                const auto signature_end = markdown.find("\n## Generated C++", signature_section + 1U);
+                const auto signature_text = std::string_view{markdown}.substr(
+                    signature_section,
+                    signature_end == std::string::npos ? std::string::npos : signature_end - signature_section);
+                EXPECT_EQ(signature_text.find(") `type."), std::string_view::npos) << filename;
+            }
+
+            auto [document, inserted] = type_report_markdown_by_filename.try_emplace(filename, markdown);
+            if (!inserted) {
+                document->second += "\n\n---\n\n";
+                document->second += markdown;
+            }
+            ++type_filename_member_counts[filename];
+            type_report_filenames.emplace(filename);
+            ++generated_type_total;
+            type_report_index << "| " << generated_type_total << " | `" << report.at("name").string()
+                              << "` | [`" << filename << "`](types/" << filename << ") |\n";
+            constexpr std::string_view markdown_link_start{"]("};
+            for (auto link = markdown.find(markdown_link_start); link != std::string::npos;
+                 link = markdown.find(markdown_link_start, link + markdown_link_start.size())) {
+                const auto target_start = link + markdown_link_start.size();
+                const auto target_end = markdown.find(')', target_start);
+                if (target_end == std::string::npos)
+                    break;
+                const auto target = std::string_view{markdown}.substr(target_start, target_end - target_start);
+                if (target.ends_with(".md") && target.find_first_of("/\\") == std::string_view::npos)
+                    type_page_references.emplace(target);
+            }
+        }
+
+        type_report_offset = next_type_report_offset;
+        has_more_type_reports = page.at("hasMore").boolean();
+    }
+    ASSERT_TRUE(total_type_count.has_value());
+    EXPECT_EQ(enumerated_type_total, *total_type_count);
+    EXPECT_GT(generated_type_total, 0U) << "The fixture should expose current project types for report generation";
+    ASSERT_GT(type_report_page_count, 0U);
+    const auto average_type_report_page_duration = type_report_page_duration / type_report_page_count;
+    EXPECT_LT(average_type_report_page_duration, std::chrono::seconds{1})
+        << "Average bounded type-report pages should complete below 1 second";
+    std::cout << "Type report page RPC latency: average="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(average_type_report_page_duration).count()
+              << " ms, maximum="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(maximum_type_report_page_duration).count()
+              << " ms across " << type_report_page_count << " pages\n";
+    const auto merged_type_file_count = std::ranges::count_if(type_filename_member_counts, [](const auto& item) {
+        return item.second > 1U;
+    });
+    EXPECT_GT(merged_type_file_count, 0U)
+        << "The fixture contains duplicate display names that should merge into shared Markdown files";
+    for (const auto& referenced_filename : type_page_references)
+        EXPECT_TRUE(type_report_filenames.contains(referenced_filename))
+            << "Type report reference does not resolve: " << referenced_filename;
+
+    for (const auto& [filename, markdown] : type_report_markdown_by_filename) {
+        const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(
+            generated_types_directory / filename, snapshot_types_directory / filename, markdown);
+        EXPECT_TRUE(comparison.success) << comparison.message;
+        if (comparison.snapshot_written)
+            std::cout << comparison.message << '\n';
+    }
+    const std::vector<std::string> expected_type_report_filenames{type_report_filenames.begin(),
+                                                                   type_report_filenames.end()};
+    const auto generated_type_directory_sync = recode::tests::report_snapshots::synchronize_snapshot_files(
+        generated_types_directory, expected_type_report_filenames);
+    EXPECT_TRUE(generated_type_directory_sync.success) << generated_type_directory_sync.message;
+    const auto snapshot_type_directory_sync = recode::tests::report_snapshots::synchronize_snapshot_files(
+        snapshot_types_directory, expected_type_report_filenames);
+    EXPECT_TRUE(snapshot_type_directory_sync.success) << snapshot_type_directory_sync.message;
+
     std::size_t instruction_total{};
     std::size_t pcode_total{};
+    std::size_t function_type_link_count{};
+    std::set<std::string> function_type_references;
     std::ostringstream summary;
     summary << "# Native function report generation\n\n"
             << "## Input and analysis\n\n"
@@ -539,6 +694,15 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                     << setting.at("defaultValue").stringify() << "`\n";
     }
 
+    summary << "\n## Generated types\n\n"
+            << "| # | Name | Report |\n"
+            << "| ---: | --- | --- |\n"
+            << type_report_index.str()
+            << "\n- Current types reported: `" << generated_type_total << "`\n"
+            << "- Type report files: `" << type_report_filenames.size() << "`\n"
+            << "- Pointer and array wrapper types are omitted.\n"
+            << "- Type order: stable type ID ascending; same-name types share one report file.\n";
+
     summary << "\n## Generated functions\n\n"
             << "| # | Name | Entry address | Original instructions | P-code operations | Report |\n"
             << "| ---: | --- | --- | ---: | ---: | --- |\n";
@@ -547,6 +711,28 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
         const auto& address = report.at("entryAddress").string();
         const auto filename = std::format("FUN_{:X}.md", std::stoull(address, nullptr, 0));
         const auto& markdown = report.at("markdown").string();
+        const auto type_section = markdown.find("## Types\n");
+        const auto decompiled_section = markdown.find("## Decompiled C\n");
+        EXPECT_NE(type_section, std::string::npos) << filename;
+        EXPECT_NE(decompiled_section, std::string::npos) << filename;
+        if (type_section != std::string::npos && decompiled_section != std::string::npos) {
+            EXPECT_LT(type_section, decompiled_section) << filename;
+            const auto type_usage_text = std::string_view{markdown}.substr(
+                type_section, decompiled_section - type_section);
+            EXPECT_EQ(type_usage_text.find("Type ID"), std::string_view::npos) << filename;
+            EXPECT_EQ(type_usage_text.find(") `type."), std::string_view::npos) << filename;
+        }
+        constexpr std::string_view function_type_link_start{"](types/"};
+        for (auto link = markdown.find(function_type_link_start); link != std::string::npos;
+             link = markdown.find(function_type_link_start, link + function_type_link_start.size())) {
+            const auto target_start = link + function_type_link_start.size();
+            const auto target_end = markdown.find(')', target_start);
+            if (target_end == std::string::npos)
+                break;
+            const auto target = std::string_view{markdown}.substr(target_start, target_end - target_start);
+            function_type_references.emplace(target);
+            ++function_type_link_count;
+        }
         const auto normalizer = filename == "FUN_1400028C4.md"
                                     ? &normalize_state_management_argument_cast
                                     : (filename == "FUN_1400063F4.md" || filename == "FUN_140006420.md" ||
@@ -566,6 +752,10 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
                 << report.at("pcodeOperationCount").integer() << " | [`" << filename << "`](" << filename
                 << ") |\n";
     }
+    EXPECT_GT(function_type_link_count, 0U) << "At least one function report should link to its current types";
+    for (const auto& referenced_filename : function_type_references)
+        EXPECT_TRUE(type_report_filenames.contains(referenced_filename))
+            << "Function report reference does not resolve: " << referenced_filename;
     summary << "\n- Original instructions across these reports: `" << instruction_total << "`\n"
             << "- P-code operations across these reports: `" << pcode_total << "`\n"
             << "- Call-relationship links to functions outside this generated report set are marked as not included.\n"

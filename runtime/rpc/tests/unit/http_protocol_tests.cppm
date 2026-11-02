@@ -159,6 +159,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"type/impact"},
         std::string_view{"type/update"},
         std::string_view{"types/get"},
+        std::string_view{"types/reports/generate"},
         std::string_view{"workspace/initialize"},
         std::string_view{"workspace/load"},
     };

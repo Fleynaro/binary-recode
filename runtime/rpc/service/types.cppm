@@ -44,6 +44,10 @@ struct TypeRpcContext final {
     std::function<JsonValue(std::string, std::uint64_t, std::string)> function_source_mutation_result;
     /// Callback that republishes only the generated type header affected by one canonical type edit.
     std::function<ArtifactChangeSet(std::string_view, std::string_view)> publish_type_header;
+    /// Callback that renders one descriptor through the same C++ type-header builder used by source artifacts.
+    std::function<std::string(const core::DataTypeDescriptor&,
+                              std::shared_ptr<const core::contracts::IProjectQuery>)>
+        render_type_source;
 
     /// Captures borrowed presentation state and callbacks for one lock-protected RPC request.
     /// @param active_facade Project facade that owns the current project operations.
@@ -55,6 +59,7 @@ struct TypeRpcContext final {
     /// @param type_dependent_invalidator Evicts source artifacts that depend on a changed canonical type.
     /// @param function_mutation_result_builder Builds one function-scoped mutation response without a tree scan.
     /// @param type_header_publisher Renders and writes only the header bound to the changed type or file.
+    /// @param type_source_renderer Renders one selected descriptor with the generated-source type renderer.
     TypeRpcContext(std::shared_ptr<api::ProjectFacade> active_facade, std::string active_project_root,
                    std::uint64_t& active_marker_sequence,
                    std::function<std::string(std::string_view)> type_name_resolver,
@@ -62,13 +67,16 @@ struct TypeRpcContext final {
                    std::function<std::uint64_t()> source_version_provider,
                    std::function<void(std::string_view)> type_dependent_invalidator,
                    std::function<JsonValue(std::string, std::uint64_t, std::string)> function_mutation_result_builder = {},
-                   std::function<ArtifactChangeSet(std::string_view, std::string_view)> type_header_publisher = {})
+                   std::function<ArtifactChangeSet(std::string_view, std::string_view)> type_header_publisher = {},
+                   std::function<std::string(
+                       const core::DataTypeDescriptor&, std::shared_ptr<const core::contracts::IProjectQuery>)>
+                       type_source_renderer = {})
         : facade(std::move(active_facade)), project_root(std::move(active_project_root)),
           marker_sequence(active_marker_sequence), type_name(std::move(type_name_resolver)),
           last_modified(std::move(last_modified_resolver)), source_version(std::move(source_version_provider)),
           invalidate_type_dependents(std::move(type_dependent_invalidator)),
           function_source_mutation_result(std::move(function_mutation_result_builder)),
-          publish_type_header(std::move(type_header_publisher)) {}
+          publish_type_header(std::move(type_header_publisher)), render_type_source(std::move(type_source_renderer)) {}
 };
 
 /// Owns type and generated-file RPC validation, DTO mapping, impact queries, and canonical mutations.
@@ -332,6 +340,130 @@ public:
                        static_cast<std::int64_t>(timestamp_batch_count));
         span.result("ok");
         return result;
+    }
+
+    /// Generates one bounded page of Markdown reports for the current canonical project types.
+    /// @param params Optional `offset` and `limit`; limit defaults to and cannot exceed the indexed page-size cap.
+    /// @return Stable type order, total count, continuation offset, and Markdown documents with relative type links.
+    /// @throws RpcError when the project snapshot, page query, or bounded type-name lookup fails.
+    [[nodiscard]] JsonValue types_reports_generate(const JsonValue& params) const {
+        telemetry::Span span{"rpc.types.reports_generate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        try {
+            if (!context_.facade)
+                throw RpcError{-32001, "No project is open"};
+            constexpr std::size_t report_page_limit{64U};
+            // One parser centralizes the default values and rejects unbounded offset/limit spellings early.
+            const auto integer_parameter = [&params](std::string_view key, std::int64_t fallback,
+                                                      std::int64_t minimum, std::int64_t maximum) {
+                const auto* value = params.find(key);
+                if (value == nullptr)
+                    return fallback;
+                if (!value->is_number() || value->integer() < minimum || value->integer() > maximum)
+                    throw RpcError{-32602, std::string(key) + " is outside its supported integer range"};
+                return value->integer();
+            };
+            const auto offset = static_cast<std::size_t>(integer_parameter(
+                "offset", 0, 0, std::numeric_limits<std::int64_t>::max()));
+            const auto limit = static_cast<std::size_t>(integer_parameter(
+                "limit", static_cast<std::int64_t>(report_page_limit), 1,
+                static_cast<std::int64_t>(report_page_limit)));
+            span.attribute("recode.rpc.types_report.offset", static_cast<std::int64_t>(offset));
+            span.attribute("recode.rpc.types_report.limit", static_cast<std::int64_t>(limit));
+
+            const auto live_query = context_.facade->query();
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!query)
+                throw RpcError{-32001, "Unable to capture the current type report snapshot"};
+            using Kind = core::contracts::ProjectModelEnumerationKind;
+            const auto page = query->project_model_enumeration_page({Kind::data_types}, offset, limit);
+            if (!page)
+                throw RpcError{-32001, "Unable to read the current type report page: " + page.error().message};
+            const auto page_valid = core::contracts::validate_project_model_enumeration_page(
+                *page, Kind::data_types, offset, limit);
+            if (!page_valid)
+                throw RpcError{-32001, "The current type report page is inconsistent: " + page_valid.error().message};
+            const auto* types = std::get_if<std::vector<core::DataTypeDescriptor>>(&page->rows);
+            if (types == nullptr)
+                throw RpcError{-32001, "The current type report query returned the wrong entity family"};
+
+            const auto has_standalone_report = [](const core::DataTypeDescriptor& type) {
+                return type.kind != core::DataTypeKind::pointer && type.kind != core::DataTypeKind::array;
+            };
+
+            // Resolve names only for reportable types on this bounded page, using indexed batches.
+            std::set<std::string> referenced_ids;
+            for (const auto& type : *types)
+                if (has_standalone_report(type))
+                    collect_type_references(type, referenced_ids);
+            std::map<std::string, core::contracts::ProjectModelDataTypeName, std::less<>> referenced_names;
+            constexpr std::size_t name_batch_limit{core::contracts::maximum_project_model_type_name_lookup_count};
+            std::vector<std::string> name_batch;
+            name_batch.reserve(std::min(referenced_ids.size(), name_batch_limit));
+            for (auto type_id = referenced_ids.begin(); type_id != referenced_ids.end();) {
+                name_batch.clear();
+                for (std::size_t count{}; type_id != referenced_ids.end() && count < name_batch_limit;
+                     ++count, ++type_id)
+                    name_batch.push_back(*type_id);
+                const auto names = query->data_type_names_checked(name_batch);
+                if (!names)
+                    throw RpcError{-32001, "Unable to resolve referenced type names: " + names.error().message};
+                for (const auto& name : *names)
+                    referenced_names.emplace(name.type_id, name);
+            }
+
+            JsonValue::Array reports;
+            reports.reserve(types->size());
+            std::size_t markdown_byte_total{};
+            std::size_t generated_type_count{};
+            for (const auto& type : *types) {
+                if (!has_standalone_report(type))
+                    continue;
+                if (!context_.render_type_source)
+                    throw RpcError{-32001, "The generated-source type renderer is unavailable for type reports"};
+                auto generated_source = context_.render_type_source(type, query);
+                auto markdown = render_type_report(type, referenced_names, generated_source);
+                markdown_byte_total += markdown.size();
+                ++generated_type_count;
+                const auto display_name = TypeRendering::report_display_name(type.name);
+                reports.push_back(object({{"typeId", type.id},
+                                          {"name", display_name},
+                                          {"kind", core::events::data_type_kind_name(type.kind)},
+                                          {"filename", TypeRendering::report_filename(display_name)},
+                                          {"markdown", std::move(markdown)}}));
+            }
+            const auto next_offset = offset + types->size();
+            const bool has_more = next_offset < page->total_count;
+            span.attribute("recode.rpc.types_report.total_type_count", static_cast<std::int64_t>(page->total_count));
+            span.attribute("recode.rpc.types_report.enumerated_type_count", static_cast<std::int64_t>(types->size()));
+            span.attribute("recode.rpc.types_report.generated_type_count", static_cast<std::int64_t>(reports.size()));
+            span.attribute("recode.rpc.types_report.markdown_bytes", static_cast<std::int64_t>(markdown_byte_total));
+            span.result("completed");
+            telemetry::log(
+                telemetry::Severity::debug, "rpc", "Generated a bounded current type-report page",
+                std::array{telemetry::Field{"recode.rpc.types_report.generated_type_count",
+                                             static_cast<std::int64_t>(reports.size())},
+                           telemetry::Field{"recode.rpc.types_report.markdown_bytes",
+                                            static_cast<std::int64_t>(markdown_byte_total)},
+                           telemetry::Field{"recode.result", std::string{"completed"}}});
+            return object({{"offset", static_cast<std::int64_t>(offset)},
+                           {"limit", static_cast<std::int64_t>(limit)},
+                           {"totalTypeCount", static_cast<std::int64_t>(page->total_count)},
+                           {"generatedTypeCount", static_cast<std::int64_t>(generated_type_count)},
+                           {"nextOffset", static_cast<std::int64_t>(next_offset)},
+                           {"hasMore", has_more},
+                           {"reports", JsonValue{std::move(reports)}}});
+        } catch (const RpcError& error) {
+            span.attribute("rpc.error.code", error.code());
+            span.fail(error.what());
+            throw;
+        } catch (const std::exception& error) {
+            span.fail(error.what());
+            throw RpcError{-32001, "Type report generation failed: " + std::string{error.what()}};
+        } catch (...) {
+            span.fail("Type report generation failed with an unknown error");
+            throw RpcError{-32001, "Type report generation failed with an unknown error"};
+        }
     }
 
     /// Returns one complete immutable type descriptor.
@@ -1213,6 +1345,191 @@ public:
     /// Returns recent-first entity matches, including category defaults for an empty query.
 
 private:
+    /// Adds the directly referenced identities from one descriptor for one page-scoped name lookup.
+    /// @param type Current type whose pointer, element, field, or signature references need readable labels.
+    /// @param identities Ordered-independent set that deduplicates repeated child IDs across this report page.
+    static void collect_type_references(const core::DataTypeDescriptor& type, std::set<std::string>& identities) {
+        if (!type.element_type.empty())
+            identities.insert(type.element_type);
+        for (const auto& field : type.fields)
+            if (!field.type_id.empty())
+                identities.insert(field.type_id);
+        if (!type.function_signature)
+            return;
+        const auto& signature = *type.function_signature;
+        if (!signature.return_type.empty())
+            identities.insert(signature.return_type);
+        for (const auto& parameter : signature.parameters)
+            if (!parameter.type_id.empty())
+                identities.insert(parameter.type_id);
+    }
+
+    /// Escapes table separators while preserving readable line breaks inside Markdown cells.
+    /// @param value Arbitrary report text that will appear in a table cell.
+    /// @return Text with pipes escaped and line breaks represented as `<br>`.
+    [[nodiscard]] static std::string report_markdown_cell(std::string_view value) {
+        std::string rendered;
+        rendered.reserve(value.size());
+        for (const auto character : value) {
+            if (character == '|')
+                rendered += "\\|";
+            else if (character == '\r')
+                continue;
+            else if (character == '\n')
+                rendered += "<br>";
+            else
+                rendered.push_back(character);
+        }
+        return rendered;
+    }
+
+    /// Wraps one arbitrary type value in an inline-code span with a safe dynamic delimiter.
+    /// @param value Text displayed as an identity, name, or storage value in Markdown.
+    /// @return A valid inline-code span that cannot be closed by a backtick run in the value.
+    [[nodiscard]] static std::string report_inline_code(std::string_view value) {
+        std::size_t longest_backtick_run{};
+        std::size_t current_backtick_run{};
+        for (const auto character : value) {
+            if (character == '`') {
+                ++current_backtick_run;
+                longest_backtick_run = std::max(longest_backtick_run, current_backtick_run);
+            } else {
+                current_backtick_run = 0U;
+            }
+        }
+        const std::string delimiter(std::max<std::size_t>(longest_backtick_run + 1U, 1U), '`');
+        const bool needs_padding = !value.empty() &&
+                                   (value.front() == '`' || value.back() == '`' || value.front() == ' ' ||
+                                    value.back() == ' ');
+        return delimiter + (needs_padding ? " " : "") + std::string{value} + (needs_padding ? " " : "") + delimiter;
+    }
+
+    /// Builds a fenced C declaration block that remains valid when a declaration contains backticks.
+    /// @param declaration Source-language declaration copied from the current canonical type descriptor.
+    /// @return A fenced block with a delimiter longer than any backtick run in the declaration.
+    [[nodiscard]] static std::string report_code_fence(std::string_view declaration,
+                                                       std::string_view language = "c") {
+        std::size_t longest_backtick_run{};
+        std::size_t current_backtick_run{};
+        for (const auto character : declaration) {
+            if (character == '`') {
+                ++current_backtick_run;
+                longest_backtick_run = std::max(longest_backtick_run, current_backtick_run);
+            } else {
+                current_backtick_run = 0U;
+            }
+        }
+        const std::string delimiter(std::max<std::size_t>(longest_backtick_run + 1U, 3U), '`');
+        return delimiter + std::string{language} + "\n" + std::string{declaration} + "\n" + delimiter;
+    }
+
+    /// Formats one resolved child type by display name inside a type-report page.
+    /// @param type_id Stable canonical identity referenced by the current descriptor.
+    /// @param names Current indexed names returned for this report page's referenced types.
+    /// @return A relative link for reportable types, a plain label for wrappers, or a generic unresolved label.
+    [[nodiscard]] static std::string report_type_reference(
+        std::string_view type_id,
+        const std::map<std::string, core::contracts::ProjectModelDataTypeName, std::less<>>& names) {
+        const auto name = names.find(type_id);
+        if (name == names.end())
+            return report_inline_code("Unknown type");
+        const auto display_name = TypeRendering::report_display_name(name->second.name);
+        if (name->second.kind == "pointer" || name->second.kind == "array")
+            return report_inline_code(display_name);
+        return "[" + report_inline_code(display_name) + "](" + TypeRendering::report_filename(display_name) + ")";
+    }
+
+    /// Renders the complete current descriptor into one navigable Markdown type page.
+    /// @param type Canonical type descriptor selected by the current bounded project-model page.
+    /// @param referenced_names Current IDs and names found through the indexed type-name lookup.
+    /// @return Markdown containing type metadata and members, followed by generated C++ from the artifact renderer.
+    [[nodiscard]] static std::string render_type_report(
+        const core::DataTypeDescriptor& type,
+        const std::map<std::string, core::contracts::ProjectModelDataTypeName, std::less<>>& referenced_names,
+        std::string_view generated_source) {
+        const auto display_name = TypeRendering::report_display_name(type.name);
+        std::vector<std::string> lines{"# Type " + report_inline_code(display_name), "", "## Type information", "",
+                                       "- **Identity:** " + report_inline_code(type.id),
+                                       "- **Name:** " + report_inline_code(display_name),
+                                       "- **Namespace:** " + report_inline_code(type.namespace_name.empty()
+                                                                                     ? "Global"
+                                                                                     : type.namespace_name),
+                                       "- **Kind:** " + report_inline_code(core::events::data_type_kind_name(type.kind)),
+                                       "- **Path:** " + report_inline_code(type.path.empty() ? "<none>" : type.path),
+                                       "- **Size:** " + report_inline_code(std::to_string(type.size) + " bytes"),
+                                       "- **Alignment:** " +
+                                           report_inline_code(std::to_string(type.alignment) + " bytes"),
+                                       "- **Signed:** " + report_inline_code(type.signed_value ? "true" : "false")};
+        if (!type.comment.empty())
+            lines.push_back("- **Comment:** " + report_markdown_cell(type.comment));
+        if (type.source_archive)
+            lines.push_back("- **Source archive:** " + report_inline_code(*type.source_archive));
+        if (!type.element_type.empty()) {
+            const auto relation_name = type.kind == core::DataTypeKind::array ? "Element type" : "Target type";
+            lines.push_back("- **" + std::string{relation_name} + ":** " +
+                            report_type_reference(type.element_type, referenced_names));
+            if (type.kind == core::DataTypeKind::array)
+                lines.push_back("- **Element count:** " + report_inline_code(std::to_string(type.element_count)));
+        }
+
+        if (!type.declaration.empty()) {
+            lines.insert(lines.end(), {"", "## Declaration", "", report_code_fence(type.declaration)});
+        }
+        if (!type.fields.empty()) {
+            lines.insert(lines.end(), {"", "## Fields", "",
+                                       "| Ordinal | Offset | Field | Type | Storage | Comment |",
+                                       "| ---: | ---: | --- | --- | ---: | --- |"});
+            for (const auto& field : type.fields) {
+                const auto storage = field.bit_size == 0U
+                                         ? std::to_string(field.length) + " bytes"
+                                         : std::format("{} bytes, bits {}..{}", field.length, field.bit_offset,
+                                                       field.bit_offset + field.bit_size - 1U);
+                lines.push_back("| " + std::to_string(field.ordinal) + " | " +
+                                report_inline_code(std::format("0x{:X}", field.offset)) + " | " +
+                                report_inline_code(field.name) + " | " +
+                                report_type_reference(field.type_id, referenced_names) + " | " +
+                                report_inline_code(storage) + " | " + report_markdown_cell(field.comment) + " |");
+            }
+        }
+        if (!type.enum_values.empty()) {
+            lines.insert(lines.end(), {"", "## Enumeration values", "", "| Ordinal | Name | Value | Comment |",
+                                       "| ---: | --- | ---: | --- |"});
+            for (const auto& value : type.enum_values)
+                lines.push_back("| " + std::to_string(value.ordinal) + " | " + report_inline_code(value.name) +
+                                " | " + std::to_string(value.value) + " | " +
+                                report_markdown_cell(value.comment) + " |");
+        }
+        if (type.function_signature) {
+            const auto& signature = *type.function_signature;
+            lines.insert(lines.end(), {"", "## Function signature", "",
+                                       "- **Return type:** " +
+                                           report_type_reference(signature.return_type, referenced_names),
+                                       "- **Calling convention:** " +
+                                           report_inline_code(signature.calling_convention.empty()
+                                                                  ? "unknown"
+                                                                  : signature.calling_convention),
+                                       "- **Variadic:** " + report_inline_code(signature.variadic ? "true" : "false"),
+                                       "- **No return:** " + report_inline_code(signature.no_return ? "true" : "false"),
+                                       "", "| Ordinal | Parameter | Type | Comment |", "| ---: | --- | --- | --- |"});
+            for (const auto& parameter : signature.parameters)
+                lines.push_back("| " + std::to_string(parameter.ordinal) + " | " +
+                                report_inline_code(parameter.name) + " | " +
+                                report_type_reference(parameter.type_id, referenced_names) + " | " +
+                                report_markdown_cell(parameter.comment) + " |");
+        }
+
+        lines.insert(lines.end(), {"", "## Generated C++", "", report_code_fence(generated_source, "cpp")});
+
+        std::string markdown;
+        for (std::size_t index{}; index < lines.size(); ++index) {
+            if (index != 0U)
+                markdown.push_back('\n');
+            markdown += lines[index];
+        }
+        markdown.push_back('\n');
+        return markdown;
+    }
+
     /// Keeps generic file membership synchronized with one type's current generated-header assignment.
     /// The query uses exact owner/path indexes and the write is limited to that type's old and new files.
     [[nodiscard]] std::uint64_t synchronize_generic_type_file_ownership(

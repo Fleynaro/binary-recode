@@ -36,6 +36,14 @@ struct SnapshotResult {
                                                std::string_view generated_text,
                                                SnapshotTextNormalizer normalizer = nullptr);
 
+/// Keeps one generated-report directory equal to the expected direct-child Markdown filenames.
+/// Rewrite builds remove obsolete Markdown snapshots; verify builds report them without deleting files.
+/// @param directory Report directory whose direct child `.md` files are synchronized.
+/// @param expected_filenames Safe sibling filenames represented by the reports generated in this test run.
+/// @return Success and an optional diagnostic; `snapshot_written` indicates obsolete reports were removed.
+[[nodiscard]] SnapshotResult synchronize_snapshot_files(const std::filesystem::path& directory,
+                                                         std::span<const std::string> expected_filenames);
+
 } // namespace recode::tests::report_snapshots
 
 namespace recode::tests::report_snapshots {
@@ -141,6 +149,60 @@ SnapshotResult verify_or_rewrite(const std::filesystem::path& generated_path,
                               std::to_string(first_different_line(normalized_expected, normalized_generated)) +
                               ". Generated: " + generated_path.string() + "; snapshot: " + snapshot_path.string()};
 #endif
+}
+
+/// Removes only stale direct-child Markdown files when deliberately rewriting snapshots.
+/// Other file types and nested directories are preserved so a report refresh cannot sweep unrelated assets.
+SnapshotResult synchronize_snapshot_files(const std::filesystem::path& directory,
+                                          std::span<const std::string> expected_filenames) {
+    std::unordered_set<std::string> expected;
+    expected.reserve(expected_filenames.size());
+    for (const auto& filename : expected_filenames) {
+        const std::filesystem::path relative{filename};
+        if (relative.filename().string() != filename || relative.extension() != ".md" || filename.empty())
+            return SnapshotResult{false, false, "Expected report name is not a safe sibling Markdown filename: " +
+                                                    filename};
+        expected.emplace(filename);
+    }
+
+    std::error_code error;
+    const bool directory_exists = std::filesystem::exists(directory, error);
+    if (error)
+        return SnapshotResult{false, false, "Unable to inspect generated report directory " + directory.string() +
+                                                ": " + error.message()};
+    if (!directory_exists)
+        return expected.empty() ? SnapshotResult{true, false, {}}
+                                : SnapshotResult{false, false, "Expected report directory is missing: " +
+                                                                    directory.string()};
+
+    std::size_t removed_count{};
+    for (std::filesystem::directory_iterator iterator{directory, error}, end; iterator != end && !error;
+         iterator.increment(error)) {
+        if (!iterator->is_regular_file(error)) {
+            if (error)
+                break;
+            continue;
+        }
+        const auto path = iterator->path();
+        if (path.extension() != ".md" || expected.contains(path.filename().string()))
+            continue;
+#if RECODE_TEST_SNAPSHOT_MODE_REWRITE
+        if (!std::filesystem::remove(path, error) || error)
+            return SnapshotResult{false, removed_count != 0U,
+                                  "Unable to remove stale report " + path.string() +
+                                      (error ? ": " + error.message() : std::string{})};
+        ++removed_count;
+#else
+        return SnapshotResult{false, false, "Obsolete report snapshot is present: " + path.string()};
+#endif
+    }
+    if (error)
+        return SnapshotResult{false, removed_count != 0U,
+                              "Unable to enumerate generated report directory " + directory.string() + ": " +
+                                  error.message()};
+    return SnapshotResult{true, removed_count != 0U,
+                          removed_count == 0U ? std::string{} :
+                                                "Removed " + std::to_string(removed_count) + " stale Markdown reports"};
 }
 
 } // namespace recode::tests::report_snapshots

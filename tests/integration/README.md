@@ -8,9 +8,17 @@ The test writes [`full_pipeline_report.md`](../../build/test-reports/full_pipeli
 
 [`end_to_end_tests.cppm`](end_to_end_tests.cppm) also contains the full native function-report generation scenario
 previously owned by runtime RPC tests. Its `NativeFunctionReportGenerationTest` fixture creates an isolated production
-`BackendService`, runs the selected analyzers against the full PE and adjacent PDB, and writes all function reports plus
-`SUMMARY.md` to `build/test-reports/native-function-report-generation`, where it compares every Markdown artifact with
-the checked-in snapshots in [`reports/native-function-report-generation`](reports/native-function-report-generation).
+`BackendService`, runs the selected analyzers against the full PE and adjacent PDB, and writes all function reports,
+current type reports, and `SUMMARY.md` to `build/test-reports/native-function-report-generation`, where it compares
+every Markdown artifact with the checked-in snapshots in
+[`reports/native-function-report-generation`](reports/native-function-report-generation). Type reports are generated
+through bounded 64-descriptor pages and stored under `types/`. Pointer and array wrappers are omitted. Filenames use
+lowercase sanitized type names, and descriptors that collide after sanitization are combined into one Markdown file.
+Function reports link to reportable return, parameter, and variable types by display name; pointer and array uses stay
+readable without links. Type pages link field and signature uses by name without showing stable IDs, omit revision and
+the `Referenced types` section, and end with C++ rendered by the same type-header builder used for source artifacts.
+The fixture verifies relative links, collision merging, stale report removal in rewrite mode, and the final generated
+code section for each type.
 The integration executable links `ReCode::RuntimeRpc` so this architecture-level test exercises the runtime report
-endpoint directly. Per-function reports omit `Memory blocks` and show direct caller/callee counts above the expandable
+endpoints directly. Per-function reports omit `Memory blocks` and show direct caller/callee counts above the expandable
 relationship links. Snapshot mode is shared with the decompiler and runtime tests.

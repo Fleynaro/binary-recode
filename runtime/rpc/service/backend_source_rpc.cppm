@@ -9871,6 +9871,27 @@ public:
             },
             [this](std::string_view entity_id, std::string_view affected_type_id) {
                 return publish_type_header(entity_id, affected_type_id);
+            },
+            [this](const core::DataTypeDescriptor& type,
+                   std::shared_ptr<const core::contracts::IProjectQuery> query) {
+                if (!query)
+                    throw RpcError{-32001, "A pinned project query is required to render a type report declaration."};
+                core::DataTypeFileBinding binding;
+                if (!type.file_id.empty()) {
+                    const auto indexed_binding = query->data_type_file(type.file_id);
+                    if (!indexed_binding)
+                        throw RpcError{-32001, "Unable to resolve a type report's generated header: " +
+                                                   indexed_binding.error().message};
+                    if (indexed_binding->has_value())
+                        binding = indexed_binding->value();
+                }
+                if (binding.relative_path.empty()) {
+                    binding.id = "type-file.report-preview";
+                    binding.relative_path = "types/type_report_preview.h";
+                    binding.type_ids.push_back(type.id);
+                }
+                return generated_type_file(std::vector<core::DataTypeDescriptor>{type}, binding.relative_path,
+                                           std::move(query), std::addressof(binding));
             }}};
     }
 

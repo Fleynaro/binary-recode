@@ -744,6 +744,8 @@ public:
             return source_rpc_.refresh_source_entity(params);
         if (method == "types/get")
             return source_rpc_.type_rpc_service().types_get();
+        if (method == "types/reports/generate")
+            return source_rpc_.type_rpc_service().types_reports_generate(params);
         if (method == "type/get")
             return source_rpc_.type_rpc_service().type_get(params);
         if (method == "type/create")

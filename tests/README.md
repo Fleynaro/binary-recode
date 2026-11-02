@@ -18,9 +18,11 @@ normalizes platform line endings and compares the complete Markdown text.
 `RECODE_TEST_SNAPSHOT_MODE` is a CMake cache setting with two values:
 
 - `VERIFY` (default) compares against an existing baseline. If the baseline does not exist, the first run writes it
-  and passes so a new report test can establish its initial snapshot.
-- `REWRITE` replaces the checked-in baseline with the current report. Review the resulting diff and rerun in verify
-  mode after accepting an intentional update.
+  and passes so a new report test can establish its initial snapshot. Obsolete direct-child Markdown reports fail
+  verification and are preserved for review.
+- `REWRITE` replaces the checked-in baseline with the current report and removes obsolete direct-child Markdown reports
+  from the synchronized snapshot directory. Review the resulting diff and rerun in verify mode after accepting an
+  intentional update.
 
 Set the mode directly with CMake:
 

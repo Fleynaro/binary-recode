@@ -390,6 +390,46 @@ public:
         return result;
     }
 
+    /// Returns the display name shared by type-report titles and uses when an imported descriptor is unnamed.
+    /// @param type_name Current unqualified name from the canonical project type model.
+    /// @return The current name, or a readable placeholder that does not expose a stable internal ID.
+    [[nodiscard]] static std::string report_display_name(std::string_view type_name) {
+        return type_name.empty() ? "unnamed_type" : std::string{type_name};
+    }
+
+    /// Returns the short portable Markdown filename derived from one current display name.
+    ///
+    /// Name sanitization is intentionally many-to-one. The report generator groups every descriptor that resolves to
+    /// one filename into the same Markdown file, so stable internal identities never lengthen links or filenames.
+    /// @param type_name Current type display name.
+    /// @return Lowercase safe name such as `int1.md` or `player.md`.
+    [[nodiscard]] static std::string report_filename(std::string_view type_name) {
+        std::string slug;
+        constexpr std::size_t maximum_slug_length{80U};
+        slug.reserve(std::min(type_name.size(), maximum_slug_length));
+        for (const auto character : report_display_name(type_name)) {
+            const auto value = static_cast<unsigned char>(character);
+            const bool alpha = (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
+            const bool safe = alpha || (value >= '0' && value <= '9') || value == '_';
+            if (safe && slug.size() < maximum_slug_length) {
+                slug.push_back(static_cast<char>(alpha ? std::tolower(value) : value));
+            } else if (!safe && !slug.empty() && slug.size() < maximum_slug_length && slug.back() != '_') {
+                // Portable lowercase names make case and punctuation collisions deterministic on every platform.
+                slug.push_back('_');
+            }
+        }
+        while (!slug.empty() && slug.back() == '_')
+            slug.pop_back();
+        if (slug.empty())
+            slug = "unnamed_type";
+        constexpr std::array<std::string_view, 22> reserved_windows_names{
+            "aux", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "con",
+            "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "nul", "prn"};
+        if (std::ranges::find(reserved_windows_names, slug) != reserved_windows_names.end())
+            slug += "_type";
+        return slug + ".md";
+    }
+
     /// Maps a canonical data type kind to the stable frontend wire category.
     /// @param kind Data-type category represented by the wire spelling.
     [[nodiscard]] static std::string wire_kind(core::DataTypeKind kind) {
