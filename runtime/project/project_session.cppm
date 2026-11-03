@@ -2173,7 +2173,8 @@ public:
         generated_source_function_invalidator_ = std::move(invalidator);
     }
 
-    /// Registers the source-layer prerequisite that materializes shared headers before queued functions can include them.
+    /// Registers the source-layer prerequisite that materializes shared headers before queued functions can include
+    /// them.
     /// @param publisher Backend source service that writes current type headers and `globals/default.h` from SQLite.
     /// @post The initial decompilation pass cannot begin before this callback has completed successfully.
     void set_generated_project_headers_publisher(GeneratedProjectHeadersPublisher publisher) {
@@ -2344,7 +2345,8 @@ public:
         return task_queue_->runs(task_id, limit);
     }
 
-    /// Reads the resumable dependency scanner cursor so observers can distinguish an empty queue from unfinished admission.
+    /// Reads the resumable dependency scanner cursor so observers can distinguish an empty queue from unfinished
+    /// admission.
     /// @return Persistent backfill progress or a storage diagnostic when the dependency index is unavailable.
     [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
     runtime_dependency_backfill_progress() const {
@@ -2401,12 +2403,14 @@ public:
             return std::unexpected(function.error());
         if (!function->has_value())
             return std::optional<decompilation_index::FunctionArtifactEnvelope>{};
-        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function->value());
+        const auto fingerprint =
+            decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function->value());
         return dependency_index_->get_artifact(function_identity, fingerprint);
     }
 
     /// Reads terminal no-code identities so source publication can omit functions without a valid instruction.
-    /// @return Sorted identities whose current durable decompilation task recorded a no-code result, or a storage error.
+    /// @return Sorted identities whose current durable decompilation task recorded a no-code result, or a storage
+    /// error.
     [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
         if (!dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -2418,17 +2422,17 @@ public:
     /// @param function_identity Stable function ID selected from the current project snapshot.
     /// @param timeout Maximum caller wait; durable work remains queued if this observation times out.
     /// @param force_refresh Whether to enqueue a successor even when a same-fingerprint artifact already exists.
-    /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains available.
+    /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains
+    /// available.
     /// @param publish_generated_source Whether the task must also publish `.cpp` and `.h` files before completion.
-    /// @return Current native artifact, or an error describing queue, worker, output, timeout, cancellation, or revision failure.
-    [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
-    materialize_durable_artifact(std::string_view function_identity,
-                                 std::chrono::milliseconds timeout = std::chrono::minutes{10},
-                                 bool force_refresh = false,
-                                 std::stop_token cancellation = {},
-                                 bool publish_generated_source = false) {
+    /// @return Current native artifact, or an error describing queue, worker, output, timeout, cancellation, or
+    /// revision failure.
+    [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope> materialize_durable_artifact(
+        std::string_view function_identity, std::chrono::milliseconds timeout = std::chrono::minutes{10},
+        bool force_refresh = false, std::stop_token cancellation = {}, bool publish_generated_source = false) {
         if (function_identity.empty() || timeout <= std::chrono::milliseconds::zero())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Durable artifact materialization requires a function and positive timeout"));
         if (!task_queue_ || !dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -3662,7 +3666,8 @@ private:
     }
 
     /// Opens deferred workers only after every function in the current stable revision has been admitted.
-    /// @return Whether the backfill cursor is complete at the same revision that is still visible under the session lock.
+    /// @return Whether the backfill cursor is complete at the same revision that is still visible under the session
+    /// lock.
     [[nodiscard]] bool enable_decompilation_dispatch_after_backfill_if_ready() {
         if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
             return true;
@@ -6443,6 +6448,31 @@ private:
                                                 {}};
     }
 
+    /// Persists a user-authored comment without changing the symbol identity or its generated source layout.
+    /// @param command Typed comment assignment containing one stable symbol ID and replacement text.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return Completed command response or the lookup/commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::AssignSymbolComment& command,
+                   const core::contracts::CommandRequest& request) {
+        auto current = projection_->symbol_by_identity(command.symbol.value());
+        if (!current)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Cannot update the comment for an unknown symbol"));
+        current->comment = command.comment;
+        const auto draft =
+            core::events::symbol_state_changed(config_.id, *current, request.correlation, request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return core::contracts::CommandResponse{request.id,
+                                                core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{command.symbol.value()},
+                                                {},
+                                                committed->committed_revision,
+                                                {}};
+    }
+
     /// Persists a user-selected typed-data candidate without replacing other candidates at the same address.
     /// @param command Typed data definition requested by the user.
     /// @param request Correlation, command identity, and revision fence for the durable edit.
@@ -6757,7 +6787,8 @@ private:
     mutable std::mutex mutex_;
     /// Atomic decoder ownership for read-only requests that cannot wait on the session commit mutex.
     std::atomic<std::shared_ptr<sleigh_service::SleighService>> decoder_read_handle_;
-    /// Read-only primary-image handle revoked before project teardown so bounded listing pages never pin the session lock.
+    /// Read-only primary-image handle revoked before project teardown so bounded listing pages never pin the session
+    /// lock.
     std::atomic<std::shared_ptr<pe_service::PeImage>> image_read_handle_;
     /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
     std::condition_variable analysis_finished_;
@@ -6793,7 +6824,8 @@ private:
     std::size_t automatic_analysis_pending_payload_bytes_{};
     /// Highest project event sequence already considered by the trigger observer for at-least-once deduplication.
     std::uint64_t automatic_analysis_last_seen_sequence_{};
-    /// Latest matching trigger accepted by the mailbox, used to detect new work without retrying one failed wave forever.
+    /// Latest matching trigger accepted by the mailbox, used to detect new work without retrying one failed wave
+    /// forever.
     std::uint64_t automatic_analysis_last_trigger_sequence_{};
     /// Requests one full native refresh after the bounded pending mailbox cannot retain every causative event.
     bool automatic_analysis_full_refresh_required_{};

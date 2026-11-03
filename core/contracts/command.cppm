@@ -16,6 +16,7 @@ import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.reference;
 import recode.core.function_signature;
+import recode.core.symbol;
 import recode.core.variable;
 import recode.core.contracts.pe_loader;
 import recode.core.contracts.pcode_decoder;
@@ -94,6 +95,14 @@ struct AssignFunctionSignature {
     FunctionSignature signature;
 };
 
+/// Replaces the user-authored comment attached to one existing project symbol.
+struct AssignSymbolComment {
+    /// Stable project identity of the symbol whose comment is updated.
+    EntityId symbol;
+    /// New comment text; an empty value clears the comment.
+    std::string comment;
+};
+
 /// Requests a data object definition.
 struct DefineData {
     /// Data object or payload defined by the command.
@@ -144,7 +153,7 @@ struct CloseProject {};
 /// Enumerates every command accepted by the runtime dispatcher.
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
-                 IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature,
+                 IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature, AssignSymbolComment,
                  DefineData, AssignFunctionVariables, RemoveDataObject, CreateFunction, AddReference, SetFlowOverride,
                  SetInstructionOverride, CloseProject>;
 
@@ -192,6 +201,8 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "rename_function";
             else if constexpr (std::is_same_v<Command, AssignFunctionSignature>)
                 return "assign_function_signature";
+            else if constexpr (std::is_same_v<Command, AssignSymbolComment>)
+                return "assign_symbol_comment";
             else if constexpr (std::is_same_v<Command, DefineData>)
                 return "define_data";
             else if constexpr (std::is_same_v<Command, AssignFunctionVariables>)

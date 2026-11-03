@@ -40,6 +40,8 @@ struct Symbol {
     std::optional<EntityId> supersedes_symbol_id;
     /// Canonical data type associated with address-backed data symbols when the provider knows its layout.
     std::optional<DataTypeId> data_type;
+    /// User-authored comment attached to this symbol.
+    std::string comment;
 };
 
 } // namespace recode::core

@@ -558,6 +558,10 @@ struct ProjectModelSymbolTextSearchMatch final {
     std::string entity_id;
     /// Current display name stored in the SQLite symbol projection.
     std::string name;
+    /// Current namespace path stored in the SQLite symbol projection.
+    std::string namespace_name;
+    /// Optional user-authored comment stored with the symbol state.
+    std::string comment;
     /// Optional address used by global results and symbol navigation.
     std::optional<Address> address;
     /// Result category: `global`, `import`, or `export`.
@@ -1919,7 +1923,8 @@ public:
 
     /// Returns a bounded keyset page without counting or decoding candidates outside the requested chunk groups.
     /// @param start_address Optional inclusive address anchor for the first page; omitted starts at the traversal edge.
-    /// @param cursor Optional exclusive candidate cursor from the preceding page; mutually exclusive with start_address.
+    /// @param cursor Optional exclusive candidate cursor from the preceding page; mutually exclusive with
+    /// start_address.
     /// @param limit Maximum candidate count; must be from 1 through 512.
     /// @param direction Ascending or descending address/candidate traversal.
     /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
@@ -1997,12 +2002,13 @@ public:
         if (addresses.size() > maximum_listing_query_page_size)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Function containment batch exceeds the 512-address limit"));
-        return std::unexpected(Error::make(
-            DiagnosticCode::unsupported,
+        return std::unexpected(
+            Error::make(DiagnosticCode::unsupported,
             "This project query provider cannot resolve function ownership for a bounded address batch"));
     }
 
-    /// Returns one deterministic function selection at an entry address; paged enumeration preserves distinct candidates.
+    /// Returns one deterministic function selection at an entry address; paged enumeration preserves distinct
+    /// candidates.
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 

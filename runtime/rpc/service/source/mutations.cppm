@@ -488,6 +488,48 @@ public:
                 throw RpcError{-32001, "No project is open"};
             const auto requested_owner =
                 params.find("ownerTypeId") == nullptr ? std::string{} : params.at("ownerTypeId").string();
+            auto live_query = context.facade->query();
+            if (!live_query)
+                throw RpcError{-32001, "No project is open"};
+            auto symbol = live_query->symbol_by_identity(id);
+            if (symbol && symbol->address &&
+                (symbol->kind == core::SymbolKind::data || symbol->kind == core::SymbolKind::label)) {
+                auto assign_comment = [&](const core::Symbol& current, core::Revision expected_revision) {
+                    core::contracts::CommandRequest request{
+                        core::CommandId{"rpc-set-symbol-comment-" + id + "-" +
+                                        std::to_string(context.source_version())},
+                        core::ProjectId{context.project_id},
+                        core::CorrelationId{"rpc-set-symbol-comment-correlation-" + id},
+                        std::nullopt,
+                        expected_revision,
+                        core::contracts::AssignSymbolComment{current.id, comment}};
+                    return context.facade->execute(request);
+                };
+                auto current = std::move(symbol);
+                auto committed = assign_comment(*current, live_query->current_revision());
+                constexpr std::size_t maximum_revision_conflict_retries = 40U;
+                std::size_t revision_conflict_retries{};
+                while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
+                       committed.error().message.find("Project revision changed before commit") != std::string::npos) {
+                    ++revision_conflict_retries;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    live_query = context.facade->query();
+                    const auto pinned_query = live_query ? live_query->pinned_snapshot() : nullptr;
+                    if (!pinned_query)
+                        throw RpcError{-32001, "The project query is unavailable while retrying the global comment"};
+                    current = pinned_query->symbol_by_identity(id);
+                    if (!current)
+                        throw RpcError{-32001, "Global comment target disappeared during the update: " + id};
+                    committed = assign_comment(*current, pinned_query->current_revision());
+                }
+                if (!committed)
+                    throw RpcError{-32001, committed.error().message};
+                if (committed->status != core::contracts::CommandStatus::completed)
+                    throw RpcError{-32001, "Global symbol comment assignment did not complete"};
+                ++context.source_revision;
+                const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
+                return type_mutation_result(context, id, revision.value);
+            }
             for (auto type : context.facade->query()->data_types()) {
                 if (type.id == id && (requested_owner.empty() || requested_owner == type.id)) {
                     type.comment = comment;

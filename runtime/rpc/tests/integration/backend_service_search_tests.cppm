@@ -247,21 +247,25 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchStringsFilterUsesIndexedSqlite
 TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     // Analyzer bookmark IDs are included in the indexed search text, distinguishing these results from user markers.
-    const auto analyzer_bookmark_search = service().handle(
-        "search/global", object({{"query", "bookmark.analysis."}, {"filter", "bookmarks"},
-                                  {"requestId", "rpc-analysis-bookmark-search"}, {"limit", std::int64_t{30}}}));
+    const auto analyzer_bookmark_search =
+        service().handle("search/global", object({{"query", "bookmark.analysis."},
+                                                  {"filter", "bookmarks"},
+                                                  {"requestId", "rpc-analysis-bookmark-search"},
+                                                  {"limit", std::int64_t{30}}}));
     ASSERT_GT(analyzer_bookmark_search.at("totalCount").integer(), 0);
     ASSERT_FALSE(analyzer_bookmark_search.at("results").array().empty());
     EXPECT_TRUE(std::ranges::all_of(analyzer_bookmark_search.at("results").array(), [](const auto& result) {
-        return result.at("kind").string() == "bookmarks" &&
-               result.at("id").string().starts_with("bookmark.analysis.");
+        return result.at("kind").string() == "bookmarks" && result.at("id").string().starts_with("bookmark.analysis.");
     }));
     // The demangler emits a SymbolRecord independently of its FunctionSnapshot; both identities must be searchable.
-    const auto analyzer_symbol_search = service().handle(
-        "search/global", object({{"query", "add"}, {"filter", "functions"},
-                                  {"requestId", "rpc-analysis-symbol-search"}, {"limit", std::int64_t{30}}}));
+    const auto analyzer_symbol_search =
+        service().handle("search/global", object({{"query", "add"},
+                                                  {"filter", "functions"},
+                                                  {"requestId", "rpc-analysis-symbol-search"},
+                                                  {"limit", std::int64_t{30}}}));
     EXPECT_TRUE(std::ranges::any_of(analyzer_symbol_search.at("results").array(), [](const auto& result) {
-        return result.at("id").string().starts_with("symbol.legacy-analysis.") && result.at("name").string() == "add";
+        return result.at("id").string().starts_with("symbol.legacy-analysis.") &&
+               result.at("name").string() == "demangle_fixture::Calculator::add";
     })) << analyzer_symbol_search.stringify();
 
     const auto listing_entry = first_instruction_entry();
@@ -320,29 +324,58 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     ASSERT_NE(engine_state_member, global_layout.at("members").array().end());
     EXPECT_EQ(engine_state_member->at("displayName").string(), "engine_state");
 
+    static_cast<void>(service().handle(
+        "source/setComment",
+        object({{"symbolId", engine_state_result->at("id").string()}, {"comment", "Current engine state."}})));
+    const auto commented_global_search = service().handle(
+        "search/global",
+        object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "rpc-global-comment"}}));
+    const auto commented_global =
+        std::ranges::find_if(commented_global_search.at("results").array(), [&](const auto& result) {
+            return result.at("id").string() == engine_state_result->at("id").string();
+        });
+    ASSERT_NE(commented_global, commented_global_search.at("results").array().end());
+    EXPECT_EQ(commented_global->at("comment").string(), "Current engine state.");
+
     // Search a middle fragment from a fixture function so the test proves indexed substring matching.
     const auto internal_function_id = function_id_for_pdb_name("recursive_score");
-    const auto internal_function =
-        service().handle("function/get", object({{"functionId", internal_function_id}}));
+    const auto internal_function = service().handle("function/get", object({{"functionId", internal_function_id}}));
     const auto internal_function_name = internal_function.at("name").string();
     ASSERT_FALSE(internal_function_name.empty());
     const auto internal_query_offset = std::min<std::size_t>(2U, internal_function_name.size());
     const auto internal_query = internal_function_name.substr(
         internal_query_offset, std::min<std::size_t>(10U, internal_function_name.size() - internal_query_offset));
     telemetry::SpanCaptureScope captured_internal_search;
-    const auto internal_search = service().handle(
-        "search/global", object({{"query", internal_query}, {"filter", "functions"}, {"limit", std::int64_t{30}},
+    const auto internal_search = service().handle("search/global", object({{"query", internal_query},
+                                                                           {"filter", "functions"},
+                                                                           {"limit", std::int64_t{30}},
                                   {"requestId", "rpc-internal-substring"}}));
-    EXPECT_TRUE(std::ranges::any_of(internal_search.at("results").array(), [&](const auto& result) {
+    const auto internal_function_result =
+        std::ranges::find_if(internal_search.at("results").array(), [&](const auto& result) {
         return result.at("category").string() == "internal" && result.at("id").string() == internal_function_id;
-    })) << "Expected the current internal function name substring to match in SQLite; id=" << internal_function_id
+        });
+    ASSERT_NE(internal_function_result, internal_search.at("results").array().end())
+        << "Expected the current internal function name substring to match in SQLite; id=" << internal_function_id
          << ", name=" << internal_function_name << ", query=" << internal_query
          << ", internalCount=" << internal_search.at("categoryCounts").at("internal").integer();
-    const auto indexed_function_count_span = std::ranges::find(
-        captured_internal_search.spans(), "storage.sqlite_entity_query.function_text_search.count",
+    EXPECT_TRUE(internal_function_result->at("detail").string().starts_with("native function at 0x"));
+    static_cast<void>(decompiler_get_when_ready(service(), internal_function_id));
+    static_cast<void>(service().handle(
+        "source/setComment", object({{"symbolId", internal_function_id}, {"comment", "Recursive scoring."}})));
+    const auto commented_function_search = service().handle(
+        "search/global",
+        object({{"query", internal_function_name}, {"filter", "functions"}, {"requestId", "rpc-function-comment"}}));
+    const auto commented_function =
+        std::ranges::find_if(commented_function_search.at("results").array(),
+                             [&](const auto& result) { return result.at("id").string() == internal_function_id; });
+    ASSERT_NE(commented_function, commented_function_search.at("results").array().end());
+    EXPECT_EQ(commented_function->at("comment").string(), "Recursive scoring.");
+    const auto indexed_function_count_span =
+        std::ranges::find(captured_internal_search.spans(), "storage.sqlite_entity_query.function_text_search.count",
         &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(indexed_function_count_span, captured_internal_search.spans().end());
-    const auto search_strategy = std::ranges::find_if(indexed_function_count_span->attributes, [](const auto& attribute) {
+    const auto search_strategy =
+        std::ranges::find_if(indexed_function_count_span->attributes, [](const auto& attribute) {
         return attribute.key == "recode.search.function_search.strategy";
     });
     ASSERT_NE(search_strategy, indexed_function_count_span->attributes.end());

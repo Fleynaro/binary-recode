@@ -18,22 +18,22 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
 /// Validates the one-field tombstone format used to remove a current symbol.
 /// @param fields Decoded key-value payload from a SymbolRemoved event.
 /// @return True only for the required non-empty identity and no additional fields.
-[[nodiscard]] inline bool has_supported_symbol_removed_fields_v1(
-    const std::map<std::string, std::string>& fields) {
+[[nodiscard]] inline bool has_supported_symbol_removed_fields_v1(const std::map<std::string, std::string>& fields) {
     return fields.size() == 1U && fields.contains("id") && !fields.at("id").empty();
 }
 
-/// Validates the exact field set owned by the active SymbolStateChanged format.
+/// Validates the field set owned by the active SymbolStateChanged format. The trailing comment is optional so
+/// histories written before symbol comments were introduced continue to replay as empty-comment symbols.
 /// @param fields Decoded key-value payload fields from one symbol event.
 /// @return True only when every active field is present and no unsupported field was added.
 [[nodiscard]] inline bool has_supported_symbol_event_fields_v3(const std::map<std::string, std::string>& fields) {
     static constexpr std::array<std::string_view, 12> required_fields{
         "id", "address", "address_space", "external_identity", "name", "namespace",
         "kind", "primary", "source", "priority", "data_type", "supersedes"};
-    return fields.size() == required_fields.size() &&
-           std::ranges::all_of(required_fields, [&](std::string_view field) {
-               return fields.contains(std::string{field});
-           });
+    return (fields.size() == required_fields.size() ||
+            (fields.size() == required_fields.size() + 1U && fields.contains("comment"))) &&
+           std::ranges::all_of(required_fields,
+                               [&](std::string_view field) { return fields.contains(std::string{field}); });
 }
 
 /// Converts a symbol kind to its stable descriptive event token.
@@ -146,9 +146,8 @@ inline constexpr std::uint32_t symbol_removed_event_schema_version{event_schema_
                                      {"source", std::string{symbol_source_key(symbol.source)}},
                                      {"priority", std::to_string(symbol.source_priority)},
                                      {"data_type", symbol.data_type ? symbol.data_type->value() : ""},
-                                     {"supersedes", symbol.supersedes_symbol_id
-                                                          ? symbol.supersedes_symbol_id->value()
-                                                          : ""}})};
+                       {"comment", symbol.comment},
+                       {"supersedes", symbol.supersedes_symbol_id ? symbol.supersedes_symbol_id->value() : ""}})};
 }
 
 /// Creates a tombstone that removes one current symbol without erasing its history.

@@ -236,13 +236,14 @@ public:
         return begun;
     }
 
-    /// Rebuilds deferred listing ranks and search postings, then restores normal SQLite settings and releases cached pages.
+    /// Rebuilds deferred listing ranks and search postings, then restores normal SQLite settings and releases cached
+    /// pages.
     /// @return Success after the bulk indexes and settings are finalized, or the first SQLite error.
     [[nodiscard]] core::Result<void> finish_bulk_projection_build(bool restore_runtime_journal_mode = false) {
         std::scoped_lock writer_lock{writer_mutex_};
         if (!connection_)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::projection_failure, "SQLite projection store is not open"));
         return finish_bulk_projection_build_locked(restore_runtime_journal_mode);
     }
 
@@ -520,12 +521,13 @@ public:
             "source_service TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS memory_regions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, readable INTEGER NOT "
-            "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL, initialized INTEGER NOT NULL, headers INTEGER "
+            "NULL, writable INTEGER NOT NULL, executable INTEGER NOT NULL, initialized INTEGER NOT NULL, headers "
+            "INTEGER "
             "NOT NULL, file_backed INTEGER NOT NULL, artifact_range_state INTEGER NOT NULL, artifact_range_start TEXT "
             "NOT NULL, artifact_range_length TEXT NOT NULL, provenance TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS symbols(entity_id TEXT PRIMARY KEY, space TEXT, address INTEGER, name TEXT "
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
-            "global_search_text TEXT NOT NULL);"
+            "global_search_text TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '');"
             "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
             "CREATE TABLE IF NOT EXISTS listing_bookmarks(project_id TEXT NOT NULL,bookmark_id TEXT NOT NULL,"
             "entry_id TEXT NOT NULL,address_space TEXT NOT NULL,address TEXT NOT NULL,color TEXT NOT NULL,"
@@ -780,6 +782,24 @@ public:
                     span.fail(added.error(), "add_type_family_watermark");
                     return std::unexpected(added.error());
                 }
+            }
+        }
+        const auto symbol_columns = connection_->query_text_rows("PRAGMA table_info(symbols);");
+        if (!symbol_columns) {
+            static_cast<void>(connection_->execute("ROLLBACK;"));
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_symbol_schema");
+            span.fail(symbol_columns.error(), "inspect_symbol_schema");
+            return std::unexpected(symbol_columns.error());
+        }
+        const bool symbol_comment_column_exists = std::ranges::any_of(
+            *symbol_columns, [](const auto& row) { return row.size() > 1U && row[1] == "comment"; });
+        if (!symbol_comment_column_exists) {
+            if (const auto added =
+                    connection_->execute("ALTER TABLE symbols ADD COLUMN comment TEXT NOT NULL DEFAULT '';");
+                !added) {
+                static_cast<void>(connection_->execute("ROLLBACK;"));
+                span.fail(added.error(), "add_symbol_comment_column");
+                return std::unexpected(added.error());
             }
         }
         if (const auto committed = connection_->execute("COMMIT;"); !committed) {
@@ -6336,6 +6356,7 @@ private:
             std::string address;
             std::string name;
             std::string name_space;
+            std::string comment;
             std::string priority;
             std::string kind;
             std::string source;
@@ -6370,6 +6391,7 @@ private:
             row.address = field("address");
             row.name = field("name");
             row.name_space = field("namespace");
+            row.comment = field("comment");
             row.priority = field("priority");
             row.kind = field("kind");
             row.source = field("source");
@@ -6384,10 +6406,14 @@ private:
                 const auto [end, error] =
                     std::from_chars(row.address.data(), row.address.data() + row.address.size(), numeric_address);
                 if (error != std::errc{} || end != row.address.data() + row.address.size())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "Symbol address cannot be indexed for Global Search"));
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Symbol address cannot be indexed for Global Search"));
             }
-            row.global_search_text = row.id + " " + row.name;
+            row.global_search_text = row.id + " " + row.name + " " + row.name_space;
+            if (!row.name_space.empty())
+                row.global_search_text += " " + row.name_space + "::" + row.name;
+            if (!row.comment.empty())
+                row.global_search_text += " " + row.comment;
             if (!row.address.empty())
                 row.global_search_text += " " + row.address + " " + std::format("0x{:X}", numeric_address);
             const auto [found, inserted] = row_by_identity.emplace(row.id, rows.size());
@@ -6435,38 +6461,39 @@ private:
 
         std::vector<SqliteParameter> symbol_rows;
         std::vector<SqliteParameter> current_event_rows;
-        symbol_rows.reserve(rows.size() * 9U);
+        symbol_rows.reserve(rows.size() * 10U);
         current_event_rows.reserve(rows.size() * 6U);
         for (const auto& row : rows) {
             detail::append_sqlite_parameters(symbol_rows, SqliteTextView{row.id}, SqliteTextView{row.address_space},
                                      sqlite_integer_or_text(row.address), SqliteTextView{row.name},
                                      SqliteTextView{row.name_space}, sqlite_integer_or_text(row.priority),
                                      SqliteTextView{row.kind}, SqliteTextView{row.source},
-                                     SqliteTextView{row.global_search_text});
-            detail::append_sqlite_parameters(current_event_rows, SqliteTextView{project_->value()},
-                                     SqliteTextView{"symbol"}, SqliteTextView{row.id},
-                                     SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key},
-                                     SqliteTextView{row.created_key});
+                                             SqliteTextView{row.comment}, SqliteTextView{row.global_search_text});
+            detail::append_sqlite_parameters(
+                current_event_rows, SqliteTextView{project_->value()}, SqliteTextView{"symbol"}, SqliteTextView{row.id},
+                SqliteTextView{row.event_id}, SqliteTextView{row.sequence_key}, SqliteTextView{row.created_key});
         }
-        const auto symbol_rows_per_statement = std::max<std::size_t>(1U, std::min<std::size_t>(
-            4096U, variable_limit / 9U));
+        const auto symbol_rows_per_statement =
+            std::max<std::size_t>(1U, std::min<std::size_t>(4096U, variable_limit / 10U));
         for (std::size_t first{}; first < rows.size();) {
             const auto count = std::min(symbol_rows_per_statement, rows.size() - first);
             std::string sql{
-                "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
+                "INSERT INTO "
+                "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text) "
                 "VALUES "};
             sql.reserve(sql.size() + count * 24U + 230U);
             for (std::size_t index{}; index < count; ++index) {
                 if (index != 0U)
                     sql.push_back(',');
-                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?)");
+                sql.append("(?,?,NULLIF(?,''),?,?,?,?,?,?,?)");
             }
             sql.append(
-                " ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,name=excluded.name,"
+                " ON CONFLICT(entity_id) DO UPDATE SET "
+                "space=excluded.space,address=excluded.address,name=excluded.name,"
                 "namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,source=excluded.source,"
-                "global_search_text=excluded.global_search_text;");
+                "comment=excluded.comment,global_search_text=excluded.global_search_text;");
             const auto written = connection_->execute_cached(
-                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 9U, count * 9U));
+                sql, std::span<const SqliteParameter>{symbol_rows}.subspan(first * 10U, count * 10U));
             if (!written)
                 return std::unexpected(written.error());
             first += count;
@@ -7478,7 +7505,13 @@ private:
                 const auto address = field("address");
                 const auto name = field("name");
                 // The UI searches globals by the exact hexadecimal address spelling returned by address_string().
-                std::string global_search_text = entity_id + " " + name;
+                const auto name_space = field("namespace");
+                const auto comment = field("comment");
+                std::string global_search_text = entity_id + " " + name + " " + name_space;
+                if (!name_space.empty())
+                    global_search_text += " " + std::string{name_space} + "::" + name;
+                if (!comment.empty())
+                    global_search_text += " " + std::string{comment};
                 if (!address.empty()) {
                     std::uint64_t numeric_address{};
                     const auto [end, error] =
@@ -7496,13 +7529,15 @@ private:
                                                            sqlite_integer_or_text(field("priority")),
                                                            field("kind"),
                                                            field("source"),
+                                                          comment,
                                                            global_search_text};
                 entity_result = execute_entity(
-                    "INSERT INTO symbols(entity_id,space,address,name,namespace,priority,kind,source,global_search_text) "
-                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?) "
+                    "INSERT INTO "
+                    "symbols(entity_id,space,address,name,namespace,priority,kind,source,comment,global_search_text) "
+                    "VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?,?) "
                     "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                     "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority,kind=excluded.kind,"
-                    "source=excluded.source,global_search_text=excluded.global_search_text;",
+                    "source=excluded.source,comment=excluded.comment,global_search_text=excluded.global_search_text;",
                     values);
             }
             if (entity_result && !defer_symbol_projection)
@@ -8515,7 +8550,8 @@ public:
 
     /// Reads the projection's durable event-log head after confirming its event-history row agrees with the checkpoint.
     /// @param project Project identity whose current checkpoint and newest event-history row are compared.
-    /// @return The exact durable history head, an empty optional for a project with no checkpoint, or a corruption error.
+    /// @return The exact durable history head, an empty optional for a project with no checkpoint, or a corruption
+    /// error.
     [[nodiscard]] core::Result<std::optional<core::contracts::EventHistoryPosition>>
     event_history_head(const core::ProjectId& project) const override {
         telemetry::Span span{"storage.sqlite_event_log_index.history_head", telemetry::current_operation_id(),

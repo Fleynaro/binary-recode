@@ -166,7 +166,8 @@ class SoftwareModelProjection final : public core::contracts::IProjection, publi
 public:
     /// Constructs an empty projection for one project and binds its reference store when project persistence exists.
     /// @param project Project identity that scopes this operation.
-    /// @param reference_store Open SQLite projection store used for all reference reads; empty only for detached models.
+    /// @param reference_store Open SQLite projection store used for all reference reads; empty only for detached
+    /// models.
     /// @param object_store Project-local verified object store used to resolve authoritative listing chunk events.
     explicit SoftwareModelProjection(core::ProjectId project,
                                      std::shared_ptr<storage::SqliteProjectionStore> reference_store = {},
@@ -416,11 +417,11 @@ public:
 
     /// Rebuilds directly from ordered bounded batches without retaining or copying the complete event history.
     /// @param read_history Source that invokes its visitor with hydrated history batches in global-sequence order.
-    /// @param cancellation Stop request checked between events so an interrupted rebuild can be retried from durable batches.
+    /// @param cancellation Stop request checked between events so an interrupted rebuild can be retried from durable
+    /// batches.
     /// @return Success after every event is applied, or the first source or event-reducer diagnostic.
     /// @pre The caller serializes projection lifecycle changes; the projection mutex remains held for the full scan.
-    [[nodiscard]] core::Result<void> rebuild_stream(
-        const core::contracts::EventHistoryReader& read_history,
+    [[nodiscard]] core::Result<void> rebuild_stream(const core::contracts::EventHistoryReader& read_history,
         core::contracts::CancellationQuery cancellation = {}) override {
         telemetry::Span span{"projection.rebuild_stream", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
@@ -3241,8 +3242,8 @@ public:
     /// Returns references targeting one exact address through the reverse address index.
     /// @param address Destination address whose incoming references are requested.
     /// @return Owned rows in deterministic projection insertion order.
-    /// @note On storage failure this compatibility method logs the failure and returns an empty vector; prefer a checked
-    /// page query when the caller must distinguish a database failure from an empty reference set.
+    /// @note On storage failure this compatibility method logs the failure and returns an empty vector; prefer a
+    /// checked page query when the caller must distinguish a database failure from an empty reference set.
     [[nodiscard]] std::vector<core::Reference> references_to(core::Address address) const override {
         auto result = read_all_references(address, false);
         if (!result) {
@@ -6145,6 +6146,8 @@ public:
             symbol.id = core::EntityId{std::move(*id)};
             symbol.name = std::move(*name);
             symbol.namespace_name = fields.at("namespace");
+            if (const auto comment = fields.find("comment"); comment != fields.end())
+                symbol.comment = comment->second;
             if (!serialized_address->empty()) {
                 const auto offset = number("address");
                 if (!offset)
@@ -6200,7 +6203,8 @@ public:
     mutable std::shared_mutex mutex_;
     /// Project revision associated with this snapshot.
     core::Revision revision_;
-    /// Last event identity applied, sufficient to make the ordered reducer idempotent without retaining all history IDs.
+    /// Last event identity applied, sufficient to make the ordered reducer idempotent without retaining all history
+    /// IDs.
     std::optional<core::EventId> last_event_id_;
     /// True when a verified durable checkpoint is the authoritative read head and RAM rows were intentionally dropped.
     bool durable_checkpoint_only_{};
@@ -6232,7 +6236,8 @@ public:
     std::shared_ptr<storage_listing::SqliteListingQuery> pinned_listing_query_;
     /// Shared, revision-keyed semantic Listing-row cache retained across independent RPC query snapshots.
     std::shared_ptr<ListingViewRowsCache> listing_view_rows_cache_{std::make_shared<ListingViewRowsCache>()};
-    /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.
+    /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed
+    /// data.
     std::optional<core::Error> reference_query_error_;
     /// Snapshot creation failure retained so listing reads do not report mixed active publications.
     std::optional<core::Error> listing_query_error_;

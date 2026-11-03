@@ -1246,26 +1246,22 @@ public:
         };
         if (request.filter == "all") {
             add_page_group("functions", "NOT " + global_predicate);
-            add_page_group("globals", global_predicate +
-                                           " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
+            add_page_group("globals", global_predicate + " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
         } else if (request.filter == "functions") {
             add_page_group("import", "NOT " + global_predicate + " AND " + import_predicate);
             add_page_group("export", "NOT " + global_predicate + " AND NOT " + import_predicate);
         } else {
-            add_page_group("globals", global_predicate +
-                                           " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
+            add_page_group("globals", global_predicate + " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
         }
 
         for (const auto& [group, category_predicate] : page_groups) {
             const auto global_group = group == "globals";
-            auto values = use_trigram_index
-                              ? std::vector<std::string>{project_.value(), fts_pattern, exact_pattern}
+            auto values = use_trigram_index ? std::vector<std::string>{project_.value(), fts_pattern, exact_pattern}
                               : base_values();
-            std::string page_sql = "SELECT s.entity_id,s.name,s.space,CAST(s.address AS TEXT)," +
+            std::string page_sql = "SELECT s.entity_id,s.name,s.namespace,s.comment,s.space,CAST(s.address AS TEXT)," +
                                    category_expression + ",c.created_key" + from;
             if (use_trigram_index) {
-                page_sql += global_group
-                                ? "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\'"
+                page_sql += global_group ? "WHERE f.global_text LIKE ? AND s.global_search_text LIKE ? ESCAPE '\\'"
                                 : "WHERE f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'";
                 page_sql += eligible_predicate + " AND " + category_predicate;
             } else {
@@ -1294,23 +1290,24 @@ public:
                 return std::unexpected(error);
             }
             for (const auto& row : *rows) {
-                if (row.size() != 6U || row[0].empty() || row[4].empty() || row[5].empty()) {
+                if (row.size() != 8U || row[0].empty() || row[6].empty() || row[7].empty()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite symbol-search page contains an incomplete result row");
                     span.fail(error, "validate_symbol_text_search_row");
                     return std::unexpected(error);
                 }
                 std::uint64_t timestamp{};
-                const auto [end, parse_error] = std::from_chars(row[5].data(), row[5].data() + row[5].size(), timestamp);
-                if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                const auto [end, parse_error] =
+                    std::from_chars(row[7].data(), row[7].data() + row[7].size(), timestamp);
+                if (parse_error != std::errc{} || end != row[7].data() + row[7].size()) {
                     const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "SQLite symbol-search row has an invalid event timestamp");
                     span.fail(error, "parse_symbol_text_search_timestamp");
                     return std::unexpected(error);
                 }
                 std::optional<core::Address> address;
-                if (!row[3].empty()) {
-                    if (row[2].empty()) {
+                if (!row[5].empty()) {
+                    if (row[4].empty()) {
                         const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                              "SQLite symbol-search address has no address space");
                         span.fail(error, "validate_symbol_text_search_address");
@@ -1318,16 +1315,16 @@ public:
                     }
                     std::uint64_t offset{};
                     const auto [address_end, address_error] =
-                        std::from_chars(row[3].data(), row[3].data() + row[3].size(), offset);
-                    if (address_error != std::errc{} || address_end != row[3].data() + row[3].size()) {
+                        std::from_chars(row[5].data(), row[5].data() + row[5].size(), offset);
+                    if (address_error != std::errc{} || address_end != row[5].data() + row[5].size()) {
                         const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
                                                              "SQLite symbol-search row has an invalid address");
                         span.fail(error, "parse_symbol_text_search_address");
                         return std::unexpected(error);
                     }
-                    address.emplace(core::Address{core::AddressSpaceId{row[2]}, offset});
+                    address.emplace(core::Address{core::AddressSpaceId{row[4]}, offset});
                 }
-                result.rows.push_back({row[0], row[1], std::move(address), row[4], group, timestamp});
+                result.rows.push_back({row[0], row[1], row[2], row[3], std::move(address), row[6], group, timestamp});
             }
         }
 
@@ -3187,24 +3184,29 @@ public:
     /// @param after_provenance Exclusive first cursor component; empty starts at the prefix lower bound.
     /// @param after_entity_id Exclusive entity cursor within the provenance component.
     /// @param limit Maximum rows copied into the page.
-    /// @return Verified current snapshot events in `(provenance,entity_id)` order, or an argument/storage/history error.
+    /// @return Verified current snapshot events in `(provenance,entity_id)` order, or an argument/storage/history
+    /// error.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
-    data_objects_with_provenance_prefix_page(std::string_view provenance_prefix,
-                                             std::string_view after_provenance,
+    data_objects_with_provenance_prefix_page(std::string_view provenance_prefix, std::string_view after_provenance,
                                              std::string_view after_entity_id, std::size_t limit) const {
         const bool empty_cursor = after_provenance.empty() && after_entity_id.empty();
-        const bool valid_cursor = empty_cursor ||
-                                  (!after_provenance.empty() && after_provenance.starts_with(provenance_prefix) &&
-                                   !after_entity_id.empty());
+        const bool valid_cursor =
+            empty_cursor ||
+            (!after_provenance.empty() && after_provenance.starts_with(provenance_prefix) && !after_entity_id.empty());
         if (!connection_ || !event_store_ || provenance_prefix.empty() || provenance_prefix.size() > 4096U ||
             !valid_cursor || limit == 0U || limit > contracts::maximum_project_model_enumeration_page_size)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+            return std::unexpected(
+                core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Data-object provenance-prefix page is outside its supported bounds"));
         std::string upper_bound{provenance_prefix};
         upper_bound.push_back(static_cast<char>(0x7f));
-        const std::vector<std::string> parameters{
-            project_.value(), std::string{provenance_prefix}, upper_bound, std::string{after_provenance},
-            std::string{after_provenance}, std::string{after_entity_id}, std::to_string(limit)};
+        const std::vector<std::string> parameters{project_.value(),
+                                                  std::string{provenance_prefix},
+                                                  upper_bound,
+                                                  std::string{after_provenance},
+                                                  std::string{after_provenance},
+                                                  std::string{after_entity_id},
+                                                  std::to_string(limit)};
         const auto rows = connection_->query_text_rows_without_span(
             "SELECT current.event_id,d.entity_id FROM data_objects AS d "
             "INDEXED BY data_objects_by_provenance_entity "
@@ -3452,7 +3454,8 @@ public:
         return read_verified_events(*rows, "function", "FunctionStateChanged");
     }
 
-    /// Finds exact body-range candidates for one address before their authoritative bodies are checked by the model decoder.
+    /// Finds exact body-range candidates for one address before their authoritative bodies are checked by the model
+    /// decoder.
     /// @param address Address whose containing function is requested.
     /// @return At most 4,096 stable-identity-ordered candidate events, or a resource/integrity diagnostic.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>

@@ -507,17 +507,18 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         pdb_service.handle("search/global", object({{"query", "engine::Entity::update"},
                                                     {"filter", "functions"},
                                                     {"requestId", "pdb-only-function-name-address"}}));
-    // Search accepts the qualified PDB spelling while the result keeps the canonical basename for display.
+    // Search accepts and displays the complete namespace-qualified PDB spelling.
     const auto pdb_only_function_address =
         std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base));
     const auto pdb_only_function =
-        std::ranges::find_if(pdb_only_function_results.at("results").array(),
-                             [&](const auto& result) {
+        std::ranges::find_if(pdb_only_function_results.at("results").array(), [&](const auto& result) {
                                  return result.at("navigation").at("address").string() == pdb_only_function_address;
                              });
     ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
         << pdb_only_function_results.stringify();
-    EXPECT_EQ(pdb_only_function->at("name").string(), "update") << pdb_only_function->stringify();
+    EXPECT_EQ(pdb_only_function->at("name").string(), "engine::Entity::update") << pdb_only_function->stringify();
+    EXPECT_TRUE(pdb_only_function->at("detail").string().starts_with("native function at "))
+        << pdb_only_function->stringify();
 
     const auto pdb_only_global_results = pdb_service.handle(
         "search/global",

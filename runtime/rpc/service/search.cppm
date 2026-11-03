@@ -279,9 +279,13 @@ public:
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
         };
+        const auto display_qualified_name = [](std::string_view namespace_name, std::string_view name) {
+            return namespace_name.empty() ? std::string{name} : std::string{namespace_name} + "::" + std::string{name};
+        };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
-            const auto address = context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
+            const auto address =
+                context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
             return std::string{space} + "\n" + address;
         };
         std::set<std::string> indexed_global_locations;
@@ -349,22 +353,23 @@ public:
                     const auto simple_name = function.name.empty()
                                                  ? core::make_function_identifier(function.key.entry.offset)
                                                  : function.name;
-                    const auto name = function.namespace_name.empty()
-                                          ? simple_name
-                                          : function.namespace_name + "::" + simple_name;
+                    const auto name =
+                        function.namespace_name.empty() ? simple_name : function.namespace_name + "::" + simple_name;
                     // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
-                    add_result(object(
+                    const auto address_text = context_.address_string(function.key.entry);
+                    auto result = object(
                                    {{"id", function.key.entity.value()},
                                     {"kind", "functions"},
                                     {"entityKind", "functions"},
                                     {"category", "internal"},
                                     {"name", name},
-                                    {"detail", "native function"},
+                         {"detail", "native function at " + address_text},
                                     {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                                    {"navigation", object({{"kind", "listing"},
-                                                           {"imageId", context_.image_id},
-                                                           {"address", context_.address_string(function.key.entry)}})}}),
-                               {}, {}, false);
+                         {"navigation",
+                          object({{"kind", "listing"}, {"imageId", context_.image_id}, {"address", address_text}})}});
+                    if (function.signature && !function.signature->comment.empty())
+                        result.object()["comment"] = function.signature->comment;
+                    add_result(std::move(result), {}, {}, false);
                 }
             } else {
                 throw RpcError{-32001, "Global function search failed: " + selected.error().message};
@@ -398,33 +403,36 @@ public:
                     if (!indexed_global_locations.insert(key).second)
                         continue;
                     // SQL chooses a bounded recent page; address de-dup preserves one visible identity per global.
-                    add_result(object({{"id", match.entity_id},
+                    auto result = object(
+                        {{"id", match.entity_id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
-                                       {"dependencyEntityId", "global." + match.address->space.name() + "." +
-                                                                  address_text},
-                                       {"name", match.name},
+                         {"dependencyEntityId", "global." + match.address->space.name() + "." + address_text},
+                         {"name", display_qualified_name(match.namespace_name, match.name)},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", context_.image_id},
-                                                              {"address", address_text}})}}),
-                               {}, {}, false);
+                         {"navigation",
+                          object({{"kind", "listing"}, {"imageId", context_.image_id}, {"address", address_text}})}});
+                    if (!match.comment.empty())
+                        result.object()["comment"] = match.comment;
+                    add_result(std::move(result), {}, {}, false);
                     continue;
                 }
                 const auto address = match.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0U});
                 const bool imported = match.category == "import";
-                add_result(object({{"id", match.entity_id},
+                auto result = object({{"id", match.entity_id},
                                    {"kind", "functions"},
                                    {"entityKind", "functions"},
                                    {"category", match.category},
-                                   {"name", match.name},
+                                      {"name", display_qualified_name(match.namespace_name, match.name)},
                                    {"detail", imported ? "external symbol" : "exported symbol"},
                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
                                    {"navigation", object({{"kind", "listing"},
                                                           {"imageId", context_.image_id},
-                                                          {"address", context_.address_string(address)}})}}),
-                           {}, {}, false);
+                                                             {"address", context_.address_string(address)}})}});
+                if (!match.comment.empty())
+                    result.object()["comment"] = match.comment;
+                add_result(std::move(result), {}, {}, false);
             }
         } else if (filter == "all" || filter == "functions" || filter == "globals") {
             throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
@@ -473,20 +481,40 @@ public:
                                                                    static_cast<std::int64_t>(pending_globals.size())}});
                     }
 
+                    std::unordered_map<std::string, std::string> comments_by_identity;
+                    const auto selected_symbols = query_view->symbols_by_identity_checked(entity_ids);
+                    if (selected_symbols) {
+                        comments_by_identity.reserve(selected_symbols->size());
+                        for (const auto& symbol : *selected_symbols)
+                            if (!symbol.comment.empty())
+                                comments_by_identity.emplace(symbol.id.value(), symbol.comment);
+                    } else {
+                        telemetry::log(telemetry::Severity::warning, "search",
+                                       "Generated global comments could not be loaded as a bounded batch",
+                                       std::array{telemetry::Field{"recode.error.category",
+                                                                   std::string{"generated_global_comments"}},
+                                                  telemetry::Field{"recode.search.generated_global.batch_size",
+                                                                   static_cast<std::int64_t>(pending_globals.size())}});
+                    }
+
                     for (std::size_t index{}; index < pending_globals.size(); ++index) {
                         const auto& global = *pending_globals[index];
-                        const auto address_text = context_.address_string(
-                            core::Address{core::AddressSpaceId{global.space}, global.address});
-                        add_result(object({{"id", global.id},
+                        const auto address_text =
+                            context_.address_string(core::Address{core::AddressSpaceId{global.space}, global.address});
+                        auto result = object({{"id", global.id},
                                            {"kind", "globals"},
                                            {"entityKind", "globals"},
                                            {"dependencyEntityId", "global." + global.space + "." + address_text},
-                                           {"name", global.name},
+                                              {"name", display_qualified_name(global.namespace_name, global.name)},
                                            {"detail", "global variable at " + address_text},
                                            {"lastModified", static_cast<std::int64_t>(timestamps[index])},
                                            {"navigation", object({{"kind", "listing"},
                                                                   {"imageId", context_.image_id},
-                                                                  {"address", address_text}})}}), {}, {}, false);
+                                                                     {"address", address_text}})}});
+                        if (const auto comment = comments_by_identity.find(global.id);
+                            comment != comments_by_identity.end())
+                            result.object()["comment"] = comment->second;
+                        add_result(std::move(result), {}, {}, false);
                     }
                     pending_globals.clear();
                 };
@@ -707,29 +735,32 @@ public:
                         const auto field = std::ranges::find(type.fields, match.entity_id, &core::DataTypeField::id);
                         if (field == type.fields.end())
                             throw RpcError{-32001, "Indexed type search returned a missing field descriptor"};
-                        const auto detail = type.name + "." + field->name + " : " + field_type_name(field->type_id);
-                        add_result(object({{"id", field->id},
+                        const auto parent_name = display_qualified_name(type.namespace_name, type.name);
+                        const auto detail = parent_name + "." + field->name + " : " + field_type_name(field->type_id);
+                        auto result = object({{"id", field->id},
                                            {"kind", "fields"},
                                            {"entityKind", "fields"},
                                            {"category", "field"},
                                            {"name", field->name},
                                            {"detail", detail},
-                                           {"comment", field->comment.empty() ? "No comment" : field->comment},
-                                           {"parentName", type.name},
-                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
-                                   relative_path, "field", false);
+                                              {"parentName", parent_name},
+                                              {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}});
+                        if (!field->comment.empty())
+                            result.object()["comment"] = field->comment;
+                        add_result(std::move(result), relative_path, "field", false);
                     } else {
                         const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
                                             std::to_string(type.fields.size()) + " fields";
-                        add_result(object({{"id", type.id},
+                        auto result = object({{"id", type.id},
                                            {"kind", "types"},
                                            {"entityKind", "types"},
                                            {"category", std::string{type_category(type.kind)}},
-                                           {"name", type.name},
+                                              {"name", display_qualified_name(type.namespace_name, type.name)},
                                            {"detail", detail},
-                                           {"comment", type.comment.empty() ? "No comment" : type.comment},
-                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
-                                   relative_path, "type", false);
+                                              {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}});
+                        if (!type.comment.empty())
+                            result.object()["comment"] = type.comment;
+                        add_result(std::move(result), relative_path, "type", false);
                     }
                 }
             } else {
