@@ -1089,20 +1089,7 @@ public:
                        std::tuple{std::string_view{right->space}, right->address, effective_name(right)};
             });
         }
-        const auto open_global_namespace = [](std::string_view name_space) {
-            std::string result;
-            std::size_t begin{};
-            while (begin < name_space.size()) {
-                const auto separator = name_space.find("::", begin);
-                const auto end = separator == std::string_view::npos ? name_space.size() : separator;
-                result += "namespace " + std::string{name_space.substr(begin, end - begin)} + " {\n";
-                if (separator == std::string_view::npos)
-                    break;
-                begin = separator + 2U;
-            }
-            return result;
-        };
-        const auto close_global_namespace = [](std::string_view name_space) {
+        const auto global_namespace_components = [](std::string_view name_space) {
             std::vector<std::string_view> components;
             std::size_t begin{};
             while (begin < name_space.size()) {
@@ -1113,12 +1100,28 @@ public:
                     break;
                 begin = separator + 2U;
             }
+            return components;
+        };
+        const auto transition_global_namespace = [](std::vector<std::string>& open_components,
+                                                    const std::vector<std::string_view>& requested_components) {
+            std::size_t common_prefix{};
+            while (common_prefix < open_components.size() && common_prefix < requested_components.size() &&
+                   open_components[common_prefix] == requested_components[common_prefix])
+                ++common_prefix;
             std::string result;
-            for (auto component = components.rbegin(); component != components.rend(); ++component)
-                result += "} // namespace " + std::string{*component} + "\n";
+            while (open_components.size() > common_prefix) {
+                result += "} // namespace " + open_components.back() + "\n";
+                open_components.pop_back();
+            }
+            while (open_components.size() < requested_components.size()) {
+                const auto component = requested_components[open_components.size()];
+                result += "namespace " + std::string{component} + " {\n";
+                open_components.emplace_back(component);
+            }
             return result;
         };
         std::string grouped_namespace;
+        std::vector<std::string> open_namespace_components;
         for (const auto* symbol : ordered_symbols) {
             const auto& name = effective_name(symbol);
             const auto qualified_name =
@@ -1131,11 +1134,9 @@ public:
                                           ? qualified_name
                                           : qualified_name.substr(namespace_separator + 2U);
             if (emitted_namespace != grouped_namespace) {
-                if (!grouped_namespace.empty())
-                    result += close_global_namespace(grouped_namespace);
+                const auto requested_components = global_namespace_components(emitted_namespace);
+                result += transition_global_namespace(open_namespace_components, requested_components);
                 grouped_namespace = emitted_namespace;
-                if (!grouped_namespace.empty())
-                    result += open_global_namespace(grouped_namespace);
             }
             result += "// <recode-global id=\"" + symbol->id + "\">\n";
             result += "extern ";
@@ -1157,8 +1158,7 @@ public:
             result += ";\n";
             result += "// </recode-global>\n\n";
         }
-        if (!grouped_namespace.empty())
-            result += close_global_namespace(grouped_namespace);
+        result += transition_global_namespace(open_namespace_components, {});
         return result;
     }
 

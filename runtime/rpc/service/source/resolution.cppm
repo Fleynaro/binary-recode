@@ -160,9 +160,14 @@ public:
             selected_global_id = selected_global->string();
         }
         bool known_document = false;
-        if (GeneratedSourceRepository::is_global_header_path(normalized_path, context_.project_root)) {
+        const bool selected_global_header =
+            !selected_global_id.empty() && std::filesystem::path{normalized_path}.extension() == ".h";
+        if (GeneratedSourceRepository::is_global_source_path(normalized_path, context_.project_root) ||
+            selected_global_header) {
             known_document = true;
             // A nearby generated marker limits the map to one declaration instead of rebuilding every global range.
+            // The selected-identity path also supports custom mixed headers; source/map validates that the global's
+            // indexed file owner matches this exact .h path before returning a declaration range.
             JsonValue::Object source_map_params{{"documentPath", path}};
             if (!selected_global_id.empty()) {
                 source_map_params.emplace("globalId", selected_global_id);

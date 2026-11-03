@@ -1366,6 +1366,37 @@ TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAn
     EXPECT_LT(automatic.find("global id=\"global.beta\""), automatic.find("global id=\"global.zeta\""));
     EXPECT_NE(automatic.find("namespace other_ns {"), std::string::npos);
 
+    std::map<std::string, source::GeneratedGlobalSymbol> nested_symbols;
+    nested_symbols.emplace("global.entity", source::GeneratedGlobalSymbol{"global.entity", "entity_vftable",
+                                                                            integer.id, "ram", 0x4000U, 4U,
+                                                                            "engine::Entity"});
+    nested_symbols.emplace("global.ped", source::GeneratedGlobalSymbol{"global.ped", "ped_vftable", integer.id,
+                                                                        "ram", 0x5000U, 4U, "engine::Ped"});
+    nested_symbols.emplace("global.vehicle", source::GeneratedGlobalSymbol{"global.vehicle", "vehicle_vftable",
+                                                                             integer.id, "ram", 0x6000U, 4U,
+                                                                             "engine::Vehicle"});
+    auto nested_layout = layout;
+    nested_layout.members = {
+        {core::GeneratedSourceEntityKind::global, "global.entity", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global.ped", core::GeneratedSourceEntityRole::declaration},
+        {core::GeneratedSourceEntityKind::global, "global.vehicle", core::GeneratedSourceEntityRole::declaration},
+    };
+    const auto nested = source::GeneratedSourceTextBuilder::render_global_file(
+        nested_symbols, context, {}, {}, {}, &nested_layout);
+    const auto count_text = [](std::string_view text, std::string_view needle) {
+        std::size_t count{};
+        for (auto offset = text.find(needle); offset != std::string_view::npos;
+             offset = text.find(needle, offset + needle.size()))
+            ++count;
+        return count;
+    };
+    EXPECT_EQ(count_text(nested, "namespace engine {"), 1U) << nested;
+    EXPECT_EQ(count_text(nested, "} // namespace engine"), 1U) << nested;
+    EXPECT_EQ(count_text(nested, "namespace Entity {"), 1U) << nested;
+    EXPECT_EQ(count_text(nested, "namespace Ped {"), 1U) << nested;
+    EXPECT_EQ(count_text(nested, "namespace Vehicle {"), 1U) << nested;
+    EXPECT_EQ(nested.find("} // namespace engine\nnamespace engine {"), std::string::npos) << nested;
+
     layout.group_by_namespace = false;
     const auto adjacent_grouped = source::GeneratedSourceTextBuilder::render_global_file(
         symbols, context, {}, {}, {}, &layout);

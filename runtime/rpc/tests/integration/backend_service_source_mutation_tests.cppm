@@ -1089,7 +1089,28 @@ TEST_F(BackendServiceIntegrationTest, GlobalLocationMoveRegeneratesDependentImpl
     ASSERT_TRUE(new_global_input) << new_global_file.string();
     const std::string new_global_text{std::istreambuf_iterator<char>{new_global_input},
                                       std::istreambuf_iterator<char>{}};
-    EXPECT_NE(new_global_text.find("// <recode-global id=\"" + global_id + "\">"), std::string::npos);
+    const auto global_marker = "// <recode-global id=\"" + global_id + "\">";
+    const auto marker_position = new_global_text.find(global_marker);
+    EXPECT_NE(marker_position, std::string::npos);
+    const auto declaration_start = new_global_text.find('\n', marker_position);
+    ASSERT_NE(declaration_start, std::string::npos);
+    const auto declaration_end = new_global_text.find('\n', declaration_start + 1U);
+    ASSERT_NE(declaration_end, std::string::npos);
+    const auto declaration_text = new_global_text.substr(declaration_start + 1U,
+                                                         declaration_end - declaration_start - 1U);
+    const auto global_name_position = declaration_text.find(global_before.at("name").string());
+    ASSERT_NE(global_name_position, std::string::npos) << declaration_text;
+    const auto moved_global_line = static_cast<std::int64_t>(
+        std::ranges::count(new_global_text.begin(), new_global_text.begin() + declaration_start + 1U, '\n'));
+    const auto resolved_moved_global = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", new_global_file.string()}, {"line", moved_global_line},
+                {"character", static_cast<std::int64_t>(global_name_position)}, {"globalId", global_id},
+                {"globalDeclarationText", declaration_text}}));
+    ASSERT_FALSE(resolved_moved_global.is_null());
+    EXPECT_EQ(resolved_moved_global.at("entityId").string(), global_id);
+    EXPECT_EQ(resolved_moved_global.at("entityType").string(), "global");
+    EXPECT_EQ(resolved_moved_global.at("editTarget").string(), "name");
     new_global_input.close();
     std::ifstream old_global_input{old_global_file, std::ios::binary};
     ASSERT_TRUE(old_global_input) << old_global_file.string();

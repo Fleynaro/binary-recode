@@ -212,7 +212,8 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   repository access under its request/state locks.
 - [`text_builder.cppm`](text_builder.cppm) re-exports the implementation in
   [`services/source_materialization/src/text_builder.cppm`](../../../../services/source_materialization/src/text_builder.cppm), which owns deterministic type-header and
-  global-header C++ text generation. Its context borrows canonical type-file
+  global-header C++ text generation. Adjacent nested global namespaces retain
+  their common open parent scopes. Its context borrows canonical type-file
   bindings and type-resolution/rendering callbacks for one synchronous call;
   the builder owns no project, cache, or filesystem state.
 - [`function_artifact_builder.cppm`](function_artifact_builder.cppm) converts
