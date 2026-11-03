@@ -1201,6 +1201,12 @@ protected:
     virtual Datatype* findById(const string& n, uint8 id, int4 sz); ///< Search by \e name and/or \e id
 public:
     TypeFactory(Architecture* g); ///< Construct a factory
+    /// Creates a named provider function datatype that can be re-resolved during portable graph import.
+    TypeCode* getProviderFunctionType(const string& name) {
+        return getTypeCode(name);
+    }
+    /// Creates a named provider function datatype that can be re-resolved during portable graph import.
+    TypeCode* getProviderFunctionType(const string& name, const PrototypePieces& proto, bool noReturn = false);
     /// Create a provider-defined Unicode character type with the native UTF flags.
     TypeUnicode* getProviderUnicode(const string& nm, int4 sz, type_metatype m) {
         return getTypeUnicode(nm, sz, m);

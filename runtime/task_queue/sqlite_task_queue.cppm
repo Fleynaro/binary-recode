@@ -1564,6 +1564,34 @@ public:
         return counts;
     }
 
+    /// Finds the oldest currently running function-task run for a coordinator's stable artifact-source watermark.
+    /// The query is bounded by the active decompilation worker set through the queue/status index.
+    /// @param excluded_task_id Optional task row omitted from the active-function set; zero excludes none.
+    /// @return Smallest active function-task run ID, or zero when no function task is currently running.
+    [[nodiscard]] core::Result<std::int64_t>
+    minimum_running_function_run_id(std::int64_t excluded_task_id = 0) const {
+        if (excluded_task_id < 0)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Running-function watermark exclusion cannot be negative"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT COALESCE(MIN(active_run_id),0) FROM runtime_tasks "
+            "WHERE queue_name=? AND task_kind='decompile_function' AND status='running' AND task_id<>?;",
+            std::array<std::string, 2>{"decompilation", std::to_string(excluded_task_id)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Running-function watermark query returned an invalid row"));
+        const auto run_id = task_queue_detail::parse_u64(rows->front().front(), "minimum running function run ID");
+        if (!run_id)
+            return std::unexpected(run_id.error());
+        if (*run_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Running-function watermark exceeds the supported run-ID range"));
+        return static_cast<std::int64_t>(*run_id);
+    }
+
     /// Counts only children from one identity-keyset page, keeping coordinator synchronization bounded.
     [[nodiscard]] core::Result<TaskChildCounts> child_counts(std::int64_t parent_task_id,
                                                               std::string_view after_function_identity,

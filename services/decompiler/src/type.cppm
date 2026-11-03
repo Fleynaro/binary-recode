@@ -4278,6 +4278,25 @@ TypeCode* TypeFactory::getTypeCode(const PrototypePieces& proto) {
     return (TypeCode*)findAdd(tc);
 }
 
+/// Creates a named function datatype while retaining its prototype as a stable provider lookup identity.
+/// @param nm Stable provider name used to re-resolve this signature when importing a portable High-Pcode graph.
+/// @param proto Names, return type, calling convention, and ordered parameter types for the function type.
+/// @param noReturn Whether calls through this type are known not to return.
+/// @return The named function datatype owned by this factory.
+TypeCode* TypeFactory::getProviderFunctionType(const string& nm, const PrototypePieces& proto, bool noReturn) {
+    if (nm.empty())
+        return getTypeCode(proto);
+    TypeCode tc;
+    tc.setPrototype(this, proto, getTypeVoid());
+    if (noReturn && tc.proto != (FuncProto*)0)
+        tc.proto->setNoReturn(true);
+    tc.name = nm;
+    tc.displayName = nm;
+    tc.id = Datatype::hashName(nm);
+    tc.markComplete();
+    return (TypeCode*)findAdd(tc);
+}
+
 /// Find/create a pointer data-type that points at a known offset relative to a containing data-type.
 /// The resulting data-type is unnamed and ephemeral.
 /// \param parentPtr is a model pointer data-type, pointing to the containing data-type

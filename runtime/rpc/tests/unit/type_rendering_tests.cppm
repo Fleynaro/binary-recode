@@ -23,10 +23,10 @@ namespace {
 /// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
 TEST(RuntimeRpcTypeRendering, ParsesNestedSourcePrototypeParameters) {
     const auto parsed = source::TypeRendering::parse_source_parameters(
-        "int8 param_1, float4 param_2, undefined1 (*param_3) [16], uint64 param_4");
+        "int8 param_1, float4 param_2, undefined1 (*param_3) [16], uint64 param_4, int8 *param_5");
 
     ASSERT_TRUE(parsed.has_value());
-    ASSERT_EQ(parsed->size(), 4U);
+    ASSERT_EQ(parsed->size(), 5U);
     EXPECT_EQ((*parsed)[0].name, "param_1");
     EXPECT_EQ((*parsed)[0].type_spelling, "int8");
     EXPECT_EQ((*parsed)[1].name, "param_2");
@@ -35,6 +35,8 @@ TEST(RuntimeRpcTypeRendering, ParsesNestedSourcePrototypeParameters) {
     EXPECT_EQ((*parsed)[2].type_spelling, "undefined1 (*) [16]");
     EXPECT_EQ((*parsed)[3].name, "param_4");
     EXPECT_EQ((*parsed)[3].type_spelling, "uint64");
+    EXPECT_EQ((*parsed)[4].name, "param_5");
+    EXPECT_EQ((*parsed)[4].type_spelling, "int8 *");
 }
 
 /// Verifies empty and void declarations remain empty while malformed nesting is rejected.
@@ -48,6 +50,58 @@ TEST(RuntimeRpcTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMa
     EXPECT_TRUE(void_parameter->empty());
 
     EXPECT_FALSE(source::TypeRendering::parse_source_parameters("int8 param_1, float4 (*param_2 [16]"));
+}
+
+/// Verifies canonical IDs emitted verbatim by native artifacts use one exact identity lookup, not a name lookup.
+TEST(RuntimeRpcTypeRendering, ResolvesCanonicalTypeIdentityTokensFromSource) {
+    constexpr std::string_view canonical_id = "type.pdb.primitive.void_pointer";
+    std::size_t lookups{};
+    const auto resolve_identity = [&lookups](std::string_view identity) -> std::optional<core::DataTypeId> {
+        ++lookups;
+        if (identity == "type.pdb.primitive.void_pointer")
+            return core::DataTypeId{std::string{identity}};
+        return std::nullopt;
+    };
+
+    EXPECT_EQ(source::TypeRendering::canonical_type_identity_from_source(canonical_id, resolve_identity),
+              core::DataTypeId{std::string{canonical_id}});
+    EXPECT_FALSE(source::TypeRendering::canonical_type_identity_from_source("void_pointer", resolve_identity));
+    EXPECT_FALSE(source::TypeRendering::canonical_type_identity_from_source("type.missing", resolve_identity));
+    EXPECT_EQ(lookups, 2U) << "Ordinary type names should continue through the indexed name resolver";
+
+    const auto alias = source::TypeRendering::project_source_type_alias(canonical_id);
+    ASSERT_TRUE(alias.has_value());
+    EXPECT_EQ(alias->name_space, "winnt.h");
+    EXPECT_EQ(alias->name, "PVOID");
+    EXPECT_FALSE(source::TypeRendering::project_source_type_alias("type.pdb.primitive.unknown").has_value());
+}
+
+/// Verifies native C primitive aliases map to stable project types used by recovered prototypes.
+TEST(RuntimeRpcTypeRendering, ResolvesNativePrimitiveAliasesForRecoveredPrototypes) {
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("void"), core::DataTypeId{"type.void"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("void_t"), core::DataTypeId{"type.void"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("char"), core::DataTypeId{"type.int1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("signed char"),
+              core::DataTypeId{"type.int1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("unsigned char"),
+              core::DataTypeId{"type.uint1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("int1"), core::DataTypeId{"type.int1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("int2"), core::DataTypeId{"type.int2"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("int4"), core::DataTypeId{"type.int4"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("int8"), core::DataTypeId{"type.int8"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint1"), core::DataTypeId{"type.uint1"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint2"), core::DataTypeId{"type.uint2"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint4"), core::DataTypeId{"type.uint4"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("uint8"), core::DataTypeId{"type.uint8"});
+    EXPECT_EQ(source::TypeRendering::builtin_type_identity_from_source("undefined8"),
+              core::DataTypeId{"type.undefined8"});
+    EXPECT_FALSE(source::TypeRendering::builtin_type_identity_from_source("void_t*"));
+    EXPECT_FALSE(source::TypeRendering::builtin_type_identity_from_source("int16"));
+
+    const auto void_pointer_alias = source::TypeRendering::project_source_type_alias("void_t*");
+    ASSERT_TRUE(void_pointer_alias);
+    EXPECT_EQ(void_pointer_alias->name_space, "winnt.h");
+    EXPECT_EQ(void_pointer_alias->name, "PVOID");
 }
 
 /// Verifies pure type rendering preserves pointer/array binding and frontend kind aliases with cyclic-safe lookup.

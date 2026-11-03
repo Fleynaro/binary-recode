@@ -278,6 +278,61 @@ TEST(RuntimeRpcGeneratedSourceRepository, PublishesArtifactsTransientlyWhenInter
     EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
 }
 
+/// Verifies an artifact larger than the retained-cache cap can publish through the separately bounded transient pool.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesOversizedArtifactsTransientlyWithinItsDedicatedLimit) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 2U * 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 256U * 1024U;
+    const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
+    const auto transient_generated_category =
+        static_cast<std::size_t>(storage::CacheCategory::transient_generated_artifacts);
+    limits.category_limits[generated_category].resident_bytes = 256U * 1024U;
+    limits.category_limits[transient_generated_category].resident_bytes = 768U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+
+    source::GeneratedArtifactHandle artifact;
+    EXPECT_NO_THROW(artifact = repository.get_or_create_artifact("FUN_OVERSIZED:1", [] {
+        source::GeneratedFunctionArtifact value;
+        value.source.assign(400U * 1024U, 'x');
+        return value;
+    }));
+    ASSERT_TRUE(artifact);
+    EXPECT_FALSE(repository.contains_artifact("FUN_OVERSIZED:1"))
+        << "An artifact beyond the retained-category cap must not enter the source LRU";
+    EXPECT_EQ(manager->snapshot().by_category[generated_category].resident_bytes, 0U);
+    EXPECT_EQ(manager->snapshot().by_category[transient_generated_category].resident_bytes,
+              artifact->source.capacity() + artifact->high_pcode.capacity() + sizeof(*artifact) + 512U);
+
+    artifact.reset();
+    EXPECT_EQ(manager->snapshot().by_category[transient_generated_category].resident_bytes, 0U);
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
+}
+
+/// Verifies a single artifact above both retained and transient category caps is rejected without an unaccounted lease.
+TEST(RuntimeRpcGeneratedSourceRepository, RejectsArtifactsAboveTransientCategoryLimit) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 2U * 1024U * 1024U;
+    limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
+    const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
+    const auto transient_generated_category =
+        static_cast<std::size_t>(storage::CacheCategory::transient_generated_artifacts);
+    limits.category_limits[generated_category].resident_bytes = 256U * 1024U;
+    limits.category_limits[transient_generated_category].resident_bytes = 768U * 1024U;
+    auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
+    source::GeneratedSourceRepository repository{manager};
+
+    EXPECT_THROW(static_cast<void>(repository.get_or_create_artifact("FUN_TOO_LARGE:1", [] {
+                     source::GeneratedFunctionArtifact value;
+                     value.source.assign(900U * 1024U, 'x');
+                     return value;
+                 })),
+                 std::exception);
+    EXPECT_EQ(manager->snapshot().total.resident_bytes, 0U);
+}
+
 /// Verifies global-symbol handles keep derived map storage charged after the repository clears its current view.
 TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderReleasesTheSnapshot) {
     storage::CacheBudgetLimits limits;

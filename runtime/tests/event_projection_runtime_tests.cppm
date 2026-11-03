@@ -140,6 +140,26 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionProvidesAddressOrderedEntityInde
     EXPECT_TRUE(std::ranges::any_of(*function_plan, [](const auto& row) {
         return !row.empty() && row.back().find("function_current_by_entry") != std::string::npos;
     }));
+    const std::vector<std::string> function_prototype_parameters{
+        "address-ordered-entity-indexes-project", "ram", "00000000000000004096", "00000000000000008192",
+        "address-ordered-entity-indexes-project", "ram", "00000000000000004096", "00000000000000008192"};
+    const auto function_prototype_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT selected.event_id,selected.entity_id FROM function_current_by_entry AS selected "
+        "JOIN (SELECT entry_key,MIN(entity_id) AS entity_id FROM function_current_by_entry WHERE project_id=? "
+        "AND space=? AND entry_key IN (?,?) GROUP BY entry_key) AS first_candidate ON "
+        "first_candidate.entry_key=selected.entry_key AND first_candidate.entity_id=selected.entity_id "
+        "WHERE selected.project_id=? AND selected.space=? AND selected.entry_key IN (?,?) "
+        "ORDER BY selected.entry_key;",
+        function_prototype_parameters);
+    ASSERT_TRUE(function_prototype_plan);
+    ASSERT_FALSE(function_prototype_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*function_prototype_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("SEARCH selected USING") != std::string::npos &&
+               row.back().find("entry_key=?") != std::string::npos;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(*function_prototype_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("SCAN selected") != std::string::npos;
+    }));
     const std::vector<std::string> function_rank_parameters{
         "ram", "4096", "8192"};
     const auto function_rank_plan = (*connection)->query_text_rows(
@@ -2570,11 +2590,23 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
             "'functions_by_name','functions_by_space_entry','symbols_by_classification',"
             "'symbols_by_name_namespace','symbols_by_scope_address','symbols_by_address','regions_by_address',"
             "'data_objects_by_range','data_objects_by_string_identity','data_type_files_by_path',"
-            "'data_type_search_by_category');");
+                "'data_type_search_by_category','data_type_search_by_unqualified_name');");
     };
     auto secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
-    EXPECT_EQ(*secondary_index_count, 18U);
+    EXPECT_EQ(*secondary_index_count, 19U);
+    const auto unqualified_type_name_plan = (*connection)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT d.event_id,d.type_id FROM data_type_search_documents d "
+        "INDEXED BY data_type_search_by_unqualified_name JOIN current_entity_events current "
+        "ON current.project_id=d.project_id AND current.aggregate_kind='type' "
+        "AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+        "WHERE d.project_id=? AND d.category<>'field' AND d.name=? "
+        "GROUP BY d.type_id ORDER BY d.type_id LIMIT 2;",
+        std::array<std::string, 2>{project.value(), "CNetShopTransactionBase"});
+    ASSERT_TRUE(unqualified_type_name_plan);
+    EXPECT_TRUE(std::ranges::any_of(*unqualified_type_name_plan, [](const auto& row) {
+        return row.size() > 3U && row[3].find("data_type_search_by_unqualified_name") != std::string::npos;
+    }));
     connection->reset();
     const auto bulk_started = projection_store.begin_bulk_projection_build();
     ASSERT_TRUE(bulk_started) << bulk_started.error().message;
@@ -2623,7 +2655,7 @@ TEST(RuntimeInfrastructureTest, SqliteBulkProjectionRebuildsCurrentSymbolSearchO
     EXPECT_EQ(*restored_rank_insert_trigger_count, 2U);
     secondary_index_count = deferred_index_count();
     ASSERT_TRUE(secondary_index_count);
-    EXPECT_EQ(*secondary_index_count, 18U);
+    EXPECT_EQ(*secondary_index_count, 19U);
     const std::vector<std::string> reference_owner_query_values{
         "project-migrator.ghidra-gzf.references", "sample-project-scope", "active-set"};
     const auto reference_owner_query_plan = (*connection)->query_text_rows(
@@ -3455,6 +3487,9 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
                                      core::Address{core::AddressSpaceId{"ram"}, 0x7200U}};
     function.name = "indexed_function";
     function.namespace_name = "runtime";
+    function.thunk_target = core::FunctionKey{
+        core::EntityId{"indexed-function-thunk-target"}, core::Address{function.key.entry.space, 0x7400U}};
+    function.thunk_target_state = core::FactState::present;
     function.body.add(core::AddressRange{function.key.entry,
                                          core::Address{function.key.entry.space, function.key.entry.offset + 1U}});
     function.body.add(core::AddressRange{
@@ -3834,6 +3869,35 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
     ASSERT_TRUE(pinned_function);
     EXPECT_EQ(pinned_function->key.entity, function.key.entity);
     EXPECT_EQ(pinned_function->name, function.name);
+    const std::array prototype_entries{function.key.entry, function.key.entry,
+                                       core::Address{function.key.entry.space, 0xDEADBEEFU}};
+    const auto prototypes = pinned->function_prototypes_at(prototype_entries);
+    ASSERT_TRUE(prototypes) << (prototypes ? "" : prototypes.error().message);
+    ASSERT_EQ(prototypes->size(), 1U);
+    EXPECT_EQ(prototypes->front().identity, function.key.entity);
+    EXPECT_EQ(prototypes->front().entry, function.key.entry);
+    EXPECT_EQ(prototypes->front().name, function.name);
+    EXPECT_EQ(prototypes->front().namespace_name, function.namespace_name);
+    EXPECT_EQ(prototypes->front().external, function.external);
+    EXPECT_EQ(prototypes->front().no_return, function.no_return);
+    ASSERT_TRUE(prototypes->front().thunk_target);
+    EXPECT_EQ(*prototypes->front().thunk_target, *function.thunk_target);
+    EXPECT_EQ(prototypes->front().signature.has_value(), function.signature.has_value());
+    if (function.signature) {
+        EXPECT_EQ(prototypes->front().signature->return_type, function.signature->return_type);
+        EXPECT_EQ(prototypes->front().signature->calling_convention.name,
+                  function.signature->calling_convention.name);
+        EXPECT_EQ(prototypes->front().signature->parameters.size(), function.signature->parameters.size());
+    }
+    const std::array mixed_space_prototype_entries{
+        function.key.entry, core::Address{core::AddressSpaceId{"other"}, function.key.entry.offset}};
+    EXPECT_FALSE(pinned->function_prototypes_at(mixed_space_prototype_entries));
+    std::array<core::Address, core::contracts::maximum_function_prototype_lookup_batch_size + 1U>
+        oversized_prototype_entries;
+    for (std::size_t index{}; index < oversized_prototype_entries.size(); ++index)
+        oversized_prototype_entries[index] =
+            core::Address{function.key.entry.space, function.key.entry.offset + static_cast<std::uint64_t>(index)};
+    EXPECT_FALSE(pinned->function_prototypes_at(oversized_prototype_entries));
     const auto entry_candidates = pinned->function_candidates_at(function.key.entry);
     ASSERT_TRUE(entry_candidates) << (entry_candidates ? "" : entry_candidates.error().message);
     ASSERT_EQ(entry_candidates->size(), 2U);

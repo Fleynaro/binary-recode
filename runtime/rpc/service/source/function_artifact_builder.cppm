@@ -14,6 +14,14 @@ export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 
+/// Selects whether one build retains the complete debugger graph or only source-presentation data.
+enum class GeneratedFunctionArtifactBuildMode {
+    /// Build the source, navigation mappings, and complete High-Pcode graph used by interactive RPC clients.
+    complete,
+    /// Build final source, signature, and required global context without debugger-only graph or navigation DTOs.
+    source_text,
+};
+
 namespace function_artifact_decoder_detail {
 
 namespace rpc = recode::runtime::rpc;
@@ -152,27 +160,36 @@ namespace rpc = recode::runtime::rpc;
     return variable;
 }
 
-/// Restores the source-builder subset of one complete native result from a durable artifact envelope.
+/// Restores only the native evidence required by either source text or the complete debugger presentation.
 /// @param function Current canonical function snapshot that owns the immutable native evidence.
 /// @param envelope Durable artifact JSON object with the versioned `rpcBuildInput` member.
-/// @return Reconstructed complete result fields needed by `GeneratedFunctionArtifactBuilder`.
+/// @param include_high_pcode_graph Whether to restore debugger graph and navigation evidence.
+    /// @return Reconstructed source-builder fields and, when requested, complete graph evidence.
 /// @throws std::runtime_error when the envelope is malformed or uses an unsupported build-input version.
-[[nodiscard]] core::Decompilation restore(const core::FunctionSnapshot& function, const rpc::JsonValue& envelope) {
+[[nodiscard]] core::Decompilation restore(const core::FunctionSnapshot& function, const rpc::JsonValue& envelope,
+                                          bool include_high_pcode_graph) {
     if (!envelope.is_object())
         throw std::runtime_error("Durable function artifact must be a JSON object");
     const auto* input = envelope.find("rpcBuildInput");
-    if (input == nullptr || !input->is_object() || !input->find("version") ||
-        !input->at("version").is_integer() || input->at("version").integer() != 1)
+    if (input == nullptr || !input->is_object() || !input->find("version") || !input->at("version").is_integer() ||
+        input->at("version").integer() != 1)
         throw std::runtime_error("Durable function artifact has no supported RPC build input");
     core::Decompilation result;
     result.function = function.key;
     result.read_revision = core::Revision{parse_u64(envelope.at("readRevision"), "read revision")};
     result.status = core::DecompilationStatus::complete;
     result.c_source = input->at("cSource").string();
-    result.high_pcode = input->at("highPcode").string();
+    if (include_high_pcode_graph)
+        result.high_pcode = input->at("highPcode").string();
 
     for (const auto& value : input->at("markupNodes").array()) {
         core::DecompilationMarkupNode node;
+        if (!include_high_pcode_graph) {
+            node.varnode_ref = parse_optional_u32(value.at("varnodeRef"), "markup varnode reference");
+            if (node.varnode_ref)
+                result.markup_nodes.push_back(std::move(node));
+            continue;
+        }
         node.id = parse_u64(value.at("id"), "markup node identity");
         node.element = value.at("element").string();
         node.content = value.at("content").string();
@@ -197,109 +214,118 @@ namespace rpc = recode::runtime::rpc;
         varnode.space = value.at("space").string();
         varnode.offset = parse_u64(value.at("offset"), "varnode offset");
         varnode.size = parse_u32(value.at("size"), "varnode size");
-        varnode.defining_op = parse_optional_u64(value.at("definingOp"), "varnode definition");
         varnode.high_variable_name = value.at("name").string();
-        varnode.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "varnode markup identities");
-        varnode.referenced_operation = parse_optional_u64(value.at("referencedOperation"), "referenced operation");
         varnode.stable_symbol_identity = value.at("symbolIdentity").string();
         varnode.symbol_first_use_address =
             parse_optional_u64(value.at("symbolFirstUseAddress"), "symbol first-use address");
+        if (include_high_pcode_graph) {
+            varnode.defining_op = parse_optional_u64(value.at("definingOp"), "varnode definition");
+            varnode.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "varnode markup identities");
+            varnode.referenced_operation = parse_optional_u64(value.at("referencedOperation"), "referenced operation");
+        }
         result.varnode_provenance.push_back(std::move(varnode));
     }
 
-    for (const auto& value : input->at("pcodeOperations").array()) {
-        core::DecompilationPcodeOperationProvenance operation;
-        operation.sequence = parse_u64(value.at("sequence"), "P-code sequence");
-        operation.opcode = value.at("opcode").string();
-        operation.opcode_value = parse_u32(value.at("opcodeValue"), "P-code opcode value");
-        operation.address_space = value.at("addressSpace").string();
-        operation.address = parse_u64(value.at("address"), "P-code address");
-        operation.output_varnode = parse_optional_u32(value.at("outputVarnode"), "P-code output varnode");
-        for (const auto& input_id : value.at("inputVarnodes").array())
-            operation.input_varnodes.push_back(parse_u32(input_id, "P-code input varnode"));
-        operation.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "P-code markup identities");
-        operation.parent_block = parse_optional_u32(value.at("parentBlock"), "P-code parent block");
-        for (const auto& phi_value : value.at("phiInputs").array()) {
-            core::DecompilationPhiInputProvenance phi;
-            phi.operand_ordinal = parse_u32(phi_value.at("operandOrdinal"), "phi operand ordinal");
-            phi.predecessor_block = parse_optional_u32(phi_value.at("predecessorBlock"), "phi predecessor block");
-            phi.predecessor_outgoing_ordinal =
-                parse_optional_u32(phi_value.at("predecessorOutgoingOrdinal"), "phi outgoing ordinal");
-            phi.incoming_ordinal = parse_optional_u32(phi_value.at("incomingOrdinal"), "phi incoming ordinal");
-            operation.phi_inputs.push_back(std::move(phi));
+    if (include_high_pcode_graph) {
+        for (const auto& value : input->at("pcodeOperations").array()) {
+            core::DecompilationPcodeOperationProvenance operation;
+            operation.sequence = parse_u64(value.at("sequence"), "P-code sequence");
+            operation.opcode = value.at("opcode").string();
+            operation.opcode_value = parse_u32(value.at("opcodeValue"), "P-code opcode value");
+            operation.address_space = value.at("addressSpace").string();
+            operation.address = parse_u64(value.at("address"), "P-code address");
+            operation.output_varnode = parse_optional_u32(value.at("outputVarnode"), "P-code output varnode");
+            for (const auto& input_id : value.at("inputVarnodes").array())
+                operation.input_varnodes.push_back(parse_u32(input_id, "P-code input varnode"));
+            operation.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "P-code markup identities");
+            operation.parent_block = parse_optional_u32(value.at("parentBlock"), "P-code parent block");
+            for (const auto& phi_value : value.at("phiInputs").array()) {
+                core::DecompilationPhiInputProvenance phi;
+                phi.operand_ordinal = parse_u32(phi_value.at("operandOrdinal"), "phi operand ordinal");
+                phi.predecessor_block = parse_optional_u32(phi_value.at("predecessorBlock"), "phi predecessor block");
+                phi.predecessor_outgoing_ordinal =
+                    parse_optional_u32(phi_value.at("predecessorOutgoingOrdinal"), "phi outgoing ordinal");
+                phi.incoming_ordinal = parse_optional_u32(phi_value.at("incomingOrdinal"), "phi incoming ordinal");
+                operation.phi_inputs.push_back(std::move(phi));
+            }
+            if (!value.at("memorySpace").is_null())
+                operation.memory_space = value.at("memorySpace").string();
+            if (!value.at("callTargetSpace").is_null())
+                operation.call_target_space = value.at("callTargetSpace").string();
+            operation.call_target_address = parse_optional_u64(value.at("callTargetAddress"), "callee address");
+            result.pcode_provenance.push_back(std::move(operation));
         }
-        if (!value.at("memorySpace").is_null())
-            operation.memory_space = value.at("memorySpace").string();
-        if (!value.at("callTargetSpace").is_null())
-            operation.call_target_space = value.at("callTargetSpace").string();
-        operation.call_target_address = parse_optional_u64(value.at("callTargetAddress"), "callee address");
-        result.pcode_provenance.push_back(std::move(operation));
-    }
 
-    for (const auto& value : input->at("instructionProvenance").array()) {
-        core::DecompilationInstructionProvenance instruction;
-        instruction.address_space = value.at("addressSpace").string();
-        instruction.address = parse_u64(value.at("address"), "instruction address");
-        instruction.length = parse_u32(value.at("length"), "instruction length");
-        instruction.pcode_operations = parse_u64_array(value.at("pcodeOperations"), "instruction P-code references");
-        instruction.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "instruction markup identities");
-        result.instruction_provenance.push_back(std::move(instruction));
-    }
+        for (const auto& value : input->at("instructionProvenance").array()) {
+            core::DecompilationInstructionProvenance instruction;
+            instruction.address_space = value.at("addressSpace").string();
+            instruction.address = parse_u64(value.at("address"), "instruction address");
+            instruction.length = parse_u32(value.at("length"), "instruction length");
+            instruction.pcode_operations =
+                parse_u64_array(value.at("pcodeOperations"), "instruction P-code references");
+            instruction.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "instruction markup identities");
+            result.instruction_provenance.push_back(std::move(instruction));
+        }
 
-    for (const auto& value : input->at("debugMappings").array()) {
-        core::DecompilationDebugInstructionMapping mapping;
-        mapping.address = parse_u64(value.at("address"), "debug instruction address");
-        mapping.length = parse_u32(value.at("length"), "debug instruction length");
-        mapping.source_anchor_id = parse_u64(value.at("sourceAnchorId"), "debug source anchor");
-        const auto& kind = value.at("kind").string();
-        if (kind == "semantic")
-            mapping.kind = core::DecompilationDebugMappingKind::semantic;
-        else if (kind == "dataFlow")
-            mapping.kind = core::DecompilationDebugMappingKind::data_flow;
-        else if (kind == "coverage")
-            mapping.kind = core::DecompilationDebugMappingKind::coverage;
-        else
-            throw std::runtime_error("Durable decompilation contains an unsupported debug mapping kind");
-        result.debug_instruction_mappings.push_back(mapping);
+        for (const auto& value : input->at("debugMappings").array()) {
+            core::DecompilationDebugInstructionMapping mapping;
+            mapping.address = parse_u64(value.at("address"), "debug instruction address");
+            mapping.length = parse_u32(value.at("length"), "debug instruction length");
+            mapping.source_anchor_id = parse_u64(value.at("sourceAnchorId"), "debug source anchor");
+            const auto& kind = value.at("kind").string();
+            if (kind == "semantic")
+                mapping.kind = core::DecompilationDebugMappingKind::semantic;
+            else if (kind == "dataFlow")
+                mapping.kind = core::DecompilationDebugMappingKind::data_flow;
+            else if (kind == "coverage")
+                mapping.kind = core::DecompilationDebugMappingKind::coverage;
+            else
+                throw std::runtime_error("Durable decompilation contains an unsupported debug mapping kind");
+            result.debug_instruction_mappings.push_back(mapping);
+        }
     }
 
     for (const auto& value : input->at("recoveredVariables").array())
         result.recovered_variables.push_back(parse_variable(value));
 
-    for (const auto& value : input->at("controlFlowBlocks").array()) {
-        core::DecompilationHighControlFlowBlock block;
-        block.id = parse_u32(value.at("id"), "CFG block identity");
-        block.address_space = value.at("addressSpace").string();
-        block.entry_address = parse_optional_u64(value.at("entryAddress"), "CFG block entry address");
-        result.high_control_flow_blocks.push_back(std::move(block));
-    }
+    if (include_high_pcode_graph) {
+        for (const auto& value : input->at("controlFlowBlocks").array()) {
+            core::DecompilationHighControlFlowBlock block;
+            block.id = parse_u32(value.at("id"), "CFG block identity");
+            block.address_space = value.at("addressSpace").string();
+            block.entry_address = parse_optional_u64(value.at("entryAddress"), "CFG block entry address");
+            result.high_control_flow_blocks.push_back(std::move(block));
+        }
 
-    for (const auto& value : input->at("controlFlowEdges").array()) {
-        core::DecompilationHighControlFlowEdge edge;
-        edge.source_block = parse_u32(value.at("sourceBlock"), "CFG source block");
-        edge.target_block = parse_u32(value.at("targetBlock"), "CFG target block");
-        edge.outgoing_ordinal = parse_u32(value.at("outgoingOrdinal"), "CFG outgoing ordinal");
-        edge.incoming_ordinal = parse_u32(value.at("incomingOrdinal"), "CFG incoming ordinal");
-        edge.back_edge = parse_bool(value.at("backEdge"), "CFG back-edge flag");
-        edge.loop_edge = parse_bool(value.at("loopEdge"), "CFG loop-edge flag");
-        edge.irreducible = parse_bool(value.at("irreducible"), "CFG irreducible flag");
-        edge.goto_edge = parse_bool(value.at("gotoEdge"), "CFG goto-edge flag");
-        edge.loop_exit = parse_bool(value.at("loopExit"), "CFG loop-exit flag");
-        edge.default_switch = parse_bool(value.at("defaultSwitch"), "CFG default-switch flag");
-        const auto& condition = value.at("conditionState").string();
-        if (condition == "unknown")
-            edge.condition_state = core::DecompilationHighControlFlowConditionState::unknown;
-        else if (condition == "noCondition")
-            edge.condition_state = core::DecompilationHighControlFlowConditionState::no_condition;
-        else if (condition == "cbranch")
-            edge.condition_state = core::DecompilationHighControlFlowConditionState::cbranch;
-        else
-            throw std::runtime_error("Durable decompilation contains an unsupported CFG condition state");
-        edge.branch_condition_value = parse_optional_u32(value.at("branchConditionValue"), "CFG condition varnode");
-        edge.native_true_edge = parse_optional_bool(value.at("nativeTrueEdge"), "CFG native true-edge flag");
-        edge.condition_boolean_flip = parse_optional_bool(value.at("conditionBooleanFlip"), "CFG boolean flip flag");
-        edge.fallthrough_when_true = parse_optional_bool(value.at("fallthroughWhenTrue"), "CFG fallthrough polarity");
-        result.high_control_flow_edges.push_back(std::move(edge));
+        for (const auto& value : input->at("controlFlowEdges").array()) {
+            core::DecompilationHighControlFlowEdge edge;
+            edge.source_block = parse_u32(value.at("sourceBlock"), "CFG source block");
+            edge.target_block = parse_u32(value.at("targetBlock"), "CFG target block");
+            edge.outgoing_ordinal = parse_u32(value.at("outgoingOrdinal"), "CFG outgoing ordinal");
+            edge.incoming_ordinal = parse_u32(value.at("incomingOrdinal"), "CFG incoming ordinal");
+            edge.back_edge = parse_bool(value.at("backEdge"), "CFG back-edge flag");
+            edge.loop_edge = parse_bool(value.at("loopEdge"), "CFG loop-edge flag");
+            edge.irreducible = parse_bool(value.at("irreducible"), "CFG irreducible flag");
+            edge.goto_edge = parse_bool(value.at("gotoEdge"), "CFG goto-edge flag");
+            edge.loop_exit = parse_bool(value.at("loopExit"), "CFG loop-exit flag");
+            edge.default_switch = parse_bool(value.at("defaultSwitch"), "CFG default-switch flag");
+            const auto& condition = value.at("conditionState").string();
+            if (condition == "unknown")
+                edge.condition_state = core::DecompilationHighControlFlowConditionState::unknown;
+            else if (condition == "noCondition")
+                edge.condition_state = core::DecompilationHighControlFlowConditionState::no_condition;
+            else if (condition == "cbranch")
+                edge.condition_state = core::DecompilationHighControlFlowConditionState::cbranch;
+            else
+                throw std::runtime_error("Durable decompilation contains an unsupported CFG condition state");
+            edge.branch_condition_value = parse_optional_u32(value.at("branchConditionValue"), "CFG condition varnode");
+            edge.native_true_edge = parse_optional_bool(value.at("nativeTrueEdge"), "CFG native true-edge flag");
+            edge.condition_boolean_flip =
+                parse_optional_bool(value.at("conditionBooleanFlip"), "CFG boolean flip flag");
+            edge.fallthrough_when_true =
+                parse_optional_bool(value.at("fallthroughWhenTrue"), "CFG fallthrough polarity");
+            result.high_control_flow_edges.push_back(std::move(edge));
+        }
     }
     return result;
 }
@@ -390,35 +416,44 @@ public:
     /// @param durable_envelope Parsed durable native-artifact JSON object.
     /// @return Reconstructed complete native result fields consumed by RPC-level builders.
     /// @throws std::exception when the versioned source-builder input is malformed or unsupported.
-    [[nodiscard]] static core::Decompilation restore_from_durable(const core::FunctionSnapshot& function,
-                                                                  const JsonValue& durable_envelope) {
-        return function_artifact_decoder_detail::restore(function, durable_envelope);
+    [[nodiscard]] static core::Decompilation
+    restore_from_durable(const core::FunctionSnapshot& function, const JsonValue& durable_envelope,
+                         GeneratedFunctionArtifactBuildMode mode = GeneratedFunctionArtifactBuildMode::complete) {
+        return function_artifact_decoder_detail::restore(function, durable_envelope,
+                                                         mode == GeneratedFunctionArtifactBuildMode::complete);
     }
 
     /// Rebuilds a complete RPC presentation from provenance retained with the durable native artifact.
     /// @param function Current canonical function snapshot selected by the project query.
     /// @param durable_envelope Versioned native artifact object read from the runtime SQLite sidecar.
     /// @param context Operation context carrying type/register resolution and source-map callbacks.
-    /// @return Generated source, High-Pcode DTOs, local bindings, and navigation mappings.
+    /// @param mode Build detail required by the caller; file publication can omit debugger-only graph DTOs.
+    /// @return Generated source and only the signature/global context or complete DTOs requested by `mode`.
     /// @throws std::exception when the durable build input is absent, malformed, or unsupported.
     [[nodiscard]] static GeneratedFunctionArtifact
     build_from_durable(const core::FunctionSnapshot& function, const JsonValue& durable_envelope,
-                       const GeneratedFunctionArtifactBuildContext& context) {
-        const auto restored = restore_from_durable(function, durable_envelope);
-        return build(function, restored, context);
+                       const GeneratedFunctionArtifactBuildContext& context,
+                       GeneratedFunctionArtifactBuildMode mode = GeneratedFunctionArtifactBuildMode::complete) {
+        const auto restored = restore_from_durable(function, durable_envelope, mode);
+        return build(function, restored, context, mode);
     }
 
     /// Builds generated text, P-Code DTOs, recovered local-variable storage, source mappings, and symbol entries.
     /// @param function Function identity or snapshot to process.
     /// @param decompilation Decompilation result used to build the generated function artifact.
     /// @param context Operation context carrying identity, type/register resolution, and project-owned source mappings.
-    /// @return Immutable generated source, P-Code, storage, and navigation data for one function revision.
+    /// @param mode Build detail required by the caller; file publication can omit debugger-only graph DTOs.
+    /// @return Immutable generated source and signature, plus graph/storage/navigation data in complete mode.
     /// @throws std::exception when artifact construction or a required context callback fails.
     [[nodiscard]] static GeneratedFunctionArtifact build(const core::FunctionSnapshot& function,
                                                          const core::Decompilation& decompilation,
-                                                         const GeneratedFunctionArtifactBuildContext& context) {
+                                                         const GeneratedFunctionArtifactBuildContext& context,
+                                                         GeneratedFunctionArtifactBuildMode mode =
+                                                             GeneratedFunctionArtifactBuildMode::complete) {
         const core::Decompilation* result = &decompilation;
+        const bool include_high_pcode_graph = mode == GeneratedFunctionArtifactBuildMode::complete;
         GeneratedFunctionArtifact artifact;
+        artifact.high_pcode_complete = include_high_pcode_graph;
         artifact.source = result->c_source;
         // Long native declarators can wrap the address label onto a line the declaration renderer does not inspect.
         // Replace only the exact generated fallback first so the canonical identity survives any line wrapping.
@@ -426,7 +461,8 @@ public:
         if (!function.name.empty() && function.name != address_fallback)
             artifact.source = replace_identifier(std::move(artifact.source), address_fallback, function.name);
         artifact.signature = context.signature_for_source(function, result->c_source);
-        artifact.high_pcode = result->high_pcode;
+        if (include_high_pcode_graph)
+            artifact.high_pcode = result->high_pcode;
         // Re-key overrides from current native symbols so a size-changed HighSymbol cannot leave both its old and new
         // identities applying the same storage edit to the generated source.
         std::map<std::string, std::string> effective_local_type_overrides;
@@ -500,9 +536,9 @@ public:
         };
         // Declaration-only arrays may have no source varnode, so reconnect them through the exact recovered storage
         // object and its first-use scope before assigning a new generated-local identity.
-        const auto committed_local_for_recovered = [&](std::string_view native_symbol_id,
-                                                       const core::VariableDescription& recovered)
-            -> const core::VariableDescription* {
+        const auto committed_local_for_recovered =
+            [&](std::string_view native_symbol_id,
+                const core::VariableDescription& recovered) -> const core::VariableDescription* {
             const auto exact = std::ranges::find_if(function.variables, [&](const auto& candidate) {
                 return candidate.committed && candidate.id.value() == native_symbol_id;
             });
@@ -572,30 +608,30 @@ public:
                 entry->second = context.register_name(space, offset, size);
             return entry->second;
         };
-        for (const auto& varnode : result->varnode_provenance)
-            value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
-        for (const auto& operation : result->pcode_provenance)
-            for (const auto input : operation.input_varnodes)
-                value_uses[input].push_back(high_pcode_operation_id(operation.sequence));
+        if (include_high_pcode_graph) {
+            for (const auto& varnode : result->varnode_provenance)
+                value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
+            for (const auto& operation : result->pcode_provenance)
+                for (const auto input : operation.input_varnodes)
+                    value_uses[input].push_back(high_pcode_operation_id(operation.sequence));
+        }
         for (const auto& varnode : result->varnode_provenance) {
             JsonValue::Array uses;
-            for (const auto& use : value_uses[varnode.create_index])
-                uses.emplace_back(use);
+            if (include_high_pcode_graph)
+                for (const auto& use : value_uses[varnode.create_index])
+                    uses.emplace_back(use);
             std::optional<std::string> symbol_id;
             std::string symbol_name = varnode.high_variable_name;
             std::optional<std::string> display_type;
             if (!varnode.high_variable_name.empty() && (varnode.space == "ram" || varnode.space == "register" ||
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
-                const auto* data_symbol = global ? typed_global_symbol_for(
-                                                        context, varnode.space, varnode.offset)
-                                                  : nullptr;
-                const auto global_offset = data_symbol && data_symbol->address
-                                               ? data_symbol->address->offset
-                                               : varnode.offset;
-                const auto* named_global_symbol = global
-                                                      ? named_global_symbol_for(context, varnode.space, global_offset)
-                                                      : nullptr;
+                const auto* data_symbol =
+                    global ? typed_global_symbol_for(context, varnode.space, varnode.offset) : nullptr;
+                const auto global_offset =
+                    data_symbol && data_symbol->address ? data_symbol->address->offset : varnode.offset;
+                const auto* named_global_symbol =
+                    global ? named_global_symbol_for(context, varnode.space, global_offset) : nullptr;
                 std::optional<std::size_t> parameter_ordinal;
                 if (!global && artifact.signature) {
                     for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
@@ -678,78 +714,84 @@ public:
                 }
 
                 std::string type_id;
-                if (global) {
-                    const auto* data_object = data_object_for(context, varnode.space, varnode.offset);
-                    if (data_object != nullptr)
-                        type_id = data_object->type.value();
-                    else if (data_symbol != nullptr && data_symbol->data_type)
-                        type_id = data_symbol->data_type->value();
-                    if (const auto type = context.global_type_overrides.find(*symbol_id);
-                        type != context.global_type_overrides.end())
-                        type_id = type->second;
-                    if (type_id.empty())
-                        type_id = primitive_global_type_id(varnode.size);
-                } else {
-                    if (!parameter_ordinal && symbol_id)
-                        if (const auto type = local_type_override_for(*symbol_id, varnode))
-                            type_id = *type;
-                    if (type_id.empty()) {
-                        if (committed_variable != nullptr) {
-                            if (committed_variable->type_state == core::FactState::present)
-                                type_id = committed_variable->type.value();
-                        } else {
-                            const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                                return !candidate.committed &&
-                                       (candidate.name == varnode.high_variable_name || candidate.name == symbol_name);
-                            });
-                            if (variable != function.variables.end())
-                                type_id = variable->type.value();
-                            if (type_id.empty() && function.signature) {
-                                const auto parameter =
-                                    std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
-                                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                if (include_high_pcode_graph) {
+                    if (global) {
+                        const auto* data_object = data_object_for(context, varnode.space, varnode.offset);
+                        if (data_object != nullptr)
+                            type_id = data_object->type.value();
+                        else if (data_symbol != nullptr && data_symbol->data_type)
+                            type_id = data_symbol->data_type->value();
+                        if (const auto type = context.global_type_overrides.find(*symbol_id);
+                            type != context.global_type_overrides.end())
+                            type_id = type->second;
+                        if (type_id.empty())
+                            type_id = primitive_global_type_id(varnode.size);
+                    } else {
+                        if (!parameter_ordinal && symbol_id)
+                            if (const auto type = local_type_override_for(*symbol_id, varnode))
+                                type_id = *type;
+                        if (type_id.empty()) {
+                            if (committed_variable != nullptr) {
+                                if (committed_variable->type_state == core::FactState::present)
+                                    type_id = committed_variable->type.value();
+                            } else {
+                                const auto variable =
+                                    std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                                        return !candidate.committed && (candidate.name == varnode.high_variable_name ||
+                                                                        candidate.name == symbol_name);
                                     });
-                                if (parameter != function.signature->parameters.end())
-                                    type_id = parameter->type.value();
+                                if (variable != function.variables.end())
+                                    type_id = variable->type.value();
+                                if (type_id.empty() && function.signature) {
+                                    const auto parameter = std::ranges::find_if(
+                                        function.signature->parameters, [&](const auto& candidate) {
+                                            return candidate.name == varnode.high_variable_name ||
+                                                   candidate.name == symbol_name;
+                                        });
+                                    if (parameter != function.signature->parameters.end())
+                                        type_id = parameter->type.value();
+                                }
                             }
                         }
                     }
+                    if (!type_id.empty())
+                        display_type = context.type_name(type_id);
                 }
-                if (!type_id.empty())
-                    display_type = context.type_name(type_id);
             }
-            auto value = object({
-                                    {"id", high_pcode_value_id(varnode.create_index)},
-                                    {"label", value_labels.at(varnode.create_index)},
-                                    {"kind", high_pcode_value_kind(varnode)},
-                                    {"space", varnode.space},
-                                    {"offset", address_string(varnode.offset)},
-                                    {"size", static_cast<std::int64_t>(varnode.size)},
-                                    {"uses", std::move(uses)},
-                                })
-                             .object();
-            if (!varnode.high_variable_name.empty())
-                value.emplace("highVariable", varnode.high_variable_name);
-            if (varnode.symbol_first_use_address)
-                value.emplace("firstUseAddress", address_string(*varnode.symbol_first_use_address));
-            if (symbol_id) {
-                // Keep the native storage provenance tied to the exact source symbol token so DAP can
-                // map image RAM, register, and stack locations without treating C names as registers.
-                value.emplace("symbolId", *symbol_id);
-                value.emplace("symbolName", symbol_name);
-                if (display_type)
-                    value.emplace("displayType", *display_type);
+            if (include_high_pcode_graph) {
+                auto value = object({
+                                        {"id", high_pcode_value_id(varnode.create_index)},
+                                        {"label", value_labels.at(varnode.create_index)},
+                                        {"kind", high_pcode_value_kind(varnode)},
+                                        {"space", varnode.space},
+                                        {"offset", address_string(varnode.offset)},
+                                        {"size", static_cast<std::int64_t>(varnode.size)},
+                                        {"uses", std::move(uses)},
+                                    })
+                                 .object();
+                if (!varnode.high_variable_name.empty())
+                    value.emplace("highVariable", varnode.high_variable_name);
+                if (varnode.symbol_first_use_address)
+                    value.emplace("firstUseAddress", address_string(*varnode.symbol_first_use_address));
+                if (symbol_id) {
+                    // Keep the native storage provenance tied to the exact source symbol token so DAP can
+                    // map image RAM, register, and stack locations without treating C names as registers.
+                    value.emplace("symbolId", *symbol_id);
+                    value.emplace("symbolName", symbol_name);
+                    if (display_type)
+                        value.emplace("displayType", *display_type);
+                }
+                if (varnode.space == "register") {
+                    // Resolve physical storage through the loaded language so the UI never mistakes an address-space
+                    // offset for a user-facing register name.
+                    const auto& name = register_name_for(varnode.space, varnode.offset, varnode.size);
+                    if (!name.empty())
+                        value.emplace("registerName", name);
+                }
+                if (varnode.defining_op)
+                    value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
+                artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
             }
-            if (varnode.space == "register") {
-                // Resolve physical storage through the loaded language so the UI never mistakes an address-space
-                // offset for a user-facing register name.
-                const auto& name = register_name_for(varnode.space, varnode.offset, varnode.size);
-                if (!name.empty())
-                    value.emplace("registerName", name);
-            }
-            if (varnode.defining_op)
-                value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
-            artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
         }
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
@@ -760,49 +802,35 @@ public:
                 symbol_id = committed_variable->id.value();
             const auto rename = context.variable_renames.find(symbol_id);
             const auto stored_name = context.local_symbol_names.find(symbol_id);
-            const std::string symbol_name = rename != context.variable_renames.end()
-                                                ? rename->second.second
-                                            : committed_variable != nullptr &&
-                                                      committed_variable->name_state == core::FactState::present
-                                                ? committed_variable->name
-                                            : stored_name != context.local_symbol_names.end()
-                                                ? stored_name->second
-                                                : variable.name;
+            const std::string symbol_name =
+                rename != context.variable_renames.end() ? rename->second.second
+                : committed_variable != nullptr && committed_variable->name_state == core::FactState::present
+                    ? committed_variable->name
+                : stored_name != context.local_symbol_names.end() ? stored_name->second
+                                                                  : variable.name;
             remember_committed_name(variable.name, symbol_name);
             current_local_names.insert_or_assign(symbol_id, symbol_name);
             context.local_symbol_names.insert_or_assign(symbol_id, symbol_name);
-            auto local_binding = variable;
-            local_binding.id = core::EntityId{symbol_id};
-            local_binding.name = symbol_name;
-            local_binding.name_state = core::FactState::present;
-            if (committed_variable != nullptr) {
-                if (committed_variable->type_state == core::FactState::present) {
-                    local_binding.type = committed_variable->type;
-                    local_binding.type_state = committed_variable->type_state;
+            if (include_high_pcode_graph) {
+                auto local_binding = variable;
+                local_binding.id = core::EntityId{symbol_id};
+                local_binding.name = symbol_name;
+                local_binding.name_state = core::FactState::present;
+                if (committed_variable != nullptr) {
+                    if (committed_variable->type_state == core::FactState::present) {
+                        local_binding.type = committed_variable->type;
+                        local_binding.type_state = committed_variable->type_state;
+                    }
+                    if (committed_variable->storage_state == core::FactState::present &&
+                        !committed_variable->storage.pieces.empty()) {
+                        local_binding.storage = committed_variable->storage;
+                        local_binding.storage_state = committed_variable->storage_state;
+                    }
+                    if (committed_variable->first_use_address)
+                        local_binding.first_use_address = committed_variable->first_use_address;
+                    local_binding.committed = true;
                 }
-                if (committed_variable->storage_state == core::FactState::present &&
-                    !committed_variable->storage.pieces.empty()) {
-                    local_binding.storage = committed_variable->storage;
-                    local_binding.storage_state = committed_variable->storage_state;
-                }
-                if (committed_variable->first_use_address)
-                    local_binding.first_use_address = committed_variable->first_use_address;
-                local_binding.committed = true;
-            }
-            artifact.local_symbol_bindings.insert_or_assign(symbol_id, std::move(local_binding));
-            JsonValue::Array storage_pieces;
-            for (const auto& location : variable.storage.pieces) {
-                const auto space = std::string(location.space.name());
-                auto storage = object({{"space", space},
-                                       {"offset", address_string(location.offset)},
-                                       {"size", static_cast<std::int64_t>(location.size)}});
-                if (space == "register") {
-                    // Variable storage and SSA values use the same language register map and exact byte width.
-                    const auto& register_name = register_name_for(space, location.offset, location.size);
-                    if (!register_name.empty())
-                        storage.object().emplace("registerName", register_name);
-                }
-                storage_pieces.push_back(std::move(storage));
+                artifact.local_symbol_bindings.insert_or_assign(symbol_id, std::move(local_binding));
             }
             auto type_id = variable.type.value();
             if (committed_variable != nullptr && committed_variable->type_state == core::FactState::present)
@@ -813,14 +841,30 @@ public:
             else if (const auto direct_type_override = context.local_type_overrides.find(symbol_id);
                      direct_type_override != context.local_type_overrides.end())
                 type_id = direct_type_override->second;
-            auto local = object({{"id", symbol_id},
-                                 {"name", symbol_name},
-                                 {"typeId", type_id},
-                                 {"displayType", context.type_name(type_id)},
-                                 {"storage", std::move(storage_pieces)}});
-            if (variable.first_use_address)
-                local.object().emplace("firstUseAddress", address_string(*variable.first_use_address));
-            artifact.high_pcode_local_variables.push_back(std::move(local));
+            if (include_high_pcode_graph) {
+                JsonValue::Array storage_pieces;
+                for (const auto& location : variable.storage.pieces) {
+                    const auto space = std::string(location.space.name());
+                    auto storage = object({{"space", space},
+                                           {"offset", address_string(location.offset)},
+                                           {"size", static_cast<std::int64_t>(location.size)}});
+                    if (space == "register") {
+                        // Variable storage and SSA values use the same language register map and exact byte width.
+                        const auto& register_name = register_name_for(space, location.offset, location.size);
+                        if (!register_name.empty())
+                            storage.object().emplace("registerName", register_name);
+                    }
+                    storage_pieces.push_back(std::move(storage));
+                }
+                auto local = object({{"id", symbol_id},
+                                     {"name", symbol_name},
+                                     {"typeId", type_id},
+                                     {"displayType", context.type_name(type_id)},
+                                     {"storage", std::move(storage_pieces)}});
+                if (variable.first_use_address)
+                    local.object().emplace("firstUseAddress", address_string(*variable.first_use_address));
+                artifact.high_pcode_local_variables.push_back(std::move(local));
+            }
             // Declaration-only arrays retain committed source types even when native storage resizing changes IDs.
             if (!type_id.empty() && committed_variable != nullptr &&
                 committed_variable->type_state == core::FactState::present)
@@ -829,94 +873,98 @@ public:
                      selected_type != context.local_type_overrides.end())
                 effective_local_type_overrides.insert_or_assign(symbol_id, selected_type->second);
         }
-        // The block IDs are local to this exact decompilation and are shared by operation ownership,
-        // edge endpoints, and phi predecessor mappings; preserving one table prevents accidental remapping.
-        for (const auto& block : result->high_control_flow_blocks) {
-            artifact.high_control_flow_blocks.push_back(object({
-                {"id", static_cast<std::int64_t>(block.id)},
-                {"addressSpace", block.address_space},
-                {"entryAddress", block.entry_address ? JsonValue{address_string(*block.entry_address)} : JsonValue{}},
-            }));
-        }
-        for (const auto& edge : result->high_control_flow_edges) {
-            artifact.high_control_flow_edges.push_back(object({
-                {"sourceBlock", static_cast<std::int64_t>(edge.source_block)},
-                {"targetBlock", static_cast<std::int64_t>(edge.target_block)},
-                {"outgoingOrdinal", static_cast<std::int64_t>(edge.outgoing_ordinal)},
-                {"incomingOrdinal", static_cast<std::int64_t>(edge.incoming_ordinal)},
-                {"backEdge", edge.back_edge},
-                {"loopEdge", edge.loop_edge},
-                {"irreducible", edge.irreducible},
-                {"gotoEdge", edge.goto_edge},
-                {"loopExit", edge.loop_exit},
-                {"defaultSwitch", edge.default_switch},
-                {"conditionState", std::string{core::high_control_flow_condition_state_name(edge.condition_state)}},
-                {"branchConditionValue", edge.branch_condition_value
-                                             ? JsonValue{static_cast<std::int64_t>(*edge.branch_condition_value)}
-                                             : JsonValue{}},
-                {"nativeTrueEdge", edge.native_true_edge ? JsonValue{*edge.native_true_edge} : JsonValue{}},
-                {"conditionBooleanFlip",
-                 edge.condition_boolean_flip ? JsonValue{*edge.condition_boolean_flip} : JsonValue{}},
-                {"fallthroughWhenTrue",
-                 edge.fallthrough_when_true ? JsonValue{*edge.fallthrough_when_true} : JsonValue{}},
-            }));
-        }
-        for (const auto& operation : result->pcode_provenance) {
-            JsonValue::Array inputs;
-            std::string display = operation.opcode;
-            if (!operation.input_varnodes.empty())
-                display += " ";
-            for (std::size_t index = 0; index < operation.input_varnodes.size(); ++index) {
-                if (index != 0)
-                    display += ", ";
-                const auto label = value_labels.find(operation.input_varnodes[index]);
-                display +=
-                    label == value_labels.end() ? high_pcode_value_id(operation.input_varnodes[index]) : label->second;
-                inputs.emplace_back(high_pcode_value_id(operation.input_varnodes[index]));
-            }
-            if (operation.output_varnode) {
-                const auto label = value_labels.find(*operation.output_varnode);
-                display += " -> ";
-                display += label == value_labels.end() ? high_pcode_value_id(*operation.output_varnode) : label->second;
-            }
-            JsonValue::Array clang_nodes;
-            for (const auto node : operation.clang_node_ids)
-                clang_nodes.emplace_back(static_cast<std::int64_t>(node));
-            JsonValue::Array phi_inputs;
-            phi_inputs.reserve(operation.phi_inputs.size());
-            for (const auto& phi_input : operation.phi_inputs) {
-                phi_inputs.push_back(object({
-                    {"operandOrdinal", static_cast<std::int64_t>(phi_input.operand_ordinal)},
-                    {"predecessorBlock", phi_input.predecessor_block
-                                             ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_block)}
-                                             : JsonValue{}},
-                    {"predecessorOutgoingOrdinal",
-                     phi_input.predecessor_outgoing_ordinal
-                         ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_outgoing_ordinal)}
-                         : JsonValue{}},
-                    {"incomingOrdinal", phi_input.incoming_ordinal
-                                            ? JsonValue{static_cast<std::int64_t>(*phi_input.incoming_ordinal)}
-                                            : JsonValue{}},
+        if (include_high_pcode_graph) {
+            // The block IDs are local to this exact decompilation and are shared by operation ownership,
+            // edge endpoints, and phi predecessor mappings; preserving one table prevents accidental remapping.
+            for (const auto& block : result->high_control_flow_blocks) {
+                artifact.high_control_flow_blocks.push_back(object({
+                    {"id", static_cast<std::int64_t>(block.id)},
+                    {"addressSpace", block.address_space},
+                    {"entryAddress",
+                     block.entry_address ? JsonValue{address_string(*block.entry_address)} : JsonValue{}},
                 }));
             }
-            artifact.high_pcode_operations.push_back(object({
-                {"id", high_pcode_operation_id(operation.sequence)},
-                {"opcode", operation.opcode},
-                {"opcodeValue", static_cast<std::int64_t>(operation.opcode_value)},
-                {"address", address_string(operation.address)},
-                {"addressSpace", operation.address_space},
-                {"category", high_pcode_operation_category(operation.opcode)},
-                {"inputs", std::move(inputs)},
-                {"output",
-                 operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)} : JsonValue{}},
-                {"display", std::move(display)},
-                {"clangNodeIds", std::move(clang_nodes)},
-                {"parentBlock",
-                 operation.parent_block ? JsonValue{static_cast<std::int64_t>(*operation.parent_block)} : JsonValue{}},
-                {"phiInputs", std::move(phi_inputs)},
-            }));
-        }
-        for (const auto& instruction : result->instruction_provenance) {
+            for (const auto& edge : result->high_control_flow_edges) {
+                artifact.high_control_flow_edges.push_back(object({
+                    {"sourceBlock", static_cast<std::int64_t>(edge.source_block)},
+                    {"targetBlock", static_cast<std::int64_t>(edge.target_block)},
+                    {"outgoingOrdinal", static_cast<std::int64_t>(edge.outgoing_ordinal)},
+                    {"incomingOrdinal", static_cast<std::int64_t>(edge.incoming_ordinal)},
+                    {"backEdge", edge.back_edge},
+                    {"loopEdge", edge.loop_edge},
+                    {"irreducible", edge.irreducible},
+                    {"gotoEdge", edge.goto_edge},
+                    {"loopExit", edge.loop_exit},
+                    {"defaultSwitch", edge.default_switch},
+                    {"conditionState", std::string{core::high_control_flow_condition_state_name(edge.condition_state)}},
+                    {"branchConditionValue", edge.branch_condition_value
+                                                 ? JsonValue{static_cast<std::int64_t>(*edge.branch_condition_value)}
+                                                 : JsonValue{}},
+                    {"nativeTrueEdge", edge.native_true_edge ? JsonValue{*edge.native_true_edge} : JsonValue{}},
+                    {"conditionBooleanFlip",
+                     edge.condition_boolean_flip ? JsonValue{*edge.condition_boolean_flip} : JsonValue{}},
+                    {"fallthroughWhenTrue",
+                     edge.fallthrough_when_true ? JsonValue{*edge.fallthrough_when_true} : JsonValue{}},
+                }));
+            }
+            for (const auto& operation : result->pcode_provenance) {
+                JsonValue::Array inputs;
+                std::string display = operation.opcode;
+                if (!operation.input_varnodes.empty())
+                    display += " ";
+                for (std::size_t index = 0; index < operation.input_varnodes.size(); ++index) {
+                    if (index != 0)
+                        display += ", ";
+                    const auto label = value_labels.find(operation.input_varnodes[index]);
+                    display += label == value_labels.end() ? high_pcode_value_id(operation.input_varnodes[index])
+                                                           : label->second;
+                    inputs.emplace_back(high_pcode_value_id(operation.input_varnodes[index]));
+                }
+                if (operation.output_varnode) {
+                    const auto label = value_labels.find(*operation.output_varnode);
+                    display += " -> ";
+                    display +=
+                        label == value_labels.end() ? high_pcode_value_id(*operation.output_varnode) : label->second;
+                }
+                JsonValue::Array clang_nodes;
+                for (const auto node : operation.clang_node_ids)
+                    clang_nodes.emplace_back(static_cast<std::int64_t>(node));
+                JsonValue::Array phi_inputs;
+                phi_inputs.reserve(operation.phi_inputs.size());
+                for (const auto& phi_input : operation.phi_inputs) {
+                    phi_inputs.push_back(object({
+                        {"operandOrdinal", static_cast<std::int64_t>(phi_input.operand_ordinal)},
+                        {"predecessorBlock", phi_input.predecessor_block
+                                                 ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_block)}
+                                                 : JsonValue{}},
+                        {"predecessorOutgoingOrdinal",
+                         phi_input.predecessor_outgoing_ordinal
+                             ? JsonValue{static_cast<std::int64_t>(*phi_input.predecessor_outgoing_ordinal)}
+                             : JsonValue{}},
+                        {"incomingOrdinal", phi_input.incoming_ordinal
+                                                ? JsonValue{static_cast<std::int64_t>(*phi_input.incoming_ordinal)}
+                                                : JsonValue{}},
+                    }));
+                }
+                artifact.high_pcode_operations.push_back(object({
+                    {"id", high_pcode_operation_id(operation.sequence)},
+                    {"opcode", operation.opcode},
+                    {"opcodeValue", static_cast<std::int64_t>(operation.opcode_value)},
+                    {"address", address_string(operation.address)},
+                    {"addressSpace", operation.address_space},
+                    {"category", high_pcode_operation_category(operation.opcode)},
+                    {"inputs", std::move(inputs)},
+                    {"output", operation.output_varnode ? JsonValue{high_pcode_value_id(*operation.output_varnode)}
+                                                        : JsonValue{}},
+                    {"display", std::move(display)},
+                    {"clangNodeIds", std::move(clang_nodes)},
+                    {"parentBlock", operation.parent_block
+                                        ? JsonValue{static_cast<std::int64_t>(*operation.parent_block)}
+                                        : JsonValue{}},
+                    {"phiInputs", std::move(phi_inputs)},
+                }));
+            }
+            for (const auto& instruction : result->instruction_provenance) {
             JsonValue::Array operations;
             for (const auto sequence : instruction.pcode_operations)
                 operations.emplace_back(high_pcode_operation_id(sequence));
@@ -925,6 +973,7 @@ public:
                 {"length", static_cast<std::int64_t>(instruction.length)},
                 {"operations", std::move(operations)},
             }));
+            }
         }
         if (artifact.source.empty())
             throw RpcError{-32001, "Decompiler returned empty C source for " + function.key.entity.value()};
@@ -1122,6 +1171,11 @@ public:
                 }
             }
         }
+
+        // Source-text reads and queued file publication consume only finalized translation-unit text and ABI. Keep
+        // debugger graphs and navigation projections out of this path; graph consumers build them on demand.
+        if (mode == GeneratedFunctionArtifactBuildMode::source_text)
+            return artifact;
 
         std::vector<std::size_t> line_starts{0};
         for (std::size_t index = 0; index < artifact.source.size(); ++index)

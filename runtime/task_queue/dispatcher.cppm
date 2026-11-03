@@ -277,8 +277,14 @@ private:
                 // retryable while that migration advances instead of terminally dropping a user mutation after five
                 // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
                 const auto maximum_attempts = record.task_kind == "dependency_fanout" ? 1000U : 5U;
+                auto failure_message = result.error().message;
+                if (!result.error().remediation.empty()) {
+                    if (!failure_message.empty())
+                        failure_message += ": ";
+                    failure_message += result.error().remediation;
+                }
                 const auto failed = queue_->fail(record.task_id, record.active_run_id, lease_owner_,
-                                                 result.error().message, retryable, maximum_attempts, retry_delay);
+                                                 failure_message, retryable, maximum_attempts, retry_delay);
                 ++failed_count;
                 if (!failed)
                     task_span.fail(failed.error(), "record_failure");

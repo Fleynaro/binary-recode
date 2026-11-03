@@ -734,6 +734,566 @@ public:
     }
 };
 
+/// Supplies one bounded image window containing a root, nested unowned tail stubs, a recovered helper, and an epilogue.
+/// The window is deliberately tiny so native range recovery cannot accidentally scan unrelated project data.
+class TailStubChainMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    /// Root function entry whose single in-body jump enters an unowned setup stub.
+    static constexpr std::uint64_t root_entry = 0x5000U;
+    /// Unowned compiler-generated block that forwards control to the indirect-call helper.
+    static constexpr std::uint64_t stub_entry = 0x5100U;
+    /// Exact child function entry whose discontiguous body performs an indirect call and leaves through a tail stub.
+    static constexpr std::uint64_t helper_entry = 0x5200U;
+    /// Offcut instruction range owned by the helper but separated from its entry body.
+    static constexpr std::uint64_t helper_offcut_entry = 0x5280U;
+    /// Second unowned compiler-generated block between the setup stub and the exact helper function.
+    static constexpr std::uint64_t nested_stub_entry = 0x5150U;
+    /// Exact function entry used as the helper's shared return/cleanup continuation.
+    static constexpr std::uint64_t epilogue_entry = 0x5400U;
+    /// Unowned RET continuation reached by a conditional edge inside the exact helper's offcut body range.
+    static constexpr std::uint64_t nested_continuation_entry = 0x5250U;
+    /// Root whose conditional edge enters the exact helper and exercises nested continuation recovery.
+    static constexpr std::uint64_t nested_continuation_root_entry = 0x5230U;
+    /// Root whose exact child contains a non-terminal JMP to another local function.
+    static constexpr std::uint64_t nested_direct_call_root_entry = 0x5500U;
+    /// Unowned conditional block between the root and exact nested child.
+    static constexpr std::uint64_t nested_direct_call_stub_entry = 0x5520U;
+    /// Discontiguous exact child whose offcut block ends in a local direct tail call.
+    static constexpr std::uint64_t nested_direct_call_child_entry = 0x5580U;
+    /// Offcut block within the nested direct-call child, with instructions after its tail-call block.
+    static constexpr std::uint64_t nested_direct_call_child_offcut_entry = 0x55A0U;
+    /// Exact local callee reached from the child's non-terminal tail-call block.
+    static constexpr std::uint64_t nested_direct_call_callee_entry = 0x5680U;
+    /// Unowned conditional continuation that makes the root's first decompilation report a missing edge.
+    static constexpr std::uint64_t nested_direct_call_continuation_entry = 0x55C0U;
+    /// Second root whose terminal direct branch reaches the compiler stack-relay fixture.
+    static constexpr std::uint64_t stack_relay_root_entry = 0x5300U;
+    /// Unowned terminal trampoline with the verified `LEA RSP,+8; JMP [RSP-8]` sequence.
+    static constexpr std::uint64_t stack_relay_stub_entry = 0x5350U;
+    /// Large root with an out-of-body JMP in a non-terminal body block.
+    static constexpr std::uint64_t owned_boundary_root_entry = 0x5700U;
+    /// In-body return reached by the root's conditional edge.
+    static constexpr std::uint64_t owned_boundary_root_return_entry = owned_boundary_root_entry + 24U;
+    /// Canonical entry of the first owner of the recovered code fragment.
+    static constexpr std::uint64_t owned_boundary_first_owner_entry = 0x5720U;
+    /// Canonical entry of the second owner reached by fragment fallthrough.
+    static constexpr std::uint64_t owned_boundary_second_owner_entry = 0x5740U;
+    /// First owner's offcut fragment starts with a direct call.
+    static constexpr std::uint64_t owned_boundary_first_fragment_entry = 0x5800U;
+    /// Second owner's offcut fragment ends in a direct tail call.
+    static constexpr std::uint64_t owned_boundary_second_fragment_entry = 0x5805U;
+    /// Local target called from the first recovered fragment.
+    static constexpr std::uint64_t owned_boundary_first_callee_entry = 0x5820U;
+    /// Local target tail-called from the second recovered fragment.
+    static constexpr std::uint64_t owned_boundary_second_callee_entry = 0x5830U;
+    /// Root used to verify the cross-edge candidate attempt budget.
+    static constexpr std::uint64_t branch_budget_root_entry = 0x5900U;
+    /// Number of distinct unresolved conditional targets in the attempt-budget fixture.
+    static constexpr std::size_t branch_budget_candidate_count = 17U;
+    /// First unresolved target; targets advance by 16 bytes to stay disjoint.
+    static constexpr std::uint64_t branch_budget_target_base = 0x5A00U;
+    /// Migrated root with a truncated UNKNOWN listing row and a complete direct JMP in the byte-backed decoder.
+    static constexpr std::uint64_t migrated_partial_root_entry = 0x5B20U;
+    /// Migrated root whose persisted listing has an exact terminal stack relay and an empty instruction-start index.
+    static constexpr std::uint64_t migrated_stack_relay_root_entry = 0x5C20U;
+
+    /// Returns bytes only inside the small address window that contains this fixture's discontiguous code ranges.
+    /// @param address First address requested; it must be in the RAM code space and inside the fixture window.
+    /// @param size Number of bytes requested; zero-length and out-of-range reads are rejected.
+    /// @return Synthetic NOP-filled bytes for an allowed range, or a resource error for any other read.
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        constexpr std::uint64_t maximum_instruction_lookahead = 15U;
+        constexpr std::uint64_t final_mapped_byte =
+            migrated_stack_relay_root_entry + 5U + maximum_instruction_lookahead;
+        if (address.space.name() != "ram" || size == 0U || address.offset > final_mapped_byte ||
+            size - 1U > final_mapped_byte - address.offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Tail-stub fixture read escaped its bounded image"));
+        const auto last = address.offset + static_cast<std::uint64_t>(size - 1U);
+        const bool in_fixture_window = address.offset >= root_entry && last <= final_mapped_byte;
+        if (!in_fixture_window)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Tail-stub fixture read escaped its bounded code window"));
+        return core::Bytes{std::vector<std::uint8_t>(size, 0x90U)};
+    }
+
+    /// Returns no mapped region because the fixture uses explicit body ownership and bounded reads only.
+    /// @param address Address whose optional mapped-region metadata was requested.
+    /// @return No region; fixture instructions are served directly by read().
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        static_cast<void>(address);
+        return std::nullopt;
+    }
+
+    /// Returns no global region list so the test cannot trigger broad image enumeration.
+    /// @return An empty region collection.
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override { return {}; }
+};
+
+/// Decodes a nested tail chain while preserving its exact direct and indirect control-flow edges.
+class TailStubChainPcodeDecoder final : public core::contracts::IPCodeDecoder {
+public:
+    /// Returns a stable decoder identity so persisted fixture instructions cannot alias production decoders.
+    /// @return A versioned fingerprint unique to this synthetic tail-stub instruction set.
+    [[nodiscard]] core::Result<std::string> configuration_fingerprint() const override {
+        return std::string{"tail-stub-chain-decoder-v1"};
+    }
+
+    /// Decodes one root, stub, helper, offcut, or epilogue instruction and preserves each branch target for recovery.
+    /// @param request Decode address and architecture request; only the four fixture ranges are accepted.
+    /// @return The requested decoded instruction, or an unsupported error for any unexpected address.
+    [[nodiscard]] core::Result<core::DecodedInstruction>
+    decode(const core::contracts::DecodeRequest& request) const override {
+        if (request.address.space.name() != "ram")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Tail-stub decoder expects RAM code"));
+        core::DecodedInstruction decoded;
+        decoded.address = request.address.offset;
+        decoded.is_x86 = true;
+        if (request.address.offset == TailStubChainMemoryProvider::root_entry ||
+            request.address.offset == TailStubChainMemoryProvider::stub_entry ||
+            request.address.offset == TailStubChainMemoryProvider::stack_relay_root_entry ||
+            request.address.offset == TailStubChainMemoryProvider::migrated_partial_root_entry) {
+            const bool is_root = request.address.offset == TailStubChainMemoryProvider::root_entry;
+            const bool is_stack_relay_root =
+                request.address.offset == TailStubChainMemoryProvider::stack_relay_root_entry;
+            const bool is_migrated_partial_root =
+                request.address.offset == TailStubChainMemoryProvider::migrated_partial_root_entry;
+            const auto target = is_root ? TailStubChainMemoryProvider::stub_entry
+                               : is_stack_relay_root ? TailStubChainMemoryProvider::stack_relay_stub_entry
+                               : is_migrated_partial_root ? TailStubChainMemoryProvider::helper_entry
+                                                     : TailStubChainMemoryProvider::nested_stub_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = is_stack_relay_root ? "JMP stack-relay stub"
+                               : is_root           ? "JMP tail setup stub"
+                               : is_migrated_partial_root ? "JMP exact migrated child"
+                                                         : "JMP indirect-call helper";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::stack_relay_stub_entry) {
+            decoded.length = 5U;
+            decoded.bytes = {0x48U, 0x8DU, 0x64U, 0x24U, 0x08U};
+            decoded.mnemonic = "LEA RSP,[RSP + 0x8]";
+            decoded.assembly = decoded.mnemonic;
+            const core::StorageLocation stack_pointer{"register", 0x20U, 8U};
+            const core::StorageLocation temporary{"unique", 0xA100U, 8U};
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_add, temporary,
+                {core::StorageLocation{"const", 8U, 8U}, stack_pointer}});
+            decoded.pcode.push_back(core::PcodeOp{core::PcodeOpcode::copy, stack_pointer, {temporary}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::migrated_stack_relay_root_entry) {
+            decoded.length = 5U;
+            decoded.bytes = {0x48U, 0x8DU, 0x64U, 0x24U, 0x08U};
+            decoded.mnemonic = "LEA RSP,[RSP + 0x8]";
+            decoded.assembly = decoded.mnemonic;
+            const core::StorageLocation stack_pointer{"register", 0x20U, 8U};
+            const core::StorageLocation temporary{"unique", 0xA105U, 8U};
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_add, temporary,
+                {core::StorageLocation{"const", 8U, 8U}, stack_pointer}});
+            decoded.pcode.push_back(core::PcodeOp{core::PcodeOpcode::copy, stack_pointer, {temporary}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::migrated_stack_relay_root_entry + 5U) {
+            decoded.length = 4U;
+            decoded.bytes = {0xFFU, 0x64U, 0x24U, 0xF8U};
+            decoded.mnemonic = "JMP qword ptr [RSP - 0x8]";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::indirect_branch;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch_ind, std::nullopt, {core::StorageLocation{"register", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::stack_relay_stub_entry + 5U) {
+            decoded.length = 4U;
+            decoded.bytes = {0xFFU, 0x64U, 0x24U, 0xF8U};
+            decoded.mnemonic = "JMP qword ptr [RSP - 0x8]";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::indirect_branch;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch_ind, std::nullopt, {core::StorageLocation{"register", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_continuation_root_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::helper_entry;
+            const auto displacement = static_cast<std::int8_t>(
+                static_cast<std::int64_t>(target) - static_cast<std::int64_t>(request.address.offset + 2U));
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, static_cast<std::uint8_t>(displacement)};
+            decoded.mnemonic = "JZ exact continuation helper";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            const core::StorageLocation condition{"unique", 0xA103U, 1U};
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_equal, condition,
+                {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, condition}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_root_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::nested_direct_call_stub_entry;
+            const auto displacement = static_cast<std::int8_t>(
+                static_cast<std::int64_t>(target) - static_cast<std::int64_t>(request.address.offset + 2U));
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, static_cast<std::uint8_t>(displacement)};
+            decoded.mnemonic = "JZ unowned stub for exact child";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            const core::StorageLocation condition{"unique", 0xA104U, 1U};
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_equal, condition,
+                {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, condition}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_stub_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::nested_direct_call_child_entry;
+            const auto displacement = static_cast<std::int8_t>(
+                static_cast<std::int64_t>(target) - static_cast<std::int64_t>(request.address.offset + 2U));
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, static_cast<std::uint8_t>(displacement)};
+            decoded.mnemonic = "JZ exact nested child";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, core::StorageLocation{"unique", 0xA106U, 1U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP nested direct-call offcut";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::owned_boundary_root_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::owned_boundary_root_return_entry;
+            const auto displacement = static_cast<std::int8_t>(
+                static_cast<std::int64_t>(target) - static_cast<std::int64_t>(request.address.offset + 2U));
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, static_cast<std::uint8_t>(displacement)};
+            decoded.mnemonic = "JZ in-body return";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_equal, core::StorageLocation{"unique", 0xA107U, 1U},
+                {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, core::StorageLocation{"unique", 0xA107U, 1U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::owned_boundary_root_entry + 2U) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::owned_boundary_first_fragment_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP first owned offcut";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::owned_boundary_first_fragment_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::owned_boundary_first_callee_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE8U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "CALL first owned-boundary callee";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::call;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::call, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::owned_boundary_second_fragment_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::owned_boundary_second_callee_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP second owned-boundary callee";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset >= TailStubChainMemoryProvider::branch_budget_root_entry &&
+            request.address.offset < TailStubChainMemoryProvider::branch_budget_root_entry +
+                                         TailStubChainMemoryProvider::branch_budget_candidate_count * 6U &&
+            (request.address.offset - TailStubChainMemoryProvider::branch_budget_root_entry) % 6U == 0U) {
+            const auto index = static_cast<std::size_t>(
+                (request.address.offset - TailStubChainMemoryProvider::branch_budget_root_entry) / 6U);
+            const std::uint64_t target = TailStubChainMemoryProvider::branch_budget_target_base + index * 0x10U;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 6U));
+            decoded.length = 6U;
+            decoded.bytes = {0x0FU, 0x84U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JZ unresolved cross-edge budget target";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            const auto condition = core::StorageLocation{"unique", 0xB000U + index, 1U};
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::int_equal, condition,
+                {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, condition}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_root_entry + 2U ||
+            request.address.offset == TailStubChainMemoryProvider::nested_direct_call_stub_entry + 2U ||
+            request.address.offset == TailStubChainMemoryProvider::owned_boundary_root_return_entry ||
+            request.address.offset == TailStubChainMemoryProvider::owned_boundary_first_owner_entry ||
+            request.address.offset == TailStubChainMemoryProvider::owned_boundary_second_owner_entry ||
+            request.address.offset == TailStubChainMemoryProvider::owned_boundary_first_callee_entry ||
+            request.address.offset == TailStubChainMemoryProvider::owned_boundary_second_callee_entry ||
+            request.address.offset == TailStubChainMemoryProvider::branch_budget_root_entry +
+                                          TailStubChainMemoryProvider::branch_budget_candidate_count * 6U ||
+            request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry + 9U ||
+            request.address.offset == TailStubChainMemoryProvider::nested_direct_call_callee_entry ||
+            request.address.offset == TailStubChainMemoryProvider::nested_direct_call_continuation_entry) {
+            decoded.length = 1U;
+            decoded.bytes = {0xC3U};
+            decoded.mnemonic = "RET nested direct-call fixture";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::return_op;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry) {
+            constexpr std::uint64_t target =
+                TailStubChainMemoryProvider::nested_direct_call_continuation_entry;
+            const auto displacement = static_cast<std::int8_t>(
+                static_cast<std::int64_t>(target) - static_cast<std::int64_t>(request.address.offset + 2U));
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, static_cast<std::uint8_t>(displacement)};
+            decoded.mnemonic = "JZ unowned nested continuation";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, core::StorageLocation{"unique", 0xA105U, 1U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry + 2U ||
+            request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry + 8U) {
+            decoded.length = 1U;
+            decoded.bytes = {0x90U};
+            decoded.mnemonic = "NOP nested direct-call fixture";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.has_fallthrough = true;
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry + 3U) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::nested_direct_call_callee_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP exact nested local callee";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::helper_entry) {
+            decoded.length = 3U;
+            decoded.bytes = {0xFFU, 0x50U, 0xA0U};
+            decoded.mnemonic = "CALL qword ptr [RAX + 0xA0]";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::indirect_call;
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::call_ind, std::nullopt, {core::StorageLocation{"register", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::helper_entry + 3U) {
+            decoded.length = 1U;
+            decoded.bytes = {0x90U};
+            decoded.mnemonic = "NOP";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.has_fallthrough = true;
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::helper_entry + 4U) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::epilogue_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP shared epilogue";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::helper_offcut_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::nested_continuation_entry;
+            decoded.length = 2U;
+            decoded.bytes = {0x74U, 0xCEU};
+            decoded.mnemonic = "JZ helper continuation";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::conditional_branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::cbranch, std::nullopt,
+                {core::StorageLocation{"ram", target, 8U}, core::StorageLocation{"unique", 0xA102U, 1U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_continuation_entry) {
+            decoded.length = 1U;
+            decoded.bytes = {0xC3U};
+            decoded.mnemonic = "RET nested continuation";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::return_op;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_continuation_root_entry + 2U) {
+            decoded.length = 1U;
+            decoded.bytes = {0xC3U};
+            decoded.mnemonic = "RET nested continuation root";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::return_op;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::nested_stub_entry) {
+            constexpr std::uint64_t target = TailStubChainMemoryProvider::helper_entry;
+            const auto displacement = static_cast<std::uint32_t>(target - (request.address.offset + 5U));
+            decoded.length = 5U;
+            decoded.bytes = {0xE9U, static_cast<std::uint8_t>(displacement & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+                             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)};
+            decoded.mnemonic = "JMP exact indirect-call helper";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::branch;
+            decoded.flow.target = core::StorageLocation{"ram", target, 8U};
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", target, 8U}}});
+            return decoded;
+        }
+        if (request.address.offset == TailStubChainMemoryProvider::epilogue_entry) {
+            decoded.length = 1U;
+            decoded.bytes = {0xC3U};
+            decoded.mnemonic = "RET";
+            decoded.assembly = decoded.mnemonic;
+            decoded.flow.kind = core::FlowKind::return_op;
+            decoded.flow.has_fallthrough = false;
+            decoded.flow.terminal = true;
+            decoded.pcode.push_back(core::PcodeOp{
+                core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+            return decoded;
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                 "Tail-stub decoder escaped the four fixture code ranges"));
+    }
+
+    /// Returns an empty batch because this regression exercises the single-instruction recovery contract.
+    /// @param request Batch decode request, which is intentionally not used by this fixture.
+    /// @param context Operation context, which is intentionally not used by this fixture.
+    /// @return An empty batch result.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
+    decode_batch(const core::contracts::DecodeBatchRequest& request,
+                 core::contracts::OperationContext context) const override {
+        static_cast<void>(request);
+        static_cast<void>(context);
+        return core::contracts::DecodeBatchResult{};
+    }
+};
+
 /// Verifies the service passes discontiguous ownership ranges to the native root before sequential decode begins.
 TEST(DecompilerServiceProvider, RootDecodeSkipsLargeGapsBetweenBodyRanges) {
     auto memory = std::make_shared<DisjointBodyMemoryProvider>();
@@ -779,6 +1339,24 @@ TEST(DecompilerServiceProvider, ShortFallthroughRecoveryRecognizesOutOfBoundsWit
     EXPECT_FALSE(complete.needs_recovery);
     EXPECT_FALSE(complete.has_missing_halt);
     EXPECT_FALSE(complete.has_out_of_bounds_warning);
+}
+
+/// Selects recovered semantics when a short retry clears out-of-bounds output even if formatting is shorter.
+TEST(DecompilerServiceProvider, ShortFallthroughRetryWinsWhenItClearsOutOfBoundsWarning) {
+    const auto original = detail::inspect_short_fallthrough_output(
+        "/* WARNING: Function flows out of bounds */\nvoid f(void) {}\n");
+    const auto recovered = detail::inspect_short_fallthrough_output(
+        "void f(void) {\n  if (condition) child();\n  return;\n}\n");
+    ASSERT_TRUE(original.needs_recovery);
+    EXPECT_FALSE(recovered.needs_recovery);
+    EXPECT_TRUE(detail::should_use_short_fallthrough_candidate(original, recovered, 267U, 90U));
+
+    const auto still_incomplete = detail::inspect_short_fallthrough_output(
+        "/* WARNING: Function flows out of bounds */\nvoid f(void) {}\n");
+    EXPECT_FALSE(detail::should_use_short_fallthrough_candidate(original, still_incomplete, 267U, 80U));
+
+    const auto no_retry_needed = detail::inspect_short_fallthrough_output("void f(void) { return; }\n");
+    EXPECT_FALSE(detail::should_use_short_fallthrough_candidate(no_retry_needed, recovered, 20U, 200U));
 }
 
 /// Keeps a complete exact adjacent CFG body when short-root recovery reaches a branch before a return.
@@ -992,7 +1570,8 @@ TEST(DecompilerServiceProvider, ShortFallthroughIntoAdjacentFunctionDoesNotEmitM
         EXPECT_EQ(result->status, core::DecompilationStatus::complete);
         EXPECT_EQ(result->c_source.find("halt_missing()"), std::string::npos) << result->c_source;
         EXPECT_EQ(result->c_source.find("Function flows out of bounds"), std::string::npos) << result->c_source;
-        EXPECT_NE(result->c_source.find("return;"), std::string::npos) << result->c_source;
+        // These fixtures have unknown-width returns; dropping the preserved RAX value would change behavior.
+        EXPECT_NE(result->c_source.find("return "), std::string::npos) << result->c_source;
     }
 }
 
@@ -1355,7 +1934,7 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
         << (result.has_value() || result.error().message.empty() ? "decompilation failed" : result.error().message);
     EXPECT_EQ(result->status, core::DecompilationStatus::complete);
     EXPECT_EQ(result->c_source.find("halt_missing()"), std::string::npos) << result->c_source;
-    EXPECT_NE(result->c_source.find("return;"), std::string::npos) << result->c_source;
+    EXPECT_NE(result->c_source.find("return "), std::string::npos) << result->c_source;
 
     core::contracts::DecompileRequest direct_request;
     direct_request.function = direct_root;
@@ -1371,7 +1950,7 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
     EXPECT_EQ(direct_result->raw_instructions.front().flow.target->offset, direct_branch_target);
     EXPECT_EQ(direct_result->status, core::DecompilationStatus::complete);
     EXPECT_EQ(direct_result->c_source.find("halt_missing()"), std::string::npos) << direct_result->c_source;
-    EXPECT_NE(direct_result->c_source.find("return;"), std::string::npos) << direct_result->c_source;
+    EXPECT_NE(direct_result->c_source.find("return "), std::string::npos) << direct_result->c_source;
 
     core::contracts::DecompileRequest wide_direct_request;
     wide_direct_request.function = wide_direct_root;
@@ -1387,7 +1966,7 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
     EXPECT_EQ(wide_direct_result->status, core::DecompilationStatus::complete);
     EXPECT_EQ(wide_direct_result->c_source.find("halt_missing()"), std::string::npos)
         << wide_direct_result->c_source;
-    EXPECT_NE(wide_direct_result->c_source.find("return;"), std::string::npos)
+    EXPECT_NE(wide_direct_result->c_source.find("return "), std::string::npos)
         << wide_direct_result->c_source;
 
     core::contracts::DecompileRequest exact_request;
@@ -1405,7 +1984,7 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
     EXPECT_EQ(exact_result->raw_instructions.front().flow.target->offset, exact_branch_target);
     EXPECT_EQ(exact_result->status, core::DecompilationStatus::complete);
     EXPECT_EQ(exact_result->c_source.find("halt_missing()"), std::string::npos) << exact_result->c_source;
-    EXPECT_NE(exact_result->c_source.find("return;"), std::string::npos) << exact_result->c_source;
+    EXPECT_NE(exact_result->c_source.find("return "), std::string::npos) << exact_result->c_source;
 
     core::contracts::DecompileRequest cfg_request;
     cfg_request.function = cfg_root;
@@ -1418,7 +1997,7 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
                                                                          : cfg_result.error().message);
     EXPECT_EQ(cfg_result->status, core::DecompilationStatus::complete);
     EXPECT_EQ(cfg_result->c_source.find("halt_missing()"), std::string::npos) << cfg_result->c_source;
-    EXPECT_NE(cfg_result->c_source.find("return;"), std::string::npos) << cfg_result->c_source;
+    EXPECT_NE(cfg_result->c_source.find("return "), std::string::npos) << cfg_result->c_source;
 
     core::contracts::DecompileRequest unresolved_cfg_request;
     unresolved_cfg_request.function = unresolved_cfg_root;
@@ -1450,6 +2029,860 @@ TEST(DecompilerServiceProvider, ConditionalAndDirectOutOfBodyBranchesDoNotEmitMi
         << large_cfg_result->c_source;
     EXPECT_NE(large_cfg_result->c_source.find("return"), std::string::npos)
         << large_cfg_result->c_source;
+}
+
+/// Preserves an exact helper call reached through two unowned forwarding stubs.
+/// The helper owns an indirect call and discontiguous body, but the parent must keep the child boundary instead of inlining it.
+TEST(DecompilerServiceProvider, PreservesExactChildCallAcrossTailStubs) {
+    telemetry::SpanCaptureScope spans;
+    /// Owns the temporary event/projection files used to publish the exact function and instruction snapshots.
+    struct TemporaryDirectory final {
+        /// Filesystem root removed after the projection-backed regression test completes.
+        std::filesystem::path path;
+
+        /// Releases disposable SQLite, event-log, and object-store files created by this test.
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() /
+        ("recode-decompiler-tail-stub-chain-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    std::filesystem::create_directories(temporary_directory.path);
+    const core::ProjectId project_id{"decompiler-tail-stub-chain"};
+    auto object_store = storage_objects::ObjectStore::open(temporary_directory.path / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    storage::SqliteConnectionOptions connection_options;
+    connection_options.memory_database = true;
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        "decompiler-tail-stub-chain", connection_options, *object_store, *event_log);
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        project_id, projection_store, *object_store);
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto coordinator = recode::runtime::projections::ProjectionCoordinator{
+        *event_log, query, projection_store, bus};
+
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t root_entry = TailStubChainMemoryProvider::root_entry;
+    constexpr std::uint64_t stub_entry = TailStubChainMemoryProvider::stub_entry;
+    constexpr std::uint64_t helper_entry = TailStubChainMemoryProvider::helper_entry;
+    constexpr std::uint64_t epilogue_entry = TailStubChainMemoryProvider::epilogue_entry;
+    constexpr std::uint64_t stack_relay_root_entry = TailStubChainMemoryProvider::stack_relay_root_entry;
+    constexpr std::uint64_t stack_relay_stub_entry = TailStubChainMemoryProvider::stack_relay_stub_entry;
+    constexpr std::uint64_t nested_continuation_root_entry =
+        TailStubChainMemoryProvider::nested_continuation_root_entry;
+    constexpr std::uint64_t nested_direct_call_root_entry =
+        TailStubChainMemoryProvider::nested_direct_call_root_entry;
+    constexpr std::uint64_t nested_direct_call_stub_entry =
+        TailStubChainMemoryProvider::nested_direct_call_stub_entry;
+    constexpr std::uint64_t nested_direct_call_child_entry =
+        TailStubChainMemoryProvider::nested_direct_call_child_entry;
+    constexpr std::uint64_t nested_direct_call_child_offcut_entry =
+        TailStubChainMemoryProvider::nested_direct_call_child_offcut_entry;
+    constexpr std::uint64_t nested_direct_call_callee_entry =
+        TailStubChainMemoryProvider::nested_direct_call_callee_entry;
+    constexpr std::uint64_t nested_direct_call_continuation_entry =
+        TailStubChainMemoryProvider::nested_direct_call_continuation_entry;
+    const core::CorrelationId correlation{"tail-stub-shared-epilogue-publication"};
+
+    /// Builds a ready local function with an explicit body and bounded decoded instruction starts.
+    /// @param entity_id Stable projection identity for the synthetic function.
+    /// @param name Symbol name used by direct-call recovery when the function is referenced.
+    /// @param entry Function entry address in the fixture's RAM image.
+    /// @param end Inclusive final byte owned by the function body.
+    /// @param instruction_starts Instruction addresses persisted for the bounded body.
+    /// @return A local, ready function snapshot matching the supplied ownership metadata.
+    const auto make_function = [&](std::string entity_id, std::string name, std::uint64_t entry,
+                                   std::uint64_t end, std::vector<std::uint64_t> instruction_starts) {
+        core::FunctionSnapshot function;
+        function.key = core::FunctionKey{core::EntityId{std::move(entity_id)}, core::Address{ram, entry}};
+        function.name = std::move(name);
+        function.source = "fixture";
+        function.analysis_status = "ready";
+        function.body.add(core::AddressRange{function.key.entry, core::Address{ram, end}});
+        function.instruction_starts = std::move(instruction_starts);
+        return function;
+    };
+    const auto root = make_function("tail-stub-root", "tail_stub_root", root_entry, root_entry + 4U,
+                                    {root_entry});
+    auto migrated_partial_root = make_function(
+        "tail-stub-migrated-partial-root", "tail_stub_migrated_partial_root",
+        TailStubChainMemoryProvider::migrated_partial_root_entry,
+        TailStubChainMemoryProvider::migrated_partial_root_entry + 4U, {});
+    migrated_partial_root.analysis_status = "migrated";
+    auto migrated_stack_relay_root = make_function(
+        "tail-stub-migrated-stack-relay-root", "tail_stub_migrated_stack_relay_root",
+        TailStubChainMemoryProvider::migrated_stack_relay_root_entry,
+        TailStubChainMemoryProvider::migrated_stack_relay_root_entry + 8U, {});
+    migrated_stack_relay_root.analysis_status = "migrated";
+    const auto stack_relay_root = make_function("tail-stub-stack-relay-root", "tail_stub_stack_relay_root",
+                                                stack_relay_root_entry, stack_relay_root_entry + 4U,
+                                                {stack_relay_root_entry});
+    const auto nested_continuation_root = make_function(
+        "tail-stub-nested-continuation-root", "tail_stub_nested_continuation_root",
+        nested_continuation_root_entry, nested_continuation_root_entry + 2U,
+        {nested_continuation_root_entry, nested_continuation_root_entry + 2U});
+    const auto nested_direct_call_root = make_function(
+        "tail-stub-nested-direct-call-root", "tail_stub_nested_direct_call_root",
+        nested_direct_call_root_entry, nested_direct_call_root_entry + 2U,
+        {nested_direct_call_root_entry, nested_direct_call_root_entry + 2U});
+    auto nested_direct_call_child = make_function(
+        "tail-stub-nested-direct-call-child", "tail_stub_nested_direct_call_child",
+        nested_direct_call_child_entry, nested_direct_call_child_entry + 4U,
+        {nested_direct_call_child_entry, nested_direct_call_child_offcut_entry,
+         nested_direct_call_child_offcut_entry + 2U, nested_direct_call_child_offcut_entry + 3U,
+         nested_direct_call_child_offcut_entry + 8U, nested_direct_call_child_offcut_entry + 9U});
+    nested_direct_call_child.body.add(core::AddressRange{
+        core::Address{ram, nested_direct_call_child_offcut_entry},
+        core::Address{ram, nested_direct_call_child_offcut_entry + 9U}});
+    const auto nested_direct_call_callee = make_function(
+        "tail-stub-nested-direct-call-callee", "tail_stub_nested_direct_callee",
+        nested_direct_call_callee_entry, nested_direct_call_callee_entry,
+        {nested_direct_call_callee_entry});
+    const auto owned_boundary_root = make_function(
+        "tail-stub-owned-boundary-root", "tail_stub_owned_boundary_root",
+        TailStubChainMemoryProvider::owned_boundary_root_entry,
+        TailStubChainMemoryProvider::owned_boundary_root_return_entry,
+        {TailStubChainMemoryProvider::owned_boundary_root_entry,
+         TailStubChainMemoryProvider::owned_boundary_root_entry + 2U,
+         TailStubChainMemoryProvider::owned_boundary_root_return_entry});
+    auto owned_boundary_first_owner = make_function(
+        "tail-stub-owned-boundary-first-owner", "tail_stub_owned_boundary_first_owner",
+        TailStubChainMemoryProvider::owned_boundary_first_owner_entry,
+        TailStubChainMemoryProvider::owned_boundary_first_owner_entry,
+        {TailStubChainMemoryProvider::owned_boundary_first_owner_entry,
+         TailStubChainMemoryProvider::owned_boundary_first_fragment_entry});
+    owned_boundary_first_owner.body.add(core::AddressRange{
+        core::Address{ram, TailStubChainMemoryProvider::owned_boundary_first_fragment_entry},
+        core::Address{ram, TailStubChainMemoryProvider::owned_boundary_first_fragment_entry + 4U}});
+    auto owned_boundary_second_owner = make_function(
+        "tail-stub-owned-boundary-second-owner", "tail_stub_owned_boundary_second_owner",
+        TailStubChainMemoryProvider::owned_boundary_second_owner_entry,
+        TailStubChainMemoryProvider::owned_boundary_second_owner_entry,
+        {TailStubChainMemoryProvider::owned_boundary_second_owner_entry,
+         TailStubChainMemoryProvider::owned_boundary_second_fragment_entry});
+    owned_boundary_second_owner.body.add(core::AddressRange{
+        core::Address{ram, TailStubChainMemoryProvider::owned_boundary_second_fragment_entry},
+        core::Address{ram, TailStubChainMemoryProvider::owned_boundary_second_fragment_entry + 4U}});
+    const auto owned_boundary_first_callee = make_function(
+        "tail-stub-owned-boundary-first-callee", "tail_stub_owned_boundary_first_callee",
+        TailStubChainMemoryProvider::owned_boundary_first_callee_entry,
+        TailStubChainMemoryProvider::owned_boundary_first_callee_entry,
+        {TailStubChainMemoryProvider::owned_boundary_first_callee_entry});
+    const auto owned_boundary_second_callee = make_function(
+        "tail-stub-owned-boundary-second-callee", "tail_stub_owned_boundary_second_callee",
+        TailStubChainMemoryProvider::owned_boundary_second_callee_entry,
+        TailStubChainMemoryProvider::owned_boundary_second_callee_entry,
+        {TailStubChainMemoryProvider::owned_boundary_second_callee_entry});
+    std::vector<std::uint64_t> branch_budget_instruction_starts;
+    branch_budget_instruction_starts.reserve(TailStubChainMemoryProvider::branch_budget_candidate_count + 1U);
+    for (std::size_t index = 0U; index < TailStubChainMemoryProvider::branch_budget_candidate_count; ++index)
+        branch_budget_instruction_starts.push_back(
+            TailStubChainMemoryProvider::branch_budget_root_entry + index * 6U);
+    const std::uint64_t branch_budget_return_entry =
+        TailStubChainMemoryProvider::branch_budget_root_entry +
+        TailStubChainMemoryProvider::branch_budget_candidate_count * 6U;
+    branch_budget_instruction_starts.push_back(branch_budget_return_entry);
+    const auto branch_budget_root = make_function(
+        "tail-stub-branch-budget-root", "tail_stub_branch_budget_root",
+        TailStubChainMemoryProvider::branch_budget_root_entry, branch_budget_return_entry,
+        std::move(branch_budget_instruction_starts));
+    auto helper = make_function("tail-stub-helper", "tail_stub_indirect_helper", helper_entry,
+                                helper_entry + 8U,
+                                {helper_entry, helper_entry + 3U, helper_entry + 4U,
+                                 TailStubChainMemoryProvider::helper_offcut_entry});
+    // The helper's second body island models a Ghidra offcut range whose branch continues outside the helper.
+    helper.body.add(core::AddressRange{
+        core::Address{ram, TailStubChainMemoryProvider::helper_offcut_entry},
+        core::Address{ram, TailStubChainMemoryProvider::helper_offcut_entry + 1U}});
+    const auto epilogue = make_function("tail-stub-epilogue", "tail_stub_shared_epilogue", epilogue_entry,
+                                        epilogue_entry, {epilogue_entry});
+
+    /// Builds a persisted listing record whose bytes and flow metadata match the custom instruction decoder.
+    /// @param entity_id Stable instruction identity for this listing row.
+    /// @param address Instruction start address.
+    /// @param bytes Exact synthetic instruction encoding returned by the fixture decoder.
+    /// @param mnemonic Assembly mnemonic retained for listing diagnostics.
+    /// @param flow_kind Control-flow category used by the indexed body and dependency queries.
+    /// @param target Optional direct branch target; absent for the indirect call, NOP, and return.
+    /// @return A project instruction snapshot ready for instruction-chunk publication.
+    const auto make_instruction = [&](std::string entity_id, std::uint64_t address,
+                                      std::vector<std::uint8_t> bytes, std::string mnemonic,
+                                      core::FlowKind flow_kind, std::optional<std::uint64_t> target) {
+        core::Instruction instruction;
+        instruction.key = core::InstructionKey{core::EntityId{std::move(entity_id)}, core::Address{ram, address}};
+        instruction.length = static_cast<std::uint32_t>(bytes.size());
+        instruction.bytes = core::Bytes{std::move(bytes)};
+        instruction.mnemonic = std::move(mnemonic);
+        instruction.assembly = instruction.mnemonic;
+        instruction.architecture = "x86";
+        instruction.flow.kind = flow_kind;
+        if (target) {
+            instruction.flow.target = core::Address{ram, *target};
+            instruction.flow.has_fallthrough = false;
+            instruction.flow.terminal = true;
+        }
+        return instruction;
+    };
+    std::vector<core::Instruction> instructions;
+    auto root_jump = make_instruction("tail-stub-root-jump", root_entry, {0xE9U, 0xFBU, 0U, 0U, 0U},
+                                      "JMP tail setup stub", core::FlowKind::branch, stub_entry);
+    root_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", stub_entry, 8U}}});
+    instructions.push_back(std::move(root_jump));
+
+    const auto migrated_partial_displacement = static_cast<std::uint32_t>(
+        TailStubChainMemoryProvider::helper_entry -
+        (TailStubChainMemoryProvider::migrated_partial_root_entry + 5U));
+    instructions.push_back(make_instruction(
+        "tail-stub-migrated-partial-root-truncated-jump",
+        TailStubChainMemoryProvider::migrated_partial_root_entry,
+        {0xE9U, static_cast<std::uint8_t>(migrated_partial_displacement & 0xFFU)},
+        "UNKNOWN", core::FlowKind::none, std::nullopt));
+
+    instructions.push_back(make_instruction(
+        "tail-stub-migrated-stack-relay-root-stack-restore",
+        TailStubChainMemoryProvider::migrated_stack_relay_root_entry,
+        {0x48U, 0x8DU, 0x64U, 0x24U, 0x08U}, "LEA RSP,[RSP + 0x8]", core::FlowKind::none, std::nullopt));
+    auto migrated_stack_relay_jump = make_instruction(
+        "tail-stub-migrated-stack-relay-root-jump",
+        TailStubChainMemoryProvider::migrated_stack_relay_root_entry + 5U,
+        {0xFFU, 0x64U, 0x24U, 0xF8U}, "JMP qword ptr [RSP - 0x8]", core::FlowKind::indirect_branch,
+        std::nullopt);
+    migrated_stack_relay_jump.flow.has_fallthrough = false;
+    migrated_stack_relay_jump.flow.terminal = true;
+    migrated_stack_relay_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch_ind, std::nullopt, {core::StorageLocation{"register", 0U, 8U}}});
+    instructions.push_back(std::move(migrated_stack_relay_jump));
+
+    const auto stack_relay_displacement =
+        static_cast<std::uint32_t>(stack_relay_stub_entry - (stack_relay_root_entry + 5U));
+    auto stack_relay_root_jump = make_instruction(
+        "tail-stub-stack-relay-root-jump", stack_relay_root_entry,
+        {0xE9U, static_cast<std::uint8_t>(stack_relay_displacement & 0xFFU),
+         static_cast<std::uint8_t>((stack_relay_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((stack_relay_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((stack_relay_displacement >> 24U) & 0xFFU)},
+        "JMP stack-relay stub", core::FlowKind::branch, stack_relay_stub_entry);
+    stack_relay_root_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt,
+        {core::StorageLocation{"ram", stack_relay_stub_entry, 8U}}});
+    instructions.push_back(std::move(stack_relay_root_jump));
+
+    const auto nested_helper_displacement = static_cast<std::int8_t>(
+        static_cast<std::int64_t>(helper_entry) - static_cast<std::int64_t>(nested_continuation_root_entry + 2U));
+    auto nested_root_branch = make_instruction(
+        "tail-stub-nested-continuation-root-jump", nested_continuation_root_entry,
+        {0x74U, static_cast<std::uint8_t>(nested_helper_displacement)},
+        "JZ exact continuation helper", core::FlowKind::conditional_branch, helper_entry);
+    nested_root_branch.flow.has_fallthrough = true;
+    nested_root_branch.flow.terminal = false;
+    const core::StorageLocation nested_root_condition{"unique", 0xA103U, 1U};
+    nested_root_branch.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_equal, nested_root_condition,
+        {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+    nested_root_branch.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::cbranch, std::nullopt,
+        {core::StorageLocation{"ram", helper_entry, 8U}, nested_root_condition}});
+    instructions.push_back(std::move(nested_root_branch));
+    auto nested_root_return = make_instruction(
+        "tail-stub-nested-continuation-root-ret", nested_continuation_root_entry + 2U,
+        {0xC3U}, "RET nested continuation root", core::FlowKind::return_op, std::nullopt);
+    nested_root_return.flow.has_fallthrough = false;
+    nested_root_return.flow.terminal = true;
+    nested_root_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(nested_root_return));
+
+    const auto nested_direct_call_displacement = static_cast<std::int8_t>(
+        static_cast<std::int64_t>(nested_direct_call_stub_entry) -
+        static_cast<std::int64_t>(nested_direct_call_root_entry + 2U));
+    auto nested_direct_call_root_branch = make_instruction(
+        "tail-stub-nested-direct-call-root-branch", nested_direct_call_root_entry,
+        {0x74U, static_cast<std::uint8_t>(nested_direct_call_displacement)},
+        "JZ unowned stub for exact child", core::FlowKind::conditional_branch,
+        nested_direct_call_stub_entry);
+    nested_direct_call_root_branch.flow.has_fallthrough = true;
+    nested_direct_call_root_branch.flow.terminal = false;
+    const core::StorageLocation nested_direct_call_condition{"unique", 0xA104U, 1U};
+    nested_direct_call_root_branch.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_equal, nested_direct_call_condition,
+        {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+    nested_direct_call_root_branch.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::cbranch, std::nullopt,
+        {core::StorageLocation{"ram", nested_direct_call_stub_entry, 8U}, nested_direct_call_condition}});
+    instructions.push_back(std::move(nested_direct_call_root_branch));
+    auto nested_direct_call_root_return = make_instruction(
+        "tail-stub-nested-direct-call-root-ret", nested_direct_call_root_entry + 2U,
+        {0xC3U}, "RET nested direct-call root", core::FlowKind::return_op, std::nullopt);
+    nested_direct_call_root_return.flow.has_fallthrough = false;
+    nested_direct_call_root_return.flow.terminal = true;
+    nested_direct_call_root_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(nested_direct_call_root_return));
+    const auto nested_child_offcut_displacement = static_cast<std::uint32_t>(
+        nested_direct_call_child_offcut_entry - (nested_direct_call_child_entry + 5U));
+    auto nested_direct_call_child_entry_jump = make_instruction(
+        "tail-stub-nested-direct-call-child-entry-jump", nested_direct_call_child_entry,
+        {0xE9U, static_cast<std::uint8_t>(nested_child_offcut_displacement & 0xFFU),
+         static_cast<std::uint8_t>((nested_child_offcut_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((nested_child_offcut_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((nested_child_offcut_displacement >> 24U) & 0xFFU)},
+        "JMP nested direct-call offcut", core::FlowKind::branch, nested_direct_call_child_offcut_entry);
+    nested_direct_call_child_entry_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt,
+        {core::StorageLocation{"ram", nested_direct_call_child_offcut_entry, 8U}}});
+    instructions.push_back(std::move(nested_direct_call_child_entry_jump));
+    const auto nested_continuation_displacement = static_cast<std::int8_t>(
+        static_cast<std::int64_t>(nested_direct_call_continuation_entry) -
+        static_cast<std::int64_t>(nested_direct_call_child_offcut_entry + 2U));
+    auto nested_direct_call_child_conditional = make_instruction(
+        "tail-stub-nested-direct-call-child-conditional", nested_direct_call_child_offcut_entry,
+        {0x74U, static_cast<std::uint8_t>(nested_continuation_displacement)},
+        "JZ unowned nested continuation", core::FlowKind::conditional_branch,
+        nested_direct_call_continuation_entry);
+    nested_direct_call_child_conditional.flow.has_fallthrough = true;
+    nested_direct_call_child_conditional.flow.terminal = false;
+    nested_direct_call_child_conditional.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::cbranch, std::nullopt,
+        {core::StorageLocation{"ram", nested_direct_call_continuation_entry, 8U},
+         core::StorageLocation{"unique", 0xA105U, 1U}}});
+    instructions.push_back(std::move(nested_direct_call_child_conditional));
+    instructions.push_back(make_instruction(
+        "tail-stub-nested-direct-call-child-nop-before-jump", nested_direct_call_child_offcut_entry + 2U,
+        {0x90U}, "NOP nested direct-call block", core::FlowKind::none, std::nullopt));
+    const auto nested_callee_displacement = static_cast<std::uint32_t>(
+        nested_direct_call_callee_entry - (nested_direct_call_child_offcut_entry + 3U + 5U));
+    auto nested_direct_call_child_jump = make_instruction(
+        "tail-stub-nested-direct-call-child-jump", nested_direct_call_child_offcut_entry + 3U,
+        {0xE9U, static_cast<std::uint8_t>(nested_callee_displacement & 0xFFU),
+         static_cast<std::uint8_t>((nested_callee_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((nested_callee_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((nested_callee_displacement >> 24U) & 0xFFU)},
+        "JMP exact nested local callee", core::FlowKind::branch, nested_direct_call_callee_entry);
+    nested_direct_call_child_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt,
+        {core::StorageLocation{"ram", nested_direct_call_callee_entry, 8U}}});
+    instructions.push_back(std::move(nested_direct_call_child_jump));
+    instructions.push_back(make_instruction(
+        "tail-stub-nested-direct-call-child-nop-after-jump", nested_direct_call_child_offcut_entry + 8U,
+        {0x90U}, "NOP after nested direct-call block", core::FlowKind::none, std::nullopt));
+    auto nested_direct_call_child_offcut_return = make_instruction(
+        "tail-stub-nested-direct-call-child-offcut-ret", nested_direct_call_child_offcut_entry + 9U,
+        {0xC3U}, "RET nested direct-call offcut", core::FlowKind::return_op, std::nullopt);
+    nested_direct_call_child_offcut_return.flow.has_fallthrough = false;
+    nested_direct_call_child_offcut_return.flow.terminal = true;
+    nested_direct_call_child_offcut_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(nested_direct_call_child_offcut_return));
+    auto nested_direct_call_callee_return = make_instruction(
+        "tail-stub-nested-direct-call-callee-ret", nested_direct_call_callee_entry,
+        {0xC3U}, "RET nested direct-call callee", core::FlowKind::return_op, std::nullopt);
+    nested_direct_call_callee_return.flow.has_fallthrough = false;
+    nested_direct_call_callee_return.flow.terminal = true;
+    nested_direct_call_callee_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(nested_direct_call_callee_return));
+
+    const auto owned_boundary_root_displacement = static_cast<std::int8_t>(
+        static_cast<std::int64_t>(TailStubChainMemoryProvider::owned_boundary_root_return_entry) -
+        static_cast<std::int64_t>(TailStubChainMemoryProvider::owned_boundary_root_entry + 2U));
+    auto owned_boundary_root_condition = make_instruction(
+        "tail-stub-owned-boundary-root-condition",
+        TailStubChainMemoryProvider::owned_boundary_root_entry,
+        {0x74U, static_cast<std::uint8_t>(owned_boundary_root_displacement)},
+        "JZ in-body owned-boundary return", core::FlowKind::conditional_branch,
+        TailStubChainMemoryProvider::owned_boundary_root_return_entry);
+    owned_boundary_root_condition.flow.has_fallthrough = true;
+    owned_boundary_root_condition.flow.terminal = false;
+    owned_boundary_root_condition.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::int_equal, core::StorageLocation{"unique", 0xA107U, 1U},
+        {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+    owned_boundary_root_condition.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::cbranch, std::nullopt,
+        {core::StorageLocation{"ram", TailStubChainMemoryProvider::owned_boundary_root_return_entry, 8U},
+         core::StorageLocation{"unique", 0xA107U, 1U}}});
+    instructions.push_back(std::move(owned_boundary_root_condition));
+    const auto owned_boundary_root_jump_displacement = static_cast<std::uint32_t>(
+        TailStubChainMemoryProvider::owned_boundary_first_fragment_entry -
+        (TailStubChainMemoryProvider::owned_boundary_root_entry + 2U + 5U));
+    auto owned_boundary_root_jump = make_instruction(
+        "tail-stub-owned-boundary-root-jump", TailStubChainMemoryProvider::owned_boundary_root_entry + 2U,
+        {0xE9U, static_cast<std::uint8_t>(owned_boundary_root_jump_displacement & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_root_jump_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_root_jump_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_root_jump_displacement >> 24U) & 0xFFU)},
+        "JMP first owned offcut", core::FlowKind::branch,
+        TailStubChainMemoryProvider::owned_boundary_first_fragment_entry);
+    owned_boundary_root_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt,
+        {core::StorageLocation{"ram", TailStubChainMemoryProvider::owned_boundary_first_fragment_entry, 8U}}});
+    instructions.push_back(std::move(owned_boundary_root_jump));
+    auto owned_boundary_root_return = make_instruction(
+        "tail-stub-owned-boundary-root-ret",
+        TailStubChainMemoryProvider::owned_boundary_root_return_entry,
+        {0xC3U}, "RET owned-boundary root", core::FlowKind::return_op, std::nullopt);
+    owned_boundary_root_return.flow.has_fallthrough = false;
+    owned_boundary_root_return.flow.terminal = true;
+    owned_boundary_root_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(owned_boundary_root_return));
+    for (const auto [entity_id, address] : {
+             std::pair{"tail-stub-owned-boundary-first-owner-ret",
+                       TailStubChainMemoryProvider::owned_boundary_first_owner_entry},
+             std::pair{"tail-stub-owned-boundary-second-owner-ret",
+                       TailStubChainMemoryProvider::owned_boundary_second_owner_entry},
+             std::pair{"tail-stub-owned-boundary-first-callee-ret",
+                       TailStubChainMemoryProvider::owned_boundary_first_callee_entry},
+             std::pair{"tail-stub-owned-boundary-second-callee-ret",
+                       TailStubChainMemoryProvider::owned_boundary_second_callee_entry}}) {
+        auto instruction = make_instruction(std::string{entity_id}, address, {0xC3U},
+                                            "RET owned-boundary fixture", core::FlowKind::return_op,
+                                            std::nullopt);
+        instruction.flow.has_fallthrough = false;
+        instruction.flow.terminal = true;
+        instruction.pcode.operations.push_back(core::PcodeOp{
+            core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+        instructions.push_back(std::move(instruction));
+    }
+    const auto owned_boundary_first_call_displacement = static_cast<std::uint32_t>(
+        TailStubChainMemoryProvider::owned_boundary_first_callee_entry -
+        (TailStubChainMemoryProvider::owned_boundary_first_fragment_entry + 5U));
+    auto owned_boundary_first_call = make_instruction(
+        "tail-stub-owned-boundary-first-call",
+        TailStubChainMemoryProvider::owned_boundary_first_fragment_entry,
+        {0xE8U, static_cast<std::uint8_t>(owned_boundary_first_call_displacement & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_first_call_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_first_call_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_first_call_displacement >> 24U) & 0xFFU)},
+        "CALL first owned-boundary callee", core::FlowKind::call,
+        TailStubChainMemoryProvider::owned_boundary_first_callee_entry);
+    owned_boundary_first_call.flow.has_fallthrough = true;
+    owned_boundary_first_call.flow.terminal = false;
+    owned_boundary_first_call.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::call, std::nullopt,
+        {core::StorageLocation{"ram", TailStubChainMemoryProvider::owned_boundary_first_callee_entry, 8U}}});
+    instructions.push_back(std::move(owned_boundary_first_call));
+    const auto owned_boundary_second_jump_displacement = static_cast<std::uint32_t>(
+        TailStubChainMemoryProvider::owned_boundary_second_callee_entry -
+        (TailStubChainMemoryProvider::owned_boundary_second_fragment_entry + 5U));
+    auto owned_boundary_second_jump = make_instruction(
+        "tail-stub-owned-boundary-second-jump",
+        TailStubChainMemoryProvider::owned_boundary_second_fragment_entry,
+        {0xE9U, static_cast<std::uint8_t>(owned_boundary_second_jump_displacement & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_second_jump_displacement >> 8U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_second_jump_displacement >> 16U) & 0xFFU),
+         static_cast<std::uint8_t>((owned_boundary_second_jump_displacement >> 24U) & 0xFFU)},
+        "JMP second owned-boundary callee", core::FlowKind::branch,
+        TailStubChainMemoryProvider::owned_boundary_second_callee_entry);
+    owned_boundary_second_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt,
+        {core::StorageLocation{"ram", TailStubChainMemoryProvider::owned_boundary_second_callee_entry, 8U}}});
+    instructions.push_back(std::move(owned_boundary_second_jump));
+
+    for (std::size_t index = 0U; index < TailStubChainMemoryProvider::branch_budget_candidate_count; ++index) {
+        const std::uint64_t address =
+            TailStubChainMemoryProvider::branch_budget_root_entry + index * 6U;
+        const std::uint64_t target = TailStubChainMemoryProvider::branch_budget_target_base + index * 0x10U;
+        const auto displacement = static_cast<std::uint32_t>(target - (address + 6U));
+        auto conditional = make_instruction(
+            "tail-stub-branch-budget-condition-" + std::to_string(index), address,
+            {0x0FU, 0x84U, static_cast<std::uint8_t>(displacement & 0xFFU),
+             static_cast<std::uint8_t>((displacement >> 8U) & 0xFFU),
+             static_cast<std::uint8_t>((displacement >> 16U) & 0xFFU),
+             static_cast<std::uint8_t>((displacement >> 24U) & 0xFFU)},
+            "JZ unresolved cross-edge budget target", core::FlowKind::conditional_branch, target);
+        conditional.flow.has_fallthrough = true;
+        conditional.flow.terminal = false;
+        const core::StorageLocation condition{"unique", 0xB000U + index, 1U};
+        conditional.pcode.operations.push_back(core::PcodeOp{
+            core::PcodeOpcode::int_equal, condition,
+            {core::StorageLocation{"register", 0U, 4U}, core::StorageLocation{"const", 0U, 4U}}});
+        conditional.pcode.operations.push_back(core::PcodeOp{
+            core::PcodeOpcode::cbranch, std::nullopt,
+            {core::StorageLocation{"ram", target, 8U}, condition}});
+        instructions.push_back(std::move(conditional));
+    }
+    auto branch_budget_return = make_instruction(
+        "tail-stub-branch-budget-ret", branch_budget_return_entry, {0xC3U},
+        "RET branch-budget root", core::FlowKind::return_op, std::nullopt);
+    branch_budget_return.flow.has_fallthrough = false;
+    branch_budget_return.flow.terminal = true;
+    branch_budget_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(branch_budget_return));
+
+    auto helper_call = make_instruction("tail-stub-indirect-call", helper_entry, {0xFFU, 0x50U, 0xA0U},
+                                        "CALL qword ptr [RAX + 0xA0]", core::FlowKind::indirect_call, std::nullopt);
+    helper_call.flow.has_fallthrough = true;
+    helper_call.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::call_ind, std::nullopt, {core::StorageLocation{"register", 0U, 8U}}});
+    instructions.push_back(std::move(helper_call));
+    instructions.push_back(make_instruction("tail-stub-helper-nop", helper_entry + 3U, {0x90U}, "NOP",
+                                            core::FlowKind::none, std::nullopt));
+    auto helper_jump = make_instruction("tail-stub-shared-epilogue-jump", helper_entry + 4U,
+                                        {0xE9U, 0xF7U, 0x01U, 0U, 0U}, "JMP shared epilogue",
+                                        core::FlowKind::branch, epilogue_entry);
+    helper_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", epilogue_entry, 8U}}});
+    instructions.push_back(std::move(helper_jump));
+    auto nested_conditional = make_instruction("tail-stub-helper-offcut-conditional",
+                                               TailStubChainMemoryProvider::helper_offcut_entry, {0x74U, 0xCEU},
+                                               "JZ helper continuation", core::FlowKind::conditional_branch,
+                                               TailStubChainMemoryProvider::nested_continuation_entry);
+    nested_conditional.flow.has_fallthrough = true;
+    nested_conditional.flow.terminal = false;
+    nested_conditional.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::cbranch, std::nullopt,
+        {core::StorageLocation{"ram", TailStubChainMemoryProvider::nested_continuation_entry, 8U},
+         core::StorageLocation{"unique", 0xA102U, 1U}}});
+    instructions.push_back(std::move(nested_conditional));
+    auto nested_continuation = make_instruction("tail-stub-nested-continuation-ret",
+                                                TailStubChainMemoryProvider::nested_continuation_entry, {0xC3U},
+                                                "RET nested continuation", core::FlowKind::return_op,
+                                                std::nullopt);
+    nested_continuation.flow.has_fallthrough = false;
+    nested_continuation.flow.terminal = true;
+    nested_continuation.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(nested_continuation));
+    auto nested_stub_jump = make_instruction("tail-stub-nested-jump",
+                                             TailStubChainMemoryProvider::nested_stub_entry,
+                                             {0xE9U, 0xABU, 0U, 0U, 0U}, "JMP exact indirect-call helper",
+                                             core::FlowKind::branch, helper_entry);
+    nested_stub_jump.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::branch, std::nullopt, {core::StorageLocation{"ram", helper_entry, 8U}}});
+    instructions.push_back(std::move(nested_stub_jump));
+    auto epilogue_return = make_instruction("tail-stub-epilogue-ret", epilogue_entry, {0xC3U}, "RET",
+                                            core::FlowKind::return_op, std::nullopt);
+    epilogue_return.flow.has_fallthrough = false;
+    epilogue_return.flow.terminal = true;
+    epilogue_return.pcode.operations.push_back(core::PcodeOp{
+        core::PcodeOpcode::return_op, std::nullopt, {core::StorageLocation{"const", 0U, 8U}}});
+    instructions.push_back(std::move(epilogue_return));
+
+    constexpr std::uint64_t listing_scope_size = listing_storage::instruction_chunk_scope_size;
+    const std::uint64_t listing_scope_start = root_entry - root_entry % listing_scope_size;
+    const listing_storage::InstructionChunkHeader listing_header{
+        ram, "tail-stub-chain-image", listing_scope_start, listing_scope_start + listing_scope_size - 1U,
+        "fixture-decoder", "tail-stub-chain", std::string(64U, 'a'),
+        "tail-stub-chain-decoder-v1-" + std::string(64U, 'b')};
+    auto listing_chunk = listing_storage::publish_instruction_chunk(
+        **object_store, project_id, listing_header, instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(listing_chunk) << (listing_chunk ? "" : listing_chunk.error().message);
+    std::vector<core::events::EventDraft> drafts;
+    drafts.push_back(core::events::function_state_changed(project_id, root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, migrated_partial_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, migrated_stack_relay_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, stack_relay_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, nested_continuation_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, nested_direct_call_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, nested_direct_call_child, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, nested_direct_call_callee, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, owned_boundary_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, owned_boundary_first_owner, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, owned_boundary_second_owner, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, owned_boundary_first_callee, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, owned_boundary_second_callee, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, branch_budget_root, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, helper, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, epilogue, correlation));
+    drafts.push_back(std::move(*listing_chunk));
+    const auto committed = coordinator.commit(project_id, drafts);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+    const auto projected_helper = query->function_at(core::Address{ram, helper_entry});
+    ASSERT_TRUE(projected_helper.has_value());
+    ASSERT_EQ(projected_helper->body.ranges().size(), 2U);
+    const auto helper_listing = query->instructions_in(projected_helper->body);
+    ASSERT_EQ(helper_listing.size(), 4U);
+    const auto projected_nested_direct_child = query->function_at(core::Address{ram, nested_direct_call_child_entry});
+    ASSERT_TRUE(projected_nested_direct_child.has_value());
+    const auto nested_direct_child_listing = query->instructions_in(projected_nested_direct_child->body);
+    const auto nested_direct_child_jump = std::ranges::find_if(
+        nested_direct_child_listing, [&](const core::Instruction& instruction) {
+            return instruction.key.address.offset == nested_direct_call_child_offcut_entry + 3U;
+        });
+    ASSERT_NE(nested_direct_child_jump, nested_direct_child_listing.end());
+    ASSERT_EQ(nested_direct_child_jump->flow.kind, core::FlowKind::branch);
+    ASSERT_TRUE(nested_direct_child_jump->flow.target.has_value());
+    EXPECT_EQ(nested_direct_child_jump->flow.target->offset, nested_direct_call_callee_entry);
+    const auto projected_owned_boundary_first_fragment =
+        query->function_candidates_containing(
+            core::Address{ram, TailStubChainMemoryProvider::owned_boundary_first_fragment_entry});
+    ASSERT_TRUE(projected_owned_boundary_first_fragment.has_value());
+    ASSERT_EQ(projected_owned_boundary_first_fragment->size(), 1U);
+    EXPECT_EQ(projected_owned_boundary_first_fragment->front().key.entry.offset,
+              TailStubChainMemoryProvider::owned_boundary_first_owner_entry);
+
+    auto memory = std::make_shared<TailStubChainMemoryProvider>();
+    core::contracts::DecompileRequest request;
+    request.function = root;
+    request.providers.memory = memory;
+    request.providers.pcode = std::make_shared<TailStubChainPcodeDecoder>();
+    request.providers.project = query;
+    DecompilerService service({}, query, memory);
+    const auto result = service.decompile_now(request);
+
+    ASSERT_TRUE(result.has_value())
+        << (result.has_value() || result.error().message.empty() ? "tail-stub chain decompilation failed"
+                                                                  : result.error().message);
+    ASSERT_EQ(result->status, core::DecompilationStatus::complete)
+        << (result->diagnostics.empty() ? "no decompiler diagnostics" : result->diagnostics.front().message)
+        << result->c_source;
+    const auto cross_edge_span =
+        std::ranges::find(spans.spans(), "decompiler.cross_edge.recovery", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(cross_edge_span, spans.spans().end());
+    const auto direct_tail_call_sites = std::ranges::find(
+        cross_edge_span->attributes, "recode.decompiler.direct_tail_call_site_count", &telemetry::Field::key);
+    // Keep the bounded stage counters in the assertion output so a rejected edge identifies its recovery decision.
+    std::string captured_attribute_keys;
+    for (const auto& attribute : cross_edge_span->attributes) {
+        if (!captured_attribute_keys.empty())
+            captured_attribute_keys += ", ";
+        captured_attribute_keys += attribute.key;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute.value))
+            captured_attribute_keys += "=" + std::to_string(*value);
+    }
+    ASSERT_NE(direct_tail_call_sites, cross_edge_span->attributes.end()) << captured_attribute_keys;
+    const auto* direct_tail_call_count = std::get_if<std::int64_t>(&direct_tail_call_sites->value);
+    ASSERT_NE(direct_tail_call_count, nullptr);
+    EXPECT_EQ(*direct_tail_call_count, 1) << captured_attribute_keys;
+    const bool named_helper_call = result->c_source.find("tail_stub_indirect_helper") != std::string::npos ||
+                                   result->c_source.find("func_0x00005200") != std::string::npos;
+    EXPECT_TRUE(named_helper_call) << result->c_source;
+    EXPECT_EQ(result->c_source.find("(*in_RAX)()"), std::string::npos) << result->c_source;
+    EXPECT_NE(result->c_source.find("return"), std::string::npos) << result->c_source;
+    EXPECT_EQ(result->c_source.find("halt_missing()"), std::string::npos) << result->c_source;
+
+    // Migrated listing snapshots can retain a non-empty but truncated UNKNOWN instruction row. The exact bounded
+    // fallback decode must still install the root's CALL_RETURN before native flow follows into the child body.
+    request.function = migrated_partial_root;
+    const auto migrated_partial_result = service.decompile_now(request);
+    ASSERT_TRUE(migrated_partial_result.has_value())
+        << (migrated_partial_result.has_value() || migrated_partial_result.error().message.empty()
+                ? "migrated partial-listing root decompilation failed"
+                : migrated_partial_result.error().message);
+    ASSERT_EQ(migrated_partial_result->status, core::DecompilationStatus::complete)
+        << (migrated_partial_result->diagnostics.empty() ? "no migrated partial-listing diagnostics"
+                                                         : migrated_partial_result->diagnostics.front().message)
+        << migrated_partial_result->c_source;
+    EXPECT_NE(migrated_partial_result->c_source.find("tail_stub_indirect_helper"), std::string::npos)
+        << migrated_partial_result->c_source;
+    EXPECT_NE(migrated_partial_result->c_source.find("return"), std::string::npos)
+        << migrated_partial_result->c_source;
+    EXPECT_EQ(migrated_partial_result->c_source.find("halt_missing()"), std::string::npos)
+        << migrated_partial_result->c_source;
+
+    // Even when the migrated-root byte scan supplies fallback transfers, exact persisted stack-relay bytes must
+    // still install the returning-call override before the fallback branch scan can classify the indirect JMP.
+    request.function = migrated_stack_relay_root;
+    const auto migrated_stack_relay_result = service.decompile_now(request);
+    ASSERT_TRUE(migrated_stack_relay_result.has_value())
+        << (migrated_stack_relay_result.has_value() || migrated_stack_relay_result.error().message.empty()
+                ? "migrated stack-relay decompilation failed"
+                : migrated_stack_relay_result.error().message);
+    ASSERT_EQ(migrated_stack_relay_result->status, core::DecompilationStatus::complete)
+        << (migrated_stack_relay_result->diagnostics.empty() ? "no migrated stack-relay diagnostics"
+                                                            : migrated_stack_relay_result->diagnostics.front().message)
+        << migrated_stack_relay_result->c_source;
+    EXPECT_EQ(migrated_stack_relay_result->c_source.find("halt_missing()"), std::string::npos)
+        << migrated_stack_relay_result->c_source;
+
+    // An exact conditional child can itself branch to an out-of-body continuation. The bounded nested scan must
+    // recover that edge before the root's temporary CFG is committed.
+    request.function = nested_continuation_root;
+    const auto nested_continuation_result = service.decompile_now(request);
+    ASSERT_TRUE(nested_continuation_result.has_value())
+        << (nested_continuation_result.has_value() || nested_continuation_result.error().message.empty()
+                ? "nested conditional continuation decompilation failed"
+                : nested_continuation_result.error().message);
+    ASSERT_EQ(nested_continuation_result->status, core::DecompilationStatus::complete)
+        << (nested_continuation_result->diagnostics.empty() ? "no nested continuation diagnostics"
+                                                            : nested_continuation_result->diagnostics.front().message)
+        << nested_continuation_result->c_source;
+    EXPECT_EQ(nested_continuation_result->c_source.find("halt_missing()"), std::string::npos)
+        << nested_continuation_result->c_source;
+    const auto nested_continuation_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.cross_edge.recovery")
+                return false;
+            const auto entry = std::ranges::find(span.attributes, "recode.function.entry_address",
+                                                 &telemetry::Field::key);
+            const auto* value = entry == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&entry->value);
+            return value != nullptr && *value == static_cast<std::int64_t>(nested_continuation_root_entry);
+        });
+    ASSERT_NE(nested_continuation_span, spans.spans().end());
+    const auto nested_scan_count = std::ranges::find(
+        nested_continuation_span->attributes, "recode.decompiler.nested_function_scan_count", &telemetry::Field::key);
+    ASSERT_NE(nested_scan_count, nested_continuation_span->attributes.end());
+    const auto* nested_scan_count_value = std::get_if<std::int64_t>(&nested_scan_count->value);
+    ASSERT_NE(nested_scan_count_value, nullptr);
+    EXPECT_GE(*nested_scan_count_value, 1);
+    const auto nested_target_count = std::ranges::find(
+        nested_continuation_span->attributes, "recode.decompiler.nested_function_target_count",
+        &telemetry::Field::key);
+    ASSERT_NE(nested_target_count, nested_continuation_span->attributes.end());
+    const auto* nested_target_count_value = std::get_if<std::int64_t>(&nested_target_count->value);
+    ASSERT_NE(nested_target_count_value, nullptr);
+    EXPECT_EQ(*nested_target_count_value, 1);
+
+    // A discontiguous exact child can contain an unconditional JMP to a local callee before later instructions in
+    // the same body range. It still has tail-call semantics and must not become an unresolved cross-edge halt.
+    request.function = nested_direct_call_root;
+    const auto nested_direct_call_result = service.decompile_now(request);
+    ASSERT_TRUE(nested_direct_call_result.has_value())
+        << (nested_direct_call_result.has_value() || nested_direct_call_result.error().message.empty()
+                ? "nested non-terminal direct-call decompilation failed"
+                : nested_direct_call_result.error().message);
+    ASSERT_EQ(nested_direct_call_result->status, core::DecompilationStatus::complete)
+        << (nested_direct_call_result->diagnostics.empty() ? "no nested direct-call diagnostics"
+                                                           : nested_direct_call_result->diagnostics.front().message)
+        << nested_direct_call_result->c_source;
+    EXPECT_EQ(nested_direct_call_result->c_source.find("halt_missing()"), std::string::npos)
+        << nested_direct_call_result->c_source;
+    const bool named_nested_callee =
+        nested_direct_call_result->c_source.find("tail_stub_nested_direct_callee") != std::string::npos ||
+        nested_direct_call_result->c_source.find("func_0x00005680") != std::string::npos;
+    EXPECT_TRUE(named_nested_callee) << nested_direct_call_result->c_source;
+    const auto nested_direct_call_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.cross_edge.recovery")
+                return false;
+            const auto entry = std::ranges::find(span.attributes, "recode.function.entry_address",
+                                                 &telemetry::Field::key);
+            const auto* value = entry == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&entry->value);
+            return value != nullptr && *value == static_cast<std::int64_t>(nested_direct_call_root_entry);
+        });
+    ASSERT_NE(nested_direct_call_span, spans.spans().end());
+    const auto nested_direct_tail_sites = std::ranges::find(
+        nested_direct_call_span->attributes, "recode.decompiler.direct_tail_call_site_count",
+        &telemetry::Field::key);
+    ASSERT_NE(nested_direct_tail_sites, nested_direct_call_span->attributes.end());
+    const auto* nested_direct_tail_count = std::get_if<std::int64_t>(&nested_direct_tail_sites->value);
+    ASSERT_NE(nested_direct_tail_count, nullptr);
+    std::string nested_span_attributes;
+    for (const auto& attribute : nested_direct_call_span->attributes) {
+        if (!nested_span_attributes.empty())
+            nested_span_attributes += ", ";
+        nested_span_attributes += attribute.key;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute.value))
+            nested_span_attributes += "=" + std::to_string(*value);
+    }
+    EXPECT_EQ(*nested_direct_tail_count, 1) << nested_span_attributes;
+
+    // The exact compiler stack-relay encoding remains an indirect call after bounded out-of-body expansion.
+    request.function = stack_relay_root;
+    const auto stack_relay_result = service.decompile_now(request);
+    ASSERT_TRUE(stack_relay_result.has_value())
+        << (stack_relay_result.has_value() || stack_relay_result.error().message.empty()
+                ? "stack-relay cross-edge decompilation failed"
+                : stack_relay_result.error().message);
+    ASSERT_EQ(stack_relay_result->status, core::DecompilationStatus::complete)
+        << (stack_relay_result->diagnostics.empty() ? "no stack-relay diagnostics"
+                                                    : stack_relay_result->diagnostics.front().message)
+        << stack_relay_result->c_source;
+    EXPECT_EQ(stack_relay_result->c_source.find("halt_missing()"), std::string::npos)
+        << stack_relay_result->c_source;
+    const auto stack_relay_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.cross_edge.recovery")
+                return false;
+            const auto entry = std::ranges::find(span.attributes, "recode.function.entry_address",
+                                                 &telemetry::Field::key);
+            const auto* value = entry == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&entry->value);
+            return value != nullptr && *value == static_cast<std::int64_t>(stack_relay_root_entry);
+        });
+    ASSERT_NE(stack_relay_span, spans.spans().end());
+    const auto stack_relay_call_count = std::ranges::find(
+        stack_relay_span->attributes, "recode.decompiler.stack_relay_call_site_count", &telemetry::Field::key);
+    ASSERT_NE(stack_relay_call_count, stack_relay_span->attributes.end());
+    const auto* stack_relay_call_count_value = std::get_if<std::int64_t>(&stack_relay_call_count->value);
+    ASSERT_NE(stack_relay_call_count_value, nullptr);
+    EXPECT_EQ(*stack_relay_call_count_value, 1);
+
+    // A root-owned direct JMP can leave a non-terminal block into one function fragment, whose fallthrough then
+    // enters a second function fragment before making another exact tail call.
+    request.function = owned_boundary_root;
+    const auto owned_boundary_result = service.decompile_now(request);
+    ASSERT_TRUE(owned_boundary_result.has_value())
+        << (owned_boundary_result.has_value() || owned_boundary_result.error().message.empty()
+                ? "owned-fragment boundary decompilation failed"
+                : owned_boundary_result.error().message);
+    ASSERT_EQ(owned_boundary_result->status, core::DecompilationStatus::complete)
+        << (owned_boundary_result->diagnostics.empty() ? "no owned-fragment diagnostics"
+                                                       : owned_boundary_result->diagnostics.front().message)
+        << owned_boundary_result->c_source;
+    EXPECT_EQ(owned_boundary_result->c_source.find("halt_missing()"), std::string::npos)
+        << owned_boundary_result->c_source;
+    EXPECT_NE(owned_boundary_result->c_source.find("tail_stub_owned_boundary_first_callee"), std::string::npos)
+        << owned_boundary_result->c_source;
+    const bool named_owned_boundary_second_callee =
+        owned_boundary_result->c_source.find("tail_stub_owned_boundary_second_callee") != std::string::npos ||
+        owned_boundary_result->c_source.find("func_0x00005830()") != std::string::npos;
+    EXPECT_TRUE(named_owned_boundary_second_callee) << owned_boundary_result->c_source;
+    const auto owned_boundary_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.cross_edge.recovery")
+                return false;
+            const auto entry = std::ranges::find(span.attributes, "recode.function.entry_address",
+                                                 &telemetry::Field::key);
+            const auto* value = entry == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&entry->value);
+            return value != nullptr &&
+                   *value == static_cast<std::int64_t>(TailStubChainMemoryProvider::owned_boundary_root_entry);
+        });
+    ASSERT_NE(owned_boundary_span, spans.spans().end());
+    const auto owned_boundary_direct_tail_sites = std::ranges::find(
+        owned_boundary_span->attributes, "recode.decompiler.direct_tail_call_site_count", &telemetry::Field::key);
+    ASSERT_NE(owned_boundary_direct_tail_sites, owned_boundary_span->attributes.end());
+    const auto* owned_boundary_direct_tail_count =
+        std::get_if<std::int64_t>(&owned_boundary_direct_tail_sites->value);
+    ASSERT_NE(owned_boundary_direct_tail_count, nullptr);
+    std::string owned_boundary_span_attributes;
+    for (const auto& attribute : owned_boundary_span->attributes) {
+        if (!owned_boundary_span_attributes.empty())
+            owned_boundary_span_attributes += ", ";
+        owned_boundary_span_attributes += attribute.key;
+        if (const auto* value = std::get_if<std::int64_t>(&attribute.value))
+            owned_boundary_span_attributes += "=" + std::to_string(*value);
+    }
+    EXPECT_EQ(*owned_boundary_direct_tail_count, 1) << owned_boundary_span_attributes;
+
+    // Failed target probes must consume the explicit attempt budget even when none of the targets can be decoded.
+    request.function = branch_budget_root;
+    const auto branch_budget_result = service.decompile_now(request);
+    ASSERT_TRUE(branch_budget_result.has_value())
+        << (branch_budget_result.has_value() || branch_budget_result.error().message.empty()
+                ? "cross-edge attempt-budget decompilation failed"
+                : branch_budget_result.error().message);
+    const auto branch_budget_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            if (span.name != "decompiler.cross_edge.recovery")
+                return false;
+            const auto entry = std::ranges::find(span.attributes, "recode.function.entry_address",
+                                                 &telemetry::Field::key);
+            const auto* value = entry == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&entry->value);
+            return value != nullptr &&
+                   *value == static_cast<std::int64_t>(TailStubChainMemoryProvider::branch_budget_root_entry);
+        });
+    ASSERT_NE(branch_budget_span, spans.spans().end());
+    const auto candidate_count_field = std::ranges::find(
+        branch_budget_span->attributes, "recode.decompiler.root_candidate_count", &telemetry::Field::key);
+    const auto attempted_count_field = std::ranges::find(
+        branch_budget_span->attributes, "recode.decompiler.attempted_target_count", &telemetry::Field::key);
+    ASSERT_NE(candidate_count_field, branch_budget_span->attributes.end());
+    ASSERT_NE(attempted_count_field, branch_budget_span->attributes.end());
+    const auto* candidate_count_value = std::get_if<std::int64_t>(&candidate_count_field->value);
+    const auto* attempted_count_value = std::get_if<std::int64_t>(&attempted_count_field->value);
+    ASSERT_NE(candidate_count_value, nullptr);
+    ASSERT_NE(attempted_count_value, nullptr);
+    EXPECT_EQ(*candidate_count_value, 17);
+    EXPECT_EQ(*attempted_count_value, 16);
 }
 
 /// Verifies one decompiler operation reuses its pinned project revision and separates provider setup from architecture selection.
@@ -1583,16 +3016,19 @@ TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutc
     std::filesystem::create_directories(temporary_directory.path);
     const core::ProjectId project_id{"decompiler-listing-fallback"};
     const core::CorrelationId correlation{"decompiler-listing-fallback-correlation"};
+    auto object_store = storage_objects::ObjectStore::open(temporary_directory.path / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
     auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
     ASSERT_TRUE(event_log);
     auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-        temporary_directory.path / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *event_log);
+        temporary_directory.path / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store, *event_log);
     ASSERT_TRUE(projection_store->open(project_id));
-    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(project_id, projection_store);
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        project_id, projection_store, *object_store);
     auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
     auto coordinator = recode::runtime::projections::ProjectionCoordinator{
         *event_log, query, projection_store, bus};
-    std::vector<core::events::EventDraft> drafts;
+    std::vector<core::Instruction> listing_instructions;
     for (const auto& [offset, assembly] :
          std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{0x2000U, "in_body_a"},
                                                                     {0x2002U, "in_body_b"},
@@ -1606,8 +3042,22 @@ TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutc
         instruction.mnemonic = "NOP";
         instruction.assembly = std::string{assembly};
         instruction.provenance = "fallback-test";
-        drafts.push_back(core::events::listing_state_changed(project_id, instruction, correlation));
+        listing_instructions.push_back(std::move(instruction));
     }
+    const core::AddressSpaceId ram{"ram"};
+    constexpr std::uint64_t listing_scope_size = listing_storage::instruction_chunk_scope_size;
+    constexpr std::uint64_t first_listing_address = 0x2000U;
+    const std::uint64_t listing_scope_start = first_listing_address - first_listing_address % listing_scope_size;
+    const listing_storage::InstructionChunkHeader listing_header{
+        ram, "fallback-image", listing_scope_start, listing_scope_start + listing_scope_size - 1U,
+        "fixture-decoder", "architecture-initialization-fallback", std::string(64U, 'a'),
+        "architecture-initialization-fallback-decoder-v1-" + std::string(64U, 'b')};
+    auto listing_chunk = listing_storage::publish_instruction_chunk(
+        **object_store, project_id, listing_header, listing_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(listing_chunk) << (listing_chunk ? "" : listing_chunk.error().message);
+    std::vector<core::events::EventDraft> drafts;
+    drafts.push_back(std::move(*listing_chunk));
     const auto committed = coordinator.commit(project_id, drafts);
     ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
 
@@ -1821,7 +3271,9 @@ TEST(DecompilerServiceSymbolProvider, ScopesProjectGlobalsToOverlappingPcodeAcce
     root.key.entity = core::EntityId{"access-scoped-symbols-root"};
     root.key.entry = core::Address{ram, 0x3000U};
     std::string exception_stage;
-    QueryImportedTailCallProvider provider{query, catalog, nullptr, ram, root, exception_stage};
+    QueryImportedTailCallProvider provider{
+        query, catalog, nullptr, ram, root, exception_stage, {}, {},
+        {recode::decompiler::MemoryRangeDescription{"ram", 0x1000U, 8U}}};
     const std::array offcut_access{recode::decompiler::DataAccessDescription{"ram", 0x1006U, 0x1006U}};
 
     const auto selected = provider.symbols_for_data_accesses(offcut_access);
@@ -1844,6 +3296,42 @@ TEST(DecompilerServiceSymbolProvider, ScopesProjectGlobalsToOverlappingPcodeAcce
 
     const std::array one_past_access{recode::decompiler::DataAccessDescription{"ram", 0x1008U, 0x1008U}};
     EXPECT_TRUE(provider.symbols_for_data_accesses(one_past_access).empty());
+}
+
+/// Recreates Ghidra's per-access DAT labels for otherwise untyped immutable data without querying project-wide symbols.
+TEST(DecompilerServiceSymbolProvider, SynthesizesDefaultNamesForReadonlyAccessesOnly) {
+    const core::AddressSpaceId ram{"ram"};
+    auto catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        core::ProjectId{"readonly-default-symbols"});
+    core::FunctionSnapshot root;
+    root.key.entity = core::EntityId{"readonly-default-symbols-root"};
+    root.key.entry = core::Address{ram, 0x3000U};
+    std::string exception_stage;
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    QueryImportedTailCallProvider provider{
+        query, catalog, nullptr, ram, root, exception_stage, {}, types,
+        {recode::decompiler::MemoryRangeDescription{"ram", 0x1000U, 0x100U}}};
+    const std::array accesses{
+        recode::decompiler::DataAccessDescription{"ram", 0x1010U, 0x101fU},
+        recode::decompiler::DataAccessDescription{"ram", 0x1020U, 0x1023U},
+        recode::decompiler::DataAccessDescription{"ram", 0x10f8U, 0x1103U},
+        recode::decompiler::DataAccessDescription{"ram", 0x2000U, 0x2003U},
+        recode::decompiler::DataAccessDescription{"", 0x1030U, 0x1030U, true},
+    };
+
+    const auto selected = provider.symbols_for_data_accesses(accesses);
+
+    ASSERT_EQ(selected.size(), 2U);
+    EXPECT_EQ(selected[0].name, "DAT_1010");
+    EXPECT_EQ(selected[0].address, 0x1010U);
+    EXPECT_EQ(selected[0].space, "ram");
+    EXPECT_EQ(selected[0].kind, recode::decompiler::SymbolKind::data);
+    EXPECT_EQ(selected[0].size, 0U);
+    EXPECT_TRUE(selected[0].type_name.empty());
+    EXPECT_FALSE(selected[0].read_only);
+    EXPECT_EQ(selected[1].name, "DAT_1020");
+    EXPECT_TRUE(provider.symbol_at(0x1010U));
 }
 
 /// Preserves all ABI inputs represented by a root signature and records a separate miss without a project query.
@@ -1907,8 +3395,182 @@ TEST(DecompilerServicePrototypeProvider, PreservesRootSignatureStorageAndBehavio
     EXPECT_EQ((*captured)[1].function_address.offset, 0x2000U);
 }
 
-/// Inherits the exact callee ABI for a single direct JMP thunk, while keeping explicit user prototypes authoritative.
-TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTailPrototype) {
+/// Keeps GZF's missing-return sentinel open for native return and parameter inference.
+TEST(DecompilerServicePrototypeProvider, InfersGzfDefaultReturnInsteadOfLockingVoid) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"gzf-default-return"}, core::Address{code_space, 0x1800U}};
+    root.name = "gzf_default_return";
+    root.source = "ghidra.gzf";
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto inferred = provider.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(inferred);
+    EXPECT_EQ(inferred->return_type, "type.undefined8");
+    EXPECT_TRUE(inferred->infer_inputs);
+    EXPECT_TRUE(inferred->parameters.empty());
+    const auto assumptions = provider.captured_prototype_assumptions();
+    ASSERT_TRUE(assumptions);
+    ASSERT_EQ(assumptions->size(), 1U);
+    ASSERT_TRUE((*assumptions)[0].prototype);
+    EXPECT_EQ((*assumptions)[0].prototype->return_type, "type.undefined8");
+    EXPECT_TRUE((*assumptions)[0].prototype->infer_inputs);
+}
+
+/// Leaves a root with no canonical signature open to parameter recovery after analysis changes its source label.
+TEST(DecompilerServicePrototypeProvider, InfersMissingRootPrototypeRegardlessOfSnapshotOrigin) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"missing-analysis-prototype"}, core::Address{code_space, 0x1810U}};
+    root.name = "missing_analysis_prototype";
+    root.source = "analysis";
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto inferred = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(inferred);
+    EXPECT_EQ(inferred->return_type, "type.undefined8");
+    EXPECT_TRUE(inferred->infer_inputs);
+    EXPECT_TRUE(inferred->parameters.empty());
+
+    // A no-return fact describes control flow, not an empty input ABI. Native analysis must still be able to recover
+    // registers forwarded through a terminal indirect call.
+    root.no_return = true;
+    QueryPrototypeProvider non_returning_provider{nullptr, code_space, root};
+    const auto non_returning = non_returning_provider.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(non_returning);
+    EXPECT_EQ(non_returning->return_type, "type.undefined8");
+    EXPECT_TRUE(non_returning->no_return);
+    EXPECT_TRUE(non_returning->infer_inputs);
+    EXPECT_TRUE(non_returning->parameters.empty());
+}
+
+/// Leaves a generated prototype with undefined scalar inputs unlocked so native analysis can select GPR/XMM storage.
+TEST(DecompilerServicePrototypeProvider, UnlocksGeneratedPrototypeWithUnclassifiedScalarParameters) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"generated-undefined-input-prototype"},
+                                 core::Address{code_space, 0x1830U}};
+    root.name = "generated_undefined_input_prototype";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.source = "generated_source";
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "buffer", .type = core::DataTypeId{"type.undefined4"}, .ordinal = 0U});
+    root.signature = signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, root};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    EXPECT_TRUE(projected->infer_inputs);
+    ASSERT_EQ(projected->parameters.size(), 1U);
+    EXPECT_EQ(projected->parameters.front().type_name, "type.undefined4");
+}
+
+/// Treats an imported empty signature with no ABI facts as provisional, while preserving explicit user prototypes.
+TEST(DecompilerServicePrototypeProvider, UnlocksUnspecifiedImportedEmptySignature) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"gzf-empty-prototype"}, core::Address{code_space, 0x1820U}};
+    root.name = "gzf_empty_prototype";
+    root.source = "analysis";
+    core::FunctionSignature imported_signature;
+    imported_signature.return_type = core::DataTypeId{"type.undefined8"};
+    imported_signature.source = "ghidra.gzf";
+    root.signature = imported_signature;
+
+    QueryPrototypeProvider imported_provider{nullptr, code_space, root};
+    const auto inferred = imported_provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(inferred);
+    EXPECT_EQ(inferred->calling_convention, "default");
+    EXPECT_EQ(inferred->return_type, "type.undefined8");
+    EXPECT_TRUE(inferred->infer_inputs);
+    EXPECT_TRUE(inferred->parameters.empty());
+
+    imported_signature.source = "user";
+    root.signature = imported_signature;
+    QueryPrototypeProvider user_provider{nullptr, code_space, root};
+    const auto explicit_user = user_provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(explicit_user);
+    EXPECT_FALSE(explicit_user->infer_inputs);
+    EXPECT_TRUE(explicit_user->parameters.empty());
+}
+
+/// Recovers additional used registers when an imported non-empty prototype has no authoritative ABI convention.
+TEST(DecompilerServicePrototypeProvider, UnlocksImportedPartialPrototypeWithUnknownCallingConvention) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"gzf-partial-prototype"}, core::Address{code_space, 0x1828U}};
+    root.name = "gzf_partial_prototype";
+
+    core::FunctionSignature imported_signature;
+    imported_signature.return_type = core::DataTypeId{"type.void"};
+    imported_signature.calling_convention.name = "unknown";
+    imported_signature.source = "ghidra.gzf";
+    imported_signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_1", .type = core::DataTypeId{"type.int4"}, .ordinal = 0U});
+    root.signature = imported_signature;
+
+    QueryPrototypeProvider imported_provider{nullptr, code_space, root};
+    const auto imported = imported_provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(imported);
+    EXPECT_TRUE(imported->infer_inputs);
+    ASSERT_EQ(imported->parameters.size(), 1U);
+    EXPECT_EQ(imported->parameters.front().type_name, "type.int4");
+
+    // Explicit user and PDB signatures remain fixed even if their convention label is absent.
+    imported_signature.source = "user";
+    root.signature = imported_signature;
+    QueryPrototypeProvider user_provider{nullptr, code_space, root};
+    const auto user = user_provider.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(user);
+    EXPECT_FALSE(user->infer_inputs);
+
+    imported_signature.source = "pdb";
+    root.signature = imported_signature;
+    QueryPrototypeProvider pdb_provider{nullptr, code_space, root};
+    const auto pdb = pdb_provider.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(pdb);
+    EXPECT_FALSE(pdb->infer_inputs);
+}
+
+/// Keeps a known non-empty imported thunk ABI fixed even when its saved convention label is unknown.
+TEST(DecompilerServicePrototypeProvider, LocksImportedThunkPrototypeWithUnknownCallingConvention) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot thunk;
+    thunk.key = core::FunctionKey{core::EntityId{"gzf-thunk"}, core::Address{code_space, 0x1830U}};
+    thunk.name = "gzf_thunk";
+    thunk.thunk_target = core::FunctionKey{
+        core::EntityId{"gzf-thunk-target"}, core::Address{core::AddressSpaceId{"ghidra-external"}, 0x24U}};
+    thunk.thunk_target_state = core::FactState::present;
+
+    core::FunctionSignature imported_signature;
+    imported_signature.return_type = core::DataTypeId{"type.void"};
+    imported_signature.calling_convention.name = "unknown";
+    imported_signature.source = "ghidra.gzf";
+    for (std::uint32_t ordinal{}; ordinal < 6U; ++ordinal) {
+        imported_signature.parameters.push_back(core::FunctionParameter{
+            .name = "param_" + std::to_string(ordinal + 1U),
+            .type = core::DataTypeId{"type.pointer"}, .ordinal = ordinal});
+    }
+    thunk.signature = imported_signature;
+
+    QueryPrototypeProvider provider{nullptr, code_space, thunk};
+    const auto prototype = provider.prototype_at(thunk.key.entry.offset);
+
+    ASSERT_TRUE(prototype);
+    EXPECT_FALSE(prototype->infer_inputs);
+    ASSERT_EQ(prototype->parameters.size(), 6U);
+    EXPECT_EQ(prototype->parameters[0].type_name, "type.pointer");
+    EXPECT_EQ(prototype->parameters[5].type_name, "type.pointer");
+}
+
+/// Inherits the exact entry-JMP ABI despite detached unreachable tail blocks, while preserving user prototypes.
+TEST(DecompilerServicePrototypeProvider, ForwardsEntryJumpPrototypeAcrossDetachedUnreachableBlocks) {
     struct TemporaryDirectory final {
         std::filesystem::path path;
         ~TemporaryDirectory() {
@@ -1948,7 +3610,12 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
     root.analysis_status = "ready";
     root.body.add(core::AddressRange{root.key.entry,
                                      core::Address{code_space, root.key.entry.offset + 4U}});
-    root.instruction_starts = {root.key.entry.offset};
+    root.body.add(core::AddressRange{core::Address{code_space, root.key.entry.offset + 0x1BU},
+                                     core::Address{code_space, root.key.entry.offset + 0x1FU}});
+    root.body.add(core::AddressRange{core::Address{code_space, root.key.entry.offset + 0x42U},
+                                     core::Address{code_space, root.key.entry.offset + 0x46U}});
+    root.instruction_starts = {root.key.entry.offset, root.key.entry.offset + 0x1BU,
+                               root.key.entry.offset + 0x42U};
     core::FunctionSignature root_signature;
     root_signature.return_type = core::DataTypeId{"type.void"};
     root_signature.source = "analysis";
@@ -1964,9 +3631,13 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
     target.body.add(core::AddressRange{target.key.entry, target.key.entry});
     core::FunctionSignature target_signature;
     target_signature.return_type = core::DataTypeId{"type.void"};
-    target_signature.source = "analysis";
+    target_signature.source = "generated_source";
     target_signature.parameters.push_back(core::FunctionParameter{
-        .name = "param_1", .type = core::DataTypeId{"type.int8"}, .ordinal = 0U});
+        .name = "param_1", .type = core::DataTypeId{"type.undefined8"}, .ordinal = 0U});
+    target_signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_2", .type = core::DataTypeId{"type.int4"}, .ordinal = 1U});
+    target_signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_3", .type = core::DataTypeId{"type.uint4"}, .ordinal = 2U});
     core::FunctionSnapshot ordinary_callee;
     ordinary_callee.key = core::FunctionKey{core::EntityId{"ordinary-callee"}, core::Address{code_space, 0x5000U}};
     ordinary_callee.name = "ordinary_callee";
@@ -1995,6 +3666,22 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
     tail_jump.flow.kind = core::FlowKind::none;
     tail_jump.flow.has_fallthrough = false;
     tail_jump.flow.terminal = true;
+    auto detached_jump_one = tail_jump;
+    detached_jump_one.key = core::InstructionKey{
+        core::EntityId{"direct-tail-detached-jump-one"},
+        core::Address{code_space, root.key.entry.offset + 0x1BU}};
+    detached_jump_one.mnemonic = "JMP";
+    detached_jump_one.assembly = "JMP 0x5100";
+    detached_jump_one.flow.kind = core::FlowKind::branch;
+    detached_jump_one.flow.target = core::Address{code_space, 0x5100U};
+    auto detached_jump_two = tail_jump;
+    detached_jump_two.key = core::InstructionKey{
+        core::EntityId{"direct-tail-detached-jump-two"},
+        core::Address{code_space, root.key.entry.offset + 0x42U}};
+    detached_jump_two.mnemonic = "JMP";
+    detached_jump_two.assembly = "JMP 0x5200";
+    detached_jump_two.flow.kind = core::FlowKind::branch;
+    detached_jump_two.flow.target = core::Address{code_space, 0x5200U};
 
     constexpr std::uint64_t listing_scope_size = listing_storage::instruction_chunk_scope_size;
     const std::uint64_t listing_scope_start =
@@ -2003,7 +3690,7 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
         code_space, "direct-tail-image", listing_scope_start, listing_scope_start + listing_scope_size - 1U,
         "fixture-decoder", "direct-tail-root", std::string(64U, 'a'),
         "direct-tail-decoder-v1-" + std::string(64U, 'b')};
-    const std::array instructions{tail_jump};
+    const std::array instructions{tail_jump, detached_jump_one, detached_jump_two};
     auto listing_chunk = listing_storage::publish_instruction_chunk(
         **object_store, project_id, listing_header, instructions,
         core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
@@ -2030,7 +3717,7 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
     const auto cached_root_instructions = instruction_cache->instructions_for(root);
     ASSERT_TRUE(cached_root_instructions)
         << (cached_root_instructions ? "" : cached_root_instructions.error().message);
-    ASSERT_EQ((*cached_root_instructions)->size(), 1U);
+    ASSERT_EQ((*cached_root_instructions)->size(), 3U);
     EXPECT_EQ((*cached_root_instructions)->front().key.address, root.key.entry);
     EXPECT_EQ((*cached_root_instructions)->front().length, 5U);
     auto decoder = std::make_shared<ConditionalBlockRecoveryPcodeDecoder>();
@@ -2039,8 +3726,10 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
     std::size_t direct_tail_signature_recovery_count{};
     std::size_t ordinary_callee_signature_recovery_count{};
     const auto recover_signature = [&](const core::FunctionSnapshot& function,
-                                       std::shared_ptr<const core::contracts::IProjectQuery> project_query) {
+                                       std::shared_ptr<const core::contracts::IProjectQuery> project_query,
+                                       std::uint64_t artifact_source_run_id_exclusive_ceiling) {
         EXPECT_EQ(project_query.get(), query.get());
+        EXPECT_EQ(artifact_source_run_id_exclusive_ceiling, 57U);
         if (function.key.entity.value() == "direct-tail-target") {
             ++direct_tail_signature_recovery_count;
             return std::optional<core::FunctionSignature>{target_signature};
@@ -2053,22 +3742,31 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
         return std::optional<core::FunctionSignature>{};
     };
     QueryPrototypeProvider inferred{query, code_space, root, {}, recode::decompiler::make_x86_64_architecture(),
-                                    {}, false, pcode, instruction_cache, recover_signature};
+                                    {}, false, pcode, instruction_cache, recover_signature, false, false, 57U};
+    const std::array prototype_prefetch_entries{target.key.entry.offset, ordinary_callee.key.entry.offset};
+    inferred.prefetch(prototype_prefetch_entries);
     const auto forwarded = inferred.prototype_at(root.key.entry.offset);
     ASSERT_TRUE(forwarded);
     EXPECT_TRUE(inferred.forwarded_direct_tail_prototype());
+    EXPECT_TRUE(forwarded->direct_tail_thunk);
+    EXPECT_FALSE(forwarded->infer_inputs);
     EXPECT_EQ(direct_tail_signature_recovery_count, 1U);
-    ASSERT_EQ(forwarded->parameters.size(), 1U);
+    ASSERT_EQ(forwarded->parameters.size(), 3U);
     EXPECT_EQ(forwarded->parameters.front().name, "param_1");
-    EXPECT_EQ(forwarded->parameters.front().type_name, "type.int8");
+    EXPECT_EQ(forwarded->parameters.front().type_name, "type.undefined8");
+    EXPECT_EQ(forwarded->parameters[1].type_name, "type.int4");
+    EXPECT_EQ(forwarded->parameters[2].type_name, "type.uint4");
     const auto forwarded_target = inferred.prototype_at(target.key.entry.offset);
     ASSERT_TRUE(forwarded_target);
-    ASSERT_EQ(forwarded_target->parameters.size(), 1U);
+    EXPECT_FALSE(forwarded_target->direct_tail_thunk);
+    EXPECT_FALSE(forwarded_target->infer_inputs);
+    ASSERT_EQ(forwarded_target->parameters.size(), 3U);
     EXPECT_EQ(forwarded_target->parameters.front().name, "param_1");
-    EXPECT_EQ(forwarded_target->parameters.front().type_name, "type.int8");
+    EXPECT_EQ(forwarded_target->parameters.front().type_name, "type.undefined8");
 
     const auto recovered_ordinary_callee = inferred.prototype_at(ordinary_callee.key.entry.offset);
     ASSERT_TRUE(recovered_ordinary_callee);
+    EXPECT_EQ(recovered_ordinary_callee->return_type, "type.undefined8");
     ASSERT_EQ(recovered_ordinary_callee->parameters.size(), 6U);
     EXPECT_EQ(recovered_ordinary_callee->parameters[0].type_name, "type.int8");
     EXPECT_EQ(recovered_ordinary_callee->parameters[5].type_name, "type.float4");
@@ -2082,6 +3780,7 @@ TEST(DecompilerServicePrototypeProvider, ForwardsExactSingleInstructionDirectTai
                                          {}, false, {}, instruction_cache};
     const auto retained = explicit_user.prototype_at(root.key.entry.offset);
     ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->return_type, "type.void");
     EXPECT_FALSE(explicit_user.forwarded_direct_tail_prototype());
     EXPECT_TRUE(retained->parameters.empty());
 }
@@ -2110,6 +3809,42 @@ TEST(DecompilerServicePrototypeProvider, SynthesizesMissingNamespacedThisPointer
     EXPECT_TRUE(projected->parameters[0].this_pointer);
     EXPECT_EQ(projected->parameters[1].name, "value");
     EXPECT_FALSE(projected->parameters[1].this_pointer);
+}
+
+/// Uses the stored ClassDataTypes qualified name when a projected method namespace maps to a Ghidra class datatype.
+TEST(DecompilerServicePrototypeProvider, ResolvesClassDataTypesNamespaceForSynthesizedReceiver) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"class-datatypes-this-prototype"}, core::Address{code_space, 0x1000U}};
+    root.name = "vfunction10";
+    root.namespace_name = "rage::btAxisSweep3";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"void_t"};
+    signature.calling_convention = core::CallingConvention{"__thiscall", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{
+        .name = "param_1", .type = core::DataTypeId{"undefined8"}, .ordinal = 0U});
+    root.signature = signature;
+
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor class_type;
+    class_type.id = "ghidra.type.btAxisSweep3";
+    class_type.name = "btAxisSweep3";
+    class_type.namespace_name = "ClassDataTypes::rage::btAxisSweep3";
+    class_type.kind = core::DataTypeKind::structure;
+    class_type.size = 8U;
+    class_type.alignment = 8U;
+    types->by_id.emplace(class_type.id, class_type);
+    types->id_by_name.emplace("ClassDataTypes::rage::btAxisSweep3::btAxisSweep3", class_type.id);
+
+    QueryPrototypeProvider provider{nullptr, code_space, root, {}, recode::decompiler::make_x86_64_architecture(), types};
+    const auto projected = provider.prototype_at(root.key.entry.offset);
+
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected->parameters.size(), 2U);
+    EXPECT_EQ(projected->parameters[0].name, "this");
+    EXPECT_EQ(projected->parameters[0].type_name, "ClassDataTypes::rage::btAxisSweep3::btAxisSweep3 *");
+    EXPECT_TRUE(projected->parameters[0].this_pointer);
+    EXPECT_EQ(projected->parameters[1].name, "param_1");
 }
 
 /// Associates the Ghidra Windows CFG fixup only with the exact named dispatcher function in an enabled request.
@@ -2216,6 +3951,135 @@ TEST(DecompilerServicePrototypeProvider, BuildsGuardDispatchPcodeOnlyForWindowsX
     EXPECT_FALSE(make_guard_dispatch_call_fixup(&source_architecture, native_architecture));
 }
 
+/// Builds the x86-64 Windows stack-probe payload from the verified RSP ABI register and rejects other targets.
+TEST(DecompilerServicePrototypeProvider, BuildsAllocaProbePcodeOnlyForWindowsX64Rsp) {
+    core::ArchitectureDescription source_architecture;
+    source_architecture.language_id = "x86:LE:64:default";
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.pointer_size = 8U;
+    auto native_architecture = recode::decompiler::make_x86_64_architecture();
+
+    const auto fixup = make_windows_x64_alloca_probe_call_fixup(&source_architecture, native_architecture);
+    ASSERT_TRUE(fixup);
+    EXPECT_EQ(fixup->name, "alloca_probe");
+    ASSERT_EQ(fixup->operations.size(), 1U);
+    const auto& operation = fixup->operations.front();
+    EXPECT_EQ(operation.opcode, std::to_underlying(core::PcodeOpcode::int_add));
+    ASSERT_TRUE(operation.output);
+    const auto rsp = std::ranges::find(native_architecture.registers, "RSP",
+                                       &recode::decompiler::RegisterDescription::name);
+    ASSERT_NE(rsp, native_architecture.registers.end());
+    EXPECT_EQ(operation.output->storage, rsp->location);
+    ASSERT_EQ(operation.inputs.size(), 2U);
+    EXPECT_EQ(operation.inputs[0].storage, rsp->location);
+    EXPECT_EQ(operation.inputs[1].storage, (recode::decompiler::Storage{"const", 8U, 8U}));
+
+    source_architecture.compiler_spec_id = "gcc";
+    EXPECT_FALSE(make_windows_x64_alloca_probe_call_fixup(&source_architecture, native_architecture));
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.language_id = "x86:LE:32:default";
+    EXPECT_FALSE(make_windows_x64_alloca_probe_call_fixup(&source_architecture, native_architecture));
+    source_architecture.language_id = "x86:LE:64:default";
+    native_architecture.registers.erase(
+        std::ranges::find(native_architecture.registers, "RSP", &recode::decompiler::RegisterDescription::name));
+    EXPECT_FALSE(make_windows_x64_alloca_probe_call_fixup(&source_architecture, native_architecture));
+}
+
+/// Applies the stack-probe fixup only to the compiler-spec names and preserves the exact intrinsic-only ABI.
+TEST(DecompilerServicePrototypeProvider, AppliesAllocaProbeFixupToExactWindowsTargets) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"alloca-probe-root"}, core::Address{code_space, 0x1A00U}};
+    root.name = "__chkstk";
+    const auto architecture = recode::decompiler::make_x86_64_architecture();
+
+    QueryPrototypeProvider enabled{nullptr, code_space, root, {}, architecture, {}, false, {}, {}, {}, true};
+    const auto target_prototype = enabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(target_prototype);
+    EXPECT_EQ(target_prototype->call_fixup, std::optional<std::string>{"alloca_probe"});
+    EXPECT_FALSE(target_prototype->infer_inputs);
+
+    root.name = "__chkstk_lookalike";
+    QueryPrototypeProvider lookalike{nullptr, code_space, root, {}, architecture, {}, false, {}, {}, {}, true};
+    const auto lookalike_prototype = lookalike.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(lookalike_prototype);
+    EXPECT_FALSE(lookalike_prototype->call_fixup);
+
+    root.name = "__chkstk";
+    QueryPrototypeProvider disabled{nullptr, code_space, root};
+    const auto disabled_prototype = disabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(disabled_prototype);
+    EXPECT_FALSE(disabled_prototype->call_fixup);
+
+    const auto fixup_only = make_windows_x64_alloca_probe_fixup_only_prototype(true, true);
+    ASSERT_TRUE(fixup_only);
+    EXPECT_EQ(fixup_only->return_type, "type.void");
+    EXPECT_EQ(fixup_only->call_fixup, std::optional<std::string>{"alloca_probe"});
+    EXPECT_FALSE(make_windows_x64_alloca_probe_fixup_only_prototype(false, true));
+    EXPECT_FALSE(make_windows_x64_alloca_probe_fixup_only_prototype(true, false));
+}
+
+/// Builds the exact Ghidra Windows x64 stack-cookie call-fixup and rejects non-Windows/32-bit contracts.
+TEST(DecompilerServicePrototypeProvider, BuildsSecurityCookiePcodeOnlyForWindowsX64) {
+    core::ArchitectureDescription source_architecture;
+    source_architecture.language_id = "x86:LE:64:default";
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.pointer_size = 8U;
+    const auto native_architecture = recode::decompiler::make_x86_64_architecture();
+
+    const auto fixup =
+        make_windows_x64_security_check_cookie_call_fixup(&source_architecture, native_architecture);
+    ASSERT_TRUE(fixup);
+    EXPECT_EQ(fixup->name, "security_check_cookie");
+    ASSERT_EQ(fixup->operations.size(), 1U);
+    const auto& operation = fixup->operations.front();
+    EXPECT_EQ(operation.opcode, std::to_underlying(core::PcodeOpcode::copy));
+    ASSERT_TRUE(operation.output);
+    EXPECT_EQ(operation.output->storage, (recode::decompiler::Storage{"unique", 0xFFFFFFF0U, 4U}));
+    ASSERT_EQ(operation.inputs.size(), 1U);
+    EXPECT_EQ(operation.inputs.front().storage, (recode::decompiler::Storage{"const", 0U, 4U}));
+
+    source_architecture.compiler_spec_id = "gcc";
+    EXPECT_FALSE(make_windows_x64_security_check_cookie_call_fixup(&source_architecture, native_architecture));
+    source_architecture.compiler_spec_id = "windows";
+    source_architecture.language_id = "x86:LE:32:default";
+    EXPECT_FALSE(make_windows_x64_security_check_cookie_call_fixup(&source_architecture, native_architecture));
+}
+
+/// Applies the cookie fixup only to its exact compiler-spec symbol and builds a safe prototype for symbol-only targets.
+TEST(DecompilerServicePrototypeProvider, AppliesSecurityCookieFixupToExactWindowsTarget) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"security-cookie-root"}, core::Address{code_space, 0x1B00U}};
+    root.name = "__security_check_cookie";
+    const auto architecture = recode::decompiler::make_x86_64_architecture();
+
+    QueryPrototypeProvider enabled{nullptr, code_space, root, {}, architecture, {}, false, {}, {}, {}, false, true};
+    const auto target_prototype = enabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(target_prototype);
+    EXPECT_EQ(target_prototype->return_type, "type.void");
+    EXPECT_EQ(target_prototype->call_fixup, std::optional<std::string>{"security_check_cookie"});
+
+    root.name = "__security_check_cookie_lookalike";
+    QueryPrototypeProvider lookalike{nullptr, code_space, root, {}, architecture, {}, false, {}, {}, {}, false, true};
+    const auto lookalike_prototype = lookalike.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(lookalike_prototype);
+    EXPECT_FALSE(lookalike_prototype->call_fixup);
+
+    root.name = "__security_check_cookie";
+    QueryPrototypeProvider disabled{nullptr, code_space, root};
+    const auto disabled_prototype = disabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(disabled_prototype);
+    EXPECT_FALSE(disabled_prototype->call_fixup);
+
+    const auto fixup_only = make_windows_x64_security_check_cookie_fixup_only_prototype(true, true);
+    ASSERT_TRUE(fixup_only);
+    EXPECT_EQ(fixup_only->return_type, "type.void");
+    EXPECT_EQ(fixup_only->call_fixup, std::optional<std::string>{"security_check_cookie"});
+    EXPECT_FALSE(make_windows_x64_security_check_cookie_fixup_only_prototype(false, true));
+    EXPECT_FALSE(make_windows_x64_security_check_cookie_fixup_only_prototype(true, false));
+}
+
 /// Recovers scalar float register slots from the Windows x64 positional ABI when the PDB signature omits storage.
 TEST(DecompilerServicePrototypeProvider, InfersWindowsX64FloatParameterStorage) {
     const core::AddressSpaceId code_space{"ram"};
@@ -2279,6 +4143,227 @@ TEST(DecompilerServiceTypeProvider, MapsFloatingTypesToNativeScalarIdentity) {
     EXPECT_EQ(projected->size, 4U);
 }
 
+/// Preserves function-definition signatures instead of erasing callback types to integer-sized data.
+TEST(DecompilerServiceTypeProvider, PreservesFunctionDefinitionSignature) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor object;
+    object.id = "type.test.callback_object";
+    object.name = "btAxisSweep3";
+    object.namespace_name = "rage";
+    object.kind = core::DataTypeKind::structure;
+    object.size = 8U;
+    object.alignment = 8U;
+
+    core::DataTypeDescriptor object_pointer;
+    object_pointer.id = "type.test.callback_object_pointer";
+    object_pointer.name = "btAxisSweep3_ptr";
+    object_pointer.kind = core::DataTypeKind::pointer;
+    object_pointer.size = 8U;
+    object_pointer.alignment = 8U;
+    object_pointer.element_type = object.id;
+
+    core::DataTypeDescriptor result;
+    result.id = "type.test.callback_void";
+    result.name = "void_t";
+    result.kind = core::DataTypeKind::void_type;
+    result.size = 1U;
+
+    core::DataTypeDescriptor parameter_type;
+    parameter_type.id = "type.test.callback_uint2";
+    parameter_type.name = "uint2";
+    parameter_type.kind = core::DataTypeKind::unsigned_integer;
+    parameter_type.size = 2U;
+
+    core::DataTypeDescriptor callback;
+    callback.id = "type.test.callback_signature";
+    callback.name = "btAxisSweep3_vfunction11";
+    callback.namespace_name = "rage";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.size = 1U;
+    core::DataTypeFunctionSignature signature;
+    signature.return_type = result.id;
+    signature.calling_convention = "__thiscall";
+    signature.parameters = {{"type.test.callback_this", "this", object_pointer.id, 0U, {}, {}},
+                            {"type.test.callback_param1", "param_1", parameter_type.id, 1U, {}, {}}};
+    callback.function_signature = signature;
+
+    for (const auto& type : {object, object_pointer, result, parameter_type, callback})
+        types->by_id.emplace(type.id, type);
+
+    QueryTypeProvider provider{types, {}};
+    const auto projected = provider.type_named(callback.id);
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::function_definition);
+    ASSERT_TRUE(projected->function_signature);
+    EXPECT_EQ(projected->function_signature->return_type, "void_t");
+    EXPECT_EQ(projected->function_signature->calling_convention, "__thiscall");
+    ASSERT_EQ(projected->function_signature->parameters.size(), 2U);
+    EXPECT_EQ(projected->function_signature->parameters[0].name, "this");
+    EXPECT_EQ(projected->function_signature->parameters[0].type_name, "rage::btAxisSweep3*");
+    EXPECT_EQ(projected->function_signature->parameters[1].name, "param_1");
+    EXPECT_EQ(projected->function_signature->parameters[1].type_name, "uint2");
+}
+
+/// Prefetches a signature's transitive type graph with bounded batches instead of one authoritative event read per type.
+TEST(DecompilerServiceTypeProvider, PrefetchesNestedSignatureGraphAndRetainsRecentTypesWhenFull) {
+    telemetry::SpanCaptureScope spans;
+    struct TemporaryDirectory final {
+        std::filesystem::path path;
+        ~TemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    const std::string suffix =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    TemporaryDirectory temporary_directory{
+        std::filesystem::temp_directory_path() / ("decompiler-type-prefetch-" + suffix)};
+    std::filesystem::create_directories(temporary_directory.path);
+
+    const core::ProjectId project_id{"decompiler-type-prefetch-" + suffix};
+    const core::CorrelationId correlation{"decompiler-type-prefetch-correlation-" + suffix};
+    auto event_log = event_store::AppendOnlyLog::open(temporary_directory.path / "events.log");
+    ASSERT_TRUE(event_log);
+    storage::SqliteConnectionOptions connection_options;
+    connection_options.memory_database = true;
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        "decompiler-type-prefetch-" + suffix, connection_options, nullptr, *event_log);
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        project_id, projection_store);
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto coordinator = recode::runtime::projections::ProjectionCoordinator{
+        *event_log, query, projection_store, bus};
+
+    core::DataTypeDescriptor scalar;
+    scalar.id = "type.prefetch.scalar";
+    scalar.name = "PrefetchScalar";
+    scalar.kind = core::DataTypeKind::unsigned_integer;
+    scalar.size = 8U;
+    scalar.alignment = 8U;
+    core::DataTypeDescriptor child;
+    child.id = "type.prefetch.child";
+    child.name = "PrefetchChild";
+    child.namespace_name = "PrefetchNamespace";
+    child.kind = core::DataTypeKind::structure;
+    child.size = 8U;
+    child.alignment = 8U;
+    child.fields.push_back({"type.prefetch.child.scalar", "value", scalar.id, 0U, 8U});
+    core::DataTypeDescriptor root;
+    root.id = "type.prefetch.root";
+    root.name = "PrefetchRoot";
+    root.kind = core::DataTypeKind::structure;
+    root.size = 16U;
+    root.alignment = 8U;
+    root.fields = {{"type.prefetch.root.child", "child", child.id, 0U, 8U},
+                   {"type.prefetch.root.scalar", "scalar", scalar.id, 8U, 8U}};
+    std::vector<core::events::EventDraft> drafts;
+    drafts.push_back(core::events::type_state_changed(project_id, scalar, correlation));
+    drafts.push_back(core::events::type_state_changed(project_id, child, correlation));
+    drafts.push_back(core::events::type_state_changed(project_id, root, correlation));
+
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root_function;
+    root_function.key = core::FunctionKey{core::EntityId{"type-prefetch-root"},
+                                          core::Address{code_space, 0x1000U}};
+    root_function.name = "type_prefetch_root";
+    core::FunctionSignature root_signature;
+    root_signature.return_type = core::DataTypeId{root.id};
+    root_function.signature = root_signature;
+    core::FunctionSnapshot callee;
+    callee.key = core::FunctionKey{core::EntityId{"type-prefetch-callee"},
+                                   core::Address{code_space, 0x2000U}};
+    callee.name = "type_prefetch_callee";
+    core::FunctionSignature callee_signature;
+    callee_signature.return_type = core::DataTypeId{root.id};
+    callee_signature.parameters.push_back(
+        core::FunctionParameter{"child", core::DataTypeId{child.id}, {}, 0U});
+    callee.signature = callee_signature;
+    drafts.push_back(core::events::function_state_changed(project_id, root_function, correlation));
+    drafts.push_back(core::events::function_state_changed(project_id, callee, correlation));
+    const auto committed = coordinator.commit(project_id, drafts);
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+
+    const auto pinned_query = query->pinned_snapshot();
+    ASSERT_NE(pinned_query, nullptr);
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    QueryPrototypeProvider provider{pinned_query, code_space, root_function, {},
+                                    recode::decompiler::make_x86_64_architecture(), types};
+    const std::array prototype_entries{callee.key.entry.offset};
+    provider.prefetch(prototype_entries);
+
+    ASSERT_TRUE(provider.prototype_at(callee.key.entry.offset));
+    EXPECT_EQ(types->cached_type_count(), 3U);
+    QueryTypeProvider type_provider{types, pinned_query, 8U};
+    EXPECT_TRUE(type_provider.type_named(root.id));
+    EXPECT_TRUE(type_provider.type_named(child.id));
+    EXPECT_TRUE(type_provider.type_named(scalar.id));
+    EXPECT_TRUE(type_provider.type_named("PrefetchRoot"));
+    EXPECT_TRUE(type_provider.type_named("PrefetchNamespace::PrefetchChild"));
+    EXPECT_TRUE(type_provider.type_named("PrefetchScalar"));
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+                  return span.name == "storage.sqlite_entity_query.data_type_by_name";
+              }),
+              0U);
+    const auto prefetch_span = std::ranges::find(spans.spans(), "decompiler.prototype.prefetch",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(prefetch_span, spans.spans().end());
+    const auto loaded_type_count = std::ranges::find(
+        prefetch_span->attributes, "recode.decompiler.prototype.prefetch.type_dependency_loaded_count",
+        &telemetry::Field::key);
+    ASSERT_NE(loaded_type_count, prefetch_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&loaded_type_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&loaded_type_count->value), 3);
+    auto root_only_types = std::make_shared<ProjectTypeSnapshot>();
+    QueryPrototypeProvider root_only_provider{pinned_query, code_space, root_function, {},
+                                              recode::decompiler::make_x86_64_architecture(), root_only_types};
+    const std::array root_only_entries{root_function.key.entry.offset};
+    root_only_provider.prefetch(root_only_entries);
+    QueryTypeProvider root_only_type_provider{root_only_types, pinned_query, 8U};
+    EXPECT_TRUE(root_only_type_provider.type_named(root.id));
+    EXPECT_EQ(root_only_types->cached_type_count(), 3U);
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+                  return span.name == "storage.sqlite_entity_query.data_types_by_identity";
+              }),
+              4U);
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+                  return span.name == "event_store.read_event";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+                  return span.name == "event_store.read_events";
+              }),
+              5U);
+
+    auto saturated_types = std::make_shared<ProjectTypeSnapshot>();
+    for (std::size_t index{}; index < 4096U; ++index) {
+        core::DataTypeDescriptor descriptor;
+        descriptor.id = "type.prefetch.capacity." + std::to_string(index);
+        descriptor.name = "CapacityType" + std::to_string(index);
+        descriptor.kind = core::DataTypeKind::unsigned_integer;
+        descriptor.size = 1U;
+        descriptor.alignment = 1U;
+        saturated_types->by_id.emplace(descriptor.id, std::move(descriptor));
+    }
+    ASSERT_TRUE(saturated_types->type_by_id("type.prefetch.capacity.0", pinned_query.get()));
+    ASSERT_TRUE(saturated_types->type_by_id("type.prefetch.capacity.1", pinned_query.get()));
+    const auto event_read_count = [&spans] {
+        return std::ranges::count_if(spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+    };
+    const auto before_lru_load = event_read_count();
+    ASSERT_TRUE(saturated_types->type_by_id(root.id, pinned_query.get()));
+    const auto after_lru_load = event_read_count();
+    EXPECT_GT(after_lru_load, before_lru_load);
+    EXPECT_FALSE(saturated_types->by_id.contains("type.prefetch.capacity.0"));
+    EXPECT_TRUE(saturated_types->by_id.contains("type.prefetch.capacity.1"));
+    EXPECT_TRUE(saturated_types->type_by_id(root.id, pinned_query.get()));
+    EXPECT_EQ(event_read_count(), after_lru_load);
+    EXPECT_EQ(saturated_types->cached_type_count(), 4096U);
+}
+
 /// Resolves a synthesized qualified receiver pointer through the shared type snapshot without a stored pointer row.
 TEST(DecompilerServiceTypeProvider, ResolvesSyntheticQualifiedReceiverPointer) {
     auto types = std::make_shared<ProjectTypeSnapshot>();
@@ -2300,6 +4385,28 @@ TEST(DecompilerServiceTypeProvider, ResolvesSyntheticQualifiedReceiverPointer) {
     EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::pointer);
     EXPECT_EQ(projected->size, 8U);
     EXPECT_EQ(projected->element_type, "engine::Object");
+}
+
+/// Resolves a transient source pointer with no stored pointer row through its canonical primitive pointee.
+TEST(DecompilerServiceTypeProvider, ResolvesSyntheticPrimitivePointerWithoutWhitespace) {
+    auto types = std::make_shared<ProjectTypeSnapshot>();
+    core::DataTypeDescriptor integer_type;
+    integer_type.id = "type.int8";
+    integer_type.name = "int8";
+    integer_type.kind = core::DataTypeKind::signed_integer;
+    integer_type.size = 8U;
+    integer_type.alignment = 8U;
+    types->by_id.emplace(integer_type.id, integer_type);
+    types->id_by_name.emplace(integer_type.name, integer_type.id);
+
+    QueryTypeProvider provider{types, {}, 8U};
+    const auto projected = provider.type_named("int8*");
+
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->name, "int8 *");
+    EXPECT_EQ(projected->kind, recode::decompiler::TypeKind::pointer);
+    EXPECT_EQ(projected->size, 8U);
+    EXPECT_EQ(projected->element_type, "int8");
 }
 
 /// Prevents flattened PDB union alternatives from invalidating prototypes that merely point at the containing type.
@@ -2356,6 +4463,17 @@ TEST(DecompilerServiceTypeProvider, PreservesPdbStructureOffsetsAndDeclaredSize)
 
 /// Preserves fixed Windows API argument and return contracts for IAT calls without project function snapshots.
 TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImportedCalls) {
+    const auto mft_enum = imported_windows_api_prototype("MFTEnum");
+    ASSERT_TRUE(mft_enum);
+    EXPECT_EQ(mft_enum->return_type, "type.int4");
+    ASSERT_EQ(mft_enum->parameters.size(), 7U);
+    EXPECT_EQ(mft_enum->parameters[0].name, "guidCategory");
+    EXPECT_EQ(mft_enum->parameters[0].type_name, "type.pdb.primitive.void_pointer");
+    EXPECT_EQ(mft_enum->parameters[1].name, "Flags");
+    EXPECT_EQ(mft_enum->parameters[1].type_name, "type.uint4");
+    EXPECT_EQ(mft_enum->parameters[6].name, "pcMFTs");
+    EXPECT_EQ(mft_enum->parameters[6].type_name, "type.pdb.primitive.void_pointer");
+
     const auto load_string = imported_windows_api_prototype("LoadStringW");
     ASSERT_TRUE(load_string);
     EXPECT_EQ(load_string->return_type, "type.int4");
@@ -2369,6 +4487,13 @@ TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImpor
     ASSERT_EQ(get_filetime->parameters.size(), 1U);
     EXPECT_EQ(get_filetime->parameters.front().name, "lpSystemTimeAsFileTime");
 
+    const auto delete_critical_section = imported_windows_api_prototype("DeleteCriticalSection");
+    ASSERT_TRUE(delete_critical_section);
+    EXPECT_EQ(delete_critical_section->return_type, "type.void");
+    ASSERT_EQ(delete_critical_section->parameters.size(), 1U);
+    EXPECT_EQ(delete_critical_section->parameters.front().name, "lpCriticalSection");
+    EXPECT_EQ(delete_critical_section->parameters.front().type_name, "type.pdb.primitive.void_pointer");
+
     const auto local_alloc = imported_windows_api_prototype("LocalAlloc");
     ASSERT_TRUE(local_alloc);
     EXPECT_EQ(local_alloc->return_type, "type.pdb.primitive.void_pointer");
@@ -2380,6 +4505,20 @@ TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImpor
     ASSERT_TRUE(virtual_unwind);
     ASSERT_EQ(virtual_unwind->parameters.size(), 8U);
     EXPECT_EQ(virtual_unwind->parameters[7].name, "ContextPointers");
+
+    const auto unwind_ex = imported_windows_api_prototype("RtlUnwindEx");
+    ASSERT_TRUE(unwind_ex);
+    EXPECT_EQ(unwind_ex->return_type, "type.void");
+    ASSERT_EQ(unwind_ex->parameters.size(), 6U);
+    EXPECT_EQ(unwind_ex->parameters[0].name, "TargetFrame");
+    EXPECT_EQ(unwind_ex->parameters[1].name, "TargetIp");
+    EXPECT_EQ(unwind_ex->parameters[2].name, "ExceptionRecord");
+    EXPECT_EQ(unwind_ex->parameters[3].name, "ReturnValue");
+    EXPECT_EQ(unwind_ex->parameters[4].name, "ContextRecord");
+    EXPECT_EQ(unwind_ex->parameters[5].name, "HistoryTable");
+    EXPECT_TRUE(std::ranges::all_of(unwind_ex->parameters, [](const auto& parameter) {
+        return parameter.type_name == "type.pdb.primitive.void_pointer";
+    }));
 
     const auto write_file = imported_windows_api_prototype("WriteFile");
     ASSERT_TRUE(write_file);
@@ -2394,7 +4533,302 @@ TEST(DecompilerServicePrototypeProvider, BuildsFixedWindowsApiPrototypesForImpor
     ASSERT_TRUE(wide_byte);
     ASSERT_EQ(wide_byte->parameters.size(), 8U);
     EXPECT_EQ(wide_byte->parameters[7].name, "lpUsedDefaultChar");
+    EXPECT_FALSE(imported_windows_api_prototype("ordinal-151"));
+    EXPECT_FALSE(imported_windows_api_prototype("ordinal-151", "KERNEL32.DLL"));
+    const auto wsa_fd_is_set = imported_windows_api_prototype("ordinal-151", "WS2_32.dll");
+    ASSERT_TRUE(wsa_fd_is_set);
+    EXPECT_EQ(wsa_fd_is_set->return_type, "type.int4");
+    ASSERT_EQ(wsa_fd_is_set->parameters.size(), 2U);
+    EXPECT_EQ(wsa_fd_is_set->parameters[0].name, "s");
+    EXPECT_EQ(wsa_fd_is_set->parameters[0].type_name, "type.uint8");
+    EXPECT_EQ(wsa_fd_is_set->parameters[1].name, "set");
+    EXPECT_EQ(wsa_fd_is_set->parameters[1].type_name, "type.pdb.primitive.void_pointer");
+    EXPECT_EQ(imported_windows_api_display_name("ordinal-151", "WS2_32.dll"), "__WSAFDIsSet");
+    EXPECT_EQ(imported_windows_api_display_name("ordinal-151", "KERNEL32.DLL"), "ordinal-151");
+    EXPECT_EQ(imported_windows_api_display_name("ordinal-151", ""), "ordinal-151");
     EXPECT_FALSE(imported_windows_api_prototype("UnknownImport"));
+}
+
+/// Preserves the complete HRESULT and nine-argument ABI for the Windows COM security initializer.
+TEST(DecompilerServicePrototypeProvider, BuildsCoInitializeSecurityPrototypeWithAllNineArguments) {
+    const auto prototype = imported_windows_api_prototype("CoInitializeSecurity");
+
+    ASSERT_TRUE(prototype);
+    EXPECT_EQ(prototype->return_type, "type.int4");
+    ASSERT_EQ(prototype->parameters.size(), 9U);
+    const std::array<std::pair<std::string_view, std::string_view>, 9> expected{{
+        {"pSecDesc", "type.pdb.primitive.void_pointer"},
+        {"cAuthSvc", "type.int4"},
+        {"asAuthSvc", "type.pdb.primitive.void_pointer"},
+        {"pReserved1", "type.pdb.primitive.void_pointer"},
+        {"dwAuthnLevel", "type.uint4"},
+        {"dwImpLevel", "type.uint4"},
+        {"pAuthList", "type.pdb.primitive.void_pointer"},
+        {"dwCapabilities", "type.uint4"},
+        {"pReserved3", "type.pdb.primitive.void_pointer"},
+    }};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        EXPECT_EQ(prototype->parameters[index].name, expected[index].first);
+        EXPECT_EQ(prototype->parameters[index].type_name, expected[index].second);
+    }
+}
+
+/// Preserves the imported API ABI for short Ghidra IAT thunks seen among the GTA V parity outliers.
+TEST(DecompilerServicePrototypeProvider, BuildsPrototypesForObservedGhidraImportThunks) {
+    struct ExpectedApi final {
+        std::string_view name;
+        std::string_view return_type;
+        std::string_view parameter_types;
+    };
+    constexpr std::array expected_apis{
+        ExpectedApi{"EnumProcessModules", "type.int4", "PPUP"},
+        ExpectedApi{"GetFileVersionInfoA", "type.int4", "PUUP"},
+        ExpectedApi{"GetFileVersionInfoW", "type.int4", "PUUP"},
+        ExpectedApi{"GetModuleBaseNameA", "type.uint4", "PPPU"},
+        ExpectedApi{"GetModuleFileNameExA", "type.uint4", "PPPU"},
+        ExpectedApi{"GetModuleInformation", "type.int4", "PPPU"},
+        ExpectedApi{"ImmGetCandidateListW", "type.uint4", "PUPU"},
+        ExpectedApi{"ImmGetCompositionStringW", "type.int4", "PUPU"},
+        ExpectedApi{"ImmGetConversionStatus", "type.int4", "PPP"},
+        ExpectedApi{"ImmSetCompositionStringW", "type.int4", "PUPUPU"},
+        ExpectedApi{"ImmSetConversionStatus", "type.int4", "PUU"},
+        ExpectedApi{"MFCreateAttributes", "type.int4", "PU"},
+        ExpectedApi{"MFCreateMediaType", "type.int4", "P"},
+        ExpectedApi{"MFCreateMemoryBuffer", "type.int4", "UP"},
+        ExpectedApi{"MFCreateSample", "type.int4", "P"},
+        ExpectedApi{"MFInitAMMediaTypeFromMFMediaType", "type.int4", "PPP"},
+        ExpectedApi{"SetEvent", "type.int4", "P"},
+        ExpectedApi{"VerQueryValueA", "type.int4", "PPPP"},
+        ExpectedApi{"VerQueryValueW", "type.int4", "PPPP"},
+        ExpectedApi{"WinVerifyTrust", "type.int4", "PPP"},
+        ExpectedApi{"WTHelperProvDataFromStateData", "type.pdb.primitive.void_pointer", "P"},
+    };
+
+    for (const auto& expected : expected_apis) {
+        const auto prototype = imported_windows_api_prototype(expected.name);
+        ASSERT_TRUE(prototype) << expected.name;
+        EXPECT_EQ(prototype->return_type, expected.return_type) << expected.name;
+        ASSERT_EQ(prototype->parameters.size(), expected.parameter_types.size()) << expected.name;
+        for (std::size_t index = 0; index < expected.parameter_types.size(); ++index) {
+            const auto expected_type = expected.parameter_types[index] == 'P'
+                                           ? "type.pdb.primitive.void_pointer"
+                                           : expected.parameter_types[index] == 'U' ? "type.uint4" : "type.int4";
+            EXPECT_EQ(prototype->parameters[index].type_name, expected_type)
+                << expected.name << " parameter " << index;
+        }
+    }
+}
+
+/// Forwards a verified imported API ABI and its return through one exact IAT thunk with no authoritative signature.
+TEST(DecompilerServicePrototypeProvider, ForwardsImportedApiPrototypeThroughTailWrapper) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"mft_enum_thunk"}, core::Address{ram, 0x141732C72U}};
+    root.signature = core::FunctionSignature{};
+    root.signature->return_type = core::DataTypeId{"type.void"};
+    root.signature->calling_convention.name = "unknown";
+    root.signature->source = "ghidra.gzf";
+
+    core::Symbol imported;
+    imported.address = core::Address{ram, 0x1417866C0U};
+    imported.name = "MFTEnum";
+    imported.kind = core::SymbolKind::external;
+    imported.source = core::SymbolSource::import;
+    const std::array targets{ImportedTailCallTarget{0x141732C72U, imported, false}};
+
+    const auto forwarded = imported_tail_wrapper_prototype(root, targets);
+
+    ASSERT_TRUE(forwarded);
+    EXPECT_TRUE(forwarded->direct_tail_thunk);
+    EXPECT_FALSE(forwarded->infer_inputs);
+    EXPECT_EQ(forwarded->return_type, "type.int4");
+    ASSERT_EQ(forwarded->parameters.size(), 7U);
+    EXPECT_EQ(forwarded->parameters.front().name, "guidCategory");
+    EXPECT_EQ(forwarded->parameters.back().name, "pcMFTs");
+
+    root.signature->source = "pdb";
+    EXPECT_FALSE(imported_tail_wrapper_prototype(root, targets));
+    root.signature->source = "ghidra.gzf";
+    EXPECT_FALSE(imported_tail_wrapper_prototype(root, std::span<const ImportedTailCallTarget>{}));
+}
+
+/// Uses the DLL-qualified WS2_32 ordinal ABI and refuses to conflate the same ordinal from another DLL.
+TEST(DecompilerServicePrototypeProvider, ForwardsOrdinalImportPrototypeOnlyForMatchingModule) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot root;
+    root.key = core::FunctionKey{core::EntityId{"wsafd_is_set_thunk"}, core::Address{ram, 0x141732C00U}};
+    root.signature = core::FunctionSignature{};
+    root.signature->return_type = core::DataTypeId{"type.void"};
+    root.signature->calling_convention.name = "unknown";
+    root.signature->source = "ghidra.gzf";
+
+    core::Symbol imported;
+    imported.address = core::Address{ram, 0x141786AE0U};
+    imported.external_identity = "WS2_32.dll!ordinal-151";
+    imported.name = "ordinal-151";
+    imported.namespace_name = "WS2_32.dll";
+    imported.kind = core::SymbolKind::external;
+    imported.source = core::SymbolSource::import;
+    const std::array targets{ImportedTailCallTarget{0x141732C00U, imported, false}};
+
+    const auto forwarded = imported_tail_wrapper_prototype(root, targets);
+    ASSERT_TRUE(forwarded);
+    EXPECT_TRUE(forwarded->direct_tail_thunk);
+    EXPECT_EQ(forwarded->return_type, "type.int4");
+    ASSERT_EQ(forwarded->parameters.size(), 2U);
+    EXPECT_EQ(forwarded->parameters[0].type_name, "type.uint8");
+    EXPECT_EQ(forwarded->parameters[1].type_name, "type.pdb.primitive.void_pointer");
+
+    imported.namespace_name = "KERNEL32.DLL";
+    const std::array unrelated_targets{ImportedTailCallTarget{0x141732C00U, imported, false}};
+    EXPECT_FALSE(imported_tail_wrapper_prototype(root, unrelated_targets));
+}
+
+/// Uses a known import ABI to repair an empty inferred thunk signature without overriding authoritative prototypes.
+TEST(DecompilerServicePrototypeProvider, ImportedApiOverridesOnlyProvisionalEmptyTailWrapperSignature) {
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.calling_convention.name = "unknown";
+    signature.source = "ghidra.gzf";
+
+    EXPECT_TRUE(imported_api_signature_overrides_tail_wrapper(true, signature));
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(false, signature));
+
+    signature.calling_convention.name = "default";
+    EXPECT_TRUE(imported_api_signature_overrides_tail_wrapper(true, signature));
+    signature.calling_convention.name = "__stdcall";
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(true, signature));
+    signature.calling_convention.name.clear();
+
+    core::FunctionParameter parameter;
+    parameter.name = "lpCriticalSection";
+    parameter.type = core::DataTypeId{"type.pdb.primitive.void_pointer"};
+    signature.parameters.push_back(parameter);
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(true, signature));
+
+    signature.parameters.clear();
+    signature.source = "user";
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(true, signature));
+    signature.source = "pdb";
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(true, signature));
+    EXPECT_FALSE(imported_api_signature_overrides_tail_wrapper(true, std::optional<core::FunctionSignature>{}));
+}
+
+/// Forwards only concrete target ABI facts through a direct-tail thunk with no authoritative wrapper signature.
+TEST(DecompilerServicePrototypeProvider, DirectTailTargetOverridesOnlyMissingOrProvisionalEmptyWrapperSignature) {
+    core::FunctionSignature target;
+    target.return_type = core::DataTypeId{"type.uint4"};
+    target.calling_convention.name = "unknown";
+    target.source = "decompiler-inferred";
+    target.parameters.push_back(
+        core::FunctionParameter{"mode", core::DataTypeId{"type.uint4"}, {}, 0U});
+
+    EXPECT_TRUE(direct_tail_target_signature_overrides_wrapper(std::nullopt, target));
+
+    core::FunctionSignature wrapper;
+    wrapper.return_type = core::DataTypeId{"type.void"};
+    wrapper.calling_convention.name = "unknown";
+    wrapper.source = "ghidra.gzf";
+    EXPECT_TRUE(direct_tail_target_signature_overrides_wrapper(wrapper, target));
+
+    wrapper.parameters.push_back(
+        core::FunctionParameter{"explicit", core::DataTypeId{"type.uint4"}, {}, 0U});
+    EXPECT_FALSE(direct_tail_target_signature_overrides_wrapper(wrapper, target));
+    wrapper.parameters.clear();
+    wrapper.source = "user";
+    EXPECT_FALSE(direct_tail_target_signature_overrides_wrapper(wrapper, target));
+
+    target.parameters.clear();
+    target.return_type = core::DataTypeId{"type.void"};
+    EXPECT_FALSE(direct_tail_target_signature_overrides_wrapper(std::nullopt, target));
+}
+
+/// Resolves only the ABI at a thunk's exact recorded target entry and refuses unrelated candidates.
+TEST(DecompilerServicePrototypeProvider, ResolvesDirectTailThunkPrototypeFromExactTargetBatch) {
+    const core::AddressSpaceId ram{"ram"};
+    core::contracts::FunctionPrototypeMetadata wrapper;
+    wrapper.identity = core::EntityId{"wrapper"};
+    wrapper.entry = core::Address{ram, 0x1000U};
+    wrapper.name = "wrapper";
+    wrapper.signature = core::FunctionSignature{};
+    wrapper.signature->return_type = core::DataTypeId{"type.void"};
+    wrapper.signature->calling_convention.name = "unknown";
+    wrapper.signature->source = "ghidra.gzf";
+    wrapper.thunk_target = core::FunctionKey{core::EntityId{"target"}, core::Address{ram, 0x2000U}};
+
+    core::contracts::FunctionPrototypeMetadata unrelated;
+    unrelated.identity = core::EntityId{"unrelated"};
+    unrelated.entry = core::Address{ram, 0x3000U};
+    unrelated.name = "unrelated";
+    unrelated.signature = core::FunctionSignature{};
+    unrelated.signature->return_type = core::DataTypeId{"type.int4"};
+    core::contracts::FunctionPrototypeMetadata target;
+    target.identity = core::EntityId{"target"};
+    target.entry = core::Address{ram, 0x2000U};
+    target.name = "target";
+    target.signature = core::FunctionSignature{};
+    target.signature->return_type = core::DataTypeId{"type.uint4"};
+    target.signature->parameters.push_back(
+        core::FunctionParameter{"mode", core::DataTypeId{"type.uint4"}, {}, 0U});
+    const std::array candidates{unrelated, target};
+
+    const auto forwarded = direct_tail_target_prototype(wrapper, candidates, ram);
+
+    ASSERT_TRUE(forwarded);
+    EXPECT_EQ(forwarded->identity, target.identity);
+    ASSERT_TRUE(forwarded->signature);
+    EXPECT_EQ(forwarded->signature->parameters.size(), 1U);
+
+    wrapper.signature->parameters.push_back(
+        core::FunctionParameter{"explicit", core::DataTypeId{"type.uint4"}, {}, 0U});
+    EXPECT_FALSE(direct_tail_target_prototype(wrapper, candidates, ram));
+    wrapper.signature->parameters.clear();
+    wrapper.thunk_target->entry.space = core::AddressSpaceId{"other"};
+    EXPECT_FALSE(direct_tail_target_prototype(wrapper, candidates, ram));
+}
+
+/// Supplies a known API ABI for an exact import slot reached through each supported indirect-transfer category.
+TEST(DecompilerServicePrototypeProvider, SelectsImportedApiSymbolForExactTailAndCallSlots) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t iat_slot = 0x14000C198U;
+    core::Symbol import;
+    import.address = core::Address{code_space, iat_slot};
+    import.name = "RtlUnwindEx";
+    import.kind = core::SymbolKind::external;
+    import.source = core::SymbolSource::import;
+    const ImportedTailCallTarget edge{0x140004120U, import, false};
+
+    const std::array tail_targets{edge};
+    const auto* tail_import = imported_symbol_for_prototype(
+        iat_slot, code_space, tail_targets, std::span<const ImportedTailCallTarget>{},
+        std::span<const ImportedTailCallTarget>{});
+    ASSERT_NE(tail_import, nullptr);
+    ASSERT_TRUE(imported_windows_api_prototype(tail_import->name));
+    EXPECT_EQ(imported_windows_api_prototype(tail_import->name)->parameters.size(), 6U);
+
+    const std::array indirect_calls{edge};
+    EXPECT_EQ(imported_symbol_for_prototype(
+                  iat_slot, code_space, std::span<const ImportedTailCallTarget>{}, indirect_calls,
+                  std::span<const ImportedTailCallTarget>{}),
+              &indirect_calls.front().imported_symbol);
+
+    const std::array branch_calls{edge};
+    EXPECT_EQ(imported_symbol_for_prototype(
+                  iat_slot, code_space, std::span<const ImportedTailCallTarget>{},
+                  std::span<const ImportedTailCallTarget>{}, branch_calls),
+              &branch_calls.front().imported_symbol);
+
+    EXPECT_EQ(imported_symbol_for_prototype(
+                  iat_slot + 8U, code_space, tail_targets, std::span<const ImportedTailCallTarget>{},
+                  std::span<const ImportedTailCallTarget>{}),
+              nullptr);
+    auto non_import_edge = edge;
+    non_import_edge.imported_symbol.source = core::SymbolSource::analysis;
+    const std::array non_import_targets{non_import_edge};
+    EXPECT_EQ(imported_symbol_for_prototype(
+                  iat_slot, code_space, non_import_targets, std::span<const ImportedTailCallTarget>{},
+                  std::span<const ImportedTailCallTarget>{}),
+              nullptr);
 }
 
 /// Keeps import recovery restricted to an unconditional indirect jump through an exact imported IAT slot.
@@ -2652,6 +5086,24 @@ TEST(DecompilerServiceFunctionProvider, DiscoversControlFlowBodiesWithoutLoading
     EXPECT_FALSE(is_function_body_transfer_candidate(instruction));
 }
 
+/// Keeps an offcut branch inside its owning function instead of importing that function's whole body into the root.
+TEST(DecompilerServiceFunctionProvider, IncludesOnlyExactOutOfBodyFunctionEntries) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot root;
+    root.key.entry = core::Address{code_space, 0x140A28325U};
+    root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, 0x140A28331U}});
+
+    core::FunctionSnapshot target_function;
+    target_function.key.entry = core::Address{code_space, 0x140386D64U};
+    target_function.body.add(core::AddressRange{target_function.key.entry,
+                                                 core::Address{code_space, 0x140386DE2U}});
+
+    EXPECT_TRUE(is_exact_out_of_body_function_target(root, target_function.key.entry, target_function));
+    EXPECT_FALSE(is_exact_out_of_body_function_target(
+        root, core::Address{code_space, 0x140386DA9U}, target_function));
+    EXPECT_FALSE(is_exact_out_of_body_function_target(root, root.key.entry, root));
+}
+
 /// Recovers a direct call symbol from Sleigh P-code when the persisted listing flow omitted its target.
 TEST(DecompilerServiceSymbolProvider, NamesDirectCalleesFromDecodedCallPcodeWhenListingTargetIsMissing) {
     const core::AddressSpaceId code_space{"ram"};
@@ -2888,6 +5340,233 @@ TEST(DecompilerServiceFlowProvider, RecognizesBoundedStraightLineIndirectTailTra
     virtual_stub.body.add(core::AddressRange{virtual_stub.key.entry,
                                              core::Address{code_space, next_address - 1U}});
     EXPECT_TRUE(is_small_terminal_indirect_tail_transfer(virtual_stub, virtual_call, virtual_call.back()));
+
+    // A helper call may return before the terminal virtual dispatch. Keeping this path linear lets the provider
+    // render the final JMP as a call instead of borrowing and flattening one guessed target body.
+    auto returning_call_prefix = virtual_call;
+    returning_call_prefix[1U].mnemonic = "CALL 0x140001400";
+    returning_call_prefix[1U].flow.kind = core::FlowKind::call;
+    returning_call_prefix[1U].flow.has_fallthrough = true;
+    EXPECT_TRUE(is_small_terminal_indirect_tail_transfer(virtual_stub, returning_call_prefix,
+                                                         returning_call_prefix.back()));
+
+    returning_call_prefix[1U].flow.has_fallthrough = false;
+    EXPECT_FALSE(is_small_terminal_indirect_tail_transfer(virtual_stub, returning_call_prefix,
+                                                          returning_call_prefix.back()));
+}
+
+/// Preserves a virtual tail call on one conditional path when its stack is restored before the indirect JMP.
+TEST(DecompilerServiceFlowProvider, RecognizesEpilogueRestoredConditionalIndirectTailTransfers) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t entry = 0x140001350U;
+    core::FunctionSnapshot root;
+    root.key.entry = core::Address{code_space, entry};
+
+    std::vector<core::Instruction> instructions;
+    std::uint64_t next = entry;
+    const auto append = [&](std::vector<std::uint8_t> bytes, std::string mnemonic,
+                            core::FlowKind flow = core::FlowKind::none) {
+        core::Instruction instruction;
+        instruction.key.address = core::Address{code_space, next};
+        instruction.bytes = core::Bytes{std::move(bytes)};
+        instruction.length = instruction.bytes.size();
+        instruction.mnemonic = std::move(mnemonic);
+        instruction.assembly = instruction.mnemonic;
+        instruction.flow.kind = flow;
+        if (flow == core::FlowKind::indirect_branch || flow == core::FlowKind::return_op)
+            instruction.flow.has_fallthrough = false;
+        next += instruction.length;
+        instructions.push_back(std::move(instruction));
+    };
+    append({0x48U, 0x83U, 0xECU, 0x28U}, "SUB RSP,0x28");
+    append({0xE8U, 0U, 0U, 0U, 0U}, "CALL 0x140520AF0");
+    append({0x84U, 0xC0U}, "TEST AL,AL");
+    append({0x74U, 0x19U}, "JZ 0x14000138F", core::FlowKind::conditional_branch);
+    append({0x48U, 0x8BU, 0x05U, 0U, 0U, 0U, 0U}, "MOV RAX,qword ptr [0x141C0F570]");
+    append({0x48U, 0x8DU, 0x0DU, 0U, 0U, 0U, 0U}, "LEA RCX,[0x141C0F570]");
+    append({0x83U, 0xCAU, 0xFFU}, "OR EDX,-1");
+    append({0x48U, 0x83U, 0xC4U, 0x28U}, "ADD RSP,0x28");
+    append({0x48U, 0xFFU, 0x60U, 0x68U}, "JMP qword ptr [RAX+0x68]", core::FlowKind::indirect_branch);
+    append({0x0FU, 0x57U, 0xC0U}, "XORPS XMM0,XMM0");
+    append({0x48U, 0x83U, 0xC4U, 0x28U}, "ADD RSP,0x28");
+    append({0xC3U}, "RET", core::FlowKind::return_op);
+    const auto& tail_call = instructions[8U];
+    instructions[3U].flow.target = instructions[9U].key.address;
+    instructions[3U].flow.has_fallthrough = true;
+    root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, next - 1U}});
+
+    ASSERT_TRUE(is_epilogue_restored_conditional_indirect_tail_transfer(root, instructions, tail_call));
+    EXPECT_TRUE(is_small_terminal_indirect_tail_transfer_with_fallback(root, instructions, {}, tail_call));
+
+    auto mismatched_restore = instructions;
+    auto mismatched_restore_bytes = mismatched_restore[7U].bytes.values();
+    mismatched_restore_bytes.back() = 0x20U;
+    mismatched_restore[7U].bytes = core::Bytes{std::move(mismatched_restore_bytes)};
+    EXPECT_FALSE(is_epilogue_restored_conditional_indirect_tail_transfer(root, mismatched_restore,
+                                                                        mismatched_restore[8U]));
+
+    auto unbalanced_stack_use = instructions;
+    unbalanced_stack_use[5U].mnemonic = "MOV RAX,qword ptr [RSP+0x8]";
+    unbalanced_stack_use[5U].assembly = unbalanced_stack_use[5U].mnemonic;
+    EXPECT_FALSE(is_epilogue_restored_conditional_indirect_tail_transfer(root, unbalanced_stack_use,
+                                                                        unbalanced_stack_use[8U]));
+
+    auto missing_return_path = instructions;
+    missing_return_path.back().flow.kind = core::FlowKind::none;
+    EXPECT_FALSE(is_epilogue_restored_conditional_indirect_tail_transfer(root, missing_return_path,
+                                                                        missing_return_path[8U]));
+
+    auto unrelated_conditional_target = instructions;
+    unrelated_conditional_target[3U].flow.target = unrelated_conditional_target[4U].key.address;
+    EXPECT_FALSE(is_epilogue_restored_conditional_indirect_tail_transfer(
+        root, unrelated_conditional_target, unrelated_conditional_target[8U]));
+}
+
+/// Recognizes exact stack-relay tails at the end of discontiguous root body ranges.
+TEST(DecompilerServiceFlowProvider, RecognizesTerminalStackRelayInEachRootBodyRange) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t entry = 0x140001800U;
+    core::FunctionSnapshot root;
+    root.key.entry = core::Address{code_space, entry};
+    std::vector<core::Instruction> instructions;
+    std::uint64_t next = entry;
+    for (std::size_t index = 0U; index < 80U; ++index) {
+        core::Instruction instruction;
+        instruction.key.address = core::Address{code_space, next++};
+        instruction.length = 1U;
+        instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.mnemonic = "NOP";
+        instructions.push_back(std::move(instruction));
+    }
+    core::Instruction stack_restore;
+    stack_restore.key.address = core::Address{code_space, next};
+    stack_restore.length = 5U;
+    stack_restore.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8DU, 0x64U, 0x24U, 0x08U}};
+    stack_restore.mnemonic = "LEA RSP,[RSP + 0x8]";
+    next += stack_restore.length;
+    instructions.push_back(std::move(stack_restore));
+    core::Instruction relay_jump;
+    relay_jump.key.address = core::Address{code_space, next};
+    relay_jump.length = 4U;
+    relay_jump.bytes = core::Bytes{std::vector<std::uint8_t>{0xFFU, 0x64U, 0x24U, 0xF8U}};
+    relay_jump.mnemonic = "JMP qword ptr [RSP + -0x8]";
+    relay_jump.flow.kind = core::FlowKind::indirect_branch;
+    relay_jump.flow.has_fallthrough = false;
+    next += relay_jump.length;
+    instructions.push_back(std::move(relay_jump));
+    constexpr std::size_t first_branch_index = 81U;
+    const std::uint64_t first_range_end = next - 1U;
+    root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, first_range_end}});
+
+    const std::uint64_t second_entry = next + 0x100U;
+    core::Instruction second_stack_restore;
+    second_stack_restore.key.address = core::Address{code_space, second_entry};
+    second_stack_restore.length = 5U;
+    second_stack_restore.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8DU, 0x64U, 0x24U, 0x08U}};
+    second_stack_restore.mnemonic = "LEA RSP,[RSP + 0x8]";
+    instructions.push_back(std::move(second_stack_restore));
+    core::Instruction second_relay_jump;
+    second_relay_jump.key.address = core::Address{code_space, second_entry + 5U};
+    second_relay_jump.length = 4U;
+    second_relay_jump.bytes = core::Bytes{std::vector<std::uint8_t>{0xFFU, 0x64U, 0x24U, 0xF8U}};
+    second_relay_jump.mnemonic = "JMP qword ptr [RSP + -0x8]";
+    second_relay_jump.flow.kind = core::FlowKind::indirect_branch;
+    second_relay_jump.flow.has_fallthrough = false;
+    instructions.push_back(std::move(second_relay_jump));
+    const std::uint64_t second_range_end = second_entry + 8U;
+    root.body.add(core::AddressRange{core::Address{code_space, second_entry},
+                                     core::Address{code_space, second_range_end}});
+
+    EXPECT_TRUE(is_terminal_root_stack_relay_call(root, instructions, instructions[first_branch_index]));
+    EXPECT_TRUE(is_terminal_root_stack_relay_call(root, instructions, instructions.back()));
+
+    auto wrong_stack_restore = instructions;
+    auto wrong_restore_bytes = wrong_stack_restore[80U].bytes.values();
+    wrong_restore_bytes.back() = 0x10U;
+    wrong_stack_restore[80U].bytes = core::Bytes{std::move(wrong_restore_bytes)};
+    EXPECT_FALSE(is_terminal_root_stack_relay_call(root, wrong_stack_restore,
+                                                   wrong_stack_restore[first_branch_index]));
+
+    auto branch_with_fallthrough = instructions;
+    branch_with_fallthrough[first_branch_index].flow.has_fallthrough = true;
+    EXPECT_FALSE(is_terminal_root_stack_relay_call(root, branch_with_fallthrough,
+                                                   branch_with_fallthrough[first_branch_index]));
+
+    auto non_terminal_branch = instructions;
+    core::Instruction after_branch;
+    after_branch.key.address = core::Address{code_space, first_range_end + 1U};
+    after_branch.length = 1U;
+    after_branch.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    after_branch.mnemonic = "NOP";
+    non_terminal_branch.insert(non_terminal_branch.begin() + static_cast<std::ptrdiff_t>(first_branch_index + 1U),
+                               std::move(after_branch));
+    core::FunctionSnapshot extended_root;
+    extended_root.key.entry = root.key.entry;
+    extended_root.body.add(core::AddressRange{extended_root.key.entry,
+                                              core::Address{code_space, first_range_end + 1U}});
+    extended_root.body.add(core::AddressRange{core::Address{code_space, second_entry},
+                                              core::Address{code_space, second_range_end}});
+    EXPECT_FALSE(is_terminal_root_stack_relay_call(extended_root, non_terminal_branch,
+                                                   non_terminal_branch[first_branch_index]));
+}
+
+/// Recognizes a migrated XCHG/LEA/JMP stack relay even when its saved flow kind is absent.
+TEST(DecompilerServiceFlowProvider, RecognizesUnclassifiedXchgStackRelay) {
+    const core::AddressSpaceId code_space{"ram"};
+    constexpr std::uint64_t entry = 0x140001A00U;
+    core::FunctionSnapshot root;
+    root.key.entry = core::Address{code_space, entry};
+    std::vector<core::Instruction> instructions;
+
+    core::Instruction exchange;
+    exchange.key.address = core::Address{code_space, entry};
+    exchange.length = 4U;
+    exchange.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x87U, 0x2CU, 0x24U}};
+    exchange.mnemonic = "XCHG";
+    instructions.push_back(std::move(exchange));
+
+    core::Instruction stack_restore;
+    stack_restore.key.address = core::Address{code_space, entry + 4U};
+    stack_restore.length = 5U;
+    stack_restore.bytes = core::Bytes{std::vector<std::uint8_t>{0x48U, 0x8DU, 0x64U, 0x24U, 0x08U}};
+    stack_restore.mnemonic = "LEA RSP,[RSP + 0x8]";
+    instructions.push_back(std::move(stack_restore));
+
+    core::Instruction relay_jump;
+    relay_jump.key.address = core::Address{code_space, entry + 9U};
+    relay_jump.length = 4U;
+    relay_jump.bytes = core::Bytes{std::vector<std::uint8_t>{0xFFU, 0x64U, 0x24U, 0xF8U}};
+    relay_jump.mnemonic = "JMP qword ptr [RSP + -0x8]";
+    // A migrated listing may omit the decoded indirect-flow kind while retaining the exact bytes and JMP mnemonic.
+    relay_jump.flow.kind = core::FlowKind::none;
+    instructions.push_back(std::move(relay_jump));
+    root.body.add(core::AddressRange{root.key.entry, core::Address{code_space, entry + 12U}});
+
+    EXPECT_TRUE(is_terminal_root_stack_relay_call(root, instructions, instructions.back()));
+
+    auto wrong_targeting_jump = instructions;
+    wrong_targeting_jump.back().flow.target = core::Address{code_space, entry + 4U};
+    EXPECT_FALSE(is_terminal_root_stack_relay_call(root, wrong_targeting_jump, wrong_targeting_jump.back()));
+
+    auto wrong_encoding = instructions;
+    wrong_encoding.back().bytes = core::Bytes{std::vector<std::uint8_t>{0xFFU, 0x64U, 0x24U, 0xF0U}};
+    EXPECT_FALSE(is_terminal_root_stack_relay_call(root, wrong_encoding, wrong_encoding.back()));
+}
+
+/// Accepts a standalone stack-indirect thunk only for the exact terminal JMP encoding.
+TEST(DecompilerServiceFlowProvider, RecognizesSingleInstructionStackIndirectTailThunk) {
+    constexpr std::array<std::uint8_t, 4U> exact_jump{0xFFU, 0x64U, 0x24U, 0xF8U};
+    EXPECT_TRUE(is_verified_single_instruction_stack_indirect_tail(
+        core::FlowKind::indirect_branch, false, exact_jump));
+
+    auto changed_displacement = exact_jump;
+    changed_displacement.back() = 0xF0U;
+    EXPECT_FALSE(is_verified_single_instruction_stack_indirect_tail(
+        core::FlowKind::indirect_branch, false, changed_displacement));
+    EXPECT_FALSE(is_verified_single_instruction_stack_indirect_tail(
+        core::FlowKind::indirect_branch, true, exact_jump));
+    EXPECT_FALSE(is_verified_single_instruction_stack_indirect_tail(
+        core::FlowKind::branch, false, exact_jump));
 }
 
 /// Applies the same bounded indirect-tail call correction to exact child functions reached during root expansion.
@@ -3009,6 +5688,47 @@ TEST(DecompilerServiceFlowProvider, AppliesSmallIndirectTailOverrideToRecoveredC
     EXPECT_TRUE(flow->indirect_call_targets.empty());
     EXPECT_EQ(provider.statistics().small_terminal_indirect_tail_callreturn_count, 1U);
     EXPECT_EQ(provider.statistics().recovered_child_callreturn_override_count, 1U);
+
+    // A migrated no-return root can have no persisted instructions, with the exact small body supplied by the
+    // bounded fallback decoder. Its terminal JMP must become CALLIND without adding a return edge.
+    core::FunctionSnapshot migrated_non_returning_root;
+    migrated_non_returning_root.key = core::FunctionKey{
+        core::EntityId{"migrated-nonreturning-indirect-tail-root"},
+        core::Address{ram, AdjacentFallthroughMemoryProvider::entry}};
+    migrated_non_returning_root.name = "migrated_nonreturning_indirect_tail_root";
+    migrated_non_returning_root.source = "fixture";
+    migrated_non_returning_root.analysis_status = "migrated";
+    migrated_non_returning_root.no_return = true;
+    migrated_non_returning_root.body.add(core::AddressRange{
+        migrated_non_returning_root.key.entry,
+        core::Address{ram, AdjacentFallthroughMemoryProvider::entry + 19U}});
+    std::vector<core::events::EventDraft> migrated_root_drafts;
+    migrated_root_drafts.push_back(
+        core::events::function_state_changed(project_id, migrated_non_returning_root, correlation));
+    const auto migrated_root_commit = coordinator.commit(project_id, migrated_root_drafts);
+    ASSERT_TRUE(migrated_root_commit) << (migrated_root_commit ? "" : migrated_root_commit.error().message);
+
+    auto migrated_instruction_cache = std::make_shared<QueryInstructionSnapshotCache>(query);
+    auto fallback_memory = std::make_shared<AdjacentFallthroughMemoryProvider>(32U);
+    auto fallback_decoder = std::make_shared<SmallIndirectTailPcodeDecoder>();
+    auto fallback_pcode = std::make_shared<ContractPcodeProvider>(fallback_decoder, fallback_memory, query,
+                                                                  migrated_instruction_cache, ram);
+    auto empty_symbol_catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
+    empty_symbol_catalog->address_space = "ram";
+    std::string exception_stage;
+    auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
+        query, empty_symbol_catalog, fallback_pcode, ram, migrated_non_returning_root, exception_stage,
+        migrated_instruction_cache);
+    ASSERT_EQ(imported_tail_calls->fallback_transfer_candidates().size(), 1U);
+
+    QueryFlowProvider migrated_provider{query, ram, migrated_non_returning_root, imported_tail_calls,
+                                        migrated_instruction_cache};
+    const auto migrated_flow = migrated_provider.flow_at(AdjacentFallthroughMemoryProvider::entry);
+    ASSERT_TRUE(migrated_flow);
+    ASSERT_EQ(migrated_flow->flow_overrides.size(), 1U);
+    EXPECT_EQ(migrated_flow->flow_overrides.front().address, AdjacentFallthroughMemoryProvider::entry + 16U);
+    EXPECT_EQ(migrated_flow->flow_overrides.front().type, "call");
+    EXPECT_TRUE(migrated_flow->jump_tables.empty());
 }
 
 /// Keeps the complete small-body facts from one fallback scan so an imported wrapper remains a call edge.
@@ -3050,6 +5770,8 @@ TEST(DecompilerServiceFlowProvider, UsesFallbackFlowForListedSmallIndirectTailWr
     ASSERT_TRUE(scan.complete);
     ASSERT_EQ(scan.small_body_instructions.size(), 4U);
     ASSERT_EQ(scan.candidates.size(), 1U);
+    EXPECT_TRUE(is_small_terminal_indirect_tail_transfer_with_fallback(
+        root, {}, scan.small_body_instructions, scan.candidates.front()));
 
     auto listed_body = scan.small_body_instructions;
     listed_body.back().flow.kind = core::FlowKind::none;
@@ -3250,6 +5972,115 @@ TEST(DecompilerServiceMemoryProvider, IdentifiesIndirectBranchStorageSlots) {
                                   unresolved_jump, pcode_only_jump, persisted_jump, redecoded_jump};
     EXPECT_EQ(identify_indirect_branch_storage_slots(instructions, code_space),
               (std::vector<std::uint64_t>{0x14000C170U, 0x14000C1A0U, 0x14000C1B0U, 0x14000C1E8U}));
+}
+
+/// Decodes only exact disjoint function ranges when a shared Listing chunk cannot be admitted.
+TEST(DecompilerServiceProvider, BoundedMemorySnapshotPreservesExactDisjointRanges) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{code_space, 0x5000U};
+    function.body.add(core::AddressRange{function.key.entry, core::Address{code_space, 0x5001U}});
+    function.body.add(core::AddressRange{core::Address{code_space, 0x5100U}, core::Address{code_space, 0x5100U}});
+    std::vector<std::uint64_t> decoded_addresses;
+
+    auto snapshot = recode::services::decompiler::decode_bounded_memory_instruction_snapshot(
+        function, code_space, [&](std::uint64_t address) -> core::Result<core::DecodedInstruction> {
+            decoded_addresses.push_back(address);
+            core::DecodedInstruction decoded;
+            decoded.address = address;
+            decoded.length = 1U;
+            decoded.bytes = {0x90U};
+            decoded.mnemonic = "NOP";
+            decoded.assembly = "NOP";
+            decoded.is_x86 = true;
+            return decoded;
+        });
+
+    ASSERT_TRUE(snapshot) << (snapshot ? "" : snapshot.error().message);
+    EXPECT_EQ(decoded_addresses, (std::vector<std::uint64_t>{0x5000U, 0x5001U, 0x5100U}));
+    ASSERT_EQ(snapshot->size(), 3U);
+    EXPECT_EQ(snapshot->front().key.address, function.key.entry);
+    EXPECT_EQ(snapshot->back().key.address.offset, 0x5100U);
+    EXPECT_EQ(snapshot->back().provenance, "sleigh");
+}
+
+/// Uses bounded memory decoding after cache pressure but preserves unrelated Listing-query failures.
+TEST(DecompilerServiceProvider, InstructionSnapshotFallsBackOnlyForListingCachePressure) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{code_space, 0x5800U};
+    std::size_t fallback_count{};
+    const auto fallback = [&](const core::FunctionSnapshot&) -> core::Result<std::vector<core::Instruction>> {
+        ++fallback_count;
+        return std::vector<core::Instruction>{};
+    };
+    bool fallback_used{};
+
+    auto recovered = recode::services::decompiler::instruction_snapshot_with_bounded_fallback(
+        std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable, "listing cache pressure")),
+        function, fallback, fallback_used);
+    ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
+    EXPECT_TRUE(fallback_used);
+    EXPECT_EQ(fallback_count, 1U);
+
+    auto preserved = recode::services::decompiler::instruction_snapshot_with_bounded_fallback(
+        std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, "query unsupported")), function,
+        fallback, fallback_used);
+    ASSERT_FALSE(preserved);
+    EXPECT_FALSE(fallback_used);
+    EXPECT_EQ(preserved.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_EQ(fallback_count, 1U);
+}
+
+/// Rejects memory fallback before touching a body that exceeds the explicit per-request byte budget.
+TEST(DecompilerServiceProvider, BoundedMemorySnapshotRejectsOversizedBodiesBeforeDecoding) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{code_space, 0x6000U};
+    function.body.add(core::AddressRange{function.key.entry, core::Address{code_space, 0x6000U + 64U * 1024U}});
+    std::size_t decode_count{};
+
+    const auto snapshot = recode::services::decompiler::decode_bounded_memory_instruction_snapshot(
+        function, code_space, [&](std::uint64_t address) -> core::Result<core::DecodedInstruction> {
+            static_cast<void>(address);
+            ++decode_count;
+            return core::DecodedInstruction{};
+        });
+
+    ASSERT_FALSE(snapshot);
+    EXPECT_EQ(snapshot.error().code, core::DiagnosticCode::resource_unavailable);
+    EXPECT_EQ(decode_count, 0U);
+}
+
+/// Refuses instructions whose decoder output crosses a declared function-body boundary.
+TEST(DecompilerServiceProvider, BoundedMemorySnapshotRejectsInstructionCrossingBodyRange) {
+    const core::AddressSpaceId code_space{"ram"};
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{code_space, 0x7000U};
+    function.body.add(core::AddressRange{function.key.entry, function.key.entry});
+
+    const auto snapshot = recode::services::decompiler::decode_bounded_memory_instruction_snapshot(
+        function, code_space, [](std::uint64_t address) -> core::Result<core::DecodedInstruction> {
+            core::DecodedInstruction decoded;
+            decoded.address = address;
+            decoded.length = 2U;
+            decoded.bytes = {0x90U, 0x90U};
+            return decoded;
+        });
+
+    ASSERT_FALSE(snapshot);
+    EXPECT_EQ(snapshot.error().code, core::DiagnosticCode::parse_failure);
+}
+
+/// Treats an unmapped out-of-body branch target as one rejected CFG candidate, not a failed function decompilation.
+TEST(DecompilerServiceProvider, RecoveredBranchDecodeExceptionIsReturnedAsCandidateFailure) {
+    const auto decoded = recode::services::decompiler::decode_recovered_branch_candidate([]()
+        -> std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError> {
+        throw std::runtime_error{"unmapped constructor"};
+    });
+
+    ASSERT_FALSE(decoded);
+    EXPECT_NE(decoded.error().message.find("unmapped constructor"), std::string::npos);
 }
 
 } // namespace recode::services::decompiler::tests

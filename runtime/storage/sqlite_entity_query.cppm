@@ -2312,6 +2312,58 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Resolves an unqualified type name only when one current non-field type owns that exact spelling.
+    /// @param name Exact source type name without a namespace.
+    /// @return The unique verified event, no value when absent or ambiguous, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    data_type_by_unqualified_name(std::string_view name) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_type_by_unqualified_name",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        if (!connection_ || !event_store_ || name.empty() || name.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Unqualified data-type name is outside its supported bounds");
+            span.fail(error, "validate_unqualified_type_name");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT d.event_id,d.type_id FROM data_type_search_documents d "
+            "INDEXED BY data_type_search_by_unqualified_name "
+            "JOIN current_entity_events current ON current.project_id=d.project_id "
+            "AND current.aggregate_kind='type' AND current.entity_id=d.type_id AND current.event_id=d.event_id "
+            "WHERE d.project_id=? AND d.category<>'field' AND d.name=? "
+            "GROUP BY d.type_id ORDER BY d.type_id LIMIT 2;",
+            std::array<std::string, 2>{project_.value(), std::string{name}});
+        if (!rows) {
+            span.fail(rows.error(), "select_unqualified_type_name");
+            return std::unexpected(rows.error());
+        }
+        span.attribute("recode.storage.sqlite.type_name.candidate_count",
+                       static_cast<std::int64_t>(rows->size()));
+        if (rows->empty()) {
+            span.result("unqualified_type_name_not_found");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        if (rows->size() > 1U) {
+            span.result("ambiguous_unqualified_type_name");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        if (rows->front().size() != 2U || rows->front()[0].empty() || rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Unqualified type-name index returned a malformed row");
+            span.fail(error, "validate_unqualified_type_name_row");
+            return std::unexpected(error);
+        }
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "type", "TypeStateChanged");
+        if (!event) {
+            span.fail(event.error(), "read_unqualified_type_name");
+            return std::unexpected(event.error());
+        }
+        span.result("unique_unqualified_type_name_loaded");
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
     /// Reads the largest projected data-type size from its covering SQLite index.
     /// @return Maximum declared size or one when the type catalog is empty.
     [[nodiscard]] core::Result<std::uint64_t> maximum_data_type_size() const {
@@ -2442,6 +2494,84 @@ public:
         if (!event)
             return std::unexpected(event.error());
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Resolves compact call-prototype facts for a bounded exact-entry set using one indexed query and event batch.
+    /// @param addresses Function entries to resolve; all must share one address space.
+    /// @return The lowest-identity candidate per existing entry, in entry order, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    function_prototypes_at(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_prototypes_at", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > contracts::maximum_function_prototype_lookup_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function prototype lookup exceeds its 64-entry limit");
+            span.fail(error, "validate_batch_size");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        const core::AddressSpaceId address_space = addresses.front().space;
+        std::vector<std::uint64_t> offsets;
+        offsets.reserve(addresses.size());
+        for (const core::Address& address : addresses) {
+            if (address.space != address_space) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function prototype lookup requires one address space");
+                span.fail(error, "validate_address_space");
+                return std::unexpected(error);
+            }
+            if (std::ranges::find(offsets, address.offset) == offsets.end())
+                offsets.push_back(address.offset);
+        }
+        std::ranges::sort(offsets);
+
+        std::string sql =
+            "SELECT selected.event_id,selected.entity_id FROM function_current_by_entry AS selected "
+            "JOIN (SELECT entry_key,MIN(entity_id) AS entity_id FROM function_current_by_entry "
+            "WHERE project_id=? AND space=? AND entry_key IN (";
+        std::vector<std::string> parameters;
+        parameters.reserve(offsets.size() * 2U + 4U);
+        parameters.push_back(project_.value());
+        parameters.push_back(address_space.name());
+        for (std::size_t index{}; index < offsets.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(padded_decimal(offsets[index]));
+        }
+        sql.append(" ) GROUP BY entry_key) AS first_candidate "
+                   "ON first_candidate.entry_key=selected.entry_key AND first_candidate.entity_id=selected.entity_id "
+                   "WHERE selected.project_id=? AND selected.space=? AND selected.entry_key IN (");
+        parameters.push_back(project_.value());
+        parameters.push_back(address_space.name());
+        for (std::size_t index{}; index < offsets.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(padded_decimal(offsets[index]));
+        }
+        sql.append(") ORDER BY selected.entry_key;");
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_function_prototypes");
+            return std::unexpected(rows.error());
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_function_prototypes");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.unique_count", static_cast<std::int64_t>(offsets.size()));
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_matches" : "loaded_batch");
+        return events;
     }
 
     /// Selects one active function event by the stable-identity index.

@@ -28478,6 +28478,29 @@ int4 ActionVarnodeProps::apply(Funcdata& data) {
     Architecture* glb = data.getArch();
     bool cachereadonly = glb->readonlypropagate;
     int4 pass = data.getHeritagePass();
+    static const bool trace_details_enabled = [] {
+        const char* configured = std::getenv("RECODE_DECOMPILER_TRACE_DETAILS");
+        if (configured == nullptr)
+            return false;
+        const std::string_view value{configured};
+        const auto equals_ascii_case_insensitive = [](std::string_view candidate, std::string_view expected) {
+            return candidate.size() == expected.size() &&
+                   std::equal(candidate.begin(), candidate.end(), expected.begin(), [](unsigned char left,
+                                                                                       unsigned char right) {
+                       return std::tolower(left) == std::tolower(right);
+                   });
+        };
+        return value == "1" || equals_ascii_case_insensitive(value, "true") ||
+               equals_ascii_case_insensitive(value, "yes") || equals_ascii_case_insensitive(value, "on");
+    }();
+    const bool trace_persistent_varnodes =
+        cachereadonly && telemetry::enabled(telemetry::Severity::trace, "decompiler") &&
+        trace_details_enabled;
+    std::size_t persistent_ram_varnode_count{};
+    std::size_t readonly_persistent_ram_varnode_count{};
+    std::size_t written_persistent_ram_varnode_count{};
+    std::ostringstream persistent_varnode_sample;
+    constexpr std::size_t persistent_varnode_sample_limit = 32U;
     VarnodeLocSet::const_iterator iter;
     Varnode* vn;
 
@@ -28487,6 +28510,22 @@ int4 ActionVarnodeProps::apply(Funcdata& data) {
         if (vn->isAnnotation())
             continue;
         int4 vnSize = vn->getSize();
+        if (trace_persistent_varnodes && vn->getSpace()->getName() == "ram" && vn->isPersist() && vnSize <= 16) {
+            ++persistent_ram_varnode_count;
+            readonly_persistent_ram_varnode_count += vn->isReadOnly() ? 1U : 0U;
+            written_persistent_ram_varnode_count += vn->isWritten() ? 1U : 0U;
+            if (persistent_ram_varnode_count <= persistent_varnode_sample_limit) {
+                if (persistent_ram_varnode_count != 1U)
+                    persistent_varnode_sample << ';';
+                persistent_varnode_sample << "0x" << std::hex << vn->getAddr().getOffset() << std::dec << ':'
+                                          << vnSize << ":readonly=" << vn->isReadOnly()
+                                          << ":written=" << vn->isWritten() << ":addrforce=" << vn->isAddrForce()
+                                          << ":action=" << vn->hasActionProperty();
+                if (vn->isWritten() && vn->getDef() != nullptr)
+                    persistent_varnode_sample << ":defop=" << static_cast<int>(vn->getDef()->code())
+                                              << "@0x" << std::hex << vn->getDef()->getAddr().getOffset() << std::dec;
+            }
+        }
         if (vn->isAutoLiveHold()) {
             if (pass > 0) {
                 if (vn->isWritten()) {
@@ -28539,6 +28578,22 @@ int4 ActionVarnodeProps::apply(Funcdata& data) {
                 count += 1;
             }
         }
+    }
+    if (trace_persistent_varnodes && persistent_ram_varnode_count != 0U) {
+        telemetry::log(
+            telemetry::Severity::trace, "decompiler", "Persistent RAM varnode flags before read-only propagation",
+            std::array{telemetry::Field{"recode.function.name", data.getDisplayName().substr(0, 256)},
+                       telemetry::Field{"recode.function.address",
+                                        static_cast<std::int64_t>(data.getAddress().getOffset())},
+                       telemetry::Field{"recode.decompiler.heritage_pass", static_cast<std::int64_t>(pass)},
+                       telemetry::Field{"recode.decompiler.persistent_ram_varnode_count",
+                                        static_cast<std::int64_t>(persistent_ram_varnode_count)},
+                       telemetry::Field{"recode.decompiler.readonly_persistent_ram_varnode_count",
+                                        static_cast<std::int64_t>(readonly_persistent_ram_varnode_count)},
+                       telemetry::Field{"recode.decompiler.written_persistent_ram_varnode_count",
+                                        static_cast<std::int64_t>(written_persistent_ram_varnode_count)},
+                       telemetry::Field{"recode.decompiler.persistent_ram_varnode_sample",
+                                        persistent_varnode_sample.str()}});
     }
     return 0;
 }

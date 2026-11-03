@@ -28,6 +28,18 @@ decompilation into generated source and mapping values. Backend
 `decompile_function` tasks keep their queue row running after the native artifact
 and dependency rows are committed to `runtime.sqlite`; the source callback then
 writes the matching function `.cpp` and `.h` files before task completion.
+Queue publication and source-text RPC reads use the builder's `source_text`
+mode: it creates the finalized C/C++ translation-unit text, ABI signature, and
+global context needed by that source without materializing the High-Pcode graph
+or source-navigation maps.
+This keeps a large function's source publication working set proportional to
+its generated text and required type/global context instead of retaining a
+second copy of its debugger graph. Interactive High-Pcode and source-map RPCs
+continue to request the complete artifact; source-only cache entries use a
+separate key, and a persisted source-only presentation is rebuilt from retained
+native input before a graph request can use it. Durable source-only reads copy
+the source and signature directly rather than reconstructing graph DTO arrays
+they do not consume.
 Function-scoped renames, local type bindings, and local symbol names are stored
 in ordered maps shared across generated functions. The builder locates each
 function's contiguous key-prefix range with `lower_bound`, so these lookups cost
@@ -199,8 +211,12 @@ callee-signature recovery. `GeneratedSourceRepository` stores immutable artifact
 derived global-symbol map under the shared cache budget, defines address-stable function file paths, owns
 temporary-file publication and permission transitions, and validates a
 source-versioned manifest before reusing files from a prior editor session. It
-does not query project state or produce source text. `GeneratedSourceTreeService`
-owns ordered type/global/function publication and stale-file cleanup. Native
+does not query project state or produce source text. Artifacts above the 96 MiB
+retained-category ceiling can still be published through the non-retained
+transient category up to its 128 MiB aggregate cap; their leases last only while
+active handles retain them, and they never enter the LRU. The process-wide
+resident ceiling remains 512 MiB. `GeneratedSourceTreeService` owns ordered
+type/global/function publication and stale-file cleanup. Native
 decompilation runs outside the backend RPC request lock in low-priority batches;
 the backend briefly reacquires that lock to publish each completed artifact.
 `SourceResolutionService` resolves source cursors and instruction addresses from

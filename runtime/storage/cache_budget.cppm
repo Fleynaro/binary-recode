@@ -255,7 +255,9 @@ CacheBudgetLimits::CacheBudgetLimits()
                        {32ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {64ULL * 1024ULL * 1024ULL, 0U, 0U},
-                       {96ULL * 1024ULL * 1024ULL, 0U, 0U}}} {}
+                       // A single large generated function may exceed the retained-artifact cap. Keep it transient,
+                       // with an aggregate 128 MiB ceiling and the unchanged 512 MiB process-wide resident limit.
+                       {128ULL * 1024ULL * 1024ULL, 0U, 0U}}} {}
 
 /// Creates an accounting ledger with the configured immutable limits.
 /// @param limits Total and per-category budgets applied to reservations.

@@ -15,10 +15,74 @@ struct ParsedSourceParameter final {
     std::string type_spelling;
 };
 
+/// A project type name equivalent to one transient native source type token.
+struct ProjectSourceTypeAlias final {
+    std::string_view name_space;
+    std::string_view name;
+};
+
 /// Provides stateless type-name and C++ declarator algorithms over caller-owned canonical descriptors.
 /// Resolver callbacks are borrowed only for one call, so the renderer owns no project or cache lifetime.
 class TypeRendering final {
 public:
+    /// Resolves an explicit stable type identity written as a source type token.
+    ///
+    /// Generated artifacts may contain canonical identities such as `type.pdb.primitive.void_pointer` when the
+    /// native type provider cannot render a project spelling. These tokens must be checked through the project's
+    /// indexed identity lookup before they are treated as ordinary type names.
+    /// @param spelling Normalized source token to inspect.
+    /// @param resolve_identity Bounded lookup that returns the canonical identity only when it exists.
+    /// @return The existing canonical type ID for a stable identity token, or no value for ordinary/unresolved names.
+    template <typename Resolver>
+    [[nodiscard]] static std::optional<core::DataTypeId>
+    canonical_type_identity_from_source(std::string_view spelling, const Resolver& resolve_identity) {
+        if (!spelling.starts_with("type.") && !spelling.starts_with("ghidra.type."))
+            return std::nullopt;
+        return resolve_identity(spelling);
+    }
+
+    /// Maps native source aliases for built-in types to their stable core identities.
+    /// @param spelling Normalized source type token emitted by generated C.
+    /// @return The canonical builtin identity when the token is a supported alias.
+    [[nodiscard]] static std::optional<core::DataTypeId>
+    builtin_type_identity_from_source(std::string_view spelling) {
+        static constexpr std::array aliases{
+            std::pair{std::string_view{"void"}, std::string_view{"type.void"}},
+            std::pair{std::string_view{"void_t"}, std::string_view{"type.void"}},
+            std::pair{std::string_view{"char"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"signed char"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"unsigned char"}, std::string_view{"type.uint1"}},
+            std::pair{std::string_view{"int1"}, std::string_view{"type.int1"}},
+            std::pair{std::string_view{"int2"}, std::string_view{"type.int2"}},
+            std::pair{std::string_view{"int4"}, std::string_view{"type.int4"}},
+            std::pair{std::string_view{"int8"}, std::string_view{"type.int8"}},
+            std::pair{std::string_view{"uint1"}, std::string_view{"type.uint1"}},
+            std::pair{std::string_view{"uint2"}, std::string_view{"type.uint2"}},
+            std::pair{std::string_view{"uint4"}, std::string_view{"type.uint4"}},
+            std::pair{std::string_view{"uint8"}, std::string_view{"type.uint8"}},
+            std::pair{std::string_view{"undefined1"}, std::string_view{"type.undefined1"}},
+            std::pair{std::string_view{"undefined2"}, std::string_view{"type.undefined2"}},
+            std::pair{std::string_view{"undefined4"}, std::string_view{"type.undefined4"}},
+            std::pair{std::string_view{"undefined8"}, std::string_view{"type.undefined8"}},
+        };
+        for (const auto& [source_name, type_id] : aliases)
+            if (source_name == spelling)
+                return core::DataTypeId{std::string{type_id}};
+        return std::nullopt;
+    }
+
+    /// Maps a known native-only type spelling to an equivalent imported project typedef.
+    /// @param spelling Normalized type token emitted in native-generated C.
+    /// @return Exact project namespace/name pair when the token has a known imported equivalent.
+    [[nodiscard]] static std::optional<ProjectSourceTypeAlias>
+    project_source_type_alias(std::string_view spelling) noexcept {
+        // Native WinAPI prototypes use a compiler-spec placeholder for void pointers. Ghidra's migrated Windows
+        // headers expose the same ABI as winnt.h::PVOID, whose canonical descriptor points to void.
+        if (spelling == "type.pdb.primitive.void_pointer" || spelling == "void_t*")
+            return ProjectSourceTypeAlias{"winnt.h", "PVOID"};
+        return std::nullopt;
+    }
+
     /// Splits and parses a bounded parameter list while respecting nested declarators and array brackets.
     ///
     /// Generated decompiler source includes declarations such as `float4 value` and
@@ -84,7 +148,10 @@ public:
             while (begin > 0U &&
                    (std::isalnum(static_cast<unsigned char>(declaration[begin - 1U])) || declaration[begin - 1U] == '_'))
                 --begin;
-            if (begin > 0U && end > begin && std::isspace(static_cast<unsigned char>(declaration[begin - 1U]))) {
+            const bool pointer_name_is_attached = begin > 0U && end > begin &&
+                                                  (declaration[begin - 1U] == '*' || declaration[begin - 1U] == '&');
+            if (begin > 0U && end > begin &&
+                (std::isspace(static_cast<unsigned char>(declaration[begin - 1U])) || pointer_name_is_attached)) {
                 const auto type = trim_view(declaration.substr(0U, begin));
                 if (!type.empty())
                     return ParsedSourceParameter{std::string{declaration.substr(begin, end - begin)},

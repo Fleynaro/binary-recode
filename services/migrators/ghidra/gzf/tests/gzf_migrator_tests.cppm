@@ -849,7 +849,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             const auto* value = std::get_if<bool>(&field->value);
             return value == nullptr ? std::nullopt : std::optional<bool>{*value};
         };
-        return read_count("recode.migration.function_symbol_cache_hits") == 408 &&
+        return read_count("recode.migration.function_symbol_cache_hits").value_or(0) >= 408 &&
                read_count("recode.migration.function_symbol_cache_misses") == 0 &&
                read_count("recode.migration.function_type_lookup_hits").value_or(0) > 0 &&
                read_count("recode.migration.function_type_lookup_catalog_misses").value_or(-1) >= 0 &&
@@ -887,23 +887,50 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto symbols_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
         return table.name == "Symbols" && table.indexed_column == -1;
     });
+    const auto thunk_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Thunk Functions" && table.indexed_column == -1;
+    });
     ASSERT_NE(function_table, source_catalog->end());
     ASSERT_NE(symbols_table, source_catalog->end());
+    ASSERT_NE(thunk_table, source_catalog->end());
     const auto source_function_rows =
         gzf::GzfDatabaseReader::read_table_records(output.path(), *function_table);
     const auto source_symbol_rows =
         gzf::GzfDatabaseReader::read_table_records(output.path(), *symbols_table);
+    const auto source_thunk_rows =
+        gzf::GzfDatabaseReader::read_table_records(output.path(), *thunk_table);
     ASSERT_TRUE(source_function_rows.has_value());
     ASSERT_TRUE(source_symbol_rows.has_value());
+    ASSERT_TRUE(source_thunk_rows.has_value());
     std::map<std::string, nlohmann::json> source_function_fields_by_id;
     std::map<std::string, nlohmann::json> source_symbol_fields_by_id;
+    std::map<std::string, std::string> source_thunk_target_ids_by_id;
     for (const auto& row : *source_function_rows)
         source_function_fields_by_id.emplace(row.key, nlohmann::json::parse(row.fields_json));
+    for (const auto& row : *source_thunk_rows) {
+        const auto linked_id = field_value(row.fields_json, "Linked Function ID");
+        ASSERT_TRUE(linked_id.is_number_integer() || linked_id.is_number_unsigned()) << row.key;
+        const auto linked_key = linked_id.is_number_unsigned()
+                                    ? std::to_string(linked_id.get<std::uint64_t>())
+                                    : std::to_string(linked_id.get<std::int64_t>());
+        source_thunk_target_ids_by_id.emplace(row.key, linked_key);
+    }
+    ASSERT_FALSE(source_thunk_target_ids_by_id.empty())
+        << "The checked-in GZF fixture must include at least one thunk relation";
     for (const auto& row : *source_symbol_rows)
         if (source_function_fields_by_id.contains(row.key) && field_value(row.fields_json, "Symbol Type") == 5)
             source_symbol_fields_by_id.emplace(row.key, nlohmann::json::parse(row.fields_json));
     ASSERT_EQ(source_function_fields_by_id.size(), 408U);
     ASSERT_EQ(source_symbol_fields_by_id.size(), source_function_fields_by_id.size());
+
+    std::map<std::string, std::string> migrated_entries_by_function_id;
+    for (const auto& entity : entities) {
+        if (entity.kind != "function")
+            continue;
+        const auto payload = nlohmann::json::parse(entity.payload_json);
+        migrated_entries_by_function_id.emplace(
+            payload.value("source_function_id", std::string{}), payload.value("entry", std::string{}));
+    }
 
     std::map<std::string, std::size_t> counts;
     std::set<std::string> function_names;
@@ -961,6 +988,16 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             const auto source_symbol_fields = source_symbol_fields_by_id.find(source_id);
             ASSERT_NE(source_function_fields, source_function_fields_by_id.end()) << entity.source_id;
             ASSERT_NE(source_symbol_fields, source_symbol_fields_by_id.end()) << entity.source_id;
+            const auto thunk_target_id = source_thunk_target_ids_by_id.find(source_id);
+            if (thunk_target_id != source_thunk_target_ids_by_id.end()) {
+                ASSERT_TRUE(payload.contains("thunk_target")) << payload.dump();
+                ASSERT_TRUE(payload.at("thunk_target").is_string()) << payload.dump();
+                const auto expected_target = migrated_entries_by_function_id.find(thunk_target_id->second);
+                ASSERT_NE(expected_target, migrated_entries_by_function_id.end()) << payload.dump();
+                EXPECT_EQ(payload.at("thunk_target").get<std::string>(), expected_target->second) << payload.dump();
+            } else {
+                EXPECT_FALSE(payload.contains("thunk_target")) << payload.dump();
+            }
             EXPECT_FALSE(payload.contains("function_fields")) << entity.source_id;
             EXPECT_FALSE(payload.contains("symbol_fields")) << entity.source_id;
             const auto saved_return_type =

@@ -153,6 +153,7 @@ protected:
             test_name == "RepeatedImplicitParameterRenamePreservesCanonicalName" ||
             test_name == "GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity" ||
             test_name == "OrdinaryFunctionPrototypeCanBeReplacedAndRestored" ||
+            test_name == "NonresidentFunctionPrototypeMutationUsesBoundedSnapshot" ||
             test_name == "RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter" ||
             test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases";
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;

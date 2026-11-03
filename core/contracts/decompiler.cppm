@@ -25,10 +25,14 @@ struct ProviderContext {
     std::shared_ptr<const IProjectQuery> project;
     /// Supplies the same immutable architecture snapshot captured by analysis.
     std::shared_ptr<const ArchitectureDescription> architecture;
+    /// During one coordinator run, signatures from task-run IDs at or above this watermark are excluded. This keeps
+    /// parallel decompilations from consuming sibling artifacts that were created after the run was admitted.
+    std::uint64_t artifact_source_run_id_exclusive_ceiling{};
     /// Recovers a function signature only from already available metadata/artifacts; implementations must not start
     /// source generation or decompilation from this callback. The decompiler uses it for bounded exact-target ABI reads.
     std::function<std::optional<FunctionSignature>(const FunctionSnapshot&,
-                                                   std::shared_ptr<const IProjectQuery>)>
+                                                   std::shared_ptr<const IProjectQuery>,
+                                                   std::uint64_t artifact_source_run_id_exclusive_ceiling)>
         recover_existing_function_signature;
 };
 

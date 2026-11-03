@@ -559,23 +559,29 @@ public:
         const auto limits = cache_budget_->limits();
         constexpr auto generated_category_index =
             static_cast<std::size_t>(recode::runtime::storage::CacheCategory::generated_artifacts);
+        constexpr auto transient_generated_category_index =
+            static_cast<std::size_t>(recode::runtime::storage::CacheCategory::transient_generated_artifacts);
         const auto category_limit = limits.category_limits[generated_category_index].resident_bytes;
-        if (entry->resident_bytes > category_limit) {
+        const auto transient_category_limit =
+            limits.category_limits[transient_generated_category_index].resident_bytes;
+        const auto maximum_supported_artifact_bytes = std::max(category_limit, transient_category_limit);
+        if (entry->resident_bytes > maximum_supported_artifact_bytes) {
             const auto reported_bytes = std::min<std::uint64_t>(
                 entry->resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
             telemetry::log(
-                telemetry::Severity::warning, "source", "Generated function artifact exceeded its cache category limit",
-                std::array{telemetry::Field{"recode.cache.category", std::string{"generated_artifacts"}},
+                telemetry::Severity::warning, "source", "Generated function artifact exceeded its bounded cache limits",
+                std::array{telemetry::Field{"recode.cache.category", std::string{"transient_generated_artifacts"}},
                            telemetry::Field{"recode.cache.requested_resident_bytes",
                                             static_cast<std::int64_t>(reported_bytes)}});
             throw RpcError{-32001,
-                           "Generated function source and graph data exceed the runtime cache budget; request a "
-                           "smaller function artifact or close another project before retrying."};
+                           "Generated function source and graph data exceed the bounded runtime cache budget; "
+                           "split the function artifact or close another project before retrying."};
         }
 
         constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
         constexpr std::size_t maximum_cached_artifact_count{128U};
-        const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes;
+        const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes &&
+                                          entry->resident_bytes <= category_limit;
         const auto footprint = recode::runtime::storage::CacheFootprint{entry->resident_bytes, 0U, 0U};
         auto budget = local_cache_eligible
                           ? cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,

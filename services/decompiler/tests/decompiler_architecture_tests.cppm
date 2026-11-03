@@ -276,6 +276,40 @@ TEST(ArchitectureContexts, CoversRequestedProcessorFamilies) {
     }
 }
 
+/// Verifies x86-64 XMM registers advertise the scalar and packed lane widths used by the native lane divider.
+TEST(ArchitectureContexts, DeclaresX64XmmLaneWidths) {
+    const ArchitectureDescription architecture = make_x86_64_architecture();
+    std::size_t xmm_register_count = 0;
+    for (const RegisterDescription& register_description : architecture.registers) {
+        if (register_description.name.starts_with("XMM") && register_description.name.find("_Qa") == std::string::npos) {
+            ++xmm_register_count;
+            EXPECT_EQ(register_description.location.size, 16U) << register_description.name;
+            EXPECT_EQ(register_description.vector_lane_sizes, (std::vector<std::uint32_t>{1, 2, 4, 8}))
+                << register_description.name;
+        } else {
+            EXPECT_TRUE(register_description.vector_lane_sizes.empty()) << register_description.name;
+        }
+    }
+    EXPECT_EQ(xmm_register_count, 16U);
+}
+
+/// Rejects empty, full-width, or oversized lane descriptions before native analysis starts.
+TEST(ArchitectureProviders, RejectsInvalidVectorLaneWidths) {
+    for (const std::uint32_t invalid_lane_size : {0U, 16U, 17U}) {
+        SCOPED_TRACE(invalid_lane_size);
+        ArchitectureDescription architecture = make_x86_64_architecture();
+        const auto xmm0 = std::find_if(architecture.registers.begin(), architecture.registers.end(),
+                                       [](const RegisterDescription& reg) { return reg.name == "XMM0"; });
+        ASSERT_NE(xmm0, architecture.registers.end());
+        xmm0->vector_lane_sizes = {invalid_lane_size};
+        auto provider = std::make_shared<ToyProvider>(architecture.pointer_size);
+        auto memory = std::make_shared<SparseMemory>(0, std::vector<std::uint8_t>{0});
+
+        EXPECT_THROW({ Decompiler decompiler(std::move(architecture), std::move(provider), std::move(memory)); },
+                     std::invalid_argument);
+    }
+}
+
 /// Verifies that the provider frontend can construct all selected architecture descriptions.
 /// This test intentionally uses a synthetic instruction provider so architecture construction
 /// remains testable for architecture families without a local compiled SLA fixture.

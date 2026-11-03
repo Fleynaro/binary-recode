@@ -39,14 +39,13 @@ void BackendService::refresh_model() {
     // Keep only a fixed-size function working set. Listing rows, instructions, and symbols are fetched from their
     // SQLite/chunk indexes by the request that needs them; opening a project never hydrates those catalogs.
     // A small bounded cache covers the common integration and medium-project cases without scaling with project size.
-    constexpr std::size_t function_cache_page_size{512U};
     using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
     const auto function_page = query->project_model_enumeration_page(
-        core::contracts::ProjectModelEnumeration{EnumerationKind::functions}, 0U, function_cache_page_size);
+        core::contracts::ProjectModelEnumeration{EnumerationKind::functions}, 0U, function_working_set_page_size_);
     if (!function_page)
         throw std::runtime_error("Unable to load the bounded function working set: " + function_page.error().message);
     if (const auto valid = core::contracts::validate_project_model_enumeration_page(
-            *function_page, EnumerationKind::functions, 0U, function_cache_page_size);
+            *function_page, EnumerationKind::functions, 0U, function_working_set_page_size_);
         !valid)
         throw std::runtime_error("Function working-set page is invalid: " + valid.error().message);
     auto* functions = std::get_if<std::vector<core::FunctionSnapshot>>(&function_page->rows);
@@ -75,7 +74,7 @@ void BackendService::refresh_model() {
     span.attribute("recode.project.function_working_set_count",
                    static_cast<std::int64_t>(query_state_.functions.size()));
     span.attribute("recode.project.function_working_set_limit",
-                   static_cast<std::int64_t>(function_cache_page_size));
+                   static_cast<std::int64_t>(function_working_set_page_size_));
     span.attribute("recode.project.instruction_snapshot_loaded_count", std::int64_t{0});
     span.attribute("recode.project.symbol_snapshot_loaded_count", std::int64_t{0});
     span.attribute("recode.project.memory_region_count", static_cast<std::int64_t>(query_state_.memory_regions.size()));

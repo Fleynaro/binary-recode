@@ -1024,8 +1024,10 @@ public:
 
     /// Returns one function's native High P-Code graph with exact local storage and stable function identity.
     /// @param params JSON-RPC object containing `functionId` and an optional `mode` selector.
-    /// @return Function-specific C, High P-Code values, recovered local storage, control-flow data, and source revision.
-    /// @throws RpcError when the function or mode is invalid, the project/function is unavailable, or graph generation fails.
+    /// @return Function-specific C, High P-Code values, recovered local storage, control-flow data, and source
+    /// revision.
+    /// @throws RpcError when the function or mode is invalid, the project/function is unavailable, or graph generation
+    /// fails.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
         telemetry::Span span{"high_pcode.graph.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
@@ -1042,6 +1044,8 @@ public:
             const auto artifact = context_.high_pcode_artifact(function);
             if (!artifact)
                 throw RpcError{-32001, "Generated High-Pcode artifact could not be pinned for this request"};
+            if (!artifact->high_pcode_complete)
+                throw RpcError{-32000, "Generated High-Pcode artifact is incomplete for this request"};
             auto graph = object({
                 {"functionId", function.key.entity.value()},
                 {"version", static_cast<std::int64_t>(context_.source_version())},

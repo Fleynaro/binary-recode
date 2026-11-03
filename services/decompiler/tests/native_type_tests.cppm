@@ -7,9 +7,12 @@ export module native_type_tests;
 import decompiler;
 import recode.decompiler;
 import recode.decompiler.grammar;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::decompiler::tests {
+
+namespace telemetry = recode::observability::telemetry;
 
 /// Provides the smallest provider-style architecture description needed by the
 /// native type and cast tests, replacing testtypes.cc's x86 XML document.
@@ -334,6 +337,22 @@ public:
 private:
     std::unique_ptr<TypeTestArchitecture> architecture_;
     std::unique_ptr<ghidra::Funcdata> dummy_;
+};
+
+/// Throws from one real ActionPool rule so its failure span can be checked without relying on timing.
+class ThrowingActionPoolRule final : public ghidra::Rule {
+public:
+    ThrowingActionPoolRule() : ghidra::Rule("test", 0, "throwing_test_rule") {}
+
+    ghidra::Rule* clone(const ghidra::ActionGroupList&) const override { return nullptr; }
+
+    void getOpList(std::vector<ghidra::uint4>& opcodes) const override {
+        opcodes.push_back(ghidra::CPUI_COPY);
+    }
+
+    ghidra::int4 applyOp(ghidra::PcodeOp*, ghidra::Funcdata&) override {
+        throw ghidra::LowlevelError("Synthetic rule failure for telemetry coverage");
+    }
 };
 
 /// Creates a real native base type or cached core type by size and meta-type.
@@ -719,6 +738,42 @@ TEST(NativeType, ConstantPoolXmlRoundTrip) {
     EXPECT_FALSE(record->isDestructor());
     EXPECT_THROW(restored.putRecord(reference, ghidra::CPoolRecord::pointer_method, "duplicate", type),
                  ghidra::LowlevelError);
+}
+
+/// Failure spans retain operation/rule work counters when a native rule exits exceptionally.
+TEST(NativeActionPool, CapturesWorkCountersWhenRuleThrows) {
+    TypeTestEnvironment environment;
+    ghidra::Funcdata& function = environment.function();
+    const ghidra::Address address(environment.architecture().getDefaultCodeSpace(), 0x1000);
+    ghidra::PcodeOp* operation = function.newOp(1, address);
+    function.opSetOpcode(operation, ghidra::CPUI_COPY);
+    function.opSetInput(operation, function.newUnique(4, base_type(environment.types(), 4, ghidra::TYPE_UINT)), 0);
+    function.newUniqueOut(4, operation);
+    ghidra::BlockBasic* block = function.getBasicBlocks().newBlockBasic(&function);
+    function.opInsertEnd(operation, block);
+
+    ghidra::ActionPool pool(0, "telemetry_test_pool");
+    pool.addRule(new ThrowingActionPoolRule());
+    telemetry::SpanCaptureScope spans;
+    EXPECT_THROW(pool.apply(function), ghidra::LowlevelError);
+
+    const auto pool_span = std::ranges::find(spans.spans(), "decompiler.action_pool",
+                                             &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(pool_span, spans.spans().end());
+    const auto find_integer_attribute = [&](std::string_view key) -> const std::int64_t* {
+        const auto field = std::ranges::find(pool_span->attributes, key, &telemetry::Field::key);
+        return field == pool_span->attributes.end() ? nullptr : std::get_if<std::int64_t>(&field->value);
+    };
+    const std::int64_t* operation_count = find_integer_attribute("recode.decompiler.action_pool.operation_count");
+    const std::int64_t* rule_test_count = find_integer_attribute("recode.decompiler.action_pool.rule_test_count");
+    const std::int64_t* application_count =
+        find_integer_attribute("recode.decompiler.action_pool.rule_application_count");
+    ASSERT_NE(operation_count, nullptr);
+    ASSERT_NE(rule_test_count, nullptr);
+    ASSERT_NE(application_count, nullptr);
+    EXPECT_EQ(*operation_count, 1);
+    EXPECT_EQ(*rule_test_count, 1);
+    EXPECT_EQ(*application_count, 0);
 }
 
 } // namespace recode::decompiler::tests

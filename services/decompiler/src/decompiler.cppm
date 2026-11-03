@@ -228,6 +228,7 @@ enum class TypeKind {
     union_type,
     typedef_type,
     enumeration,
+    function_definition,
 };
 
 /// Describes one field in an externally supplied structure or union.
@@ -258,6 +259,21 @@ struct TypeBitFieldDescription {
     std::uint32_t storage_length = 0;
 };
 
+/// Describes one named parameter in a provider-owned function type.
+struct TypeFunctionParameterDescription {
+    std::string name;
+    std::string type_name;
+};
+
+/// Describes the callable ABI and ordered parameter types of a function-definition datatype.
+struct TypeFunctionSignatureDescription {
+    std::string return_type;
+    std::string calling_convention;
+    std::vector<TypeFunctionParameterDescription> parameters;
+    bool variadic{};
+    bool no_return{};
+};
+
 /// Describes an externally supplied type declaration.
 struct TypeDescription {
     std::string name;
@@ -285,6 +301,8 @@ struct TypeDescription {
     bool explicit_bitfield_layout = false;
     /// Preserves provider field byte offsets and declared size instead of applying host-native struct padding.
     bool explicit_layout = false;
+    /// Full ABI signature for function-definition types used by callback and vtable pointers.
+    std::optional<TypeFunctionSignatureDescription> function_signature;
 };
 
 /// Supplies primitive, typedef, array, and structure declarations.
@@ -333,10 +351,14 @@ struct PrototypeDescription {
     bool inline_function = false;
     /// Mark all declared parameters as fixed and any later call arguments as variadic.
     bool variadic = false;
+    /// Leave the fixed input map open so native analysis can recover arguments omitted by the provider.
+    bool infer_inputs = false;
     /// Associates a provider-registered call-fixup with this function.
     std::optional<std::string> call_fixup;
     /// Supplies the ABI register or memory location for a hidden structure return pointer.
     std::optional<Storage> hidden_return_storage;
+    /// The root is an exact direct-JMP thunk whose ABI is forwarded from its callee, including its return value.
+    bool direct_tail_thunk{};
 };
 
 /// Describes one parameter recovered from the native function prototype after action analysis.
@@ -372,6 +394,10 @@ class PrototypeProvider {
 public:
     /// Releases the provider through its interface.
     virtual ~PrototypeProvider() = default;
+
+    /// Prefetches a caller-bounded set before metadata installation; providers without batch lookup may ignore it.
+    /// @param addresses Function entry offsets in the current code space; the caller limits each batch to 64.
+    virtual void prefetch(std::span<const std::uint64_t> addresses) const { static_cast<void>(addresses); }
 
     /// Returns the prototype associated with a function address.
     [[nodiscard]] virtual std::optional<PrototypeDescription> prototype_at(std::uint64_t address) const = 0;
@@ -566,6 +592,8 @@ struct SpaceDescription {
 struct RegisterDescription {
     std::string name;
     Storage location;
+    /// Preferred logical lane widths for vector-register values of this register's size, in bytes.
+    std::vector<std::uint32_t> vector_lane_sizes;
 };
 
 /// Supplies architecture facts independently of any machine-code decoder.
@@ -622,7 +650,7 @@ struct ArchitectureDescription {
         // This makes XMM1 start at 0x1240; packing the names at a 0x10 stride confuses later XMM inputs.
         const std::uint64_t offset = 0x1200U + index * 0x40U;
         const std::string register_name = "XMM" + std::to_string(index);
-        result.registers.push_back({register_name, {"register", offset, 16}});
+        result.registers.push_back({register_name, {"register", offset, 16}, {1, 2, 4, 8}});
         if (index < 4) {
             result.registers.push_back({register_name + "_Qa", {"register", offset, 8}});
         }

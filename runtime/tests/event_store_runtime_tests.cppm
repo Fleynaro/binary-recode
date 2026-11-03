@@ -389,6 +389,145 @@ TEST(RuntimeInfrastructureTest, EventLogReopensFromSqliteCheckpointWithoutBuildi
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies reopened SQLite sequence lookups build one bounded per-frame offset index and reuse it for later events.
+TEST(RuntimeInfrastructureTest, EventLogCachesFrameMemberOffsetsForSqliteSequenceLookups) {
+    constexpr std::size_t event_count{2'048U};
+    const auto directory = temporary_project_path("sqlite-frame-member-offset-cache");
+    const auto log_path = directory / "events.log";
+    const auto projection_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-frame-member-offset-project"};
+    const core::CorrelationId correlation{"sqlite-frame-member-offset-correlation"};
+
+    auto projection = std::make_shared<storage::SqliteProjectionStore>(projection_path);
+    ASSERT_TRUE(projection->open(project));
+    event_store::AppendOnlyLogOptions options;
+    options.verify_retained_payloads_on_open = false;
+    options.projection_index = projection;
+    options.indexed_project = project;
+    auto log = event_store::AppendOnlyLog::open(log_path, std::move(options));
+    ASSERT_TRUE(log);
+    ASSERT_TRUE(projection->attach_event_store(*log));
+
+    std::vector<core::events::EventDraft> drafts;
+    drafts.reserve(event_count);
+    for (std::size_t index{}; index < event_count; ++index) {
+        auto draft = core::events::project_created(project, correlation);
+        draft.idempotency_key = "frame-member-" + std::to_string(index);
+        draft.idempotency_key.append(index % 3U == 0U ? 128U : 0U, 'x');
+        drafts.push_back(std::move(draft));
+    }
+    const auto appended = (*log)->append(project, drafts);
+    ASSERT_TRUE(appended) << (appended ? "" : appended.error().message);
+    ASSERT_EQ(appended->batch.events.size(), event_count);
+    const auto first_id = appended->batch.events.front().event_id;
+    const auto early_id = appended->batch.events[29U].event_id;
+    const auto last_id = appended->batch.events.back().event_id;
+    const auto position = (*log)->history_position(project, appended->committed_revision);
+    ASSERT_TRUE(position);
+    ASSERT_TRUE(*position);
+    const auto persisted = projection->persist_batch(
+        appended->batch.events, std::optional<core::contracts::EventHistoryPosition>{**position});
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+
+    (*log)->close();
+    (*log).reset();
+    projection.reset();
+    auto reopened_projection = std::make_shared<storage::SqliteProjectionStore>(projection_path);
+    ASSERT_TRUE(reopened_projection->open(project));
+    event_store::AppendOnlyLogOptions reopen_options;
+    reopen_options.verify_retained_payloads_on_open = false;
+    reopen_options.projection_index = reopened_projection;
+    reopen_options.indexed_project = project;
+    const auto reopened = event_store::AppendOnlyLog::open(log_path, std::move(reopen_options));
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    ASSERT_TRUE(reopened_projection->attach_event_store(*reopened));
+
+    const auto read_and_capture_index = [&](const core::EventId& event_id) {
+        std::vector<telemetry::CapturedSpanRecord> captured;
+        {
+            telemetry::SpanCaptureScope spans{"event_store.frame_member_index"};
+            const auto result = (*reopened)->read_event(project, event_id);
+            EXPECT_TRUE(result) << (result ? "" : result.error().message);
+            if (!result || !*result)
+                return std::vector<telemetry::Field>{};
+            EXPECT_EQ((**result).event_id, event_id);
+            captured = spans.spans();
+        }
+        const auto index_span = std::ranges::find(captured, "event_store.frame_member_index",
+                                                  &telemetry::CapturedSpanRecord::name);
+        EXPECT_NE(index_span, captured.end());
+        return index_span == captured.end() ? std::vector<telemetry::Field>{} : index_span->attributes;
+    };
+    const auto find_attribute = [](const auto& attributes, std::string_view key) {
+        return std::ranges::find_if(attributes, [key](const auto& attribute) { return attribute.key == key; });
+    };
+
+    const auto first_attributes = read_and_capture_index(early_id);
+    const auto first_hit = find_attribute(first_attributes, "recode.event_store.read.frame_member_index.cache_hit");
+    ASSERT_NE(first_hit, first_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(first_hit->value));
+    EXPECT_FALSE(std::get<bool>(first_hit->value));
+    const auto indexed_count = find_attribute(
+        first_attributes, "recode.event_store.read.frame_member_index.indexed_member_count");
+    ASSERT_NE(indexed_count, first_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(indexed_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(indexed_count->value), 30);
+    const auto cache_bytes = find_attribute(first_attributes, "recode.event_store.read.frame_member_index.cache_bytes");
+    ASSERT_NE(cache_bytes, first_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(cache_bytes->value));
+    EXPECT_GT(std::get<std::int64_t>(cache_bytes->value), 0);
+    EXPECT_LE(std::get<std::int64_t>(cache_bytes->value), 8 * 1024 * 1024);
+
+    const auto second_attributes = read_and_capture_index(last_id);
+    const auto second_hit = find_attribute(second_attributes, "recode.event_store.read.frame_member_index.cache_hit");
+    ASSERT_NE(second_hit, second_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(second_hit->value));
+    EXPECT_FALSE(std::get<bool>(second_hit->value));
+    const auto second_indexed_count = find_attribute(
+        second_attributes, "recode.event_store.read.frame_member_index.indexed_member_count");
+    ASSERT_NE(second_indexed_count, second_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(second_indexed_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(second_indexed_count->value),
+              static_cast<std::int64_t>(event_count - 30U));
+
+    const auto third_attributes = read_and_capture_index(first_id);
+    const auto third_hit = find_attribute(third_attributes, "recode.event_store.read.frame_member_index.cache_hit");
+    ASSERT_NE(third_hit, third_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(third_hit->value));
+    EXPECT_TRUE(std::get<bool>(third_hit->value));
+    const auto third_indexed_count = find_attribute(
+        third_attributes, "recode.event_store.read.frame_member_index.indexed_member_count");
+    ASSERT_NE(third_indexed_count, third_attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(third_indexed_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(third_indexed_count->value), 0);
+
+    {
+        std::fstream bytes(log_path, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(bytes);
+        bytes.seekg(-1, std::ios::end);
+        char last_byte{};
+        bytes.get(last_byte);
+        ASSERT_TRUE(bytes);
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last_byte ^ 0x01));
+        bytes.close();
+        ASSERT_TRUE(bytes);
+    }
+    std::error_code timestamp_error;
+    const auto modified_at = std::filesystem::last_write_time(log_path, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    std::filesystem::last_write_time(log_path, modified_at + std::chrono::seconds{2}, timestamp_error);
+    ASSERT_FALSE(timestamp_error);
+    const auto corrupted = (*reopened)->read_event(project, last_id);
+    ASSERT_FALSE(corrupted);
+    EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
+
+    (*reopened)->close();
+    reopened_projection.reset();
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies selected history lookup follows stable event identity after a rewritten log changes physical offsets.
 TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentityIndex) {
     const auto directory = temporary_project_path("event-id-index");

@@ -2289,6 +2289,71 @@ public:
         return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
+    /// Resolves compact ABI facts for a bounded set of function entries without repeating event-log reads.
+    /// @param addresses Function entries in one address space; repeated offsets are collapsed by the query provider.
+    /// @return Existing prototype metadata in entry order, or a storage/decode diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::FunctionPrototypeMetadata>>
+    function_prototypes_at(std::span<const core::Address> addresses) const override {
+        telemetry::Span span{"projection.function_prototypes_at", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(addresses.size()));
+        if (addresses.size() > core::contracts::maximum_function_prototype_lookup_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function prototype lookup exceeds its 64-entry limit");
+            span.fail(error, "validate_batch_size");
+            return std::unexpected(error);
+        }
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || uses_durable_read_head()) {
+                log_entity_query_failure("function_prototypes_at", query.error());
+                span.fail(query.error(), "open_entity_query");
+                return std::unexpected(query.error());
+            }
+            auto fallback = core::contracts::IProjectQuery::function_prototypes_at(addresses);
+            if (!fallback)
+                span.fail(fallback.error(), "fallback_lookup");
+            else
+                span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(fallback->size()));
+            return fallback;
+        }
+
+        auto events = (*query)->function_prototypes_at(addresses);
+        if (!events) {
+            log_entity_query_failure("function_prototypes_at", events.error());
+            span.fail(events.error(), "load_function_prototypes");
+            return std::unexpected(events.error());
+        }
+        std::vector<core::contracts::FunctionPrototypeMetadata> result;
+        result.reserve(events->size());
+        for (const auto& event : *events) {
+            auto decoded = decode_entity_row<core::FunctionSnapshot>(event, [](const auto& model) {
+                return model.functions();
+            });
+            if (!decoded) {
+                log_entity_query_failure("function_prototypes_at_decode", decoded.error());
+                span.fail(decoded.error(), "decode_function_prototype");
+                return std::unexpected(decoded.error());
+            }
+            if (std::ranges::none_of(addresses, [&](const core::Address& address) {
+                    return address == decoded->key.entry;
+                })) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Function prototype index returned an event outside the requested entry batch");
+                log_entity_query_failure("function_prototypes_at_identity", error);
+                span.fail(error, "validate_function_entry");
+                return std::unexpected(error);
+            }
+            result.push_back(core::contracts::FunctionPrototypeMetadata{
+                decoded->key.entity, decoded->key.entry, decoded->name, decoded->namespace_name, decoded->external,
+                decoded->no_return, decoded->signature, decoded->thunk_target});
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result(result.empty() ? "no_matches" : "loaded_batch");
+        return result;
+    }
+
     /// Returns the current function snapshot using the indexed stable entity identity.
     /// @param entity_id Stable function identity supplied by a durable runtime task.
     /// @return Current snapshot, no value for a removed function, or an SQLite/event integrity diagnostic.
@@ -3280,6 +3345,35 @@ public:
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::unsupported,
             "Exact type-name lookup requires the indexed SQLite entity query"));
+    }
+
+    /// Resolves one unique unqualified canonical type name through the current SQLite name index.
+    /// @param name Exact source type name without a namespace.
+    /// @return The unique descriptor, no value when absent/ambiguous, or a storage/decode diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::DataTypeDescriptor>>
+    data_type_by_unqualified_name(std::string_view name) const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto event = (*entity_query)->data_type_by_unqualified_name(name);
+            if (!event) {
+                log_entity_query_failure("data_type_by_unqualified_name", event.error());
+                return std::unexpected(event.error());
+            }
+            if (!*event)
+                return std::optional<core::DataTypeDescriptor>{};
+            auto decoded = decode_entity_row<core::DataTypeDescriptor>(
+                **event, [](const auto& model) { return model.data_types(); });
+            if (!decoded) {
+                log_entity_query_failure("data_type_by_unqualified_name_decode", decoded.error());
+                return std::unexpected(decoded.error());
+            }
+            return std::optional<core::DataTypeDescriptor>{std::move(*decoded)};
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite type-name query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Unique unqualified type-name lookup requires the indexed SQLite entity query"));
     }
 
     /// Returns the largest current type size from SQLite without decoding any type events.

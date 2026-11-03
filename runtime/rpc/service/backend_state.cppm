@@ -220,6 +220,10 @@ private:
             std::uint64_t source_version{};
             /// Parsed prototype, with an empty value retained when decompiled source has no usable declaration.
             std::optional<core::FunctionSignature> signature;
+            /// Durable task run that produced the source, zero when no durable source provenance exists.
+            std::uint64_t source_task_run_id{};
+            /// Distinguishes persisted source from transient source so coordinator runs can apply their watermark.
+            bool durable_artifact_source{};
         };
 
         /// Generated-source repository that owns artifact caching and lookup.
