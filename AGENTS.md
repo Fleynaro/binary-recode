@@ -140,8 +140,8 @@ The project uses environment variables. Keep this table up to date.
 
 ## Frontend Change Completion
 
-- When an agent makes any changes in the frontend checkout, after implementing the feature or fix and running the relevant tests, the agent must verify that the checks pass and then launch the integrated frontend session with `pnpm run dev:extension:real:ready` from the frontend checkout. This command compiles the frontend and backend and opens the VS Code window, so the user can use the completed change without starting the session manually.
-- Treat a successful launch as part of finishing frontend work. If the command fails or cannot be left running in the environment, report the exact outcome and reason instead of claiming the launch completed.
+- When an agent makes any changes in the frontend checkout, after implementing the feature or fix and running the relevant tests, the agent must verify that the checks pass and launch the integrated frontend session from the frontend checkout using the profile specified in the task: `pnpm run dev:extension:real:ready` for the ready profile, `pnpm run dev:extension:real:migration` for the migration profile, or `pnpm run dev:extension:real:migration:gta5` for the GTA 5 migration profile. If the task does not name a profile, use the profile clearly implied by its project context; use the ready profile for ordinary ready-project work. Each command compiles the frontend and backend and opens the VS Code window for that profile.
+- Treat a successful launch with the selected profile as part of finishing frontend work. If the command fails or cannot be left running in the environment, report the exact command, outcome, and reason instead of claiming the launch completed.
 
 ## Runtime RPC Agent Access
 
