@@ -346,7 +346,12 @@ public:
                 category_counts[std::string{function_bucket}] += total;
                 for (const auto& match : selected->rows) {
                     const auto& function = match.function;
-                    const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                    const auto simple_name = function.name.empty()
+                                                 ? core::make_function_identifier(function.key.entry.offset)
+                                                 : function.name;
+                    const auto name = function.namespace_name.empty()
+                                          ? simple_name
+                                          : function.namespace_name + "::" + simple_name;
                     // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
                     add_result(object(
                                    {{"id", function.key.entity.value()},

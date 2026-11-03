@@ -2496,7 +2496,8 @@ public:
             for (const auto& entity_id : identities) {
                 const auto function = model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
                 if (function)
-                    result.push_back({function->key.entity, function->name, function->key.entry});
+                    result.push_back({function->key.entity, function->name, function->key.entry,
+                                      function->external, function->namespace_name});
             }
             std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
             span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
@@ -2521,7 +2522,8 @@ public:
                     span.fail(function.error(), "decode_function_batch");
                     return std::unexpected(function.error());
                 }
-                result.push_back({function->key.entity, function->name, function->key.entry, function->external});
+                result.push_back({function->key.entity, function->name, function->key.entry, function->external,
+                                  function->namespace_name});
             }
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });

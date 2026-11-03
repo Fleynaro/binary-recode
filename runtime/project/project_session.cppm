@@ -271,7 +271,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     // `entity.source_id`, but keeping that as a second active function at the same entry makes indexed queries pick
     // the loader's incomplete prototype/CFG row. The normalized GZF source key remains in the event payload for
     // provenance; the canonical model identity is shared with ordinary analysis.
-    function.key = {core::EntityId{core::make_identifier("function", entry->offset)}, *entry};
+    function.key = {core::EntityId{core::make_function_identifier(entry->offset)}, *entry};
     function.name = payload["name"].get<std::string>();
     function.namespace_name = payload["namespace"].get<std::string>();
     function.source = std::string{format_id};
@@ -283,7 +283,7 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
         if (!target_entry)
             return std::unexpected(migration_entity_error("A normalized function thunk target address is invalid"));
         function.thunk_target = core::FunctionKey{
-            core::EntityId{core::make_identifier("function", target_entry->offset)}, *target_entry};
+            core::EntityId{core::make_function_identifier(target_entry->offset)}, *target_entry};
         function.thunk_target_state = core::FactState::present;
     }
     if (payload.contains("external")) {

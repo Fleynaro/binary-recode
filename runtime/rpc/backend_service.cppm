@@ -1534,7 +1534,8 @@ private:
     [[nodiscard]] JsonValue function_summary(const core::FunctionSnapshot& function) const {
         return object({
             {"id", function.key.entity.value()},
-            {"name", function.name.empty() ? function.key.entity.value() : function.name},
+            {"name", function.name.empty() ? core::make_function_identifier(function.key.entry.offset)
+                                            : function.name},
             {"entry", address_string(function.key.entry)},
             {"end", address_string(function_end(function))},
             {"imageId", query_state_.image_id},
@@ -1586,7 +1587,9 @@ private:
                     rename != source_state_.variable_renames.end())
                     signature->parameters[index].name = rename->second.second;
             }
-        const std::string function_name = function.name.empty() ? function.key.entity.value() : function.name;
+        const std::string function_name = function.name.empty()
+                                              ? core::make_function_identifier(function.key.entry.offset)
+                                              : function.name;
         result.emplace("signature", signature ? function_signature_text(function_name, *signature, type_query)
                                               : function.name);
         result.emplace("returnType",

@@ -550,7 +550,7 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
     /// @param entity_kind Stable dependency entity category accepted by `function/dependents`.
     /// @param entity_id Exact type or field identity resolved from the selected PDB type.
     /// @param function_id Stable function identity expected in the indexed results.
-    /// @return Whether the function appeared in any page and the coverage reported by the matching or final page.
+    /// @return Whether the function appeared, the matching or final page coverage, and its qualified display name.
     const auto includes_function = [&](std::string_view entity_kind, std::string_view entity_id,
                                        std::string_view function_id) {
         std::string cursor;
@@ -563,11 +563,20 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
             coverage = page.at("coverage").string();
             if (std::ranges::any_of(page.at("functions").array(), [&](const auto& candidate) {
                     return candidate.string() == function_id;
-                }))
-                return std::pair{true, coverage};
+                })) {
+                std::string display_name;
+                const auto* details_by_identity = page.find("functionDetails");
+                const auto* details = details_by_identity == nullptr ? nullptr : details_by_identity->find(function_id);
+                if (details != nullptr) {
+                    display_name = details->at("name").string();
+                    if (const auto* namespace_name = details->find("namespaceName"); namespace_name != nullptr)
+                        display_name = namespace_name->string() + "::" + display_name;
+                }
+                return std::tuple{true, coverage, std::move(display_name)};
+            }
             const auto& next_cursor = page.at("nextCursor");
             if (next_cursor.is_null() || next_cursor.string().empty() || next_cursor.string() <= cursor)
-                return std::pair{false, coverage};
+                return std::tuple{false, coverage, std::string{}};
             cursor = next_cursor.string();
         }
     };
@@ -618,6 +627,9 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
 
     for (const auto& [type_name, function_symbol, field_names] : targets) {
         const auto function_id = function_id_for_pdb_name(function_symbol);
+        const auto expected_entry = std::stoull(fixture_function_entry(function_symbol), nullptr, 0);
+        EXPECT_EQ(function_id, std::format("FUN_{:X}", expected_entry))
+            << "Function identity should encode its preferred entry as uppercase hexadecimal";
         // This fixture's source RPC drives the same durable artifact publication that makes dependency rows visible.
         const auto decompilation = decompiler_get_when_ready(service(), function_id);
         ASSERT_EQ(decompilation.at("functionId").string(), function_id) << function_symbol;
@@ -642,10 +654,12 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
         }
         ASSERT_TRUE(selected_type.has_value()) << "PDB-derived engine type was not searchable: " << type_name;
 
-        const auto [type_contains_function, type_coverage] =
+        const auto [type_contains_function, type_coverage, type_display_name] =
             includes_function("dataType", selected_type->at("id").string(), function_id);
         EXPECT_TRUE(type_contains_function) << "Type-level lookup omitted " << function_symbol << " for " << type_name
                                             << "; coverage=" << type_coverage;
+        EXPECT_EQ(type_display_name, function_symbol)
+            << "Type-level lookup did not return the fully qualified display name for " << function_id;
 
         for (const auto field_name : field_names) {
             const auto field = std::ranges::find_if(selected_type->at("fields").array(), [&](const auto& candidate) {
@@ -653,11 +667,13 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
             });
             ASSERT_NE(field, selected_type->at("fields").array().end())
                 << type_name << " is missing the fixture field " << field_name;
-            const auto [field_contains_function, field_coverage] =
+            const auto [field_contains_function, field_coverage, field_display_name] =
                 includes_function("structureField", field->at("id").string(), function_id);
             EXPECT_TRUE(field_contains_function)
                 << "Field lookup omitted " << function_symbol << " for " << type_name << "." << field_name
                 << "; coverage=" << field_coverage << "; selected field id=" << field->at("id").string();
+            EXPECT_EQ(field_display_name, function_symbol)
+                << "Field lookup did not return the fully qualified display name for " << function_id;
         }
     }
 }

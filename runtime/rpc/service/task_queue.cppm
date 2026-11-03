@@ -375,7 +375,13 @@ public:
             if (!task.function_identity.empty()) {
                 const auto function = functions_by_identity.find(task.function_identity);
                 if (function != functions_by_identity.end()) {
-                    row.emplace("functionName", function->second.name);
+                    const auto simple_name = function->second.name.empty()
+                                                 ? core::make_function_identifier(function->second.entry.offset)
+                                                 : function->second.name;
+                    const auto display_name = function->second.namespace_name.empty()
+                                                  ? simple_name
+                                                  : function->second.namespace_name + "::" + simple_name;
+                    row.emplace("functionName", display_name);
                     row.emplace("entryAddress", core::format_address(function->second.entry));
                 }
             }

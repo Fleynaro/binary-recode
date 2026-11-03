@@ -166,6 +166,12 @@ TEST(CoreDomainTest, AddressFactoryParsesFormattedHexOffsets) {
     EXPECT_EQ(*parsed, original);
 }
 
+/// Verifies canonical function identities preserve the entry address as uppercase hexadecimal.
+TEST(CoreDomainTest, FunctionIdentityUsesUppercaseHexEntry) {
+    EXPECT_EQ(make_function_identifier(0x140002140U), "FUN_140002140");
+    EXPECT_EQ(make_function_identifier(0), "FUN_0");
+}
+
 /// Verifies the configured digest provider against standard vectors that exercise empty and non-empty messages.
 TEST(CoreDomainTest, Sha256DigestMatchesKnownVectors) {
     EXPECT_EQ(sha256_digest_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");

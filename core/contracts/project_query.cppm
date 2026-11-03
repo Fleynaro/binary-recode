@@ -66,6 +66,8 @@ struct FunctionIdentityMetadata final {
     Address entry;
     /// Whether the function is an imported/external linkage stub rather than code in the loaded image.
     bool external{};
+    /// C++ namespace path used when a caller needs a readable, fully qualified display name.
+    std::string namespace_name;
 };
 
 /// Carries only the function fields needed to install a native call prototype.
@@ -2100,7 +2102,8 @@ public:
                 return std::unexpected(function.error());
             if (function->has_value())
                 result.push_back(FunctionIdentityMetadata{function->value().key.entity, function->value().name,
-                                                          function->value().key.entry, function->value().external});
+                                                          function->value().key.entry, function->value().external,
+                                                          function->value().namespace_name});
         }
         std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
         return result;

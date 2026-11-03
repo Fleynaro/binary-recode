@@ -13,6 +13,7 @@ import std;
 export namespace recode::runtime::rpc::service {
 
 namespace api = recode::runtime::api;
+namespace core = recode::core;
 namespace decompilation_index = recode::runtime::decompilation_index;
 namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
@@ -46,12 +47,40 @@ public:
         functions.reserve(page->function_identities.size());
         for (const auto& identity : page->function_identities)
             functions.emplace_back(identity);
+        JsonValue::Object function_details;
+        std::string function_details_status{"not_requested"};
+        if (!page->function_identities.empty()) {
+            function_details_status = "unavailable";
+            const auto live_query = facade->query();
+            const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (function_query) {
+                const auto metadata = function_query->function_metadata_by_identity(page->function_identities);
+                if (!metadata) {
+                    span.fail(metadata.error(), "load_function_display_metadata");
+                    throw RpcError{-32000, metadata.error().message};
+                }
+                for (const auto& function : *metadata) {
+                    const auto name = function.name.empty()
+                                          ? core::make_function_identifier(function.entry.offset)
+                                          : function.name;
+                    JsonValue::Object detail{{"name", name}};
+                    if (!function.namespace_name.empty())
+                        detail.emplace("namespaceName", function.namespace_name);
+                    function_details.emplace(function.identity.value(), JsonValue{std::move(detail)});
+                }
+                function_details_status = "loaded";
+            }
+        }
+        span.attribute("recode.dependency.function_detail_count",
+                       static_cast<std::int64_t>(function_details.size()));
+        span.attribute("recode.dependency.function_details_status", function_details_status);
         span.attribute("recode.dependency.result_count", static_cast<std::int64_t>(functions.size()));
         span.attribute("recode.dependency.coverage", coverage_name(page->coverage));
         span.result("ok");
         return object({{"entityKind", std::string(entity_kind_name(key.entity_kind))},
                        {"entityId", key.entity_id},
                        {"functions", std::move(functions)},
+                       {"functionDetails", std::move(function_details)},
                        {"nextCursor", page->next_cursor ? JsonValue{*page->next_cursor} : JsonValue{}},
                        {"coverage", std::string(coverage_name(page->coverage))},
                        {"indexedRevision", bounded_count(page->indexed_revision)},

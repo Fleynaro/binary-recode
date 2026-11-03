@@ -94,6 +94,13 @@ struct Revision {
     return std::string(prefix) + "-" + std::to_string(ordinal);
 }
 
+/// Creates the canonical address-derived identity shared by backend functions and generated-source paths.
+/// @param address Function entry offset whose stable textual identity is needed.
+/// @return Uppercase `FUN_` identity with the address encoded in hexadecimal and no `0x` prefix.
+[[nodiscard]] inline std::string make_function_identifier(std::uint64_t address) {
+    return std::format("FUN_{:X}", address);
+}
+
 } // namespace recode::core
 
 export namespace std {

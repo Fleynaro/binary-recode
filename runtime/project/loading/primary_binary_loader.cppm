@@ -352,7 +352,7 @@ public:
             }
             PreparedSeed prepared;
             prepared.function.key = core::FunctionKey{
-                core::EntityId{core::make_identifier("function", candidate.address.offset)}, candidate.address};
+                core::EntityId{core::make_function_identifier(candidate.address.offset)}, candidate.address};
             prepared.function.name = candidate.name;
             prepared.function.analysis_status = "decoded";
             prepared.function.instruction_starts.reserve(body->instructions.size());

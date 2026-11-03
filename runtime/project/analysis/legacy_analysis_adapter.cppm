@@ -948,7 +948,7 @@ public:
                            static_cast<std::int64_t>(legacy_context.strings().size()));
             std::size_t promoted_stack_variable_count{};
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
-                const core::FunctionKey function_key{core::EntityId{core::make_identifier("function", entry)},
+                const core::FunctionKey function_key{core::EntityId{core::make_function_identifier(entry)},
                                                      core::Address{core::AddressSpaceId{"ram"}, entry}};
                 const auto current_function = snapshot.query ? snapshot.query->function_at(function_key.entry)
                                                              : std::nullopt;
@@ -956,8 +956,8 @@ public:
                 // one-byte loader seeds. Start from durable state and merge only facts that this partial pass adds.
                 core::FunctionSnapshot function =
                     (!complete_profile && current_function) ? *current_function : core::FunctionSnapshot{};
-                function.key = function_key;
-                const std::string fallback_name = "FUN_" + std::to_string(entry);
+                function.key = current_function ? current_function->key : function_key;
+                const std::string fallback_name = core::make_function_identifier(entry);
                 const bool has_imported_name = !legacy_function.name.empty() &&
                                                legacy_function.name != fallback_name &&
                                                !legacy_function.name.starts_with("FUN_");
@@ -978,9 +978,16 @@ public:
                 }
                 if (complete_profile || legacy_function.thunk || legacy_function.thunk_target) {
                     if (legacy_function.thunk_target) {
+                        const core::Address thunk_target_entry{core::AddressSpaceId{"ram"},
+                                                               *legacy_function.thunk_target};
+                        const auto current_thunk_target = snapshot.query
+                                                              ? snapshot.query->function_at(thunk_target_entry)
+                                                              : std::nullopt;
                         function.thunk_target = core::FunctionKey{
-                            core::EntityId{core::make_identifier("function", *legacy_function.thunk_target)},
-                            core::Address{core::AddressSpaceId{"ram"}, *legacy_function.thunk_target}};
+                            current_thunk_target ? current_thunk_target->key.entity
+                                                 : core::EntityId{
+                                                       core::make_function_identifier(*legacy_function.thunk_target)},
+                            thunk_target_entry};
                         function.thunk_target_state = core::FactState::present;
                     } else if (legacy_function.thunk) {
                         function.thunk_target.reset();

@@ -888,15 +888,16 @@ protected:
     /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
     /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
     /// The default tree remains flat through 1,000 functions, then uses the same prefix hierarchy as publication.
-    /// @throws std::invalid_argument If the ID does not use the project's stable numeric function identity format.
+    /// @throws std::invalid_argument If the ID does not use the canonical hexadecimal function identity format.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
-        constexpr std::string_view identity_prefix{"function-"};
+        constexpr std::string_view identity_prefix{"FUN_"};
         if (!function_id.starts_with(identity_prefix))
             throw std::invalid_argument("Snapshot test directory requires a stable function identity");
-        const auto ordinal = function_id.substr(identity_prefix.size());
+        const auto address = function_id.substr(identity_prefix.size());
         std::uint64_t entry{};
-        const auto [parsed_end, parse_error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), entry);
-        if (parse_error != std::errc{} || parsed_end != ordinal.data() + ordinal.size())
+        const auto [parsed_end, parse_error] =
+            std::from_chars(address.data(), address.data() + address.size(), entry, 16);
+        if (address.empty() || parse_error != std::errc{} || parsed_end != address.data() + address.size())
             throw std::invalid_argument("Snapshot test function identity has a malformed address suffix");
         const auto stem = std::format("FUN_{:X}", entry);
         const auto function_count = static_cast<std::size_t>(
