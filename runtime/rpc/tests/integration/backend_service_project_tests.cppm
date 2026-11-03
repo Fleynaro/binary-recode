@@ -553,6 +553,19 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(generated_global_shard_count, 0U);
     EXPECT_NE(generated_global_text.find("engine_state"), std::string::npos)
         << "A Ghidra LABEL attached to a saved Data row must materialize as a typed project global";
+    std::size_t engine_state_declaration_count{};
+    std::string engine_state_declaration;
+    std::istringstream global_header_lines{generated_global_text};
+    for (std::string line; std::getline(global_header_lines, line);) {
+        if (line.find("extern ") == std::string::npos || line.find("engine_state") == std::string::npos)
+            continue;
+        ++engine_state_declaration_count;
+        engine_state_declaration = std::move(line);
+    }
+    EXPECT_EQ(engine_state_declaration_count, 1U)
+        << "The imported Ghidra data symbol and same-address PE export must share one generated declaration";
+    EXPECT_NE(engine_state_declaration.find("uint4 engine_state"), std::string::npos)
+        << "The saved typed data symbol must win over the one-byte export fallback: " << engine_state_declaration;
     EXPECT_EQ(generated_global_text.find("engine_banner"), std::string::npos)
         << "A string-backed symbol remains addressable in the project but is not a generated global variable";
     const auto global_header_manifest_path = project_root / ".recode" / "runtime" / "generated-global-header.json";
@@ -561,7 +574,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto generated_global_manifest = JsonValue::parse(
         std::string{std::istreambuf_iterator<char>{generated_global_manifest_file}, std::istreambuf_iterator<char>{}});
     generated_global_manifest_file.close();
-    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 5);
+    EXPECT_EQ(generated_global_manifest.at("schemaVersion").integer(), 6);
     const auto c_exit_declaration_position = generated_global_text.find("c_exit_complete");
     ASSERT_NE(c_exit_declaration_position, std::string::npos) << generated_global_text;
     const auto c_exit_declaration_line_start = generated_global_text.rfind('\n', c_exit_declaration_position);
