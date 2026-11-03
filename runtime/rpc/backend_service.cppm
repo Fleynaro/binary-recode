@@ -38,6 +38,7 @@ import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.service.source.type_rendering;
+import recode.services.source_materialization.materialization_service;
 import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
@@ -457,6 +458,7 @@ public:
               .query_state = query_state_,
               .listing_state = listing_state_,
               .source_state = source_state_,
+              .materialization_service = source_materialization_service_,
               .generation_worker = source_generation_worker_,
               .state_mutex = mutex_,
               .queued_task_waiters = queued_task_waiters_,
@@ -3302,7 +3304,10 @@ private:
                 outcome.failure_category = "project_headers_failed";
                 publish_failure(headers_published.error().message);
                 span.fail(headers_published.error(), "publish_project_headers");
-                throw RpcError{-32001, "Unable to publish migrated project headers: " + headers_published.error().message};
+                auto message = "Unable to publish migrated project headers: " + headers_published.error().message;
+                if (!headers_published.error().remediation.empty())
+                    message += " (" + headers_published.error().remediation + ")";
+                throw RpcError{-32001, std::move(message)};
             }
             // Imported facts and generated shared headers are now committed, so the durable queue can run.
             if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
@@ -4602,7 +4607,7 @@ private:
             std::string type_id;
             std::string symbol_name;
             std::string declaration_global_id;
-            const source::GeneratedGlobalSymbol* generated_global{};
+            const core::GeneratedGlobalSymbol* generated_global{};
             // The raw Listing row carries the symbol's display name in value; preserve it before typed-data
             // decoding replaces value with the concrete static value (for example, "false").
             if (kind_value->string() == "data")
@@ -5657,6 +5662,9 @@ private:
     std::atomic_uint32_t queued_task_waiters_{};
     /// Serializes task callbacks that publish generated-source cache and files concurrently.
     std::mutex source_publication_mutex_;
+    /// Pure source renderer/map implementation shared by RPC adapters and background publishers.
+    std::shared_ptr<const core::contracts::ISourceMaterializationService> source_materialization_service_{
+        std::make_shared<recode::services::source_materialization::SourceMaterializationService>()};
     /// Background worker for generated function sources; decompilation runs without the backend request lock.
     std::jthread source_generation_worker_;
     /// Persistent generated-source adapter; its worker captures remain valid until backend shutdown.

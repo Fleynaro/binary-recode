@@ -43,7 +43,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
         return candidate.at("entry").string() == caller_entry;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end()) << "PDB-named caller is not projected";
-    const auto source_tree = wait_for_generated_source_tree();
+    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("entry").string() == callee_entry;
+    });
+    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "PDB-named callee is not projected";
+    const auto caller_function_id = function->at("id").string();
+    const auto callee_function_id = callee->at("id").string();
+    // Project analysis may have admitted a background presentation before this test starts. Materialize the callee
+    // declaration and refresh only this caller so the assertion observes the current dependency graph.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", callee_function_id}})));
+    static_cast<void>(wait_for_function_source_files(callee_function_id));
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", caller_function_id}})));
+    const auto source_tree = wait_for_function_source_files(caller_function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" &&
                candidate.at("entityId").string() == function->at("id").string();
@@ -62,10 +73,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
         << source;
     EXPECT_EQ(source.find("../"), std::string::npos) << source;
 
-    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
-        return candidate.at("entry").string() == callee_entry;
-    });
-    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "PDB-named callee is not projected";
     const auto callee_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" &&
                candidate.at("entityId").string() == callee->at("id").string();

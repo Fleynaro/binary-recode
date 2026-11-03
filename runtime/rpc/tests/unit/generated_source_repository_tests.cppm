@@ -70,7 +70,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFuncti
 /// Verifies global declarations can be recovered from the bounded artifact LRU when the retained inventory is stale.
 TEST(RuntimeRpcGeneratedSourceRepository, RecoversGlobalsFromBoundedArtifactCache) {
     source::GeneratedSourceRepository repository;
-    const source::GeneratedGlobalSymbol stale_only_symbol{"global.ram.0x2000", "later_global", "type.uint4", "ram",
+    const core::GeneratedGlobalSymbol stale_only_symbol{"global.ram.0x2000", "later_global", "type.uint4", "ram",
                                                           0x2000U, 4U};
     const auto artifact = repository.get_or_create_artifact("FUN_2000:source", [&] {
         source::GeneratedFunctionArtifact value;
@@ -79,10 +79,10 @@ TEST(RuntimeRpcGeneratedSourceRepository, RecoversGlobalsFromBoundedArtifactCach
     });
     ASSERT_TRUE(artifact);
 
-    std::map<std::string, source::GeneratedGlobalSymbol> incomplete_inventory;
+    std::map<std::string, core::GeneratedGlobalSymbol> incomplete_inventory;
     incomplete_inventory.emplace(
         "global.ram.0x1000",
-        source::GeneratedGlobalSymbol{"global.ram.0x1000", "existing_global", "type.uint4", "ram", 0x1000U, 4U});
+        core::GeneratedGlobalSymbol{"global.ram.0x1000", "existing_global", "type.uint4", "ram", 0x1000U, 4U});
     repository.set_generated_global_symbols(std::move(incomplete_inventory));
 
     const auto recovered = repository.find_cached_global_symbol(stale_only_symbol.id);
@@ -112,12 +112,12 @@ TEST(RuntimeRpcGeneratedSourceRepository, BuildsBoundedTrigramIndexForMigrationS
     limits.category_limits[global_category].resident_bytes = 64U * 1024U * 1024U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
     source::GeneratedSourceRepository repository{manager};
-    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    std::map<std::string, core::GeneratedGlobalSymbol> symbols;
     for (std::size_t index{}; index < symbol_count; ++index) {
         const auto address = 0x140000000ULL + static_cast<std::uint64_t>(index * 16U);
         auto id = "global.ram.0x" + std::format("{:X}", address);
         auto name = "player_" + std::to_string(index) + "_entity_from_generated_source";
-        symbols.emplace(id, source::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", address, 4U});
+        symbols.emplace(id, core::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", address, 4U});
     }
 
     repository.set_generated_global_symbols(std::move(symbols));
@@ -144,14 +144,14 @@ TEST(RuntimeRpcGeneratedSourceRepository, RetainsGlobalSymbolsWhenSearchIndexCan
     limits.category_limits[global_category].resident_bytes = 8U * 1024U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
     source::GeneratedSourceRepository repository{manager};
-    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    std::map<std::string, core::GeneratedGlobalSymbol> symbols;
     for (std::size_t index{}; index < 8U; ++index) {
         std::string name;
         name.reserve(96U);
         for (std::size_t offset{}; offset < 96U; ++offset)
             name.push_back(static_cast<char>('!' + ((offset * 37U + index * 11U) % 90U)));
         const auto id = "global.ram." + std::to_string(index);
-        symbols.emplace(id, source::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", index * 16U,
+        symbols.emplace(id, core::GeneratedGlobalSymbol{id, std::move(name), "type.uint4", "ram", index * 16U,
                                                            4U});
     }
 
@@ -286,8 +286,8 @@ TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderRelea
     limits.bounded_transient_reserve_bytes = 0U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
     source::GeneratedSourceRepository repository{manager};
-    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
-    symbols.emplace("global-1", source::GeneratedGlobalSymbol{
+    std::map<std::string, core::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("global-1", core::GeneratedGlobalSymbol{
                                      .id = "global-1",
                                      .name = "current_global",
                                      .type_id = "u32",

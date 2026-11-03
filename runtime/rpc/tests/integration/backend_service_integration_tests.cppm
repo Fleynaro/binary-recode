@@ -148,6 +148,7 @@ protected:
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
             test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
             test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
+            test_name == "SparseModeInstructionMappingsUseExactOperationStatementOwners" ||
             test_name == "SnapshotTargetMetadataUsesPdbRecoveredMemberAbi" ||
             test_name == "GeneratedFunctionParameterRenameUsesStableSourceMapIdentity" ||
             test_name == "RepeatedImplicitParameterRenamePreservesCanonicalName" ||
@@ -311,6 +312,7 @@ protected:
     [[nodiscard]] static JsonValue wait_for_function_source_files(std::string_view function_id) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
         JsonValue last_task_page;
+        JsonValue last_tree;
         while (std::chrono::steady_clock::now() < deadline) {
             last_task_page = service().handle(
                 "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
@@ -332,23 +334,48 @@ protected:
                     throw std::runtime_error("Latest source task ended as " + task_status + ": " +
                                              latest_task->stringify());
             }
-            auto tree = service().handle("source/tree", object({}));
-            const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+            last_tree = service().handle("source/tree", object({}));
+            const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
                 return file.at("kind").string() == "function-source" &&
                        file.at("entityId").string() == function_id;
             });
-            if (source_file == tree.at("files").array().end())
+            if (source_file == last_tree.at("files").array().end())
                 throw std::runtime_error("Generated source inventory does not contain function " +
                                          std::string{function_id});
             if (source_file->at("materialized").boolean())
-                return tree;
+                return last_tree;
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
         }
         const auto source_status = service().handle("source/tree/status", object({}));
         const auto queue_status = service().handle("taskQueue/status", object({}));
+        JsonValue file_status{nullptr};
+        if (last_tree.is_object() && last_tree.find("files") != nullptr && last_tree.at("files").is_array()) {
+            const auto source_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == function_id;
+            });
+            const auto header_file = std::ranges::find_if(last_tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-header" &&
+                       file.at("entityId").string() == function_id;
+            });
+            const auto file_details = [](const auto& file, const auto& files) {
+                if (file == files.end())
+                    return JsonValue{nullptr};
+                const std::filesystem::path path{file->at("absolutePath").string()};
+                std::error_code error;
+                const bool exists = std::filesystem::is_regular_file(path, error);
+                return object({{"relativePath", file->at("relativePath")},
+                               {"materialized", file->at("materialized")},
+                               {"isRegularFile", exists},
+                               {"statusError", error ? error.message() : std::string{}}});
+            };
+            file_status = object({{"source", file_details(source_file, last_tree.at("files").array())},
+                                  {"header", file_details(header_file, last_tree.at("files").array())}});
+        }
         throw std::runtime_error("Timed out waiting for durable source publication for " +
                                  std::string{function_id} + "; source status=" + source_status.stringify() +
-                                 "; queue status=" + queue_status.stringify() + "; function tasks=" +
+                                 "; queue status=" + queue_status.stringify() + "; files=" + file_status.stringify() +
+                                 "; function tasks=" +
                                  last_task_page.stringify());
     }
 

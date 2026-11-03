@@ -7,6 +7,7 @@ export import recode.core.contracts.bsim;
 export import recode.core.contracts.memory_provider;
 export import recode.core.contracts.architecture_provider;
 export import recode.core.contracts.project_query;
+export import recode.core.contracts.source_materialization;
 export import recode.core.contracts.pcode_decoder;
 export import recode.core.contracts.pe_loader;
 export import recode.core.contracts.decompiler;

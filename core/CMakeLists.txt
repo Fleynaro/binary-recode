@@ -30,7 +30,14 @@ set(RECODE_CORE_MODULES
     domain/symbol.cppm
     domain/reference.cppm
     domain/data_type.cppm
+    domain/generated_global_symbol.cppm
     domain/generated_source.cppm
+    domain/source_materialization.cppm
+    domain/source_map_entry.cppm
+    domain/source_materialized_file.cppm
+    domain/source_materialization_input.cppm
+    domain/source_materialization_output.cppm
+    domain/source_materialization_high_pcode.cppm
     domain/data_object.cppm
     domain/analysis_fact.cppm
     domain/architecture.cppm
@@ -54,6 +61,7 @@ set(RECODE_CORE_MODULES
     contracts/memory_provider.cppm
     contracts/architecture_provider.cppm
     contracts/project_query.cppm
+    contracts/source_materialization.cppm
     contracts/pcode_decoder.cppm
     contracts/pe_loader.cppm
     contracts/decompiler.cppm

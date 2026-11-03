@@ -3,6 +3,7 @@ add_subdirectory(hello)
 add_subdirectory(pe_loader)
 add_subdirectory(sleigh)
 add_subdirectory(function_id)
+add_subdirectory(source_materialization)
 add_subdirectory(decompiler)
 add_subdirectory(bsim)
 add_subdirectory(analyzers)
@@ -22,6 +23,7 @@ add_dependencies(recode_services
     pe_loader
     sleigh_runtime
     function_id
+    recode_source_materialization
     recode_decompiler
     recode_decompiler_frontend
     recode_bsim

@@ -442,8 +442,10 @@ public:
                                                    function, ".cpp", context.function_layout_count).generic_string(),
                                                GeneratedSourceRepository::function_source_relative_path(
                                                    function, ".h", context.function_layout_count).generic_string()};
-            active_function_paths.insert(paths.first);
-            active_function_paths.insert(paths.second);
+            if (!paths.first.empty())
+                active_function_paths.insert(paths.first);
+            if (!paths.second.empty())
+                active_function_paths.insert(paths.second);
         }
         constexpr std::array<std::string_view, 2> function_extensions{".cpp", ".h"};
         constexpr std::array<std::string_view, 1> user_owned_function_directories{"build"};
@@ -478,12 +480,14 @@ public:
             const std::filesystem::path relative_source{paths.first};
             const std::filesystem::path relative_header{paths.second};
             const auto source_path = root / relative_source;
-            const auto header_path = root / relative_header;
+            const auto header_path = relative_header.empty() ? std::filesystem::path{} : root / relative_header;
             std::error_code source_status_error;
             std::error_code header_status_error;
             const bool source_file_exists = std::filesystem::is_regular_file(source_path, source_status_error);
-            const bool header_file_exists = std::filesystem::is_regular_file(header_path, header_status_error);
-            // A manifest or cache marker cannot make a missing/partial filesystem pair appear complete.
+            const bool header_file_exists = relative_header.empty() ||
+                                            std::filesystem::is_regular_file(header_path, header_status_error);
+            // A declaration-less function is complete with its published implementation alone. Otherwise, a
+            // manifest or cache marker cannot make a missing/partial filesystem pair appear complete.
             const bool files_materialized = (context.function_files_are_current ||
                                              context.function_files_materialized(function)) &&
                                             source_file_exists && header_file_exists && !source_status_error &&
@@ -507,13 +511,14 @@ public:
                                     {"entityId", function.key.entity.value()},
                                     {"entityName", function.name},
                                     {"language", "cpp"}}));
-            files.push_back(object({{"relativePath", relative_header.generic_string()},
-                                    {"absolutePath", header_path.generic_string()},
-                                    {"kind", "function-header"},
-                                    {"materialized", files_materialized},
-                                    {"entityId", function.key.entity.value()},
-                                    {"entityName", function.name},
-                                    {"language", "cpp"}}));
+            if (!relative_header.empty())
+                files.push_back(object({{"relativePath", relative_header.generic_string()},
+                                        {"absolutePath", header_path.generic_string()},
+                                        {"kind", "function-header"},
+                                        {"materialized", files_materialized},
+                                        {"entityId", function.key.entity.value()},
+                                        {"entityName", function.name},
+                                        {"language", "cpp"}}));
         }
         const auto function_stage_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                                    std::chrono::steady_clock::now() - function_stage_started_at)

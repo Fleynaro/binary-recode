@@ -2099,6 +2099,57 @@ public:
         return std::optional<core::GeneratedSourceFile>{std::move(*file)};
     }
 
+    /// Resolves up to 250 generated-source paths through one unique path-index query without member hydration.
+    [[nodiscard]] core::Result<std::vector<contracts::GeneratedSourceFileSummary>>
+    generated_source_file_summaries_by_path(std::span<const std::string> relative_paths) const {
+        constexpr auto maximum_paths = contracts::maximum_generated_source_file_path_lookup_count;
+        if (!connection_ || relative_paths.size() > maximum_paths)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Generated-source path batch exceeds its supported bounds"));
+        if (relative_paths.empty())
+            return std::vector<contracts::GeneratedSourceFileSummary>{};
+        std::set<std::string, std::less<>> unique_paths;
+        std::string sql{"SELECT event_id,file_id FROM generated_source_files WHERE project_id=? AND relative_path IN ("};
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(relative_paths.size() + 1U);
+        for (std::size_t index{}; index < relative_paths.size(); ++index) {
+            const auto& path = relative_paths[index];
+            if (path.empty() || path.size() > 4096U || !unique_paths.emplace(path).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Generated-source path batch contains an invalid or duplicate path"));
+            if (index != 0U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(path);
+        }
+        sql += ") ORDER BY relative_path;";
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > relative_paths.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Generated-source path batch exceeded its request bound"));
+        auto events = read_verified_events(*rows, "generated_source_file", "GeneratedSourceFileStateChanged");
+        if (!events)
+            return std::unexpected(events.error());
+        std::vector<contracts::GeneratedSourceFileSummary> summaries;
+        summaries.reserve(events->size());
+        for (std::size_t index{}; index < events->size(); ++index) {
+            const auto& event = (*events)[index];
+            auto file = core::events::decode_generated_source_file_fields(core::events::decode_fields(event.payload));
+            if (!file)
+                return std::unexpected(file.error());
+            if (file->id != (*rows)[index][1] || event.aggregate_id != file->id ||
+                !unique_paths.contains(file->relative_path))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Generated-source path index does not match its selected event"));
+            summaries.push_back({file->id, file->relative_path, file->kind});
+        }
+        return summaries;
+    }
+
     /// Resolves one file from the unique entity-role membership index.
     /// @param entity_kind Analysis entity family whose source role is requested.
     /// @param entity_id Stable analysis entity identity.
@@ -2148,10 +2199,13 @@ public:
                                                      "Generated-source owner batch exceeds its supported bounds"));
         std::set<core::GeneratedSourceFileMember> unique;
         std::string sql{
-            "SELECT entity_kind,entity_id,role,file_id FROM current_generated_source_members WHERE project_id=?"};
+            "SELECT member.entity_kind,member.entity_id,member.role,member.file_id,file.relative_path "
+            "FROM current_generated_source_members member "
+            "JOIN generated_source_files file ON file.project_id=member.project_id AND file.file_id=member.file_id "
+            "WHERE member.project_id=?"};
         std::vector<std::string> parameters{project_.value()};
         if (!members.empty()) {
-            sql += " AND (entity_kind,entity_id,role) IN (";
+            sql += " AND (member.entity_kind,member.entity_id,member.role) IN (";
             parameters.reserve(1U + members.size() * 3U);
             for (std::size_t index = 0U; index < members.size(); ++index) {
                 const auto& member = members[index];
@@ -2168,7 +2222,7 @@ public:
             }
             sql += ")";
         }
-        sql += " ORDER BY entity_kind,entity_id,role;";
+        sql += " ORDER BY member.entity_kind,member.entity_id,member.role;";
         const auto rows = connection_->query_text_rows_without_span(sql, parameters);
         if (!rows)
             return std::unexpected(rows.error());
@@ -2178,7 +2232,7 @@ public:
         std::vector<contracts::GeneratedSourceMemberOwner> result;
         result.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 4U || row[3].empty())
+            if (row.size() != 5U || row[3].empty() || row[4].empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Generated-source owner query returned a malformed row"));
             const auto kind = core::generated_source_entity_kind_from_name(row[0]);
@@ -2186,7 +2240,7 @@ public:
             if (!kind || !role || row[1].empty())
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Generated-source owner query returned an invalid identity"));
-            result.push_back({core::GeneratedSourceFileMember{*kind, row[1], *role}, row[3]});
+            result.push_back({core::GeneratedSourceFileMember{*kind, row[1], *role}, row[3], row[4]});
         }
         return result;
     }
@@ -2339,7 +2393,7 @@ public:
         for (std::size_t offset = 0U; offset < unique_type_ids.size(); offset += parameter_chunk_size) {
             const auto count = std::min(parameter_chunk_size, unique_type_ids.size() - offset);
             std::string sql =
-                "SELECT DISTINCT member.type_id,file.relative_path FROM current_type_file_members member "
+                "SELECT DISTINCT member.type_id,file.relative_path,file.entity_id FROM current_type_file_members member "
                 "JOIN data_type_files file ON file.entity_id=member.file_id "
                 "WHERE member.project_id=? AND member.type_id IN (";
             for (std::size_t index = 0U; index < count; ++index) {
@@ -2360,7 +2414,7 @@ public:
                 return std::unexpected(rows.error());
             }
             for (const auto& row : *rows) {
-                if (row.size() != 2U || row[0].empty() || row[1].empty() ||
+                if (row.size() != 3U || row[0].empty() || row[1].empty() || row[2].empty() ||
                     !seen_type_ids.contains(row[0]) ||
                     paths.size() >= contracts::maximum_project_model_type_file_path_lookup_count) {
                     const auto error = core::Error::make(
@@ -2369,7 +2423,7 @@ public:
                     span.fail(error, "validate_type_file_path_membership");
                     return std::unexpected(error);
                 }
-                paths.push_back({row[0], row[1]});
+                paths.push_back({row[0], row[1], row[2]});
             }
         }
         std::ranges::sort(paths, [](const auto& left, const auto& right) {
@@ -2658,6 +2712,86 @@ public:
         span.attribute("recode.storage.sqlite.symbol_name.query_count", static_cast<std::int64_t>(query_count));
         span.attribute("recode.storage.sqlite.symbol_name.result_count", static_cast<std::int64_t>(result.size()));
         span.result("indexed_symbol_names_loaded");
+        return result;
+    }
+
+    /// Reads selected current symbol events by stable identity through the pinned current-entity index.
+    /// @param symbol_ids IDs selected from generated-source memberships that are missing from a bounded cache.
+    /// @return Verified current symbol events in first-input order, omitting deleted identities.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    symbols_by_identity(std::span<const std::string> symbol_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbols_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.symbol_descriptor.input_count",
+                       static_cast<std::int64_t>(symbol_ids.size()));
+        if (!connection_ || !event_store_ ||
+            symbol_ids.size() > contracts::maximum_project_model_symbol_descriptor_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Symbol descriptor lookup exceeds its supported bounds");
+            span.fail(error, "validate_symbol_descriptor_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::string> unique_symbol_ids;
+        unique_symbol_ids.reserve(symbol_ids.size());
+        std::unordered_set<std::string> seen_symbol_ids;
+        for (const auto& symbol_id : symbol_ids) {
+            if (symbol_id.empty() || symbol_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol descriptor lookup contains an invalid identity");
+                span.fail(error, "validate_symbol_descriptor_identity");
+                return std::unexpected(error);
+            }
+            if (seen_symbol_ids.emplace(symbol_id).second)
+                unique_symbol_ids.push_back(symbol_id);
+        }
+        std::vector<core::events::EventEnvelope> result;
+        result.reserve(unique_symbol_ids.size());
+        if (unique_symbol_ids.empty()) {
+            span.attribute("recode.storage.sqlite.symbol_descriptor.result_count", std::int64_t{0});
+            span.result("no_symbol_descriptors_requested");
+            return result;
+        }
+
+        // The request values are the outer side of each bounded join, so each identity probes the current-event
+        // primary key instead of walking the project-wide symbol table. Each query uses at most 401 bind values.
+        constexpr std::size_t parameter_chunk_size{400U};
+        std::size_t query_count{};
+        for (std::size_t offset{}; offset < unique_symbol_ids.size(); offset += parameter_chunk_size) {
+            const auto count = std::min(parameter_chunk_size, unique_symbol_ids.size() - offset);
+            std::string sql{"WITH requested(ordinal,symbol_id) AS (VALUES "};
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 1U);
+            for (std::size_t index{}; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql += '(' + std::to_string(index) + ",?)";
+                parameters.push_back(unique_symbol_ids[offset + index]);
+            }
+            sql += ") SELECT current.event_id,current.entity_id FROM requested "
+                   "JOIN current_entity_events current ON current.project_id=? "
+                   "AND current.aggregate_kind='symbol' AND current.entity_id=requested.symbol_id "
+                   "ORDER BY requested.ordinal;";
+            parameters.push_back(project_.value());
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            ++query_count;
+            if (!rows) {
+                span.fail(rows.error(), "select_symbol_descriptor_events");
+                return std::unexpected(rows.error());
+            }
+            auto events = read_verified_events(*rows, "symbol", "SymbolStateChanged");
+            if (!events) {
+                span.fail(events.error(), "hydrate_symbol_descriptor_events");
+                return std::unexpected(events.error());
+            }
+            result.insert(result.end(), std::make_move_iterator(events->begin()),
+                          std::make_move_iterator(events->end()));
+        }
+        span.attribute("recode.storage.sqlite.symbol_descriptor.query_count", static_cast<std::int64_t>(query_count));
+        span.attribute("recode.storage.sqlite.symbol_descriptor.result_count", static_cast<std::int64_t>(result.size()));
+        span.result("indexed_symbol_descriptors_loaded");
         return result;
     }
 

@@ -7,7 +7,6 @@ import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_source_repository;
-import recode.runtime.rpc.service.source.type_rendering;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
@@ -34,14 +33,9 @@ struct SourceResolutionContext final {
     /// Callback that retrieves generated source and mappings for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that returns source mappings for a generated function.
-    std::function<JsonValue(const JsonValue&)> source_map;
-    /// Callback that renders one selected type-file binding from its canonical descriptors.
-    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, const core::DataTypeFileBinding&)>
-        render_type_file;
+    std::function<JsonValue(const JsonValue&, std::optional<std::pair<std::uint32_t, std::uint32_t>>)> source_map;
     /// Callback that maps a data-type category to its wire spelling.
     std::function<std::string(core::DataTypeKind)> type_wire_kind;
-    /// Callback that resolves the source-language spelling of a data type.
-    std::function<std::string(std::string_view)> source_type_spelling;
 };
 
 /// Resolves source cursors and instruction addresses using canonical snapshots and generated-source maps.
@@ -82,8 +76,8 @@ public:
             const auto path = (std::filesystem::path(context_.project_root) / "recode" / relative_path)
                                   .lexically_normal()
                                   .generic_string();
-            const auto source_map = context_.source_map(object({{"documentPath", path},
-                                                                 {"functionId", function.key.entity.value()}}));
+            const auto source_map = context_.source_map(
+                object({{"documentPath", path}, {"functionId", function.key.entity.value()}}), std::nullopt);
             const JsonValue* best_range = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
             for (const auto& mapping : source_map.at("instructionMappings").array()) {
@@ -150,6 +144,13 @@ public:
             throw RpcError{-32602, "Source line and character must be non-negative"};
         std::string normalized_path = path;
         std::ranges::replace(normalized_path, '\\', '/');
+        std::string selected_function_id;
+        if (const auto* selected_function = params.find("functionId"); selected_function != nullptr) {
+            if (!selected_function->is_string() || selected_function->string().empty() ||
+                selected_function->string().size() > 512U)
+                throw RpcError{-32602, "functionId must be a nonempty stable function identity"};
+            selected_function_id = selected_function->string();
+        }
         std::string selected_global_id;
         const auto* selected_global = params.find("globalId");
         if (selected_global != nullptr) {
@@ -173,7 +174,7 @@ public:
                     source_map_params.emplace("globalDeclarationText", declaration->string());
                 }
             }
-            const auto mappings = context_.source_map(JsonValue{std::move(source_map_params)});
+            const auto mappings = context_.source_map(JsonValue{std::move(source_map_params)}, std::nullopt);
             for (const auto& entry : mappings.at("entries").array()) {
                 const auto& range = entry.at("range");
                 const auto start_line = range.at("startLine").integer();
@@ -191,300 +192,178 @@ public:
         const auto type_relative_path = GeneratedSourceRepository::type_header_relative_path(
             normalized_path, context_.project_root);
         if (context_.query && type_relative_path) {
-            // Cursor resolution is frequent; query only the requested header instead of hydrating every type-file row.
+            // source/map performs the indexed file lookup and builds ranges from the same current bytes. Reusing that
+            // one response avoids a second data_type_file_by_path query for every cursor request.
+            if (static_cast<std::uint64_t>(line) > std::numeric_limits<std::uint32_t>::max() ||
+                static_cast<std::uint64_t>(character) > std::numeric_limits<std::uint32_t>::max())
+                throw RpcError{-32602, "Source cursor exceeds the supported 32-bit coordinate range"};
+            const auto source_map = context_.source_map(
+                object({{"documentPath", path}}),
+                std::pair{static_cast<std::uint32_t>(line), static_cast<std::uint32_t>(character)});
+            const auto& entries = source_map.at("entries").array();
+            if (!entries.empty()) {
+                known_document = true;
+                // Resolve against the same source-map ranges used by editor navigation and generated-file mapping.
+                // Re-rendering a header here can drift from bytes already materialized on disk after an incremental
+                // update, which previously made a cursor on one field resolve to a neighboring field.
+                const JsonValue* best_entry = nullptr;
+                std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
+                std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();
+                bool best_has_edit_target = false;
+                for (const auto& entry : entries) {
+                    const auto* range = entry.find("range");
+                    if (range == nullptr)
+                        continue;
+                    const auto start_line = range->at("startLine").integer();
+                    const auto end_line = range->at("endLine").integer();
+                    const auto start_character = range->at("startCharacter").integer();
+                    const auto end_character = range->at("endCharacter").integer();
+                    const bool after_start = line > start_line ||
+                                             (line == start_line && character >= start_character);
+                    const bool before_end = line < end_line || (line == end_line && character < end_character);
+                    if (!after_start || !before_end)
+                        continue;
+
+                    const auto line_span = end_line - start_line;
+                    const auto character_span = line_span == 0
+                                                    ? end_character - start_character
+                                                    : std::numeric_limits<std::int64_t>::max();
+                    const bool has_edit_target = entry.find("editTarget") != nullptr;
+                    if (best_entry == nullptr || line_span < best_line_span ||
+                        (line_span == best_line_span && character_span < best_character_span) ||
+                        (line_span == best_line_span && character_span == best_character_span &&
+                         has_edit_target && !best_has_edit_target)) {
+                        best_entry = std::addressof(entry);
+                        best_line_span = line_span;
+                        best_character_span = character_span;
+                        best_has_edit_target = has_edit_target;
+                    }
+                }
+                if (best_entry != nullptr) {
+                    auto result = best_entry->object();
+                    result.emplace("documentPath", path);
+                    const auto edit_target = best_entry->find("editTarget");
+                    const auto owner_id = best_entry->find("ownerTypeId");
+                    if (edit_target != nullptr && edit_target->is_string() &&
+                        edit_target->string() == "type" && owner_id != nullptr && owner_id->is_string()) {
+                        std::optional<core::DataTypeDescriptor> owner_fallback;
+                        const auto* owner = context_.find_type(owner_id->string());
+                        if (owner == nullptr) {
+                            const auto lookup = context_.query->data_type(owner_id->string());
+                            if (lookup) {
+                                owner_fallback = *lookup;
+                                owner = std::addressof(*owner_fallback);
+                            }
+                        }
+
+                        const auto* related = best_entry->find("fieldId");
+                        if (owner != nullptr && related != nullptr && related->is_string()) {
+                            const auto field = std::ranges::find(owner->fields, related->string(),
+                                                                 &core::DataTypeField::id);
+                            if (field != owner->fields.end()) {
+                                result["entityType"] = "field";
+                                result["entityId"] = field->id;
+                                result["name"] = field->name;
+                            } else if (owner->function_signature) {
+                                const auto parameter = std::ranges::find(
+                                    owner->function_signature->parameters, related->string(),
+                                    &core::DataTypeParameter::id);
+                                if (parameter != owner->function_signature->parameters.end()) {
+                                    result["entityType"] = "type-parameter";
+                                    result["entityId"] = parameter->id;
+                                    result["name"] = parameter->name;
+                                }
+                            }
+                        } else if (owner != nullptr) {
+                            // A typedef's mapped target token edits the alias relationship, so the owning typedef is
+                            // the resolved entity while typeId continues to identify the referenced target.
+                            result["entityType"] = "type";
+                            result["entityId"] = owner->id;
+                            result["name"] = owner->name;
+                            result["typeKind"] = context_.type_wire_kind(owner->kind);
+                        }
+                    }
+                    return JsonValue{std::move(result)};
+                }
+
+                // A known generated header with no mapped token has no editable source entity at this cursor.
+                return JsonValue{};
+            }
+
+            // Empty maps are uncommon, but distinguish a valid declaration-free header from an unknown source path.
+            // This fallback is intentionally skipped whenever source/map found any entities in the selected header.
             const auto file_lookup = context_.query->data_type_file_by_path(*type_relative_path);
             if (!file_lookup)
                 throw RpcError{-32000, file_lookup.error().message};
             if (file_lookup->has_value()) {
-                const auto& file = file_lookup->value();
                 known_document = true;
-                std::vector<core::DataTypeDescriptor> bound_types;
-                bound_types.reserve(file.type_ids.size());
-                for (const auto& type_id : file.type_ids) {
-                    if (const auto* type = context_.find_type(type_id))
-                        bound_types.push_back(*type);
-                    else if (const auto type = context_.query->data_type(type_id))
-                        bound_types.push_back(*type);
-                }
-                const auto source = context_.render_type_file(bound_types, file);
-                std::vector<std::string> lines;
-                std::size_t line_start = 0;
-                while (line_start <= source.size()) {
-                    const auto line_end = source.find('\n', line_start);
-                    lines.push_back(source.substr(line_start, line_end == std::string::npos ? std::string::npos
-                                                                                            : line_end - line_start));
-                    if (line_end == std::string::npos)
-                        break;
-                    line_start = line_end + 1;
-                }
-                for (const auto& type_descriptor : bound_types) {
-                    const auto* type = std::addressof(type_descriptor);
-                    const auto marker = "// <recode-type id=\"" + type->id + "\">";
-                    const auto marker_iterator = std::ranges::find_if(
-                        lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
-                    if (marker_iterator == lines.end())
-                        continue;
-                    const auto marker_line = static_cast<std::int64_t>(std::distance(lines.begin(), marker_iterator));
-                    const auto next_marker =
-                        std::ranges::find_if(lines.begin() + marker_line + 1, lines.end(), [](const auto& candidate) {
-                            return candidate.find("// <recode-type id=\"") != std::string::npos;
-                        });
-                    const auto section_end = next_marker == lines.end()
-                                                 ? static_cast<std::int64_t>(lines.size())
-                                                 : static_cast<std::int64_t>(std::distance(lines.begin(), next_marker));
-                    const auto make_symbol = [&](std::string_view entity_type, std::string_view entity_id,
-                                                 std::string_view symbol_name, std::string_view edit_target,
-                                                 std::int64_t start_line, std::size_t start_character,
-                                                 std::size_t end_character, std::string_view type_id = {},
-                                                 std::string_view value = {}, std::string_view comment_text = {},
-                                                 std::optional<std::uint32_t> bit_size = std::nullopt) -> JsonValue {
-                        if (line != start_line || character < static_cast<std::int64_t>(start_character) ||
-                            character >= static_cast<std::int64_t>(end_character))
-                            return JsonValue{};
-                        auto result =
-                            object({{"documentPath", path},
-                                    {"entityType", std::string{entity_type}},
-                                    {"entityId", std::string{entity_id}},
-                                    {"name", std::string{symbol_name}},
-                                    {"editTarget", std::string{edit_target}},
-                                    {"typeKind", context_.type_wire_kind(type->kind)},
-                                    {"parentTypeId", type->id},
-                                    {"ownerTypeId", type->id},
-                                    {"range", object({{"startLine", start_line},
-                                                      {"startCharacter", static_cast<std::int64_t>(start_character)},
-                                                      {"endLine", start_line},
-                                                      {"endCharacter", static_cast<std::int64_t>(end_character)}})}})
-                                .object();
-                        if (!type_id.empty())
-                            result.emplace("typeId", std::string{type_id});
-                        if (!value.empty())
-                            result.emplace("value", std::string{value});
-                        if (bit_size.has_value())
-                            result.emplace("bitSize", static_cast<std::int64_t>(*bit_size));
-                        if (!comment_text.empty())
-                            result.emplace("comment", std::string{comment_text});
-                        if (entity_type == "field" || entity_type == "type-parameter")
-                            result.emplace("fieldId", std::string{entity_id});
-                        return JsonValue{std::move(result)};
-                    };
-                    if (!type->comment.empty() && line == marker_line - 1)
-                        return make_symbol("type", type->id, type->name, "comment", line, 0,
-                                           lines[marker_line - 1].size(), {}, {}, type->comment);
-                    const auto emitted_type_name = TypeRendering::source_name(*type);
-                    std::optional<std::int64_t> declaration_line;
-                    std::optional<std::size_t> declaration_name;
-                    for (auto candidate_line = marker_line + 1; candidate_line < section_end; ++candidate_line) {
-                        const auto candidate_name =
-                            TypeRendering::find_identifier(lines[candidate_line], emitted_type_name);
-                        if (!candidate_name)
-                            continue;
-                        declaration_line = candidate_line;
-                        declaration_name = candidate_name;
-                        break;
-                    }
-                    if (declaration_line && declaration_name)
-                        if (auto result = make_symbol("type", type->id, type->name, "name", *declaration_line,
-                                                      *declaration_name, *declaration_name + emitted_type_name.size());
-                            !result.is_null())
-                            return result;
-                    if (type->kind == core::DataTypeKind::typedef_type) {
-                        const auto target_name = context_.source_type_spelling(type->element_type);
-                        const auto target_position = declaration_line
-                                                         ? TypeRendering::find_identifier(
-                                                               lines[*declaration_line], target_name,
-                                                               declaration_name ? *declaration_name +
-                                                                                      emitted_type_name.size()
-                                                                                : 0U)
-                                                         : std::nullopt;
-                        if (target_position && declaration_line)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", *declaration_line,
-                                                          *target_position, *target_position + target_name.size(),
-                                                          type->element_type, {}, type->comment);
-                                !result.is_null())
-                                return result;
-                    }
-                    for (const auto& field : type->fields) {
-                        const auto field_type_name = context_.source_type_spelling(field.type_id);
-                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
-                             ++candidate_line) {
-                            const auto type_position =
-                                TypeRendering::find_identifier(lines[candidate_line], field_type_name);
-                            const auto emitted_field_name = TypeRendering::source_identifier(field.name);
-                            const auto name_position = TypeRendering::find_identifier(
-                                lines[candidate_line], emitted_field_name,
-                                type_position ? *type_position + field_type_name.size() : 0U);
-                            if (!name_position)
-                                continue;
-                            const auto comment_position = lines[candidate_line].find("//");
-                            if (comment_position != std::string::npos)
-                                if (auto result =
-                                        make_symbol("field", field.id, field.name, "comment", candidate_line,
-                                                    comment_position + 3, lines[candidate_line].size(), field.type_id,
-                                                    {}, field.comment.empty() ? "No comment" : field.comment);
-                                    !result.is_null())
-                                    return result;
-                            if (auto result =
-                                    make_symbol("field", field.id, field.name, "name", candidate_line, *name_position,
-                                                *name_position + emitted_field_name.size(), field.type_id, {},
-                                                field.comment);
-                                !result.is_null())
-                                return result;
-                            if (type_position)
-                                if (auto result = make_symbol("field", field.id, field.name, "type", candidate_line,
-                                                              *type_position, *type_position + field_type_name.size(),
-                                                              field.type_id, {}, field.comment);
-                                    !result.is_null())
-                                    return result;
-                            // Resolve only the displayed decimal width; names, punctuation, and comments keep their own
-                            // actions.
-                            if (field.bit_size != 0) {
-                                const auto colon =
-                                    lines[candidate_line].find(':', *name_position + emitted_field_name.size());
-                                if (colon != std::string::npos) {
-                                    const auto literal_start =
-                                        lines[candidate_line].find_first_not_of(" \t", colon + 1);
-                                    if (literal_start != std::string::npos) {
-                                        const auto literal_end =
-                                            lines[candidate_line].find_first_not_of("0123456789", literal_start);
-                                        const auto literal = lines[candidate_line].substr(
-                                            literal_start, literal_end == std::string::npos
-                                                               ? std::string::npos
-                                                               : literal_end - literal_start);
-                                        if (literal == std::to_string(field.bit_size))
-                                            if (auto result = make_symbol("field", field.id, field.name, "bit-size",
-                                                                          candidate_line, literal_start,
-                                                                          literal_start + literal.size(), field.type_id,
-                                                                          {}, field.comment, field.bit_size);
-                                                !result.is_null())
-                                                return result;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    for (const auto& value : type->enum_values) {
-                        for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
-                             ++candidate_line) {
-                            const auto emitted_value_name = TypeRendering::source_identifier(value.name);
-                            const auto name_position =
-                                TypeRendering::find_identifier(lines[candidate_line], emitted_value_name);
-                            if (!name_position)
-                                continue;
-                            const auto comment_position = lines[candidate_line].find("//");
-                            if (comment_position != std::string::npos)
-                                if (auto result =
-                                        make_symbol("enum-value", value.id, value.name, "comment", candidate_line,
-                                                    comment_position + 3, lines[candidate_line].size(), type->id,
-                                                    std::to_string(value.value),
-                                                    value.comment.empty() ? "No comment" : value.comment);
-                                    !result.is_null())
-                                    return result;
-                            if (auto result = make_symbol("enum-value", value.id, value.name, "name", candidate_line,
-                                                          *name_position, *name_position + emitted_value_name.size(),
-                                                          type->id,
-                                                          std::to_string(value.value), value.comment);
-                                !result.is_null())
-                                return result;
-                            const auto equals =
-                                lines[candidate_line].find('=', *name_position + emitted_value_name.size());
-                            if (equals != std::string::npos) {
-                                const auto literal_start = lines[candidate_line].find_first_not_of(" \t", equals + 1);
-                                const auto literal_end = lines[candidate_line].find_first_of(", ", literal_start);
-                                if (literal_start != std::string::npos)
-                                    if (auto result = make_symbol(
-                                            "enum-value", value.id, value.name, "value", candidate_line, literal_start,
-                                            literal_end == std::string::npos ? comment_position : literal_end, type->id,
-                                            std::to_string(value.value), value.comment);
-                                        !result.is_null())
-                                        return result;
-                            }
-                            break;
-                        }
-                    }
-                    if (type->function_signature) {
-                        const auto emitted_type_name = TypeRendering::source_name(*type);
-                        std::string signature_line =
-                            "using " + emitted_type_name + " = " +
-                            context_.source_type_spelling(type->function_signature->return_type) + "(*) (";
-                        std::optional<std::int64_t> signature_line_number;
-                        for (auto candidate_line = marker_line + 1; candidate_line < section_end; ++candidate_line) {
-                            const auto using_position = lines[candidate_line].find("using ");
-                            if (using_position == std::string::npos ||
-                                !TypeRendering::find_identifier(lines[candidate_line], emitted_type_name,
-                                                                using_position + 6U))
-                                continue;
-                            signature_line_number = candidate_line;
-                            break;
-                        }
-                        if (signature_line_number) {
-                            const auto& signature_source = lines[static_cast<std::size_t>(*signature_line_number)];
-                            const auto separator = signature_source.find(" = ");
-                            const auto return_prefix = separator == std::string::npos ? signature_source.size()
-                                                                                      : separator + 3U;
-                            const auto return_type_name =
-                                context_.source_type_spelling(type->function_signature->return_type);
-                            const auto return_position =
-                                TypeRendering::find_identifier(signature_source, return_type_name, return_prefix);
-                            if (return_position)
-                            if (auto result = make_symbol("type", type->id, type->name, "type", *signature_line_number,
-                                                          *return_position,
-                                                          *return_position + return_type_name.size(),
-                                                          type->function_signature->return_type, {}, type->comment);
-                                !result.is_null())
-                                return result;
-                        }
-                        for (std::size_t parameter_index = 0;
-                             parameter_index < type->function_signature->parameters.size(); ++parameter_index) {
-                            const auto& parameter = type->function_signature->parameters[parameter_index];
-                            const auto comment_line = marker_line + 1 + static_cast<std::int64_t>(parameter_index);
-                            if (auto result =
-                                    make_symbol("type-parameter", parameter.id, parameter.name, "comment", comment_line,
-                                                0, lines[comment_line].size(), parameter.type_id, {},
-                                                parameter.comment.empty() ? "No comment" : parameter.comment);
-                                !result.is_null())
-                                return result;
-                            if (signature_line.back() != '(')
-                                signature_line += ", ";
-                            const auto start_character = signature_line.size();
-                            const auto emitted_parameter_name = TypeRendering::source_identifier(parameter.name);
-                            signature_line += context_.source_type_spelling(parameter.type_id) + " " +
-                                              emitted_parameter_name;
-                            const auto name_position =
-                                TypeRendering::find_identifier(signature_line, emitted_parameter_name, start_character);
-                            if (name_position)
-                                if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "name",
-                                                              *signature_line_number, *name_position,
-                                                              *name_position + emitted_parameter_name.size(),
-                                                              parameter.type_id,
-                                                              {}, parameter.comment);
-                                    !result.is_null())
-                                    return result;
-                            const auto parameter_type_name = context_.source_type_spelling(parameter.type_id);
-                            if (auto result = make_symbol("type-parameter", parameter.id, parameter.name, "type",
-                                                          *signature_line_number, start_character,
-                                                          start_character + parameter_type_name.size(),
-                                                          parameter.type_id, {}, parameter.comment);
-                                !result.is_null())
-                                return result;
-                        }
-                    }
-                }
+                return JsonValue{};
             }
         }
-        // Type and global headers never need the project function inventory scanned for a path match.
-        const auto functions_to_match = GeneratedSourceRepository::is_function_document_path_shape(
-                                            normalized_path, context_.project_root)
-                                            ? std::span<const core::FunctionSnapshot>{context_.functions}
-                                            : std::span<const core::FunctionSnapshot>{};
+        std::optional<core::FunctionSnapshot> selected_function;
+        if (!selected_function_id.empty()) {
+            if (!context_.query)
+                throw RpcError{-32001, "Open the matching ReCode project before resolving a function source symbol"};
+            const auto function_result = context_.query->function_by_identity(selected_function_id);
+            if (!function_result)
+                throw RpcError{-32001, "Unable to resolve the selected function identity: " +
+                                           function_result.error().message};
+            if (!function_result->has_value())
+                throw RpcError{-32602, "Unknown generated function identity: " + selected_function_id};
+            selected_function = std::move(**function_result);
+            const auto extension = std::filesystem::path{normalized_path}.extension().string();
+            if (extension != ".cpp" && extension != ".h")
+                throw RpcError{-32602, "functionId is only valid for generated C++ source documents"};
+            const auto role = extension == ".h" ? core::GeneratedSourceEntityRole::declaration
+                                                  : core::GeneratedSourceEntityRole::definition;
+            const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::function,
+                                                         selected_function_id, role};
+            const auto owner = context_.query->generated_source_file_for_member(
+                member.entity_kind, member.entity_id, member.role);
+            if (!owner)
+                throw RpcError{-32001, "Unable to resolve the selected function's generated-file owner: " +
+                                           owner.error().message};
+            std::string requested_relative_path = normalized_path;
+            if (std::filesystem::path{normalized_path}.is_absolute()) {
+                const auto generated_root = (std::filesystem::path{context_.project_root} / "recode").lexically_normal();
+                const auto relative = std::filesystem::path{normalized_path}.lexically_normal().lexically_relative(
+                    generated_root);
+                if (relative.empty() || relative.is_absolute() ||
+                    (relative.begin() != relative.end() && *relative.begin() == ".."))
+                    throw RpcError{-32602, "documentPath is outside the selected project's generated-source root"};
+                requested_relative_path = relative.generic_string();
+            } else if (requested_relative_path.starts_with("recode/")) {
+                requested_relative_path.erase(0U, std::string_view{"recode/"}.size());
+            }
+            const auto expected_relative_path = owner->has_value()
+                                                    ? owner->value().relative_path
+                                                    : GeneratedSourceRepository::function_source_relative_path(
+                                                          *selected_function, extension,
+                                                          context_.function_layout_count).generic_string();
+            if (requested_relative_path != expected_relative_path)
+                throw RpcError{-32602, "The selected function does not belong to the requested generated source file"};
+        }
+
+        // Type and global headers never need the project function inventory scanned for a path match. An explicit
+        // functionId uses one indexed identity lookup and one reverse-owner lookup, which also supports shared files.
+        const auto functions_to_match = selected_function
+                                            ? std::span<const core::FunctionSnapshot>{std::addressof(*selected_function), 1U}
+                                            : GeneratedSourceRepository::is_function_document_path_shape(
+                                                  normalized_path, context_.project_root)
+                                                  ? std::span<const core::FunctionSnapshot>{context_.functions}
+                                                  : std::span<const core::FunctionSnapshot>{};
         for (const auto& function : functions_to_match) {
-            if (!GeneratedSourceRepository::is_function_document_path(
+            if (!selected_function &&
+                !GeneratedSourceRepository::is_function_document_path(
                     path, function, ".cpp", context_.function_layout_count) &&
                 !GeneratedSourceRepository::is_function_document_path(
                     path, function, ".h", context_.function_layout_count))
                 continue;
             known_document = true;
-            const auto mapped = context_.source_map(object({{"documentPath", path}}));
+            JsonValue::Object map_request{{"documentPath", path}};
+            if (selected_function)
+                map_request.emplace("functionId", selected_function_id);
+            const auto mapped = context_.source_map(JsonValue{std::move(map_request)}, std::nullopt);
             const JsonValue* best_entry = nullptr;
             std::int64_t best_line_span = std::numeric_limits<std::int64_t>::max();
             std::int64_t best_character_span = std::numeric_limits<std::int64_t>::max();

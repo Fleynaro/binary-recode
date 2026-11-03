@@ -520,7 +520,7 @@ public:
         }
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
-        constexpr std::size_t maximum_revision_retries{64U};
+        constexpr std::size_t maximum_revision_retries{256U};
         constexpr auto revision_retry_delay = std::chrono::milliseconds{5};
         for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
             auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
@@ -562,7 +562,8 @@ public:
                                                std::string::npos;
                 if (revision_mismatch && attempt + 1U < maximum_revision_retries) {
                     // SQLite commits before the reducer publishes its matching in-memory revision. Give the event
-                    // applier a bounded retry window of roughly 320 ms under concurrent analysis load.
+                    // applier a bounded retry window of roughly 1.28 seconds under concurrent analysis load while
+                    // keeping the worst-case request well below the three-second RPC ceiling.
                     std::this_thread::sleep_for(revision_retry_delay);
                     continue;
                 }
@@ -3567,6 +3568,65 @@ public:
                 continue;
             if (const auto type = model_query::SoftwareModelQuery::data_type(query_context(), type_id))
                 result.push_back({type_id, type->name, core::events::data_type_kind_name(type->kind)});
+        }
+        return result;
+    }
+
+    /// Decodes only selected symbol events through the pinned SQLite identity index.
+    /// @param symbol_ids Stable identities selected from one generated-file membership.
+    /// @return Current symbol snapshots in request order, omitting deleted identities.
+    [[nodiscard]] core::Result<std::vector<core::Symbol>>
+    symbols_by_identity_checked(std::span<const std::string> symbol_ids) const override {
+        if (symbol_ids.size() > core::contracts::maximum_project_model_symbol_descriptor_lookup_count)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Symbol descriptor lookup exceeds its supported bounds"));
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto events = (*entity_query)->symbols_by_identity(symbol_ids);
+            if (!events) {
+                log_entity_query_failure("symbols_by_identity", events.error());
+                if (pinned_entity_query_ || uses_durable_read_head())
+                    return std::unexpected(events.error());
+            } else {
+                std::vector<core::Symbol> symbols;
+                symbols.reserve(events->size());
+                for (const auto& event : *events) {
+                    auto decoded = decode_entity_row<core::Symbol>(
+                        event, [](const auto& model) { return model.symbols(); });
+                    if (!decoded) {
+                        log_entity_query_failure("symbols_by_identity_decode", decoded.error());
+                        return std::unexpected(decoded.error());
+                    }
+                    symbols.push_back(std::move(*decoded));
+                }
+                return symbols;
+            }
+        } else if (pinned_entity_query_ || uses_durable_read_head()) {
+            return std::unexpected(entity_query.error());
+        }
+
+        // Compatibility path for non-SQLite in-memory projections: enumerate once, then retain only requested rows.
+        // Durable/pinned snapshots never take this project-wide fallback.
+        std::unordered_set<std::string> requested;
+        requested.reserve(symbol_ids.size());
+        for (const auto& symbol_id : symbol_ids) {
+            if (symbol_id.empty() || symbol_id.size() > 4096U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Symbol descriptor lookup contains an invalid identity"));
+            requested.emplace(symbol_id);
+        }
+        std::unordered_map<std::string, core::Symbol> selected;
+        selected.reserve(requested.size());
+        for (auto& symbol : model_query::SoftwareModelQuery::symbols(query_context()))
+            if (requested.contains(symbol.id.value()))
+                selected.try_emplace(symbol.id.value(), std::move(symbol));
+        std::vector<core::Symbol> result;
+        result.reserve(selected.size());
+        std::unordered_set<std::string> emitted;
+        emitted.reserve(selected.size());
+        for (const auto& symbol_id : symbol_ids) {
+            const auto found = selected.find(symbol_id);
+            if (found != selected.end() && emitted.emplace(symbol_id).second)
+                result.push_back(found->second);
         }
         return result;
     }

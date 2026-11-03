@@ -159,6 +159,11 @@ if /I "%MODE%"=="function_id" (
     set "TEST_FILTER=^function_id_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="source_materialization" (
+    set "BUILD_TARGET=source_materialization_tests"
+    set "TEST_FILTER=^source_materialization_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="decompiler" (
     set "BUILD_TARGET=decompiler_tests native_paramstore_tests native_circlerange_tests native_funcproto_tests decompiler_architecture_tests metadata_provider_tests decompiler_cli"
     set "TEST_FILTER=^(decompiler_tests|native_paramstore_tests|native_circlerange_tests|native_funcproto_tests|decompiler_architecture_tests|metadata_provider_tests|decompiler_cli_help)$"
@@ -477,6 +482,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="sleigh" set "BUILD_TARGET=sleigh_runtime"
     if /I "%MODE%"=="pe" set "BUILD_TARGET=pe_loader"
     if /I "%MODE%"=="function_id" set "BUILD_TARGET=function_id function_id_cli"
+    if /I "%MODE%"=="source_materialization" set "BUILD_TARGET=recode_source_materialization"
     if /I "%MODE%"=="decompiler" set "BUILD_TARGET=recode_decompiler_frontend decompiler_cli"
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"

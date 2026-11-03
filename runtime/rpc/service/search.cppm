@@ -1160,8 +1160,8 @@ public:
                     (edit_target != nullptr && edit_target->string() == "prototype") ||
                     (kind == "function-header" && entity_type == "parameter") ||
                     (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
-                    (kind == "type-header" && edit_target == nullptr &&
-                     type_declaration_paths.contains(document_path)) ||
+                    (kind == "type-header" && type_declaration_paths.contains(document_path) &&
+                     (edit_target == nullptr || edit_target->string() == "name")) ||
                     ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
                      *first_variable_declaration ==
                          std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),

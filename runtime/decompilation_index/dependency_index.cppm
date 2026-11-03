@@ -2676,7 +2676,10 @@ private:
                                                 : !complete ? complete.error() : source_ready.error());
         if (*complete > *total || *source_ready > *total)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Dependency or generated-source coverage exceeds the current function count"));
+                                                     "Dependency or generated-source coverage exceeds the current "
+                                                     "function count (total=" + std::to_string(*total) +
+                                                     ", complete=" + std::to_string(*complete) +
+                                                     ", source_ready=" + std::to_string(*source_ready) + ")"));
         return DependencyCoverageSummary{*revision, *total, *complete, *total - *complete, *source_ready,
                                          rows->front()[3] == "complete" && *total == *complete};
     }

@@ -332,7 +332,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "must be boolean");
     expect_rpc_error([&] { return service().handle("listing/settings/set", JsonValue{nullptr}); }, -32602,
                      "must be an object");
-    EXPECT_NO_THROW(service().handle("source/tree", object({{"backgroundGeneration", true}})));
+    EXPECT_NO_THROW(static_cast<void>(service().handle("source/tree", object({{"backgroundGeneration", true}}))));
 }
 
 /// Verifies queue-owned on-demand source publication, conditional source-selection ranges, and durable source-map resolution.
@@ -648,7 +648,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto predicate_end_column =
         predicate_start_column + static_cast<std::int64_t>(std::string_view{"param_1 < 2"}.size());
     const auto& recursive_range = recursive_condition_mapping->at("range");
-    EXPECT_EQ(recursive_range.at("startLine").integer(), predicate_line);
+    EXPECT_EQ(recursive_range.at("startLine").integer(), predicate_line)
+        << recursive_range.stringify() << "\nSource:\n" << recursive_source;
     EXPECT_LE(recursive_range.at("startCharacter").integer(), predicate_start_column)
         << recursive_condition_mapping->stringify();
     EXPECT_GE(recursive_range.at("endCharacter").integer(), predicate_end_column)
@@ -672,7 +673,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto return_end_column = return_start_column + static_cast<std::int64_t>(std::string_view{"return 1"}.size());
     const auto& return_range = return_mapping->at("range");
     // Reverse navigation must retain the executable return statement context when the native instruction maps to its literal.
-    EXPECT_EQ(return_range.at("startLine").integer(), return_line);
+    EXPECT_EQ(return_range.at("startLine").integer(), return_line)
+        << return_range.stringify() << "\nSource:\n" << recursive_source;
     EXPECT_LE(return_range.at("startCharacter").integer(), return_start_column) << return_mapping->stringify();
     EXPECT_GE(return_range.at("endCharacter").integer(), return_end_column)
         << return_mapping->stringify() << "\nSource:\n" << recursive_source << "\nMarkup nodes:\n"
@@ -746,113 +748,153 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
 
 /// Verifies exact operation markup keeps CMP on sparse_mode's condition and CMOVNZ on its assignment statement.
 TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
+    ASSERT_EQ(fixture_path_, snapshot_fixture_path_)
+        << "Sparse-mode source mapping requires the expanded PDB-backed analyzer fixture";
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const std::array<std::string_view, 1> pdb_targets{"sparse_mode"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto function_id = function_id_at_entry("0x140001260");
-    const auto source_tree = wait_for_generated_source_tree();
-    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
-    });
-    ASSERT_NE(source_file, source_tree.at("files").array().end());
-    // The default tree request is synchronous, so source-map assertions require the selected function's published file.
-    ASSERT_TRUE(source_file->at("materialized").boolean()) << source_tree.at("generation").stringify();
+    std::string phase{"materialize sparse_mode files"};
+    try {
+        JsonValue source_tree;
+        try {
+            source_tree = wait_for_generated_source_tree();
+        } catch (const std::exception& error) {
+            FAIL() << "Unable to materialize sparse_mode source files: " << error.what();
+            return;
+        }
+        const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+            return candidate.at("kind").string() == "function-source" &&
+                   candidate.at("entityId").string() == function_id;
+        });
+        ASSERT_NE(source_file, source_tree.at("files").array().end());
+        // The default tree request is synchronous, so source-map assertions require the selected function's published
+        // file.
+        ASSERT_TRUE(source_file->at("materialized").boolean()) << source_tree.at("generation").stringify();
 
-    const auto source_path = source_file->at("absolutePath").string();
-    std::ifstream generated_file(source_path, std::ios::binary);
-    ASSERT_TRUE(generated_file) << "Unable to read generated sparse_mode source " << source_path;
-    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
-    const auto source_map = service().handle(
-        "source/map", object({{"documentPath", source_path}, {"includeHighPcodeSourceNodes", true}}));
-    const auto& mappings = source_map.at("instructionMappings").array();
-    const auto high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+        const auto source_path = source_file->at("absolutePath").string();
+        std::ifstream generated_file(source_path, std::ios::binary);
+        ASSERT_TRUE(generated_file) << "Unable to read generated sparse_mode source " << source_path;
+        const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+        JsonValue source_map;
+        try {
+            source_map = service().handle(
+                "source/map", object({{"documentPath", source_path}, {"includeHighPcodeSourceNodes", true}}));
+        } catch (const std::exception& error) {
+            FAIL() << "Unable to map sparse_mode generated source " << source_path << ": " << error.what();
+            return;
+        }
+        ASSERT_NE(source_map.find("instructionMappings"), nullptr) << source_map.stringify();
+        const auto& mappings = source_map.at("instructionMappings").array();
+        JsonValue high_pcode;
+        phase = "read sparse_mode high P-code";
+        try {
+            high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+        } catch (const std::exception& error) {
+            FAIL() << "Unable to load sparse_mode high P-code for " << function_id << ": " << error.what();
+            return;
+        }
+        ASSERT_NE(high_pcode.find("operations"), nullptr) << high_pcode.stringify();
+        ASSERT_NE(source_map.find("highPcodeSourceNodes"), nullptr) << source_map.stringify();
+        for (std::size_t index{}; index < mappings.size(); ++index)
+            ASSERT_NE(mappings[index].find("addresses"), nullptr)
+                << "Sparse source mapping " << index << " has no addresses array: " << mappings[index].stringify();
+        for (std::size_t index{}; index < mappings.size(); ++index)
+            ASSERT_NE(mappings[index].find("range"), nullptr)
+                << "Sparse source mapping " << index << " has no source range: " << mappings[index].stringify();
 
-    /// Finds one zero-based source line so assertions remain stable if generated declarations above the function move.
-    /// @param marker Unique source fragment whose owning line is expected.
-    /// @return Zero-based line containing the marker, or nullopt when the fixture source changed unexpectedly.
-    const auto line_containing = [&source](std::string_view marker) -> std::optional<std::int64_t> {
-        const auto offset = source.find(marker);
-        if (offset == std::string::npos)
-            return std::nullopt;
-        return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
-    };
-    /// Finds the semantic mapping that contains one exact preferred-image instruction address.
-    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
-    /// @return The first source mapping containing that instruction address.
-    const auto mapping_for_address = [&mappings](std::string_view address) {
-        return std::ranges::find_if(mappings, [&](const auto& mapping) {
-            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
-                return candidate.string() == address;
+        /// Finds one zero-based source line so assertions remain stable if generated declarations above the function
+        /// move.
+        /// @param marker Unique source fragment whose owning line is expected.
+        /// @return Zero-based line containing the marker, or nullopt when the fixture source changed unexpectedly.
+        const auto line_containing = [&source](std::string_view marker) -> std::optional<std::int64_t> {
+            const auto offset = source.find(marker);
+            if (offset == std::string::npos)
+                return std::nullopt;
+            return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
+        };
+        /// Finds the semantic mapping that contains one exact preferred-image instruction address.
+        /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+        /// @return The first source mapping containing that instruction address.
+        const auto mapping_for_address = [&mappings](std::string_view address) {
+            return std::ranges::find_if(mappings, [&](const auto& mapping) {
+                return std::ranges::any_of(mapping.at("addresses").array(),
+                                           [&](const auto& candidate) { return candidate.string() == address; });
             });
-        });
-    };
-    /// Counts instruction-map entries that claim one address so a duplicated source owner cannot pass by order.
-    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
-    /// @return Number of instruction mappings that include the selected address.
-    const auto mapping_count_for_address = [&mappings](std::string_view address) {
-        return std::ranges::count_if(mappings, [&](const auto& mapping) {
-            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
-                return candidate.string() == address;
+        };
+        /// Counts instruction-map entries that claim one address so a duplicated source owner cannot pass by order.
+        /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+        /// @return Number of instruction mappings that include the selected address.
+        const auto mapping_count_for_address = [&mappings](std::string_view address) {
+            return std::ranges::count_if(mappings, [&](const auto& mapping) {
+                return std::ranges::any_of(mapping.at("addresses").array(),
+                                           [&](const auto& candidate) { return candidate.string() == address; });
             });
+        };
+
+        phase = "match source lines to instruction mappings";
+        const auto condition_line = line_containing("if (param_1 != 1000)");
+        const auto assignment_line = line_containing("iVar1 = 0;");
+        ASSERT_TRUE(condition_line.has_value()) << source;
+        ASSERT_TRUE(assignment_line.has_value()) << source;
+        const auto comparison_mapping = mapping_for_address("0x140001271");
+        const auto conditional_move_mapping = mapping_for_address("0x140001277");
+        ASSERT_NE(comparison_mapping, mappings.end()) << "CMP has no semantic source mapping";
+        ASSERT_NE(conditional_move_mapping, mappings.end()) << "CMOVNZ has no semantic source mapping";
+
+        EXPECT_EQ(comparison_mapping->at("range").at("startLine").integer(), *condition_line)
+            << comparison_mapping->stringify();
+        EXPECT_EQ(conditional_move_mapping->at("range").at("startLine").integer(), *assignment_line)
+            << conditional_move_mapping->stringify() << "\nSource:\n"
+            << source << "\nHigh P-code:\n"
+            << high_pcode.at("operations").stringify() << "\nMarkup nodes:\n"
+            << source_map.at("highPcodeSourceNodes").stringify();
+        EXPECT_EQ(mapping_count_for_address("0x140001277"), 1);
+
+        phase = "resolve mapped instruction addresses";
+        const auto resolved_comparison =
+            service().handle("source/resolveAddress", object({{"address", "0x140001271"}}));
+        const auto resolved_conditional_move =
+            service().handle("source/resolveAddress", object({{"address", "0x140001277"}}));
+        ASSERT_FALSE(resolved_comparison.is_null());
+        ASSERT_FALSE(resolved_conditional_move.is_null());
+        EXPECT_EQ(resolved_comparison.at("line").integer(), *condition_line);
+        EXPECT_EQ(resolved_conditional_move.at("line").integer(), *assignment_line);
+
+        // The equal-operation tie-break must still keep the first expression occurrence used by the preceding LEA case.
+        phase = "verify equal-operation tie-break for add";
+        const auto add_function_id = function_id_at_entry("0x140001070");
+        const auto add_source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+            return candidate.at("kind").string() == "function-source" &&
+                   candidate.at("entityId").string() == add_function_id;
         });
-    };
-
-    const auto condition_line = line_containing("if (param_1 != 1000)");
-    const auto assignment_line = line_containing("iVar1 = 0;");
-    ASSERT_TRUE(condition_line.has_value()) << source;
-    ASSERT_TRUE(assignment_line.has_value()) << source;
-    const auto comparison_mapping = mapping_for_address("0x140001271");
-    const auto conditional_move_mapping = mapping_for_address("0x140001277");
-    ASSERT_NE(comparison_mapping, mappings.end()) << "CMP has no semantic source mapping";
-    ASSERT_NE(conditional_move_mapping, mappings.end()) << "CMOVNZ has no semantic source mapping";
-
-    EXPECT_EQ(comparison_mapping->at("range").at("startLine").integer(), *condition_line)
-        << comparison_mapping->stringify();
-    EXPECT_EQ(conditional_move_mapping->at("range").at("startLine").integer(), *assignment_line)
-        << conditional_move_mapping->stringify() << "\nSource:\n" << source << "\nHigh P-code:\n"
-        << high_pcode.at("operations").stringify() << "\nMarkup nodes:\n"
-        << source_map.at("highPcodeSourceNodes").stringify();
-    EXPECT_EQ(mapping_count_for_address("0x140001277"), 1);
-
-    const auto resolved_comparison =
-        service().handle("source/resolveAddress", object({{"address", "0x140001271"}}));
-    const auto resolved_conditional_move =
-        service().handle("source/resolveAddress", object({{"address", "0x140001277"}}));
-    ASSERT_FALSE(resolved_comparison.is_null());
-    ASSERT_FALSE(resolved_conditional_move.is_null());
-    EXPECT_EQ(resolved_comparison.at("line").integer(), *condition_line);
-    EXPECT_EQ(resolved_conditional_move.at("line").integer(), *assignment_line);
-
-    // The equal-operation tie-break must still keep the first expression occurrence used by the preceding LEA case.
-    const auto add_function_id = function_id_at_entry("0x140001070");
-    const auto add_source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == add_function_id;
-    });
-    ASSERT_NE(add_source_file, source_tree.at("files").array().end());
-    const auto add_source_path = add_source_file->at("absolutePath").string();
-    std::ifstream add_generated_file(add_source_path, std::ios::binary);
-    ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
-    const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
-                                 std::istreambuf_iterator<char>());
-    // Parameter names are analyzer-dependent; the stable ownership distinction is assignment versus return.
-    const auto add_assignment = add_source.find("engine_state =");
-    const auto add_return = add_source.find("return ");
-    ASSERT_NE(add_assignment, std::string::npos) << add_source;
-    ASSERT_NE(add_return, std::string::npos) << add_source;
-    const auto add_assignment_line = static_cast<std::int64_t>(
-        std::ranges::count(std::string_view{add_source}.substr(0U, add_assignment), '\n'));
-    const auto add_return_line =
-        static_cast<std::int64_t>(std::ranges::count(std::string_view{add_source}.substr(0U, add_return), '\n'));
-    const auto add_source_map = service().handle("source/map", object({{"documentPath", add_source_path}}));
-    const auto& add_mappings = add_source_map.at("instructionMappings").array();
-    const auto lea_mapping = std::ranges::find_if(add_mappings, [](const auto& mapping) {
-        return std::ranges::any_of(mapping.at("addresses").array(), [](const auto& address) {
-            return address.string() == "0x140001070";
+        ASSERT_NE(add_source_file, source_tree.at("files").array().end());
+        const auto add_source_path = add_source_file->at("absolutePath").string();
+        std::ifstream add_generated_file(add_source_path, std::ios::binary);
+        ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
+        const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
+                                     std::istreambuf_iterator<char>());
+        // Parameter names are analyzer-dependent; the stable ownership distinction is assignment versus return.
+        const auto add_assignment = add_source.find("engine_state =");
+        const auto add_return = add_source.find("return ");
+        ASSERT_NE(add_assignment, std::string::npos) << add_source;
+        ASSERT_NE(add_return, std::string::npos) << add_source;
+        const auto add_assignment_line = static_cast<std::int64_t>(
+            std::ranges::count(std::string_view{add_source}.substr(0U, add_assignment), '\n'));
+        const auto add_return_line =
+            static_cast<std::int64_t>(std::ranges::count(std::string_view{add_source}.substr(0U, add_return), '\n'));
+        const auto add_source_map = service().handle("source/map", object({{"documentPath", add_source_path}}));
+        const auto& add_mappings = add_source_map.at("instructionMappings").array();
+        const auto lea_mapping = std::ranges::find_if(add_mappings, [](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(),
+                                       [](const auto& address) { return address.string() == "0x140001070"; });
         });
-    });
-    ASSERT_NE(lea_mapping, add_mappings.end()) << "LEA has no source mapping";
-    EXPECT_EQ(lea_mapping->at("range").at("startLine").integer(), add_assignment_line);
-    EXPECT_NE(lea_mapping->at("range").at("startLine").integer(), add_return_line);
+        ASSERT_NE(lea_mapping, add_mappings.end()) << "LEA has no source mapping";
+        EXPECT_EQ(lea_mapping->at("range").at("startLine").integer(), add_assignment_line);
+        EXPECT_NE(lea_mapping->at("range").at("startLine").integer(), add_return_line);
+    } catch (const std::exception& error) {
+        FAIL() << "Sparse-mode source mapping failed while attempting to " << phase << ": " << error.what();
+    }
 }
 
 /// Verifies condition and body instructions keep distinct source owners in the expanded analyzer fixture.

@@ -1,0 +1,484 @@
+// Module purpose: Tests the service contract over bounded, revision-pinned canonical/native snapshots.
+// The suite exercises file output, content fingerprints, include identities, source maps, cancellation, and limits.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.materialization_service;
+
+import recode.core;
+import recode.services.source_materialization;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace service = recode::services::source_materialization;
+
+namespace {
+
+[[nodiscard]] core::SourceMaterializationInput make_type_file_input() {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.file_id = "types.primitives";
+
+    core::DataTypeDescriptor player;
+    player.id = "type.player";
+    player.name = "Player";
+    player.namespace_name = "game";
+    player.kind = core::DataTypeKind::structure;
+    player.size = 4U;
+    player.alignment = 4U;
+    player.fields = {core::DataTypeField{.id = "field.player.health",
+                                         .name = "health",
+                                         .type_id = integer.id,
+                                         .offset = 0U,
+                                         .length = 4U,
+                                         .ordinal = 0U}};
+
+    core::SourceMaterializationInput input;
+    input.project_id = "project.test";
+    input.project_revision = 17U;
+    input.file_generation = 6U;
+    input.file.id = "types.player";
+    input.file.relative_path = "types/player.h";
+    input.file.kind = core::GeneratedSourceFileKind::header;
+    input.file.revision = 5U;
+    input.file.members = {core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::data_type, player.id, core::GeneratedSourceEntityRole::declaration}};
+    input.types = {integer, player};
+    input.type_files = {
+        core::DataTypeFileBinding{"types.primitives", "types/primitives.h", {integer.id}, true, 2U},
+    };
+    return input;
+}
+
+[[nodiscard]] core::FunctionSnapshot make_function() {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{
+        core::EntityId{"function.main"},
+        core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+    };
+    function.name = "update";
+    function.namespace_name = "game";
+    return function;
+}
+
+[[nodiscard]] core::Decompilation make_decompilation(const core::FunctionSnapshot& function) {
+    core::Decompilation result;
+    result.function = function.key;
+    result.status = core::DecompilationStatus::complete;
+    result.c_source = "void FUN_1000(void)\n{\n    return;\n}\n";
+    return result;
+}
+
+[[nodiscard]] core::SourceMaterializationInput make_function_input(core::GeneratedSourceFileKind kind) {
+    const auto function = make_function();
+    core::SourceMaterializationInput input;
+    input.project_id = "project.test";
+    input.project_revision = 19U;
+    input.file_generation = kind == core::GeneratedSourceFileKind::header ? 3U : 4U;
+    input.file.id = kind == core::GeneratedSourceFileKind::header ? "functions.main.header"
+                                                                 : "functions.main.implementation";
+    input.file.relative_path =
+        kind == core::GeneratedSourceFileKind::header ? "functions/main.h" : "functions/main.cpp";
+    input.file.kind = kind;
+    input.file.members = {core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+        kind == core::GeneratedSourceFileKind::header ? core::GeneratedSourceEntityRole::declaration
+                                                      : core::GeneratedSourceEntityRole::definition}};
+    input.paired_header_relative_path = "functions/main.h";
+    input.functions = {function};
+    input.decompilations = {make_decompilation(function)};
+    return input;
+}
+
+TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncludeIdentity) {
+    const service::SourceMaterializationService renderer;
+    const auto input = make_type_file_input();
+
+    const auto first = renderer.materialize(input, {});
+    const auto second = renderer.materialize(input, {});
+
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ(first->files.size(), 1U);
+    const auto& file = first->files.front();
+    EXPECT_EQ(file.relative_path, "types/player.h");
+    EXPECT_EQ(file.generation, 6U);
+    EXPECT_EQ(file.project_revision, 17U);
+    EXPECT_NE(file.content.find("namespace game"), std::string::npos);
+    EXPECT_NE(file.content.find("#include \"types/primitives.h\""), std::string::npos);
+    EXPECT_TRUE(file.content_digest.starts_with("sha256:"));
+    EXPECT_EQ(file.content_digest, second->files.front().content_digest);
+    ASSERT_EQ(file.included_file_ids.size(), 1U);
+    EXPECT_EQ(file.included_file_ids.front(), "types.primitives");
+
+    const auto type = std::ranges::find_if(file.source_map, [](const auto& entry) {
+        return entry.entity_id == "type.player";
+    });
+    ASSERT_NE(type, file.source_map.end());
+    EXPECT_EQ(type->file_generation, 6U);
+    const auto field = std::ranges::find_if(file.source_map, [](const auto& entry) {
+        return entry.entity_id == "field.player.health" &&
+               entry.role == core::SourceMaterializationRangeRole::field_name;
+    });
+    ASSERT_NE(field, file.source_map.end());
+    EXPECT_EQ(field->owner_id, "type.player");
+    EXPECT_EQ(field->referenced_type_id, "type.i32");
+}
+
+TEST(SourceMaterializationService, ExposesTypedDeclarationAndCompositionMapsThroughTheContract) {
+    const service::SourceMaterializationService renderer;
+    const auto input = make_type_file_input();
+    const auto rendered = renderer.materialize(input, {});
+    ASSERT_TRUE(rendered.has_value());
+    ASSERT_EQ(rendered->files.size(), 1U);
+
+    const auto type_map = renderer.map_type_file(core::SourceMaterializationTypeFileMapRequest{
+        .source = rendered->files.front().content,
+        .types = input.types,
+        .context = core::SourceMaterializationSourceMapContext{
+            .file_id = input.file.id,
+            .relative_path = input.file.relative_path,
+            .file_generation = input.file_generation,
+        },
+    });
+    ASSERT_TRUE(type_map.has_value());
+    const auto player = std::ranges::find_if(*type_map, [](const auto& entry) {
+        return entry.entity_id == "type.player" && entry.role == core::SourceMaterializationRangeRole::declaration;
+    });
+    ASSERT_NE(player, type_map->end());
+    EXPECT_EQ(player->file_id, input.file.id);
+    EXPECT_EQ(player->relative_path, input.file.relative_path);
+    EXPECT_EQ(player->file_generation, input.file_generation);
+
+    const auto function = make_function();
+    const std::optional<core::FunctionSignature> signature;
+    constexpr std::string_view function_source = "void game::update() {\n}\n";
+    const auto function_map = renderer.map_function_declaration(
+        core::SourceMaterializationFunctionDeclarationMapRequest{
+            .source = function_source,
+            .function = std::addressof(function),
+            .signature = std::addressof(signature),
+            .context = core::SourceMaterializationSourceMapContext{
+                .file_id = "function.main.source",
+                .relative_path = "functions/main.cpp",
+                .file_generation = 9U,
+            },
+        });
+    ASSERT_TRUE(function_map.has_value());
+    const auto function_name = std::ranges::find_if(*function_map, [&](const auto& entry) {
+        return entry.entity_id == function.key.entity.value() && entry.edit_target == "prototype" &&
+               entry.role == core::SourceMaterializationRangeRole::declaration;
+    });
+    ASSERT_NE(function_name, function_map->end());
+    EXPECT_EQ(function_name->file_id, "function.main.source");
+    EXPECT_EQ(function_name->file_generation, 9U);
+
+    constexpr std::string_view grouped_header =
+        "#include \"types/player.h\"\n"
+        "#pragma once\n"
+        "namespace game {\n"
+        "// <recode-function id=\"function.main\">\n"
+        "int update() { return 1; }\n"
+        "} // namespace game\n";
+    const auto composed_lines = renderer.map_composed_member_source_lines(
+        core::SourceMaterializationComposedMemberLineMapRequest{
+            .source = grouped_header,
+            .header = true,
+            .strip_namespace = true,
+            .name_space = "game",
+        });
+    ASSERT_TRUE(composed_lines.has_value());
+    EXPECT_EQ(*composed_lines, (std::vector<std::uint32_t>{0U, 0U, 0U, 0U, 1U, 2U}));
+
+    const auto over_budget = renderer.map_composed_member_source_lines(
+        core::SourceMaterializationComposedMemberLineMapRequest{
+            .source = grouped_header,
+            .maximum_source_bytes = grouped_header.size() - 1U,
+        });
+    EXPECT_FALSE(over_budget.has_value());
+    EXPECT_EQ(over_budget.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationService, ExposesSourceNameAndMarkupTextPoliciesThroughTheContract) {
+    const service::SourceMaterializationService renderer;
+    const auto function = make_function();
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    const auto find_type = [&integer](std::string_view id) -> const core::DataTypeDescriptor* {
+        return id == integer.id ? std::addressof(integer) : nullptr;
+    };
+
+    EXPECT_EQ(renderer.source_identifier("$counter"), renderer.source_identifier("counter"));
+    EXPECT_EQ(renderer.source_function_identifier("game::update"), "update");
+    EXPECT_EQ(renderer.source_global_qualified_name("counter", "game", "global.counter"), "game::counter");
+    EXPECT_EQ(renderer.source_function_declaration_name("update", "game", false), "update");
+    EXPECT_EQ(renderer.render_source_type_declaration("type.i32", "value", find_type), "int32 value");
+    EXPECT_EQ(renderer.replace_source_identifier("counter; // counter", "counter", "count"),
+              "count; // counter");
+    EXPECT_EQ(renderer.qualified_function_name(function), "game::update");
+    EXPECT_TRUE(renderer.function_name_matches("game::update", function, "FUN_1000"));
+    EXPECT_TRUE(std::ranges::contains(renderer.function_call_spellings(function, "FUN_1000"), "game::update"));
+
+    std::string source = "void call() { update(); }\n";
+    renderer.qualify_namespaced_calls(source, source.find('{') + 1U, function);
+    EXPECT_EQ(source, "void call() { game::update(); }\n");
+
+    std::string scoped = "void f() { engine::Asset::`vftable'; }\n";
+    EXPECT_TRUE(renderer.sanitize_scoped_msvc_global_names(scoped));
+    EXPECT_EQ(scoped.find("::`"), std::string::npos);
+}
+
+TEST(SourceMaterializationService, SkipsSourceMapWorkWhenTheCallerOnlyPublishesHeaderBytes) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.include_source_map = false;
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->files.size(), 1U);
+    EXPECT_FALSE(output->files.front().content.empty());
+    EXPECT_TRUE(output->files.front().source_map.empty());
+}
+
+TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSameDecompilationInput) {
+    const service::SourceMaterializationService renderer;
+    const auto header_input = make_function_input(core::GeneratedSourceFileKind::header);
+    const auto implementation_input = make_function_input(core::GeneratedSourceFileKind::implementation);
+
+    const auto header = renderer.materialize(header_input, {});
+    const auto implementation = renderer.materialize(implementation_input, {});
+
+    ASSERT_TRUE(header.has_value());
+    ASSERT_TRUE(implementation.has_value());
+    ASSERT_EQ(header->files.size(), 1U);
+    ASSERT_EQ(implementation->files.size(), 1U);
+    EXPECT_NE(header->files.front().content.find("namespace game"), std::string::npos);
+    EXPECT_NE(header->files.front().content.find("update("), std::string::npos);
+    EXPECT_NE(implementation->files.front().content.find("#include \"functions/main.h\""), std::string::npos);
+    EXPECT_NE(implementation->files.front().content.find("void update("), std::string::npos);
+    EXPECT_NE(implementation->files.front().content.find("return;"), std::string::npos);
+    EXPECT_EQ(implementation->readiness, core::SourceMaterializationReadiness::partial);
+    EXPECT_FALSE(implementation->diagnostics.empty());
+    ASSERT_EQ(header->files.front().source_map.size(), 1U);
+    EXPECT_EQ(header->files.front().source_map.front().entity_id, "function.main");
+    EXPECT_EQ(header->files.front().source_map.front().edit_target, "prototype");
+    ASSERT_EQ(implementation->files.front().source_map.size(), 1U);
+    EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
+}
+
+TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArtifactsAndTheirIncludes) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto second = make_function();
+    second.key.entity = core::EntityId{"function.reset"};
+    second.key.entry.offset = 0x2000U;
+    second.name = "reset";
+    input.file.id = "functions.group.implementation";
+    input.file.relative_path = "functions/game.cpp";
+    input.file.order_mode = core::GeneratedSourceOrderMode::automatic;
+    input.file.group_by_namespace = true;
+    input.file.members = {
+        {core::GeneratedSourceEntityKind::function, "function.main", core::GeneratedSourceEntityRole::definition},
+        {core::GeneratedSourceEntityKind::function, "function.reset", core::GeneratedSourceEntityRole::definition},
+    };
+    input.include_paired_header = false;
+    input.decompilations.clear();
+    input.functions = {make_function(), second};
+    input.function_artifacts = {
+        {"function.main",
+         "#include \"functions/main.h\"\n#include \"functions/obsolete/old.h\"\n"
+         "#include \"types/player.h\"\n"
+         "namespace game {\nvoid update() { return; }\n} // namespace game\n",
+         std::nullopt},
+        {"function.reset",
+         "#include \"functions/reset.h\"\n#include \"types/player.h\"\n#include \"globals/default.h\"\n"
+         "namespace game {\nvoid reset() { return; }\n} // namespace game\n",
+         std::nullopt},
+    };
+    input.dependency_files = {
+        core::GeneratedSourceFile{"types.player", "types/player.h", core::GeneratedSourceFileKind::header},
+        core::GeneratedSourceFile{"globals.default", "globals/default.h", core::GeneratedSourceFileKind::header},
+        core::GeneratedSourceFile{"functions.main.header", "functions/main.h", core::GeneratedSourceFileKind::header},
+        core::GeneratedSourceFile{"functions.reset.header", "functions/reset.h", core::GeneratedSourceFileKind::header},
+    };
+    input.include_source_map = false;
+
+    const auto output = renderer.materialize(input, {});
+
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& content = output->files.front().content;
+    EXPECT_EQ(content.find("#include \"types/player.h\""), content.rfind("#include \"types/player.h\""));
+    EXPECT_NE(content.find("#include \"globals/default.h\""), std::string::npos);
+    EXPECT_NE(content.find("#include \"functions/main.h\""), std::string::npos);
+    EXPECT_EQ(content.find("functions/obsolete/old.h"), std::string::npos);
+    EXPECT_EQ(content.find("#include \"functions/game.h\""), std::string::npos);
+    EXPECT_EQ(content.find("namespace game {\nnamespace game {"), std::string::npos);
+    EXPECT_LT(content.find("// <recode-function id=\"function.reset\">"),
+              content.find("// <recode-function id=\"function.main\">"));
+    EXPECT_EQ(content.find("namespace game {"), content.rfind("namespace game {"));
+    EXPECT_TRUE(output->files.front().source_map.empty());
+}
+
+TEST(SourceMaterializationService, ReportsMissingNativeInputsAndHonorsCancellationAndInputBudgets) {
+    const service::SourceMaterializationService renderer;
+    auto missing_input = make_function_input(core::GeneratedSourceFileKind::header);
+    missing_input.decompilations.clear();
+    const auto missing = renderer.materialize(missing_input, {});
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_EQ(missing->readiness, core::SourceMaterializationReadiness::native_refresh_required);
+    ASSERT_EQ(missing->native_refresh_entities.size(), 1U);
+    EXPECT_EQ(missing->native_refresh_entities.front(), "function.main");
+    EXPECT_TRUE(missing->files.empty());
+
+    auto oversized_input = make_type_file_input();
+    oversized_input.maximum_input_bytes = 1U;
+    const auto oversized = renderer.materialize(oversized_input, {});
+    ASSERT_FALSE(oversized.has_value());
+    EXPECT_EQ(oversized.error().code, core::DiagnosticCode::invalid_argument);
+
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    const auto cancelled = renderer.materialize(make_type_file_input(), cancellation.get_token());
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(cancelled.error().code, core::DiagnosticCode::cancelled);
+}
+
+TEST(SourceMaterializationService, ComposesMixedDeclarationsWithNamespacesIncludesAndGenerationPinnedMaps) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    const auto function = make_function();
+    core::GeneratedGlobalSymbol global{
+        "global.counter", "counter", "type.i32", "ram", 0x5000U, 4U, "game"};
+    input.file.members.push_back(core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::global, "global.counter", core::GeneratedSourceEntityRole::declaration});
+    input.file.members.push_back(core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+        core::GeneratedSourceEntityRole::declaration});
+    input.file.group_by_namespace = true;
+    input.file.namespace_order = {"game"};
+    input.globals = {global};
+    input.functions = {function};
+    input.function_artifacts = {{function.key.entity.value(), "void FUN_1000(void)\n{\n    return;\n}\n", std::nullopt}};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& file = result->files.front();
+    const auto type_marker = file.content.find("// <recode-type id=\"type.player\">");
+    const auto global_marker = file.content.find("// <recode-global id=\"global.counter\">");
+    const auto function_marker = file.content.find("// <recode-function id=\"function.main\">");
+    ASSERT_NE(type_marker, std::string::npos);
+    ASSERT_NE(global_marker, std::string::npos);
+    ASSERT_NE(function_marker, std::string::npos);
+    EXPECT_LT(type_marker, global_marker);
+    EXPECT_LT(global_marker, function_marker);
+    EXPECT_EQ(file.content.find("namespace game {\nnamespace game {"), std::string::npos);
+    EXPECT_NE(file.content.find("\nnamespace game {\n// <recode-type"), std::string::npos);
+    EXPECT_NE(file.content.find("#include \"types/primitives.h\""), std::string::npos);
+    const auto type_guard_end = file.content.find("#endif // RECODE_TYPE_DECL_");
+    const auto type_member_end = file.content.find("// </recode-type>");
+    ASSERT_NE(type_guard_end, std::string::npos);
+    ASSERT_NE(type_member_end, std::string::npos);
+    EXPECT_LT(type_guard_end, type_member_end) << file.content;
+    ASSERT_EQ(file.source_map.size(), 5U);
+    EXPECT_TRUE(std::ranges::all_of(file.source_map, [](const auto& entry) {
+        return entry.file_generation == 6U && entry.relative_path == "types/player.h";
+    }));
+}
+
+TEST(SourceMaterializationService, MixedHeaderReportsMissingFunctionArtifactWithoutPublishingPartialBytes) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    const auto function = make_function();
+    input.file.members.push_back(core::GeneratedSourceFileMember{
+        core::GeneratedSourceEntityKind::function, function.key.entity.value(),
+        core::GeneratedSourceEntityRole::declaration});
+    input.functions = {function};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->readiness, core::SourceMaterializationReadiness::native_refresh_required);
+    ASSERT_EQ(result->native_refresh_entities.size(), 1U);
+    EXPECT_EQ(result->native_refresh_entities.front(), function.key.entity.value());
+    EXPECT_TRUE(result->files.empty());
+}
+
+TEST(SourceMaterializationService, PreservesTypesWithMultipleGeneratedHeaderMemberships) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.type_files.push_back(
+        core::DataTypeFileBinding{"types.legacy", "types/legacy.h", {"type.i32"}, false, 1U});
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("#include \"types/primitives.h\""), std::string::npos);
+}
+
+TEST(SourceMaterializationService, MixedHeaderMapsAdditionalIncludesToTheirStableFileIdentity) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.file.id = "globals.index";
+    input.file.relative_path = "globals.h";
+    input.file.members = {
+        core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::data_type, "type.player",
+                                        core::GeneratedSourceEntityRole::declaration},
+        core::GeneratedSourceFileMember{core::GeneratedSourceEntityKind::global, "global.counter",
+                                        core::GeneratedSourceEntityRole::declaration}};
+    input.globals = {core::GeneratedGlobalSymbol{
+        "global.counter", "counter", "type.i32", "ram", 0x5000U, 4U, "game"}};
+    input.type_files = {core::DataTypeFileBinding{"types.primitives", "types/primitives.h", {"type.i32"}, true, 2U}};
+    core::GeneratedSourceFile shard;
+    shard.id = "globals.shard.1";
+    shard.relative_path = "globals/default_0001.h";
+    shard.kind = core::GeneratedSourceFileKind::header;
+    input.dependency_files = {shard};
+    input.additional_include_file_ids = {shard.id};
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    EXPECT_NE(result->files.front().content.find("#include \"globals/default_0001.h\""), std::string::npos);
+    const std::vector<std::string> expected_included_files{"globals.shard.1", "types.primitives"};
+    EXPECT_EQ(result->files.front().included_file_ids, expected_included_files);
+}
+
+TEST(SourceMaterializationService, RendersNamespacedUntypedGlobalReferenceDeclarations) {
+    const service::SourceMaterializationService renderer;
+    const core::GeneratedGlobalSymbol global{
+        "global.counter", "counter", "", "ram", 0x5000U, 4U, "game"};
+
+    const auto result = renderer.render_untyped_global_reference(global);
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->declaration,
+              "namespace game {\nextern std::uint32_t counter;\n} // namespace game\n");
+    EXPECT_EQ(result->standard_headers, (std::vector<std::string>{"cstdint"}));
+    EXPECT_TRUE(result->type_header_paths.empty());
+
+    auto byte_array = global;
+    byte_array.size = 3U;
+    const auto array_result = renderer.render_untyped_global_reference(byte_array);
+    ASSERT_TRUE(array_result.has_value());
+    EXPECT_NE(array_result->declaration.find("std::uint8_t counter[3]"), std::string::npos);
+
+    auto invalid = global;
+    invalid.type_id = "type.i32";
+    EXPECT_FALSE(renderer.render_untyped_global_reference(invalid).has_value());
+}
+
+} // namespace
+} // namespace recode::services::source_materialization::tests

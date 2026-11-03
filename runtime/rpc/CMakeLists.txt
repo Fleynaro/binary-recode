@@ -64,6 +64,7 @@ target_sources(recode_runtime_rpc PUBLIC
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC
+    ReCode::SourceMaterialization
     ReCode::RuntimeProject
     ReCode::PcodeEmulator
     ghidra_gzf_migrator

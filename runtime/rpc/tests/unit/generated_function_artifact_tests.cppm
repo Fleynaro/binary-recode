@@ -9,6 +9,7 @@ export module recode.runtime.rpc.tests.generated_function_artifact;
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.tests.scoped_rpc_project;
 import recode.runtime.decompilation_index.snapshot;
+import recode.services.source_materialization;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -34,7 +35,8 @@ namespace {
     std::function<const core::DataObject*(std::string_view, std::uint64_t)> find_data_object = {},
     std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_named_global_symbol = {},
     std::span<const core::FunctionSnapshot> callees = {},
-    std::function<std::optional<std::string>(std::string_view)> global_file_path = {}) {
+    std::function<std::optional<std::string>(std::string_view)> global_file_path = {},
+    std::map<std::string, std::string> local_symbol_names = {}) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -46,8 +48,6 @@ namespace {
     const std::map<std::string, core::VariableDescription> local_variable_type_bindings;
     std::map<std::string, std::string> global_symbol_names;
     std::map<std::string, std::string> parameter_symbol_names;
-    std::map<std::string, std::string> local_symbol_names;
-
     // Stable test descriptors preserve the production builder's borrowed lookup lifetime without a project database.
     auto synthetic_types = std::make_shared<std::unordered_map<std::string, core::DataTypeDescriptor>>();
     const auto find_type = [synthetic_types](std::string_view type_id) -> const core::DataTypeDescriptor* {
@@ -70,8 +70,10 @@ namespace {
         .find_type = find_type,
         .source_type_declaration = source_type_declaration,
     };
+    const recode::services::source_materialization::SourceMaterializationService materialization_service;
     // Empty project overlays and relationships isolate the declaration while satisfying the production builder.
     const source::GeneratedFunctionArtifactBuildContext build_context{
+        .materialization_service = std::addressof(materialization_service),
         .data_types = data_types,
         .data_objects = data_objects,
         .symbols = symbols,
@@ -113,9 +115,6 @@ namespace {
                    (target.key.entity.value() + std::string{extension});
         },
         .function_source_name = [](const core::FunctionSnapshot& target) { return target.name; },
-        .preceding_branch_condition_address = [](const core::FunctionSnapshot&, std::uint64_t) {
-            return std::optional<std::string>{};
-        },
         .append_declaration_entries = [](JsonValue::Array&, const core::FunctionSnapshot&,
                                          const std::optional<core::FunctionSignature>&, std::string_view,
                                          std::size_t) {},
@@ -349,6 +348,118 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, MapsTypedMemberUsesWithoutNativeFieldM
               1U);
 }
 
+/// Ensures runtime resolves a field-markup node to its owning parameter type before the service maps the field token.
+TEST(RuntimeRpcGeneratedFunctionArtifact, MapsNativeFieldMarkupThroughTheMaterializationService) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"field-markup"}, core::Address{ram, 0x140001360U}};
+    function.name = "read_health";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.void"};
+    signature.parameters.push_back(
+        core::FunctionParameter{.name = "param_1", .type = core::DataTypeId{"type.pointer.ped"}});
+    function.signature = signature;
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.name = "Ped";
+    ped.kind = core::DataTypeKind::structure;
+    ped.fields.push_back(core::DataTypeField{.id = "field.ped.health",
+                                             .name = "health",
+                                             .type_id = "type.int4",
+                                             .offset = 24U,
+                                             .length = 4U});
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pointer.ped";
+    ped_pointer.name = "PedPointer";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.size = 8U;
+    ped_pointer.element_type = ped.id;
+    const std::array data_types{ped, ped_pointer};
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "void FUN_140001360(Ped* param_1)\n{\n  return param_1->health;\n}\n";
+    decompilation.varnode_provenance.push_back(core::DecompilationVarnodeProvenance{
+        .create_index = 1U,
+        .space = "register",
+        .high_variable_name = "param_1",
+    });
+    decompilation.markup_nodes.push_back(core::DecompilationMarkupNode{
+        .id = 8U,
+        .element = "field",
+        .content = "health",
+        .selectable = true,
+        .varnode_ref = 1U,
+    });
+
+    const auto artifact = build_named_function_artifact(function, decompilation, data_types);
+    const auto field_entries = std::ranges::count_if(artifact.entries, [](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.ped.health";
+    });
+    ASSERT_EQ(field_entries, 1U) << artifact.source << "\n" << JsonValue{artifact.entries}.stringify();
+    const auto field_entry = std::ranges::find_if(artifact.entries, [](const auto& entry) {
+        return entry.at("entityType").string() == "field" && entry.at("entityId").string() == "field.ped.health";
+    });
+    ASSERT_NE(field_entry, artifact.entries.end());
+    EXPECT_EQ(field_entry->at("typeId").string(), "type.int4");
+    EXPECT_EQ(field_entry->at("parentTypeId").string(), "type.ped");
+    const auto& range = field_entry->at("range");
+    EXPECT_EQ(range.at("endCharacter").integer() - range.at("startCharacter").integer(), 6);
+    const auto member_access_start = artifact.source.find("->health");
+    ASSERT_NE(member_access_start, std::string::npos);
+    const auto expected_field_start = member_access_start + 2U;
+    const auto previous_newline = artifact.source.rfind('\n', expected_field_start);
+    const auto expected_line = std::ranges::count(artifact.source.begin(),
+                                                  artifact.source.begin() + expected_field_start, '\n');
+    const auto expected_character =
+        expected_field_start - (previous_newline == std::string::npos ? 0U : previous_newline + 1U);
+    EXPECT_EQ(range.at("startLine").integer(), expected_line);
+    EXPECT_EQ(range.at("startCharacter").integer(), expected_character);
+}
+
+/// Ensures runtime passes local declaration identities to the service and adapts returned declarator-type metadata.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DelegatesLocalDeclarationAndTypeMappingsToMaterializationService) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"local-map"}, core::Address{ram, 0x140001350U}};
+    function.name = "map_local_declaration";
+    core::VariableDescription local;
+    local.id = core::EntityId{"local-map.local.matrix"};
+    local.name = "matrix";
+    local.type = core::DataTypeId{"type.int4"};
+    function.variables.push_back(local);
+
+    core::Decompilation decompilation;
+    decompilation.function = function.key;
+    decompilation.c_source =
+        "int4 FUN_140001350(void)\n{\n  int matrix[2][3] = {};\n  return matrix[0][0];\n}\n";
+    std::map<std::string, std::string> local_names{{local.id.value(), local.name}};
+
+    const auto artifact = build_named_function_artifact(function, decompilation, {}, nullptr, {}, {}, {}, {},
+                                                        std::move(local_names));
+    std::vector<std::string> type_tokens;
+    for (const auto& entry : artifact.entries) {
+        if (entry.at("entityId").string() != local.id.value() || entry.find("editTarget") == nullptr ||
+            entry.at("editTarget").string() != "type")
+            continue;
+        EXPECT_EQ(entry.at("entityType").string(), "local");
+        EXPECT_EQ(entry.at("typeId").string(), "type.int4");
+        const auto start_line = entry.at("range").at("startLine").integer();
+        const auto start_column = entry.at("range").at("startCharacter").integer();
+        const auto end_line = entry.at("range").at("endLine").integer();
+        const auto end_column = entry.at("range").at("endCharacter").integer();
+        ASSERT_EQ(start_line, end_line);
+        const auto line_start = artifact.source.rfind('\n', artifact.source.find("matrix[2][3]"));
+        const auto offset = line_start == std::string::npos ? 0U : line_start + 1U;
+        type_tokens.push_back(artifact.source.substr(offset + static_cast<std::size_t>(start_column),
+                                                     static_cast<std::size_t>(end_column - start_column)));
+    }
+    std::ranges::sort(type_tokens);
+    EXPECT_EQ(type_tokens, (std::vector<std::string>{"[2][3]", "int"})) << artifact.source;
+}
+
 /// Verifies the durable presentation schema preserves source graphs, stable symbols, local ABI storage, and mappings.
 TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPresentationField) {
     const core::AddressSpaceId ram{"ram"};
@@ -363,7 +474,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPrese
     artifact.high_control_flow_edges.push_back(
         object({{"source", std::int64_t{1}}, {"target", std::int64_t{2}}}));
     artifact.high_pcode_source_nodes.push_back(object({{"node", std::int64_t{7}}, {"address", "0x140001000"}}));
-    artifact.globals.push_back(source::GeneratedGlobalSymbol{"global.counter", "counter", "type.int4", "ram",
+    artifact.globals.push_back(core::GeneratedGlobalSymbol{"global.counter", "counter", "type.int4", "ram",
                                                               0x140001040U, 4U, "engine"});
     artifact.entries.push_back(object({{"entityType", "function"}, {"entityId", "function:calculate"}}));
     artifact.instruction_mappings.push_back(

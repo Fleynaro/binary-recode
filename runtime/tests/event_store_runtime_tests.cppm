@@ -939,7 +939,8 @@ TEST(RuntimeInfrastructureTest, EventLogTreatsCommitBatchAsOneRecoveryFrame) {
         ASSERT_TRUE(torn_file);
 
         auto recovered_prefix = event_store::AppendOnlyLog::open(path);
-        ASSERT_TRUE(recovered_prefix);
+        ASSERT_TRUE(recovered_prefix.has_value())
+            << (recovered_prefix ? std::string{} : recovered_prefix.error().message);
         const auto prefix_stream = (*recovered_prefix)->read(project, core::Revision{1});
         ASSERT_TRUE(prefix_stream);
         ASSERT_EQ(prefix_stream->events.size(), 1U);

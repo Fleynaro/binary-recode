@@ -4,24 +4,19 @@ module;
 
 #include <gtest/gtest.h>
 
-export module recode.runtime.rpc.tests.type_rendering;
+export module recode.services.source_materialization.tests.type_rendering;
 
-import recode.runtime.rpc.tests;
+import recode.core;
+import recode.services.source_materialization;
 import std;
 
-namespace recode::runtime::rpc::tests {
-namespace protocol = recode::runtime::rpc::protocol;
-namespace core = recode::core;
-namespace source = recode::runtime::rpc::service::source;
-namespace debugger_dto = recode::runtime::rpc::debugger::dto;
-namespace debugger_model = recode::core::debugger;
-namespace http = recode::runtime::rpc::http;
-namespace rpc_service = recode::runtime::rpc::service;
+namespace recode::services::source_materialization::tests {
+namespace source = recode::services::source_materialization;
 
 namespace {
 
 /// Verifies prototype recovery preserves nested pointer-to-array declarators and ignores their internal commas.
-TEST(RuntimeRpcTypeRendering, ParsesNestedSourcePrototypeParameters) {
+TEST(SourceMaterializationTypeRendering, ParsesNestedSourcePrototypeParameters) {
     const auto parsed = source::TypeRendering::parse_source_parameters(
         "int8 param_1, float4 param_2, undefined1 (*param_3) [16], uint64 param_4");
 
@@ -38,7 +33,7 @@ TEST(RuntimeRpcTypeRendering, ParsesNestedSourcePrototypeParameters) {
 }
 
 /// Verifies empty and void declarations remain empty while malformed nesting is rejected.
-TEST(RuntimeRpcTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMalformedNesting) {
+TEST(SourceMaterializationTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMalformedNesting) {
     const auto empty = source::TypeRendering::parse_source_parameters("");
     ASSERT_TRUE(empty.has_value());
     EXPECT_TRUE(empty->empty());
@@ -51,7 +46,7 @@ TEST(RuntimeRpcTypeRendering, ParsesEmptyAndVoidSourceParameterListsAndRejectsMa
 }
 
 /// Verifies pure type rendering preserves pointer/array binding and frontend kind aliases with cyclic-safe lookup.
-TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
+TEST(SourceMaterializationTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     types.emplace(
         "u32", core::DataTypeDescriptor{.id = "u32", .name = "uint32_t", .kind = core::DataTypeKind::unsigned_integer});
@@ -99,7 +94,7 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
 }
 
 /// Verifies GZF function aliases with function-pointer parameters and returns use legal abstract declarators.
-TEST(RuntimeRpcTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
+TEST(SourceMaterializationTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
     core::DataTypeDescriptor integer{.id = "type.int4",
                                      .name = "int4",
                                      .kind = core::DataTypeKind::signed_integer,
@@ -150,7 +145,7 @@ TEST(RuntimeRpcTypeRendering, OmitsNamesInNestedFunctionTypeAliases) {
 }
 
 /// Verifies readable imported identifiers stay intact while invalid names map to readable compilable spellings.
-TEST(RuntimeRpcTypeRendering, PreservesReadableIdentifiersAndRendersInvalidOnesReadably) {
+TEST(SourceMaterializationTypeRendering, PreservesReadableIdentifiersAndRendersInvalidOnesReadably) {
     const auto dollar_name = source::TypeRendering::source_identifier("$fun");
     const auto punctuation_name = source::TypeRendering::source_identifier("??fdfda");
     EXPECT_EQ(dollar_name, "fun");
@@ -179,7 +174,7 @@ TEST(RuntimeRpcTypeRendering, PreservesReadableIdentifiersAndRendersInvalidOnesR
 }
 
 /// Verifies type and global namespaces come from stored metadata rather than synthetic function wrappers.
-TEST(RuntimeRpcTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlobals) {
+TEST(SourceMaterializationTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlobals) {
     core::DataTypeDescriptor type;
     type.id = "type.library_record";
     type.name = "LibraryRecord";
@@ -224,7 +219,7 @@ TEST(RuntimeRpcTypeRendering, KeepsOnlyStoredNamespacesForTypesAndGlobals) {
 }
 
 /// Adjacent same-namespace declarations share one block; the automatic grouping option never overrides manual order.
-TEST(RuntimeRpcTypeRendering, GroupsAdjacentTypeNamespacesAndPreservesManualMemberOrder) {
+TEST(SourceMaterializationTypeRendering, GroupsAdjacentTypeNamespacesAndPreservesManualMemberOrder) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     const auto add_type = [&](std::string id, std::string name, std::string name_space) {
         core::DataTypeDescriptor type;
@@ -304,7 +299,7 @@ TEST(RuntimeRpcTypeRendering, GroupsAdjacentTypeNamespacesAndPreservesManualMemb
 }
 
 /// Nested namespaces retain a shared outer scope across adjacent declarations in both emitted phases.
-TEST(RuntimeRpcTypeRendering, SharesCommonPrefixesForAdjacentNestedNamespaces) {
+TEST(SourceMaterializationTypeRendering, SharesCommonPrefixesForAdjacentNestedNamespaces) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     for (const auto& [id, name] : std::array{
              std::pair{"type.engine_entity", "Entity"},
@@ -352,7 +347,7 @@ TEST(RuntimeRpcTypeRendering, SharesCommonPrefixesForAdjacentNestedNamespaces) {
 }
 
 /// Verifies generated declarations use the imported type and global names without identity-derived suffixes.
-TEST(RuntimeRpcTypeRendering, RendersImportedTypeAndGlobalNamesDirectly) {
+TEST(SourceMaterializationTypeRendering, RendersImportedTypeAndGlobalNamesDirectly) {
     core::DataTypeDescriptor state_type;
     state_type.id = "type.mbstatt";
     state_type.name = "_Mbstatt";
@@ -387,7 +382,7 @@ TEST(RuntimeRpcTypeRendering, RendersImportedTypeAndGlobalNamesDirectly) {
 }
 
 /// Verifies meaningful function-type names from GZF retain their imported namespace and spelling.
-TEST(RuntimeRpcTypeRendering, PreservesNamedGzfFunctionTypeNamesAndNamespaces) {
+TEST(SourceMaterializationTypeRendering, PreservesNamedGzfFunctionTypeNamesAndNamespaces) {
     const core::DataTypeDescriptor callback{
         .id = "ghidra.type.callback",
         .name = "callback_t",
@@ -401,7 +396,7 @@ TEST(RuntimeRpcTypeRendering, PreservesNamedGzfFunctionTypeNamesAndNamespaces) {
 }
 
 /// Verifies Ghidra's reserved -1 datatype sentinel renders as void rather than an unsigned pseudo-type identity.
-TEST(RuntimeRpcTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
+TEST(SourceMaterializationTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
     constexpr std::string_view null_datatype_id = "ghidra.type.18446744073709551615";
     const core::DataTypeDescriptor pointer{
         .id = "pointer_to_null", .name = "pointer_to_null", .kind = core::DataTypeKind::pointer,
@@ -421,7 +416,7 @@ TEST(RuntimeRpcTypeRendering, RendersGhidraNullDatatypeSentinelAsVoid) {
 }
 
 /// Verifies a batch spelling cache resolves shared GZF wrapper targets only once.
-TEST(RuntimeRpcTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
+TEST(SourceMaterializationTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     types.emplace("scalar", core::DataTypeDescriptor{.id = "scalar", .name = "int4",
                                                       .kind = core::DataTypeKind::signed_integer,
@@ -452,7 +447,7 @@ TEST(RuntimeRpcTypeRendering, MemoizesSharedSourceSpellingsWithinOneBatch) {
 }
 
 /// Verifies preserved GZF built-in spellings remain valid C types even when their archived descriptor kind is unknown.
-TEST(RuntimeRpcTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames) {
+TEST(SourceMaterializationTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     core::DataTypeDescriptor float_type;
     float_type.id = "ghidra.type.float";
@@ -495,7 +490,7 @@ TEST(RuntimeRpcTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames)
 }
 
 /// Verifies a migrated GZF callback retains its real function type, scalar ABI widths, and valid generated aliases.
-TEST(RuntimeRpcTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes) {
+TEST(SourceMaterializationTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     core::DataTypeDescriptor int4;
     int4.id = "ghidra.type.int";
@@ -596,6 +591,12 @@ TEST(RuntimeRpcTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes
 
     const std::array type_rows{int4, uint8, void_type, callback};
     const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
+    const auto type_marker_end = header.find("// </recode-type>");
+    const auto declaration_guard_end = header.find("#endif // RECODE_TYPE_DECL_");
+    ASSERT_NE(type_marker_end, std::string::npos) << header;
+    ASSERT_NE(declaration_guard_end, std::string::npos) << header;
+    EXPECT_LT(type_marker_end, declaration_guard_end) << header;
+    EXPECT_NE(header.find("// </recode-type>\n\n#endif // RECODE_TYPE_DECL_"), std::string::npos) << header;
     EXPECT_NE(header.find("using int4 = std::int32_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using uint8 = std::uint64_t;"), std::string::npos) << header;
     EXPECT_NE(header.find("using " + source::TypeRendering::source_name(callback) +
@@ -608,7 +609,7 @@ TEST(RuntimeRpcTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes
 }
 
 /// Verifies PDB namespaces render as valid C++ scopes and the generated function header includes the owning type file.
-TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
+TEST(SourceMaterializationTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     core::DataTypeDescriptor integer;
     integer.id = "type.int4";
@@ -709,7 +710,7 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
 }
 
 /// Verifies function headers can resolve one referenced type file without copying the project-wide file catalog.
-TEST(RuntimeRpcTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand) {
+TEST(SourceMaterializationTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand) {
     core::DataTypeDescriptor integer;
     integer.id = "type.int4";
     integer.name = "int4";
@@ -778,7 +779,7 @@ TEST(RuntimeRpcTypeRendering, FunctionHeaderResolvesTypeFilesOnDemand) {
 }
 
 /// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.
-TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
+TEST(SourceMaterializationTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
     core::DataTypeDescriptor integer;
     integer.id = "type.int4";
     integer.name = "int4";
@@ -817,7 +818,7 @@ TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
 }
 
 /// Verifies one back edge is cut per type cycle without duplicating a component into every header.
-TEST(RuntimeRpcTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundling) {
+TEST(SourceMaterializationTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundling) {
     core::DataTypeDescriptor first;
     first.id = "type.cycle.first";
     first.name = "First";
@@ -882,7 +883,7 @@ TEST(RuntimeRpcTypeRendering, BreaksCrossHeaderTypeCyclesWithoutBundling) {
 }
 
 /// Verifies namespaced globals, punctuation-heavy identifiers, incomplete arrays, and function pointers stay valid.
-TEST(RuntimeRpcTypeRendering, RendersCompilableNamespacedGlobalsAndFunctionPointers) {
+TEST(SourceMaterializationTypeRendering, RendersCompilableNamespacedGlobalsAndFunctionPointers) {
     core::DataTypeDescriptor int4;
     int4.id = "type.int4";
     int4.name = "int4";
@@ -951,14 +952,17 @@ TEST(RuntimeRpcTypeRendering, RendersCompilableNamespacedGlobalsAndFunctionPoint
     const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
     const auto crt_name = source::TypeRendering::source_global_identifier(".CRT$XIA", "global.crt");
     const auto hook_name = source::TypeRendering::source_global_identifier("$hook", "global.hook");
-    EXPECT_NE(header.find("namespace engine {\nextern int4 " + crt_name + "[];"), std::string::npos)
-        << header;
+    const auto engine_namespace = header.find("namespace engine {");
+    const auto crt_declaration = header.find("extern int4 " + crt_name + "[];");
+    EXPECT_NE(engine_namespace, std::string::npos) << header;
+    EXPECT_NE(crt_declaration, std::string::npos) << header;
+    EXPECT_LT(engine_namespace, crt_declaration) << header;
     EXPECT_NE(header.find("extern int4 (__cdecl *" + hook_name + ")(void);"), std::string::npos) << header;
     EXPECT_EQ(header.find("extern engine::"), std::string::npos) << header;
 }
 
 /// Verifies duplicate imported member names are disambiguated consistently in declarations and layout checks.
-TEST(RuntimeRpcTypeRendering, DisambiguatesDuplicateGeneratedMemberIdentifiers) {
+TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberIdentifiers) {
     core::DataTypeDescriptor integer;
     integer.id = "type.int4";
     integer.name = "int4";
@@ -1012,7 +1016,7 @@ TEST(RuntimeRpcTypeRendering, DisambiguatesDuplicateGeneratedMemberIdentifiers) 
 }
 
 /// Verifies overlapping archived fields use union storage and unusable by-value types fall back to sized bytes.
-TEST(RuntimeRpcTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilableStorage) {
+TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilableStorage) {
     core::DataTypeDescriptor byte_type;
     byte_type.id = "type.uint1";
     byte_type.name = "uint1";
@@ -1088,7 +1092,7 @@ TEST(RuntimeRpcTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilable
 }
 
 /// Verifies selected string addresses suppress both unresolved and misleadingly typed generated extern globals.
-TEST(RuntimeRpcTypeRendering, OmitsStringBackedGlobalDeclarations) {
+TEST(SourceMaterializationTypeRendering, OmitsStringBackedGlobalDeclarations) {
     core::DataTypeDescriptor unknown_string_type;
     unknown_string_type.id = "type.terminated-c-string";
     unknown_string_type.name = "TerminatedCString";
@@ -1146,7 +1150,7 @@ TEST(RuntimeRpcTypeRendering, OmitsStringBackedGlobalDeclarations) {
 }
 
 /// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.
-TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
+TEST(SourceMaterializationTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
     core::DataTypeDescriptor int4;
     int4.id = "type.int4";
@@ -1312,7 +1316,7 @@ TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedField
         << fclose_header;
 }
 /// Verifies automatic and manual global order plus namespace grouping are owned by the physical generated file.
-TEST(RuntimeRpcTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAndNamespaceGrouping) {
+TEST(SourceMaterializationTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAndNamespaceGrouping) {
     core::DataTypeDescriptor integer;
     integer.id = "type.uint4";
     integer.name = "uint4";
@@ -1380,4 +1384,4 @@ TEST(RuntimeRpcTypeRendering, AppliesGeneratedGlobalFileLayoutOrderAndNamespaceG
     EXPECT_LT(manual.find("global id=\"global.zeta\""), manual.find("global id=\"global.alpha\""));
 }
 } // namespace
-} // namespace recode::runtime::rpc::tests
+} // namespace recode::services::source_materialization::tests

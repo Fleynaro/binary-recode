@@ -1,0 +1,216 @@
+// Module purpose: Verifies source-service local declaration lookup and type replacement on generated C++ text.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.source_text_rewriter;
+
+import recode.services.source_materialization;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace source = recode::services::source_materialization;
+
+TEST(SourceMaterializationTextRewrite, FindsMultidimensionalArrayDeclarationButNotUseSites) {
+    constexpr std::string_view text =
+        "void update_state() {\n"
+        "    int matrix[2][3] = {};\n"
+        "    if (matrix[0][0]) {\n"
+        "        return;\n"
+        "    }\n"
+        "    consume(matrix);\n"
+        "}\n";
+
+    const auto declaration = source::SourceTextRewriter::find_local_declaration_range(text, "update_state", "matrix");
+    ASSERT_TRUE(declaration.has_value());
+    EXPECT_EQ(text.substr(declaration->first, declaration->second - declaration->first), "matrix");
+
+    const auto type_ranges = source::SourceTextRewriter::find_local_declaration_type_ranges(text, "update_state", "matrix");
+    ASSERT_EQ(type_ranges.size(), 2U);
+    EXPECT_EQ(text.substr(type_ranges[0].first, type_ranges[0].second - type_ranges[0].first), "int");
+    EXPECT_EQ(text.substr(type_ranges[1].first, type_ranges[1].second - type_ranges[1].first), "[2][3]");
+}
+
+TEST(SourceMaterializationTextRewrite, ReplacesCompleteDeclaratorAndPreservesInitializer) {
+    std::string text = "void update_state() {\n    int matrix[2][3] = {};\n}\n";
+
+    ASSERT_TRUE(source::SourceTextRewriter::replace_local_declaration(
+        text, "update_state", "matrix", "std::uint8_t matrix[6]"));
+
+    EXPECT_NE(text.find("    std::uint8_t matrix[6] = {};"), std::string::npos);
+    EXPECT_EQ(text.find("matrix[2][3]"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, RecognizesPointerToArraySuffix) {
+    constexpr std::string_view text = "void update_state() {\n    int (*matrix)[3] = nullptr;\n}\n";
+
+    const auto declaration = source::SourceTextRewriter::find_local_declaration_range(text, "update_state", "matrix");
+    ASSERT_TRUE(declaration.has_value());
+    const auto type_ranges = source::SourceTextRewriter::find_local_declaration_type_ranges(text, "update_state", "matrix");
+    ASSERT_EQ(type_ranges.size(), 2U);
+    EXPECT_EQ(text.substr(type_ranges[1].first, type_ranges[1].second - type_ranges[1].first), ")[3]");
+}
+
+TEST(SourceMaterializationTextRewrite, RejectsExpressionUseAndMissingFunctionBody) {
+    constexpr std::string_view text =
+        "void update_state() {\n"
+        "    if (counter) {\n"
+        "        consume(counter);\n"
+        "    }\n"
+        "}\n";
+    std::string mutable_text{text};
+
+    EXPECT_FALSE(source::SourceTextRewriter::find_local_declaration_range(text, "update_state", "counter").has_value());
+    EXPECT_FALSE(source::SourceTextRewriter::find_local_declaration_range(text, "missing", "counter").has_value());
+    EXPECT_FALSE(source::SourceTextRewriter::replace_local_declaration(
+        mutable_text, "update_state", "missing_local", "std::uint32_t missing_local"));
+}
+
+TEST(SourceMaterializationTextRewrite, ReplacesCodeIdentifiersWithoutTouchingStringsOrComments) {
+    const auto rewritten = source::SourceTextRewriter::replace_identifier(
+        "void f() { old_name(); old_name_extra(); const char* text = \"old_name\"; "
+        "/* old_name */ // old_name\n auto raw = R\"tag(old_name)tag\"; }",
+        "old_name", "new_name");
+
+    EXPECT_NE(rewritten.find("new_name();"), std::string::npos);
+    EXPECT_NE(rewritten.find("old_name_extra();"), std::string::npos);
+    EXPECT_NE(rewritten.find("\"old_name\""), std::string::npos);
+    EXPECT_NE(rewritten.find("/* old_name */"), std::string::npos);
+    EXPECT_NE(rewritten.find("// old_name"), std::string::npos);
+    EXPECT_NE(rewritten.find("R\"tag(old_name)tag\""), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, ReconcilesFunctionDeclarationAndPreservesAnnotations) {
+    const source::SourceMaterializationService materializer;
+    auto rewritten = materializer.rewrite_function_declaration(
+        "// recovered declaration\nint * foo(int a)\n\n{\n    return a;\n}\n",
+        "std::int32_t* foo(std::int32_t value)", 1024U);
+
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_TRUE(rewritten->changed);
+    EXPECT_NE(rewritten->source.find("// recovered declaration\nstd::int32_t* foo(std::int32_t value)"),
+              std::string::npos);
+    EXPECT_NE(rewritten->source.find("    return a;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, KeepsWhitespaceEquivalentFunctionDeclarationStable) {
+    const source::SourceMaterializationService materializer;
+    const std::string original = "int* foo ( int value )\n{\n    return value;\n}\n";
+    auto rewritten = materializer.rewrite_function_declaration(original, "int * foo(int value)", 1024U);
+
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_FALSE(rewritten->changed);
+    EXPECT_EQ(rewritten->source, original);
+}
+
+TEST(SourceMaterializationTextRewrite, EnforcesFunctionDeclarationRewriteByteBudget) {
+    const source::SourceMaterializationService materializer;
+    auto rewritten = materializer.rewrite_function_declaration("int foo() { return 0; }", "long foo()", 4U);
+
+    ASSERT_FALSE(rewritten.has_value());
+    EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationTextRewrite, AppliesOrderedFunctionTextEditsAndReportsScopedGlobals) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "int f(int this) { engine::Asset::`vftable'; return this; }";
+    request.edits = {
+        {core::SourceMaterializationFunctionTextEditKind::identifier, "this", "this", {}},
+        {core::SourceMaterializationFunctionTextEditKind::source_identifier, "this", {}, {}},
+        {core::SourceMaterializationFunctionTextEditKind::scoped_msvc_global_names, {}, {}, {}},
+    };
+
+    auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_TRUE(rewritten.has_value());
+    EXPECT_NE(rewritten->source.find("int this_"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("return this_;"), std::string::npos);
+    EXPECT_NE(rewritten->source.find("engine::Asset::vftable"), std::string::npos);
+    EXPECT_TRUE(rewritten->has_scoped_msvc_global_names);
+}
+
+TEST(SourceMaterializationTextRewrite, RejectsFunctionTextRewriteWorkAboveBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "int f() { return 0; }";
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier, "old", "new", {}});
+    request.maximum_rewrite_work_bytes = 1U;
+
+    auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_FALSE(rewritten.has_value());
+    EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationTextRewrite, RejectsRepeatedIdentifierExpansionAboveOutputBudget) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "return a + a + a + a + a + a + a + a;";
+    request.edits.push_back({core::SourceMaterializationFunctionTextEditKind::identifier,
+                             "a", std::string(1024U, 'x'), {}});
+    request.maximum_source_bytes = 1024U;
+    request.maximum_output_bytes = 256U;
+    request.maximum_edit_text_bytes = 2048U;
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_FALSE(rewritten.has_value());
+    EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
+    EXPECT_NE(rewritten.error().message.find("output"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, RejectsBudgetsAboveServiceHardLimits) {
+    const source::SourceMaterializationService materializer;
+    core::SourceMaterializationFunctionTextRewriteRequest request;
+    request.source = "int f() { return 0; }";
+    request.maximum_output_bytes = 73U * 1024U * 1024U;
+
+    const auto rewritten = materializer.rewrite_function_source(std::move(request));
+
+    ASSERT_FALSE(rewritten.has_value());
+    EXPECT_EQ(rewritten.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationTextRewrite, ContinuesPastMsvcScopedGlobalNames) {
+    const auto rewritten = source::SourceTextRewriter::replace_identifier(
+        "void f() { *(void**)this = engine::Asset::`vftable'; return this; }", "this", "this_");
+
+    EXPECT_NE(rewritten.find("*(void**)this_ = engine::Asset::`vftable';"), std::string::npos);
+    EXPECT_NE(rewritten.find("return this_;"), std::string::npos);
+}
+
+TEST(SourceMaterializationTextRewrite, MatchesAndListsNamespacedFunctionSpellings) {
+    core::FunctionSnapshot function;
+    function.name = "draw";
+    function.namespace_name = "engine::graphics";
+
+    EXPECT_EQ(source::SourceTextRewriter::qualified_function_name(function), "engine::graphics::draw");
+    EXPECT_TRUE(source::SourceTextRewriter::function_name_matches("draw", function, "FUN_401000"));
+    EXPECT_TRUE(source::SourceTextRewriter::function_name_matches("engine::graphics::draw", function, "FUN_401000"));
+    EXPECT_TRUE(source::SourceTextRewriter::function_name_matches("graphics::draw", function, "FUN_401000"));
+    EXPECT_TRUE(source::SourceTextRewriter::function_name_matches("FUN_401000", function, "FUN_401000"));
+    EXPECT_FALSE(source::SourceTextRewriter::function_name_matches("other::draw", function, "FUN_401000"));
+
+    const auto spellings = source::SourceTextRewriter::function_call_spellings(function, "FUN_401000");
+    ASSERT_EQ(spellings.size(), 3U);
+    EXPECT_EQ(spellings[0], "engine::graphics::draw");
+    EXPECT_EQ(spellings[1], "graphics::draw");
+    EXPECT_EQ(spellings[2], "FUN_401000");
+}
+
+TEST(SourceMaterializationTextRewrite, QualifiesDirectCallsAndPreservesMembersAndOtherNamespaces) {
+    core::FunctionSnapshot callee;
+    callee.name = "draw";
+    callee.namespace_name = "engine::graphics";
+    std::string text =
+        "void caller() { draw(); engine::graphics::draw(); obj.draw(); other::draw(); ~draw(); }";
+    const auto body_start = text.find('{') + 1U;
+
+    source::SourceTextRewriter::qualify_namespaced_calls(text, body_start, callee);
+
+    EXPECT_EQ(text,
+              "void caller() { engine::graphics::draw(); engine::graphics::draw(); obj.draw(); other::draw(); ~draw(); }");
+}
+
+} // namespace recode::services::source_materialization::tests

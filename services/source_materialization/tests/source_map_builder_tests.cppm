@@ -1,0 +1,1074 @@
+// Module purpose: Verifies source-map ranges remain attached to exact generated entity identities and file generations.
+// These tests exercise service-owned mapping without creating a project, opening SQLite, or serializing RPC values.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.source_map_builder;
+
+import recode.core;
+import recode.services.source_materialization;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace source = recode::services::source_materialization;
+
+namespace {
+
+/// Builds one namespaced aggregate with two same-spelled fields and a bitfield for range-mapping coverage.
+[[nodiscard]] core::DataTypeDescriptor make_player_type() {
+    core::DataTypeDescriptor type;
+    type.id = "type.player";
+    type.name = "Player";
+    type.namespace_name = "game";
+    type.kind = core::DataTypeKind::structure;
+    type.fields = {
+        core::DataTypeField{.id = "field.health", .name = "value", .type_id = "type.i32",
+                            .offset = 0U, .length = 4U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.flags", .name = "value", .type_id = "type.i32",
+                            .offset = 4U, .length = 4U, .bit_size = 3U, .ordinal = 1U},
+    };
+    type.enum_values = {};
+    return type;
+}
+
+TEST(SourceMaterializationSourceMap, SelectsTheNarrowestCursorRangeAndPrefersAnEditableFacetOnTies) {
+    const std::array entries{
+        core::SourceMapEntry{.entity_id = "function.f", .start_line = 12U, .start_column = 0U,
+                             .end_line = 12U, .end_column = 50U},
+        core::SourceMapEntry{.entity_id = "type.integer", .start_line = 12U, .start_column = 20U,
+                             .end_line = 12U, .end_column = 28U},
+        core::SourceMapEntry{.entity_id = "field.value", .edit_target = "type", .start_line = 12U,
+                             .start_column = 20U, .end_line = 12U, .end_column = 28U},
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto selected = materializer.resolve_source_cursor(entries, 12U, 23U);
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_TRUE(selected->has_value());
+    EXPECT_EQ(**selected, 2U);
+
+    const auto exclusive_end = materializer.resolve_source_cursor(entries, 12U, 28U);
+    ASSERT_TRUE(exclusive_end.has_value());
+    ASSERT_TRUE(exclusive_end->has_value());
+    EXPECT_EQ(**exclusive_end, 0U);
+
+    const auto outside = materializer.resolve_source_cursor(entries, 13U, 0U);
+    ASSERT_TRUE(outside.has_value());
+    EXPECT_FALSE(outside->has_value());
+}
+
+TEST(SourceMaterializationSourceMap, MapsTypeFieldsAndBitWidthsToStableIdsAndCurrentGeneration) {
+    auto type = make_player_type();
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    const std::vector<core::DataTypeDescriptor> types{type, integer};
+    constexpr std::string_view source_text =
+        "#pragma once\n"
+        "namespace game {\n"
+        "// <recode-type id=\"type.player\">\n"
+        "struct Player {\n"
+        "    int32 value; // offset 0\n"
+        "    std::uint32_t value_recode_field_1_1 : 3; // offset 4\n"
+        "};\n"
+        "// </recode-type>\n"
+        "} // namespace game\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 42U,
+        .maximum_entries = 32U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find = [&](std::string_view id, core::SourceMaterializationRangeRole role) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == id && entry.role == role;
+        });
+    };
+    const auto type_range = find("type.player", core::SourceMaterializationRangeRole::declaration);
+    ASSERT_NE(type_range, mapped->end());
+    EXPECT_EQ(type_range->file_id, "generated.type.player");
+    EXPECT_EQ(type_range->file_generation, 42U);
+    EXPECT_EQ(type_range->column_encoding, core::SourceMaterializationColumnEncoding::utf8_byte);
+
+    const auto first_field = find("field.health", core::SourceMaterializationRangeRole::field_name);
+    ASSERT_NE(first_field, mapped->end());
+    EXPECT_EQ(first_field->owner_id, "type.player");
+    EXPECT_EQ(first_field->name, "value");
+    EXPECT_EQ(first_field->edit_target, "name");
+
+    const auto second_field = find("field.flags", core::SourceMaterializationRangeRole::field_name);
+    ASSERT_NE(second_field, mapped->end());
+    EXPECT_EQ(second_field->start_line, 5U);
+    EXPECT_EQ(second_field->name, "value");
+    const auto bit_width = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "field.flags" && entry.edit_target == "bit-size";
+    });
+    ASSERT_NE(bit_width, mapped->end());
+    EXPECT_EQ(bit_width->numeric_value, 3U);
+    EXPECT_EQ(source_text.substr(
+                  source_text.find("3; // offset 4"),
+                  bit_width->end_column - bit_width->start_column),
+              "3");
+}
+
+TEST(SourceMaterializationSourceMap, UsesUtf8ByteColumnsForNonAsciiSourceLines) {
+    auto type = make_player_type();
+    type.fields.resize(1U);
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    const std::vector<core::DataTypeDescriptor> types{type, integer};
+    constexpr std::string_view source_text =
+        "// <recode-type id=\"type.player\">\n"
+        "struct Player {\n"
+        "    /* λ */ int32 value; // offset 0\n"
+        "};\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 8U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_type_file(source_text, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto field = std::ranges::find_if(*mapped, [](const auto& entry) {
+        return entry.entity_id == "field.health" && entry.role == core::SourceMaterializationRangeRole::field_name;
+    });
+    ASSERT_NE(field, mapped->end());
+    EXPECT_EQ(field->column_encoding, core::SourceMaterializationColumnEncoding::utf8_byte);
+    EXPECT_EQ(field->start_column,
+              source_text.substr(source_text.find("    /*")).find("value"));
+}
+
+TEST(SourceMaterializationSourceMap, MapsGlobalDeclarationsAndRejectsOversizedMaps) {
+    const std::vector<core::GeneratedGlobalSymbol> globals{
+        core::GeneratedGlobalSymbol{"global.counter", "counter", "type.i32", "ram", 0x1000U, 4U, "game"},
+    };
+    constexpr std::string_view global_text =
+        "#pragma once\n"
+        "namespace game {\n"
+        "// <recode-global id=\"global.counter\">\n"
+        "extern int32 counter;\n"
+        "// </recode-global>\n"
+        "} // namespace game\n";
+    const core::SourceMaterializationSourceMapContext global_context{
+        .file_id = "generated.globals",
+        .relative_path = "globals/default.h",
+        .file_generation = 11U,
+    };
+
+    const auto globals_mapped = source::SourceMapBuilder::map_global_file(global_text, globals, global_context);
+    ASSERT_TRUE(globals_mapped.has_value());
+    ASSERT_EQ(globals_mapped->size(), 1U);
+    EXPECT_EQ(globals_mapped->front().entity_kind, core::SourceMaterializationEntityKind::global);
+    EXPECT_EQ(globals_mapped->front().entity_id, "global.counter");
+    EXPECT_EQ(globals_mapped->front().owner_id, "");
+
+    auto type = make_player_type();
+    const std::vector<core::DataTypeDescriptor> types{type};
+    const core::SourceMaterializationSourceMapContext constrained{
+        .file_id = "generated.type.player",
+        .relative_path = "types/player.h",
+        .file_generation = 1U,
+        .maximum_entries = 1U,
+    };
+    const auto too_many = source::SourceMapBuilder::map_type_file(
+        "// <recode-type id=\"type.player\">\nstruct Player { int value; };\n", types, constrained);
+    EXPECT_FALSE(too_many.has_value());
+    EXPECT_EQ(too_many.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+TEST(SourceMaterializationSourceMap, RemapsMemberLinesAfterIncludeAndNamespaceComposition) {
+    constexpr std::string_view header_source =
+        "#include \"types/player.h\"\n"
+        "#pragma once\n"
+        "namespace game {\n"
+        "// <recode-function id=\"function.update\">\n"
+        "int update() { return 1; }\n"
+        "} // namespace game\n";
+
+    const auto header_lines = source::SourceMapBuilder::map_composed_member_source_lines(
+        header_source, true, true, "game");
+
+    EXPECT_EQ(header_lines, (std::vector<std::uint32_t>{0U, 0U, 0U, 0U, 1U, 2U}));
+    const auto implementation_lines = source::SourceMapBuilder::map_composed_member_source_lines(
+        header_source, false, true, "game");
+    EXPECT_EQ(implementation_lines, (std::vector<std::uint32_t>{0U, 0U, 1U, 1U, 2U, 3U}));
+}
+
+TEST(SourceMaterializationSourceMap, MapsFunctionPrototypeSignatureNamesTypesAndComments) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.update_entity"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1000U}};
+    function.name = "update_entity";
+    function.namespace_name = "game";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.i32"};
+    signature.comment = "Updates an entity";
+    signature.parameters = {
+        core::FunctionParameter{.name = "entity", .type = core::DataTypeId{"type.entity_ptr"}, .ordinal = 0U,
+                                .comment = "Input entity"},
+        core::FunctionParameter{.name = "flags", .type = core::DataTypeId{"type.i32"}, .ordinal = 1U},
+    };
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    core::DataTypeDescriptor entity;
+    entity.id = "type.entity";
+    entity.name = "Entity";
+    entity.kind = core::DataTypeKind::structure;
+    core::DataTypeDescriptor entity_pointer;
+    entity_pointer.id = "type.entity_ptr";
+    entity_pointer.name = "Entity *";
+    entity_pointer.kind = core::DataTypeKind::pointer;
+    entity_pointer.element_type = entity.id;
+    const std::vector<core::DataTypeDescriptor> types{integer, entity, entity_pointer};
+    constexpr std::string_view text =
+        "// Function comment: Updates an entity\n"
+        "// Parameter comment (entity): Input entity\n"
+        "namespace game {\n"
+        "int32 __cdecl update_entity(Entity* entity, int32 flags);\n"
+        "}\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "functions.update.header",
+        .relative_path = "functions/update_entity.h",
+        .file_generation = 9U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_declaration(text, function, signature, types, context);
+
+    ASSERT_TRUE(mapped.has_value());
+    const auto find = [&](std::string_view id, std::string_view target) {
+        return std::ranges::find_if(*mapped, [&](const auto& entry) {
+            return entry.entity_id == id && entry.edit_target == target;
+        });
+    };
+    const auto prototype = find(function.key.entity.value(), "prototype");
+    ASSERT_NE(prototype, mapped->end());
+    EXPECT_EQ(prototype->file_generation, 9U);
+    const auto parameter_name = find("function.update_entity.parameter.0", "");
+    ASSERT_NE(parameter_name, mapped->end());
+    EXPECT_EQ(parameter_name->entity_kind, core::SourceMaterializationEntityKind::function_parameter);
+    EXPECT_EQ(parameter_name->owner_id, function.key.entity.value());
+    EXPECT_EQ(parameter_name->name, "entity");
+    const auto parameter_type = find("type.entity_ptr", "type");
+    ASSERT_NE(parameter_type, mapped->end());
+    EXPECT_EQ(parameter_type->related_entity_id, "function.update_entity.parameter.0");
+    EXPECT_EQ(parameter_type->referenced_type_id, "type.entity_ptr");
+    const auto return_type = find("type.i32", "type");
+    ASSERT_NE(return_type, mapped->end());
+    EXPECT_EQ(return_type->related_entity_id, "");
+    const auto function_comment = find(function.key.entity.value(), "comment");
+    ASSERT_NE(function_comment, mapped->end());
+    EXPECT_EQ(function_comment->comment_value, "Updates an entity");
+    const auto parameter_comment = find("function.update_entity.parameter.0", "comment");
+    ASSERT_NE(parameter_comment, mapped->end());
+    EXPECT_EQ(parameter_comment->comment_value, "Input entity");
+}
+
+TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAndStatementRanges) {
+    constexpr std::string_view source_text =
+        "void update_state() {\n"
+        "    left_value + right_value;\n"
+        "}\n";
+    constexpr std::array<std::uint64_t, 1> left_addresses{0x100U};
+    constexpr std::array<std::uint64_t, 2> expression_addresses{0x100U, 0x104U};
+    constexpr std::array<std::uint64_t, 1> right_addresses{0x100U};
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U, .element = "function", .emitted_text = "update_state"},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U, .element = "var", .emitted_text = "left_value",
+                                                     .statement_id = 1U, .originating_addresses = left_addresses},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 3U, .element = "expression",
+                                                     .emitted_text = "left_value + right_value",
+                                                     .statement_id = 1U,
+                                                     .originating_addresses = expression_addresses},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 4U, .element = "var", .emitted_text = "right_value",
+                                                     .statement_id = 1U, .originating_addresses = right_addresses},
+    };
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("left_value"),
+        .statement_search_start = source_text.find("left_value"),
+        .declaration_search_start = source_text.find("void update_state"),
+        .nodes = nodes,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->node_locations.size(), 3U);
+    ASSERT_EQ(mapped->address_locations.size(), 2U);
+    ASSERT_EQ(mapped->statement_locations.size(), 1U);
+    const auto left_start = source_text.find("left_value");
+    const auto left_end = left_start + std::string_view{"left_value"}.size();
+    const auto address = mapped->address_locations.find(0x100U);
+    ASSERT_NE(address, mapped->address_locations.end());
+    EXPECT_EQ(address->second.first, left_start);
+    EXPECT_EQ(address->second.second, left_end);
+    const auto statement = mapped->statement_locations.find(1U);
+    ASSERT_NE(statement, mapped->statement_locations.end());
+    EXPECT_EQ(source_text.substr(statement->second.first, statement->second.second - statement->second.first),
+              "left_value + right_value");
+    ASSERT_TRUE(mapped->function_declaration.has_value());
+    EXPECT_EQ(source_text.substr(mapped->function_declaration->first,
+                                 mapped->function_declaration->second - mapped->function_declaration->first),
+              "void update_state() {");
+}
+
+TEST(SourceMaterializationSourceMap, MapsFieldMarkupToACompleteCodeToken) {
+    constexpr std::string_view source_text =
+        "void read_health() {\n"
+        "    // health is also present in this comment.\n"
+        "    const char* note = \"health\";\n"
+        "    const char* raw = R\"tag(health)tag\";\n"
+        "    return ped->health;\n"
+        "}\n";
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{
+        .node_id = 15U,
+        .element = "field",
+        .emitted_text = "health",
+        .selectable = true,
+    }};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->node_locations.size(), 1U);
+    const auto member_access_start = source_text.find("->health");
+    ASSERT_NE(member_access_start, std::string_view::npos);
+    const auto expected_start = member_access_start + 2U;
+    EXPECT_EQ(mapped->node_locations.at(15U).first, expected_start);
+    EXPECT_EQ(mapped->node_locations.at(15U).second, expected_start + 6U);
+}
+
+TEST(SourceMaterializationSourceMap, IndexesPreviousBranchComparisonsInOneFunctionPass) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.branching"}, core::Address{ram, 0x1000U}};
+    function.body.add(core::AddressRange{core::Address{ram, 0x1000U}, core::Address{ram, 0x10FFU}});
+    const std::array instructions{
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1010U}},
+                          .mnemonic = "CMP"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1011U}},
+                          .mnemonic = "MOV"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1012U}},
+                          .mnemonic = "JNZ"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1013U}},
+                          .mnemonic = "RET"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1020U}},
+                          .mnemonic = "TEST"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, 0x1021U}},
+                          .mnemonic = "BNE"},
+    };
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = "void branching() {}",
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .function = &function,
+        .function_instructions = instructions,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->branch_condition_addresses.size(), 2U);
+    EXPECT_EQ(result->branch_condition_addresses.at(0x1012U), 0x1010U);
+    EXPECT_EQ(result->branch_condition_addresses.at(0x1021U), 0x1020U);
+}
+
+TEST(SourceMaterializationSourceMap, BuildsTypedFunctionNodeInstructionAndCoverageMappings) {
+    constexpr std::string_view source_text =
+        "void update_state() {\n"
+        "    left_value + right_value;\n"
+        "}\n";
+    constexpr std::array<std::uint64_t, 1> address_offsets{0x100U};
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                     .element = "function",
+                                                     .emitted_text = "update_state"},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                     .element = "expression",
+                                                     .emitted_text = "left_value + right_value",
+                                                     .statement_id = 7U,
+                                                     .originating_addresses = address_offsets,
+                                                     .selectable = true,
+                                                     .parent_id = 4U,
+                                                     .primary_operation_ref = 10U},
+    };
+    const std::array instruction_provenance{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = 0x100U, .pcode_operations = {10U}}};
+    const std::array debug_mappings{
+        core::DecompilationDebugInstructionMapping{.address = 0x100U, .source_anchor_id = 7U},
+        core::DecompilationDebugInstructionMapping{
+            .address = 0x104U, .source_anchor_id = 7U, .kind = core::DecompilationDebugMappingKind::coverage},
+    };
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{.sequence = 10U, .address = 0x100U}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .debug_instruction_mappings = debug_mappings,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->source_nodes.size(), 1U);
+    EXPECT_EQ(result->source_nodes.front().node_id, 2U);
+    EXPECT_EQ(result->source_nodes.front().range.first, source_text.find("left_value"));
+    ASSERT_EQ(result->instruction_mappings.size(), 1U);
+    EXPECT_EQ(result->instruction_mappings.front().range.first, source_text.find("left_value"));
+    EXPECT_EQ(result->instruction_mappings.front().addresses, (std::vector<std::uint64_t>{0x100U}));
+    ASSERT_EQ(result->instruction_coverage_mappings.size(), 1U);
+    EXPECT_EQ(result->instruction_coverage_mappings.front().address, 0x104U);
+    EXPECT_EQ(source_text.substr(result->instruction_coverage_mappings.front().range.first,
+                                 result->instruction_coverage_mappings.front().range.second -
+                                     result->instruction_coverage_mappings.front().range.first),
+              "left_value + right_value");
+}
+
+TEST(SourceMaterializationSourceMap, PrefersExactOperationRangeOverBroaderDebugStatementAnchor) {
+    constexpr std::string_view source_text = "void update_state() {\n"
+                                             "    if (left_value < right_value) {\n"
+                                             "        update_state();\n"
+                                             "    }\n"
+                                             "    return;\n"
+                                             "}\n";
+    constexpr std::array<std::uint64_t, 1> address_offsets{0x100U};
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                      .element = "op",
+                                                      .emitted_text = "<",
+                                                      .statement_id = 10U,
+                                                      .originating_addresses = address_offsets},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 3U, .element = "statement", .emitted_text = "return;", .statement_id = 11U},
+    };
+    const std::array instruction_provenance{
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = 0x100U, .pcode_operations = {20U}}};
+    const std::array debug_mappings{
+        core::DecompilationDebugInstructionMapping{.address = 0x100U, .source_anchor_id = 11U}};
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 20U, .opcode = "INT_LESS", .address_space = "ram", .address = 0x100U, .clang_node_ids = {2U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("<"),
+        .statement_search_start = source_text.find("if"),
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .debug_instruction_mappings = debug_mappings,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->instruction_mappings.size(), 1U);
+    const auto& range = result->instruction_mappings.front().range;
+    EXPECT_EQ(source_text.substr(range.first, range.second - range.first), "<");
+    EXPECT_LT(range.first, source_text.find("return;"));
+}
+
+TEST(SourceMaterializationSourceMap, PrefersSelectedDataOperationOverSyntheticBranchAtSharedAddress) {
+    constexpr std::string_view source_text = "void choose_value() {\n"
+                                             "    first_assignment;\n"
+                                             "    if (condition) {\n"
+                                             "        selected_assignment;\n"
+                                             "    }\n"
+                                             "    first_expression + second_expression;\n"
+                                             "}\n";
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 1U, .element = "op", .emitted_text = "first_assignment", .primary_operation_ref = 20U},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 2U, .element = "op", .emitted_text = "condition", .primary_operation_ref = 10U},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 3U, .element = "op", .emitted_text = "selected_assignment", .primary_operation_ref = 30U},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 4U, .element = "op", .emitted_text = "first_expression", .primary_operation_ref = 40U},
+        core::SourceMaterializationFunctionMarkupText{
+            .node_id = 5U, .element = "op", .emitted_text = "second_expression", .primary_operation_ref = 50U},
+    };
+    const std::array instruction_provenance{
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = 0x100U},
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = 0x200U},
+    };
+    const std::array pcode_provenance{
+        core::DecompilationPcodeOperationProvenance{.sequence = 10U,
+                                                    .opcode = "CBRANCH",
+                                                    .opcode_value = std::to_underlying(core::PcodeOpcode::cbranch),
+                                                    .address = 0x100U,
+                                                    .clang_node_ids = {2U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 20U,
+                                                    .opcode = "COPY",
+                                                    .opcode_value = std::to_underlying(core::PcodeOpcode::copy),
+                                                    .address = 0x100U,
+                                                    .clang_node_ids = {1U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 30U,
+                                                    .opcode = "COPY",
+                                                    .opcode_value = std::to_underlying(core::PcodeOpcode::copy),
+                                                    .address = 0x100U,
+                                                    .clang_node_ids = {3U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 40U,
+                                                    .opcode = "COPY",
+                                                    .opcode_value = std::to_underlying(core::PcodeOpcode::copy),
+                                                    .address = 0x200U,
+                                                    .clang_node_ids = {4U}},
+        core::DecompilationPcodeOperationProvenance{.sequence = 50U,
+                                                    .opcode = "COPY",
+                                                    .opcode_value = std::to_underlying(core::PcodeOpcode::copy),
+                                                    .address = 0x200U,
+                                                    .clang_node_ids = {5U}},
+    };
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->instruction_mappings.size(), 2U);
+    const auto selected_assignment = std::ranges::find_if(result->instruction_mappings, [](const auto& mapping) {
+        return std::ranges::find(mapping.addresses, 0x100U) != mapping.addresses.end();
+    });
+    ASSERT_NE(selected_assignment, result->instruction_mappings.end());
+    EXPECT_EQ(source_text.substr(selected_assignment->range.first,
+                                 selected_assignment->range.second - selected_assignment->range.first),
+              "selected_assignment");
+    const auto first_expression = std::ranges::find_if(result->instruction_mappings, [](const auto& mapping) {
+        return std::ranges::find(mapping.addresses, 0x200U) != mapping.addresses.end();
+    });
+    ASSERT_NE(first_expression, result->instruction_mappings.end());
+    EXPECT_EQ(source_text.substr(first_expression->range.first,
+                                 first_expression->range.second - first_expression->range.first),
+              "first_expression");
+}
+
+TEST(SourceMaterializationSourceMap, MapsCallOperationToItsBalancedCallExpression) {
+    constexpr std::string_view source_text = R"source(void caller() {
+    target(nested(1), ")"); // ')' inside this string must not close the call.
+}
+)source";
+    constexpr std::array<std::uint64_t, 1> addresses{0x100U};
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{
+        .node_id = 2U,
+        .element = "funcname",
+        .emitted_text = "target",
+        .originating_addresses = addresses,
+        .selectable = true,
+        .parent_id = 1U,
+        .primary_operation_ref = 10U,
+    }};
+    const std::array instruction_provenance{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = 0x100U, .pcode_operations = {10U}}};
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 10U, .opcode = "CALL", .address_space = "ram", .address = 0x100U}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("target"),
+        .statement_search_start = source_text.find("target"),
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->instruction_mappings.size(), 1U);
+    const auto& range = result->instruction_mappings.front().range;
+    EXPECT_EQ(source_text.substr(range.first, range.second - range.first), "target(nested(1), \")\")");
+}
+
+TEST(SourceMaterializationSourceMap, AlignsPublishedLinesAcrossAddedAndRemovedLinesWithDuplicateStatements) {
+    constexpr std::string_view source_text =
+        "void f() {\n"
+        "    stale_declaration_one;\n"
+        "    stale_declaration_two;\n"
+        "    if (same_condition) {\n"
+        "        first_body();\n"
+        "    }\n"
+        "    if (same_condition) {\n"
+        "        second_body();\n"
+        "    }\n"
+        "}\n";
+    constexpr std::string_view document_text =
+        "#include \"fixture.hpp\"\n"
+        "void f() {\n"
+        "    if (same_condition) {\n"
+        "        first_body();\n"
+        "    }\n"
+        "    if (same_condition) {\n"
+        "        second_body();\n"
+        "    }\n"
+        "}\n";
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_document_source_lines(source_text, document_text, 4096U, 128U);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 11U);
+    EXPECT_TRUE(std::ranges::is_sorted(*result));
+    EXPECT_EQ(result->at(3U), 2U);
+    EXPECT_EQ(result->at(4U), 3U);
+    EXPECT_EQ(result->at(6U), 5U);
+    EXPECT_EQ(result->at(7U), 6U);
+    EXPECT_EQ(result->at(9U), 8U);
+
+    const auto byte_budget = materializer.map_document_source_lines(source_text, document_text, 8U, 128U);
+    ASSERT_FALSE(byte_budget.has_value());
+    EXPECT_NE(byte_budget.error().message.find("byte budget"), std::string::npos);
+    const auto line_budget = materializer.map_document_source_lines(source_text, document_text, 4096U, 4U);
+    ASSERT_FALSE(line_budget.has_value());
+    EXPECT_NE(line_budget.error().message.find("line budget"), std::string::npos);
+}
+
+TEST(SourceMaterializationSourceMap, RejectsFunctionMarkupRequestsOutsideExplicitBudgets) {
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                                         .element = "var",
+                                                                         .emitted_text = "value"}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = "void f() { value; }",
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .maximum_source_bytes = 4U,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("exceeds its configured budget"), std::string::npos);
+}
+
+TEST(SourceMaterializationSourceMap, AcceptsExactlyOneFunctionDeclarationMappingEntry) {
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                                         .element = "function",
+                                                                         .emitted_text = "f"}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = "void f() {}",
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .maximum_output_entries = 1U,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result->function_declaration.has_value());
+    EXPECT_EQ(result->function_declaration->first, 0U);
+    EXPECT_EQ(result->function_declaration->second, request.source.size());
+}
+
+TEST(SourceMaterializationSourceMap, StopsMarkupSearchWhenAggregateSourceWorkExceedsBudget) {
+    const std::string source_text(4096U, 'x');
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                                         .element = "statement",
+                                                                         .emitted_text = "not_present",
+                                                                         .statement_id = 7U}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .maximum_search_work_bytes = 1024U,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto result = materializer.map_function_markup(request);
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message.find("search exceeds its configured work budget"), std::string::npos);
+}
+
+TEST(SourceMaterializationSourceMap, MapsOnlySignatureTokensWhenAddingToAnExistingArtifact) {
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.transform"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x2000U}};
+    function.name = "transform";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.i32"};
+    signature.comment = "Must not be remapped here";
+    signature.parameters = {core::FunctionParameter{.name = "value", .type = core::DataTypeId{"type.i32"},
+                                                    .ordinal = 0U}};
+    core::DataTypeDescriptor integer;
+    integer.id = "type.i32";
+    integer.name = "int32";
+    integer.kind = core::DataTypeKind::signed_integer;
+    const std::vector<core::DataTypeDescriptor> types{integer};
+    constexpr std::string_view text =
+        "// Function comment: Must not be remapped here\n"
+        "int32 transform(int32 value) { return value; }\n";
+    const core::SourceMaterializationSourceMapContext context{
+        .file_id = "functions.transform.cpp",
+        .relative_path = "functions/transform.cpp",
+        .file_generation = 3U,
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_declaration(
+        text, function, signature, types, context, 0U, nullptr, false, false);
+
+    ASSERT_TRUE(mapped.has_value());
+    EXPECT_FALSE(std::ranges::any_of(*mapped, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::function ||
+               entry.edit_target == "comment";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(*mapped, [](const auto& entry) {
+        return entry.entity_kind == core::SourceMaterializationEntityKind::function_parameter &&
+               entry.entity_id == "function.transform.parameter.0";
+    }));
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& entry) {
+                  return entry.entity_kind == core::SourceMaterializationEntityKind::data_type;
+              }), 2);
+}
+
+TEST(SourceMaterializationSourceMap, MapsFunctionLocalsAndParametersInOneCodeOnlyPass) {
+    constexpr std::string_view text =
+        "int transform(int value) { int total = value; total += 1; // total value\n"
+        "const char* ordinary = \"total value\"; /* total value */\n"
+        "const char* raw = R\"tag(total value)tag\"; return total; }\n"
+        "int myvalue = 0;\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "total", .entity_id = "function.transform.local.total",
+         .entity_kind = core::SourceMaterializationEntityKind::local, .name = "total"},
+        {.token = "value", .entity_id = "function.transform.parameter.0",
+         .entity_kind = core::SourceMaterializationEntityKind::function_parameter, .name = "value"},
+    };
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 5U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& mapping) {
+                  return mapping.entity_id == "function.transform.local.total";
+              }), 3U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& mapping) {
+                  return mapping.entity_id == "function.transform.parameter.0";
+              }), 2U);
+    for (const auto& mapping : *mapped) {
+        EXPECT_EQ(text.substr(mapping.range.first, mapping.range.second - mapping.range.first), mapping.name);
+        EXPECT_EQ(mapping.range.second - mapping.range.first, mapping.name.size());
+    }
+}
+
+TEST(SourceMaterializationSourceMap, KeepsDuplicateSpellingsAttachedToBothStableSymbols) {
+    constexpr std::string_view text = "int item = 0; item++;\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "item", .entity_id = "local.item", .entity_kind = core::SourceMaterializationEntityKind::local,
+         .name = "item"},
+        {.token = "item", .entity_id = "parameter.item",
+         .entity_kind = core::SourceMaterializationEntityKind::function_parameter, .name = "item"},
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 4U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& mapping) { return mapping.entity_id == "local.item"; }),
+              2U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& mapping) {
+                  return mapping.entity_id == "parameter.item";
+              }), 2U);
+    EXPECT_EQ((*mapped)[0].range, (*mapped)[1].range);
+}
+
+TEST(SourceMaterializationSourceMap, MapsQualifiedFunctionCallsFromCodeButSkipsCommentsAndLiterals) {
+    constexpr std::string_view text =
+        "void caller() { engine::tick(); other_tick(); // engine::tick()\n"
+        "const char* note = \"engine::tick()\"; }\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "engine::tick", .entity_id = "function.engine.tick",
+         .entity_kind = core::SourceMaterializationEntityKind::function, .name = "engine::tick"},
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{.source = text, .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 1U);
+    EXPECT_EQ(mapped->front().entity_kind, core::SourceMaterializationEntityKind::function);
+    EXPECT_EQ(mapped->front().entity_id, "function.engine.tick");
+    EXPECT_EQ(text.substr(mapped->front().range.first, mapped->front().range.second - mapped->front().range.first),
+              "engine::tick");
+}
+
+TEST(SourceMaterializationSourceMap, MapsLocalDeclarationAndDeclaratorTypeTokensInsideTheService) {
+    constexpr std::string_view text =
+        "void update_state() {\n"
+        "    int matrix[2][3] = {};\n"
+        "    consume(matrix);\n"
+        "}\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "matrix",
+         .entity_id = "function.update_state.local.matrix",
+         .entity_kind = core::SourceMaterializationEntityKind::local,
+         .name = "matrix",
+         .map_local_declaration = true,
+         .type_id = "type.i32"},
+    };
+
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(
+        core::SourceMaterializationFunctionSymbolMapRequest{
+            .source = text, .function_name = "update_state", .candidates = candidates});
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 4U);
+    EXPECT_EQ(std::ranges::count_if(*mapped, [](const auto& mapping) {
+                  return mapping.entity_id == "function.update_state.local.matrix" && mapping.edit_target.empty();
+              }), 2U);
+    std::vector<std::string_view> type_tokens;
+    for (const auto& mapping : *mapped) {
+        if (mapping.edit_target != "type")
+            continue;
+        ASSERT_EQ(mapping.entity_kind, core::SourceMaterializationEntityKind::local);
+        ASSERT_EQ(mapping.type_id, std::optional<std::string>{"type.i32"});
+        type_tokens.push_back(text.substr(mapping.range.first, mapping.range.second - mapping.range.first));
+    }
+    std::ranges::sort(type_tokens);
+    EXPECT_EQ(type_tokens, (std::vector<std::string_view>{"[2][3]", "int"}));
+}
+
+TEST(SourceMaterializationSourceMap, MapsTypedMemberAccessesAndSkipsCommentsAndLiterals) {
+    constexpr std::string_view text =
+        "void inspect(Ped* ped) {\n"
+        "    auto health = ped /* spaced */ -> health; // ped->health\n"
+        "    auto via_markup = (*ped).health;\n"
+        "    const char* note = \"ped->health\";\n"
+        "    const char* raw = R\"tag(ped->health)tag\";\n"
+        "}\n";
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.kind = core::DataTypeKind::structure;
+    ped.fields.push_back(core::DataTypeField{.id = "field.ped.health", .name = "health", .type_id = "type.int4"});
+    core::DataTypeDescriptor ped_array;
+    ped_array.id = "type.array.ped";
+    ped_array.kind = core::DataTypeKind::array;
+    ped_array.element_type = ped.id;
+    core::DataTypeDescriptor ped_alias;
+    ped_alias.id = "type.alias.ped";
+    ped_alias.kind = core::DataTypeKind::typedef_type;
+    ped_alias.element_type = ped_array.id;
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pointer.ped";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped_alias.id;
+    const std::array types{ped, ped_array, ped_alias, ped_pointer};
+    const std::vector<core::SourceMaterializationFunctionVariableTypeCandidate> variables{
+        {.token = "ped", .type_id = "type.pointer.ped"},
+    };
+    const auto markup_start = text.find("health", text.find("(*ped)"));
+    const std::vector<core::SourceMaterializationFunctionFieldTokenCandidate> markup_fields{
+        {.start_offset = markup_start,
+         .end_offset = markup_start + std::string_view{"health"}.size(),
+         .name = "health",
+         .root_type_id = "type.pointer.ped",
+         .field_offset = 0},
+    };
+    const auto body_start = text.find('{') + 1U;
+    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+        core::SourceMaterializationFunctionMemberAccessMapRequest{
+            .source = text,
+            .search_start = body_start,
+            .variables = variables,
+            .markup_fields = markup_fields,
+            .find_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+                const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
+                return type == types.end() ? nullptr : std::addressof(*type);
+            },
+        });
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 2U);
+    for (const auto& mapping : *mapped) {
+        EXPECT_EQ(mapping.entity_id, "field.ped.health");
+        EXPECT_EQ(mapping.name, "health");
+        EXPECT_EQ(mapping.type_id, "type.int4");
+        EXPECT_EQ(mapping.owner_type_id, "type.ped");
+        EXPECT_EQ(text.substr(mapping.range.first, mapping.range.second - mapping.range.first), "health");
+    }
+
+    constexpr std::string_view bounded_source = "void inspect() { ped->health; ped->health; }";
+    const auto bounded = source::SourceMapBuilder::map_function_member_accesses(
+        core::SourceMaterializationFunctionMemberAccessMapRequest{
+            .source = bounded_source,
+            .search_start = bounded_source.find('{') + 1U,
+            .variables = variables,
+            .find_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+                const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
+                return type == types.end() ? nullptr : std::addressof(*type);
+            },
+            .maximum_output_entries = 1U,
+        });
+    EXPECT_FALSE(bounded.has_value());
+}
+
+TEST(SourceMaterializationSourceMap, DoesNotMapFieldMarkupToSubstringInsideFunctionName) {
+    constexpr std::string_view text = "void read_health(Ped* ped) { return ped->health; }";
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.kind = core::DataTypeKind::structure;
+    ped.fields.push_back(core::DataTypeField{.id = "field.ped.health", .name = "health", .type_id = "type.int4"});
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pointer.ped";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped.id;
+    const std::array types{ped, ped_pointer};
+    const std::vector<core::SourceMaterializationFunctionVariableTypeCandidate> variables{
+        {.token = "ped", .type_id = "type.pointer.ped"},
+    };
+    const auto misleading_markup_start = text.find("health");
+    const std::vector<core::SourceMaterializationFunctionFieldTokenCandidate> markup_fields{
+        {.start_offset = misleading_markup_start,
+         .end_offset = misleading_markup_start + std::string_view{"health"}.size(),
+         .name = "health",
+         .root_type_id = "type.pointer.ped"},
+    };
+    const auto direct_field_start = text.find("->health") + 2U;
+    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+        core::SourceMaterializationFunctionMemberAccessMapRequest{
+            .source = text,
+            .search_start = text.find('{') + 1U,
+            .variables = variables,
+            .markup_fields = markup_fields,
+            .find_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+                const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
+                return type == types.end() ? nullptr : std::addressof(*type);
+            },
+        });
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 1U);
+    EXPECT_EQ(mapped->front().range, (core::SourceMaterializationTextRange{direct_field_start, direct_field_start + 6U}));
+    EXPECT_EQ(mapped->front().entity_id, "field.ped.health");
+}
+
+TEST(SourceMaterializationSourceMap, ResolvesFieldMarkupOwnersThroughTypedVarnodeParents) {
+    constexpr std::string_view text = "void inspect(Ped* ped) { return ped->health; }";
+    core::DataTypeDescriptor ped;
+    ped.id = "type.ped";
+    ped.kind = core::DataTypeKind::structure;
+    ped.fields.push_back(core::DataTypeField{.id = "field.ped.health", .name = "health", .type_id = "type.int4"});
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pointer.ped";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.element_type = ped.id;
+    const std::array types{ped, ped_pointer};
+    const auto field_start = text.find("->health") + 2U;
+    const std::array markup_nodes{
+        core::DecompilationMarkupNode{.id = 10U, .varnode_ref = 41U},
+        core::DecompilationMarkupNode{.id = 11U, .element = "field", .content = "health", .parent_id = 10U},
+    };
+    const std::array varnode_types{
+        core::SourceMaterializationFunctionVarnodeTypeCandidate{.create_index = 41U, .type_id = "type.pointer.ped"},
+    };
+    const std::array markup_fields{core::SourceMaterializationFunctionFieldTokenCandidate{
+        .markup_node_id = 11U,
+        .start_offset = field_start,
+        .end_offset = field_start + 6U,
+        .name = "health",
+    }};
+    const auto find_type = [&](std::string_view type_id) -> const core::DataTypeDescriptor* {
+        const auto type = std::ranges::find(types, type_id, &core::DataTypeDescriptor::id);
+        return type == types.end() ? nullptr : std::addressof(*type);
+    };
+    const auto mapped = source::SourceMapBuilder::map_function_member_accesses(
+        core::SourceMaterializationFunctionMemberAccessMapRequest{
+            .source = text,
+            .search_start = text.find('{') + 1U,
+            .markup_nodes = markup_nodes,
+            .varnode_types = varnode_types,
+            .markup_fields = markup_fields,
+            .find_type = find_type,
+        });
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->size(), 1U);
+    EXPECT_EQ(mapped->front().range, (core::SourceMaterializationTextRange{field_start, field_start + 6U}));
+    EXPECT_EQ(mapped->front().entity_id, "field.ped.health");
+
+    const auto missing_owner = source::SourceMapBuilder::map_function_member_accesses(
+        core::SourceMaterializationFunctionMemberAccessMapRequest{
+            .source = text,
+            .search_start = text.find('{') + 1U,
+            .markup_nodes = markup_nodes,
+            .markup_fields = markup_fields,
+            .find_type = find_type,
+        });
+    ASSERT_TRUE(missing_owner.has_value());
+    EXPECT_TRUE(missing_owner->empty());
+
+    auto node_budget_request = core::SourceMaterializationFunctionMemberAccessMapRequest{
+        .source = text,
+        .search_start = text.find('{') + 1U,
+        .markup_nodes = markup_nodes,
+        .varnode_types = varnode_types,
+        .markup_fields = markup_fields,
+        .find_type = find_type,
+        .maximum_markup_nodes = 1U,
+    };
+    EXPECT_FALSE(source::SourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
+
+    node_budget_request.maximum_markup_nodes = 250000U;
+    node_budget_request.maximum_varnode_types = 0U;
+    EXPECT_FALSE(source::SourceMapBuilder::map_function_member_accesses(node_budget_request).has_value());
+}
+
+TEST(SourceMaterializationSourceMap, RejectsSymbolMapBudgetOverflow) {
+    constexpr std::string_view text = "int item = 0; item++;\n";
+    const std::vector<core::SourceMaterializationFunctionSymbolCandidate> candidates{
+        {.token = "item", .entity_id = "local.item", .entity_kind = core::SourceMaterializationEntityKind::local,
+         .name = "item"},
+    };
+    const auto request = core::SourceMaterializationFunctionSymbolMapRequest{
+        .source = text, .candidates = candidates, .maximum_output_entries = 1U};
+
+    const auto mapped = source::SourceMapBuilder::map_function_symbols(request);
+
+    EXPECT_FALSE(mapped.has_value());
+}
+
+} // namespace
+} // namespace recode::services::source_materialization::tests

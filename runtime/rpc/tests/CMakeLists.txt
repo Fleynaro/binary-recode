@@ -26,7 +26,6 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         unit/scoped_rpc_project.cppm
         unit/trace_recording_tests.cppm
         unit/transport_server_tests.cppm
-        unit/type_rendering_tests.cppm
         # Real-backend scenarios and their shared integration fixture/support modules.
         integration/backend_service_analysis_tests.cppm
         integration/backend_service_debugger_tests.cppm

@@ -1,0 +1,155 @@
+// Module purpose: This module defines the backend-independent contract for source generation and mapping.
+// Runtime supplies bounded project snapshots and owns task scheduling and persistence around the service result.
+export module recode.core.contracts.source_materialization;
+
+import recode.core.source_materialization_input;
+import recode.core.source_materialization_output;
+import recode.core.source_materialization_high_pcode;
+import recode.core.data_type;
+import recode.core.function;
+import recode.core.source_map_entry;
+import recode.core.generated_global_symbol;
+import recode.core.diagnostics;
+import std;
+
+export namespace recode::core::contracts {
+
+/// Defines the pure source-materialization boundary used by runtime RPC adapters and background workers.
+class ISourceMaterializationService {
+public:
+    /// Owns the service interface lifetime through its virtual destructor.
+    virtual ~ISourceMaterializationService() = default;
+
+    /// Renders one bounded file request from a revision-pinned canonical/native input set.
+    /// @param input Selected file membership and relevant type, global, function, and decompilation facts.
+    /// @param stop Cooperative cancellation signal checked during expensive rendering or graph traversal.
+    /// @return Generated files and maps, or a typed core diagnostic when the input cannot be rendered safely.
+    /// @post The implementation performs no project-wide query, persistence, RPC serialization, or file publication.
+    [[nodiscard]] virtual Result<SourceMaterializationOutput>
+    materialize(const SourceMaterializationInput& input, std::stop_token stop) const = 0;
+
+    /// Renders one namespaced fallback declaration for an address-backed global with no canonical type identity.
+    /// @param global Bounded symbol facts retained by a decompiled function artifact.
+    /// @return Declaration text and its standard/project header requirements.
+    [[nodiscard]] virtual Result<SourceMaterializationGlobalDeclaration>
+    render_untyped_global_reference(const GeneratedGlobalSymbol& global) const = 0;
+
+    /// Applies ordered, bounded source-text edits to one generated function artifact.
+    /// @param request Source bytes and already-resolved text operations in semantic precedence order.
+    /// @return Updated source and whether normalized scoped globals require their generated header.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionTextRewrite>
+    rewrite_function_source(SourceMaterializationFunctionTextRewriteRequest request) const = 0;
+
+    /// Composes one complete function translation unit from an already-rewritten definition and bounded paths.
+    /// @param request Function text, resolved project header paths, call targets, and source limits.
+    /// @return Exact C++ bytes plus anchors used by the runtime's remaining RPC source-map adaptation.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionSource>
+    compose_function_source(SourceMaterializationFunctionSourceRequest request) const = 0;
+
+    /// Reconciles one declaration directly when the caller needs only a prototype-level edit.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionDeclarationRewrite>
+    rewrite_function_declaration(std::string source, std::string_view declaration,
+                                 std::size_t maximum_source_bytes) const = 0;
+
+    /// Projects stable IDs, labels, use lists, categories, and display text for one native High-Pcode snapshot.
+    /// @param request One already-decoded function result and explicit per-function item/output limits.
+    /// @param stop Cooperative cancellation checked between bounded projection batches.
+    /// @return Typed presentation values in the same order as the native varnode and operation arrays.
+    [[nodiscard]] virtual Result<SourceMaterializationHighPcodeProjection>
+    project_high_pcode(const SourceMaterializationHighPcodeProjectionRequest& request,
+                       std::stop_token stop) const = 0;
+
+    /// Finds native markup and address-token ranges in one exact generated function source buffer.
+    /// @param request Bounded source text plus pre-resolved markup spellings and borrowed provenance spans.
+    /// @return Byte ranges used by runtime to construct RPC DTOs and remaining instruction mappings.
+    [[nodiscard]] virtual Result<SourceMaterializationFunctionMarkupMap>
+    map_function_markup(const SourceMaterializationFunctionMarkupRequest& request) const = 0;
+
+    /// Selects the most specific typed source-map range containing one editor cursor.
+    /// @param entries Typed mappings already built for one bounded generated document.
+    /// @param line Zero-based source line.
+    /// @param column Zero-based source column in the mapping's coordinate encoding.
+    /// @return Index of the selected mapping, or no value when the cursor is outside every mapped range.
+    [[nodiscard]] virtual Result<std::optional<std::size_t>>
+    resolve_source_cursor(std::span<const SourceMapEntry> entries, std::uint32_t line,
+                          std::uint32_t column) const = 0;
+
+    /// Maps one exact generated type-header buffer without exposing the service's source-map implementation.
+    [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
+    map_type_file(const SourceMaterializationTypeFileMapRequest& request) const = 0;
+
+    /// Maps one exact function declaration and its typed signature/comment facets.
+    [[nodiscard]] virtual Result<std::vector<SourceMapEntry>>
+    map_function_declaration(const SourceMaterializationFunctionDeclarationMapRequest& request) const = 0;
+
+    /// Aligns standalone function ranges with the lines remaining after grouped-file composition.
+    [[nodiscard]] virtual Result<std::vector<std::uint32_t>> map_composed_member_source_lines(
+        const SourceMaterializationComposedMemberLineMapRequest& request) const = 0;
+
+    /// Maps resolved local and parameter identifiers in one generated function source pass.
+    /// @param request Bounded source bytes and already-resolved candidate identities.
+    /// @return Exact identifier ranges, excluding comments, character/string literals, and longer identifiers.
+    [[nodiscard]] virtual Result<std::vector<SourceMaterializationFunctionSymbolMapping>>
+    map_function_symbols(const SourceMaterializationFunctionSymbolMapRequest& request) const = 0;
+
+    /// Maps direct variable member accesses to fields through pointer, array, and typedef type wrappers.
+    /// @param request Exact generated source, emitted variable/type candidates, and indexed type lookup.
+    /// @return Typed field ranges, skipping comments, literals, unresolved types, and non-member expressions.
+    [[nodiscard]] virtual Result<std::vector<SourceMaterializationFunctionFieldMapping>>
+    map_function_member_accesses(const SourceMaterializationFunctionMemberAccessMapRequest& request) const = 0;
+
+    /// Aligns one generated artifact's source lines with the currently published bytes of its corresponding file.
+    /// @param source Exact bounded standalone source used to build existing byte and instruction maps.
+    /// @param document Exact bounded published document, including file-level composition changes.
+    /// @param maximum_bytes Maximum byte size admitted for either input.
+    /// @param maximum_lines Maximum number of source or document lines admitted.
+    /// @return A monotonic source-line to document-line map, including bounded fallback positions for removed lines.
+    [[nodiscard]] virtual Result<std::vector<std::uint32_t>>
+    map_document_source_lines(std::string_view source, std::string_view document, std::size_t maximum_bytes,
+                              std::size_t maximum_lines) const = 0;
+
+    /// Sanitizes one source identifier using the service's stable C++ keyword and punctuation policy.
+    [[nodiscard]] virtual std::string source_identifier(std::string_view value) const = 0;
+
+    /// Sanitizes a function leaf name while preserving namespace metadata in the function snapshot.
+    [[nodiscard]] virtual std::string source_function_identifier(std::string_view value) const = 0;
+
+    /// Builds a namespace-qualified global spelling from the imported name, namespace, and stable identity.
+    [[nodiscard]] virtual std::string source_global_qualified_name(std::string_view name,
+                                                                   std::string_view name_space,
+                                                                   std::string_view stable_id) const = 0;
+
+    /// Selects the emitted qualified name or basename for one free function or member function.
+    [[nodiscard]] virtual std::string source_function_declaration_name(std::string_view name,
+                                                                        std::string_view name_space,
+                                                                        bool member_function) const = 0;
+
+    /// Builds one source declarator from a bounded caller-supplied type lookup.
+    [[nodiscard]] virtual std::string render_source_type_declaration(
+        std::string_view type_id, std::string declarator,
+        const std::function<const DataTypeDescriptor*(std::string_view)>& find_type) const = 0;
+
+    /// Rewrites identifier tokens in one already-bounded markup string.
+    [[nodiscard]] virtual std::string replace_source_identifier(std::string source, std::string_view old_name,
+                                                                 std::string_view new_name) const = 0;
+
+    /// Returns the canonical namespace-qualified spelling of one function snapshot.
+    [[nodiscard]] virtual std::string qualified_function_name(const FunctionSnapshot& function) const = 0;
+
+    /// Checks whether one native markup spelling represents the supplied direct callee.
+    [[nodiscard]] virtual bool function_name_matches(std::string_view spelling, const FunctionSnapshot& function,
+                                                     std::string_view source_name_alias) const = 0;
+
+    /// Returns distinct source-call spellings used when mapping one direct callee.
+    [[nodiscard]] virtual std::vector<std::string> function_call_spellings(
+        const FunctionSnapshot& function, std::string_view source_name_alias) const = 0;
+
+    /// Qualifies direct calls to one namespaced callee in the bounded generated function body.
+    virtual void qualify_namespaced_calls(std::string& source, std::size_t body_start,
+                                          const FunctionSnapshot& callee) const = 0;
+
+    /// Normalizes MSVC/Ghidra quoted scoped-global spellings in one markup string.
+    [[nodiscard]] virtual bool sanitize_scoped_msvc_global_names(std::string& source) const = 0;
+};
+
+} // namespace recode::core::contracts

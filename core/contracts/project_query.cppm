@@ -31,6 +31,9 @@ inline constexpr std::size_t maximum_project_model_type_name_lookup_count{50'000
 /// Maximum number of symbol IDs accepted when resolving display names for one generated file's members.
 inline constexpr std::size_t maximum_project_model_symbol_name_lookup_count{4'096U};
 
+/// Maximum number of symbol IDs accepted when hydrating current symbols for one generated-source repair.
+inline constexpr std::size_t maximum_project_model_symbol_descriptor_lookup_count{4'096U};
+
 /// Maximum number of distinct type identities accepted by one batched canonical type-descriptor lookup.
 inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{4096U};
 
@@ -46,6 +49,8 @@ inline constexpr std::size_t function_identity_metadata_read_batch_size{64U};
 /// Maximum number of full function snapshots returned by one set-oriented identity query.
 inline constexpr std::size_t maximum_function_snapshot_identity_batch_size{64U};
 inline constexpr std::size_t maximum_generated_source_file_identity_batch_size{250U};
+/// Maximum generated-file paths resolved in one set-oriented include-identity lookup.
+inline constexpr std::size_t maximum_generated_source_file_path_lookup_count{250U};
 
 /// Carries only the function fields needed for identity-based navigation and list displays.
 struct FunctionIdentityMetadata final {
@@ -736,6 +741,8 @@ struct ProjectModelTypeFilePath final {
     std::string type_id;
     /// Canonical project-relative header path bound to the type.
     std::string relative_path;
+    /// Stable identity of the generated header that owns the type.
+    std::string file_id;
 };
 
 /// Bounded file-picker row containing no membership payload or hydrated entity data.
@@ -776,6 +783,8 @@ struct GeneratedSourceMemberOwner final {
     GeneratedSourceFileMember member;
     /// Current managed file ID that owns this entity role.
     std::string file_id;
+    /// Project-relative path needed to emit the current owning header include without hydrating its members.
+    std::string relative_path;
 };
 
 /// Maximum members resolved in one set-oriented generated-source ownership query.
@@ -2246,6 +2255,17 @@ public:
         return found == current.end() ? std::nullopt : std::optional<Symbol>{*found};
     }
 
+    /// Reads current symbol snapshots for a bounded set of identities through the provider's identity index.
+    /// @param symbol_ids Stable identities selected from one generated file's membership.
+    /// @return Existing current symbols in first-input order, omitting removed identities.
+    [[nodiscard]] virtual Result<std::vector<Symbol>>
+    symbols_by_identity_checked(std::span<const std::string> symbol_ids) const {
+        static_cast<void>(symbol_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a bounded batch of symbol snapshots"));
+    }
+
     /// Reads display names for a bounded set of symbol IDs through the indexed symbol projection.
     /// @param symbol_ids IDs owned by one generated file; providers must avoid enumerating unrelated symbols.
     /// @return Existing IDs and names in first-input order, or an argument/storage diagnostic.
@@ -2362,6 +2382,29 @@ public:
                                            "This project query provider cannot resolve generated-source paths"));
     }
 
+    /// Resolves bounded generated-file identity summaries through exact path indexes without hydrating memberships.
+    /// Providers with an indexed batch path should override this compatibility implementation.
+    [[nodiscard]] virtual Result<std::vector<GeneratedSourceFileSummary>>
+    generated_source_file_summaries_by_path(std::span<const std::string> relative_paths) const {
+        if (relative_paths.size() > maximum_generated_source_file_path_lookup_count)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Generated-source path batch exceeds the 250-path limit"));
+        std::set<std::string, std::less<>> unique_paths;
+        std::vector<GeneratedSourceFileSummary> summaries;
+        summaries.reserve(relative_paths.size());
+        for (const auto& relative_path : relative_paths) {
+            if (relative_path.empty() || relative_path.size() > 4096U || !unique_paths.emplace(relative_path).second)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Generated-source path batch contains an invalid or duplicate path"));
+            const auto file = generated_source_file_by_path(relative_path);
+            if (!file)
+                return std::unexpected(file.error());
+            if (file->has_value())
+                summaries.push_back({file->value().id, file->value().relative_path, file->value().kind});
+        }
+        return summaries;
+    }
+
     /// Resolves the file owning one exact entity role through the unique reverse-membership index.
     /// Expected work is one `(entity kind, entity ID, role)` index seek plus one file hydration.
     [[nodiscard]] virtual Result<std::optional<GeneratedSourceFile>>
@@ -2388,7 +2431,7 @@ public:
             if (!file)
                 return std::unexpected(file.error());
             if (file->has_value())
-                owners.push_back({member, file->value().id});
+                owners.push_back({member, file->value().id, file->value().relative_path});
         }
         return owners;
     }

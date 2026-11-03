@@ -1,0 +1,105 @@
+// Module purpose: Exercises bounded, deterministic composition of complete function translation units.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.services.source_materialization.tests.function_source_composer;
+
+import recode.core;
+import recode.services.source_materialization;
+import std;
+
+namespace recode::services::source_materialization::tests {
+namespace service = recode::services::source_materialization;
+
+TEST(SourceMaterializationFunctionSource, OrdersAndDeduplicatesIncludesAndPlacesCommentsInsideNamespace) {
+    const service::SourceMaterializationService renderer;
+    core::FunctionSignature signature;
+    signature.comment = "Updates the value\nwithout creating another line";
+    signature.parameters = {core::FunctionParameter{.name = "value", .comment = "Input\rvalue"}};
+
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void tick(int value)\n{\n    return;\n}\n";
+    request.function_name = "tick";
+    request.function_namespace = "game";
+    request.signature = &signature;
+    request.own_header_path = "functions/game/tick.h";
+    request.function_type_header_paths = {"ignored/type.h"};
+    request.callee_header_paths = {"functions/game/callee.h", "functions/game/tick.h"};
+    request.global_header_paths = {"globals/default.h", "functions/game/callee.h"};
+    request.standard_header_names = {"cstdint"};
+    request.global_type_header_paths = {"types/counter.h"};
+    request.global_reference_declarations = "namespace game {\nextern std::uint32_t counter;\n}\n";
+
+    auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    const auto& source = result->source;
+    EXPECT_EQ(source.find("#include \"functions/game/tick.h\""), 0U);
+    EXPECT_NE(source.find("#include \"functions/game/callee.h\""), std::string::npos);
+    EXPECT_NE(source.find("#include \"globals/default.h\""), std::string::npos);
+    EXPECT_NE(source.find("#include <cstdint>"), std::string::npos);
+    EXPECT_NE(source.find("#include \"types/counter.h\""), std::string::npos);
+    EXPECT_EQ(source.find("ignored/type.h"), std::string::npos);
+    EXPECT_EQ(source.find("functions/game/callee.h"), source.rfind("functions/game/callee.h"));
+    EXPECT_EQ(source.find("functions/game/tick.h"), source.rfind("functions/game/tick.h"));
+    EXPECT_LT(source.find("#include <cstdint>"), source.find("#include \"types/counter.h\""));
+    EXPECT_NE(source.find("namespace game {"), std::string::npos);
+    EXPECT_NE(source.find("// Function comment: Updates the value without creating another line"),
+              std::string::npos);
+    EXPECT_NE(source.find("// Parameter comment (value): Input value"), std::string::npos);
+    EXPECT_EQ(source.find("// Function comment"), result->source_body_offset);
+    EXPECT_EQ(result->function_declaration_search_start, source.find("void tick(int value)"));
+    EXPECT_NE(source.find("extern std::uint32_t counter;"), std::string::npos);
+    EXPECT_NE(source.find("} // namespace game"), std::string::npos);
+}
+
+TEST(SourceMaterializationFunctionSource, LeavesMemberFunctionOutsideNamespaceWrapper) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest request;
+    request.source = "void Asset::tick()\n{\n}\n";
+    request.function_name = "tick";
+    request.function_namespace = "game";
+    request.member_function = true;
+
+    const auto result = renderer.compose_function_source(std::move(request));
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->source.find("namespace game"), std::string::npos);
+    EXPECT_NE(result->source.find("void Asset::tick()"), std::string::npos);
+    EXPECT_EQ(result->source_body_offset, result->source.find("void Asset::tick()"));
+}
+
+TEST(SourceMaterializationFunctionSource, RejectsUnsafeIncludePathsAndBudgetViolations) {
+    const service::SourceMaterializationService renderer;
+    core::SourceMaterializationFunctionSourceRequest unsafe_path;
+    unsafe_path.source = "void tick() {}\n";
+    unsafe_path.function_name = "tick";
+    unsafe_path.own_header_path = "../outside.h";
+
+    const auto unsafe_result = renderer.compose_function_source(std::move(unsafe_path));
+    ASSERT_FALSE(unsafe_result.has_value());
+    EXPECT_EQ(unsafe_result.error().code, core::DiagnosticCode::invalid_argument);
+
+    core::SourceMaterializationFunctionSourceRequest too_many_includes;
+    too_many_includes.source = "void tick() {}\n";
+    too_many_includes.function_name = "tick";
+    too_many_includes.own_header_path = "functions/tick.h";
+    too_many_includes.callee_header_paths = {"functions/callee.h"};
+    too_many_includes.maximum_include_count = 1U;
+
+    const auto include_result = renderer.compose_function_source(std::move(too_many_includes));
+    ASSERT_FALSE(include_result.has_value());
+    EXPECT_EQ(include_result.error().code, core::DiagnosticCode::invalid_argument);
+
+    core::SourceMaterializationFunctionSourceRequest too_small_output;
+    too_small_output.source = "xy";
+    too_small_output.function_name = "tick";
+    too_small_output.maximum_output_bytes = 2U;
+
+    const auto output_result = renderer.compose_function_source(std::move(too_small_output));
+    ASSERT_FALSE(output_result.has_value());
+    EXPECT_EQ(output_result.error().code, core::DiagnosticCode::invalid_argument);
+}
+
+} // namespace recode::services::source_materialization::tests

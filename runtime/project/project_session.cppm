@@ -3973,14 +3973,35 @@ private:
         if (!query || !backfill->has_value() || !backfill->value().enumeration_complete ||
             backfill->value().project_revision != query->current_revision().value)
             return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
-        const auto work = dependency_index_->decompilation_work_summary();
+        auto work = dependency_index_->decompilation_work_summary();
         if (!work)
             return std::unexpected(work.error());
-        if (work->indexed_revision != query->current_revision().value ||
-            work->eligible_functions != backfill->value().total_functions)
-            return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
-
         const auto current_revision = query->current_revision().value;
+        if (work->indexed_revision != current_revision ||
+            work->eligible_functions != backfill->value().total_functions) {
+            // The backfill worker normally reconciles coverage once the queue is idle. This coordinator itself can
+            // keep the queue non-idle while it waits, leaving the completed backfill denominator stale forever.
+            // Reconcile from the now-complete registry here so this queued operation cannot deadlock against its
+            // own retry-wait row. This aggregate is a one-time background recovery step, not RPC/open-path work.
+            const auto latest_snapshot = projection_->pinned_snapshot();
+            if (!latest_snapshot)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Pinned project query is unavailable during coverage reconciliation"));
+            if (latest_snapshot->current_revision().value != current_revision)
+                return yield_decompile_all_task(task, state, std::chrono::milliseconds{500});
+            const auto reconciled = dependency_index_->reconcile_coverage(current_revision);
+            if (!reconciled)
+                return std::unexpected(reconciled.error());
+            work = dependency_index_->decompilation_work_summary();
+            if (!work)
+                return std::unexpected(work.error());
+            if (work->indexed_revision != current_revision ||
+                work->eligible_functions != backfill->value().total_functions)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Completed dependency backfill did not reconcile the decompilation coverage denominator"));
+        }
+
         if (state.project_revision != current_revision) {
             // A project mutation invalidates the future scan cursor. Restart from the beginning; the indexed
             // status filter skips already-current functions, while force-all intentionally redoes every page.
@@ -4847,7 +4868,8 @@ public:
             if (owner != current_owners.end() && owner->second != target.first && !file_ids.contains(owner->second))
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
-                    "Moving a generated-source member requires including its current owner file"));
+                    "Moving generated-source member '" + member.entity_id + "' from file '" + owner->second +
+                        "' requires including its current owner file"));
         }
         const auto committed = commit(events, expected);
         if (!committed)

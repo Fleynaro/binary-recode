@@ -1254,6 +1254,11 @@ TEST(ProjectRuntimeTest, DecompileAllCompletesAfterChildFailureAndRerunsOnlyInco
     const auto incomplete = session->runtime_decompilation_work_summary();
     ASSERT_TRUE(incomplete) << (incomplete ? "" : incomplete.error().message);
     EXPECT_EQ(incomplete->pending_functions, 1U);
+    const auto indexed_functions = session->runtime_dependency_backfill_progress();
+    ASSERT_TRUE(indexed_functions) << (indexed_functions ? "" : indexed_functions.error().message);
+    ASSERT_TRUE(indexed_functions->has_value());
+    EXPECT_EQ(incomplete->eligible_functions, indexed_functions->value().total_functions)
+        << "The completed backfill registry and cached project coverage must share one function denominator";
     const auto first_pass_counts = session->runtime_task_counts();
     ASSERT_TRUE(first_pass_counts) << (first_pass_counts ? "" : first_pass_counts.error().message);
     EXPECT_GT(first_pass_counts->failed, 0U);

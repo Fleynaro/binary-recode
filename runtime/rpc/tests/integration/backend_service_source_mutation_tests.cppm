@@ -3,6 +3,7 @@
 module;
 
 #include <gtest/gtest.h>
+#include <cstdlib>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -22,6 +23,7 @@ import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
+import recode.services.source_materialization;
 import recode.observability.telemetry;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
@@ -144,9 +146,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     });
     ASSERT_NE(body_parameter, renamed_map.at("entries").array().end())
         << "Every generated occurrence must retain the parameter's stable ordinal identity";
+    const auto before_restore_run_id = latest_function_source_run_id(function_id);
     const auto restored = service().handle("function/prototype/set",
                                            object({{"functionId", function_id}, {"prototype", original_prototype}}));
     EXPECT_EQ(restored.at("entityId").string(), function_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, before_restore_run_id));
 }
 
 /// Verifies `param_1` can be renamed to `lol` and then `obj` through RPC using the same stable parameter ID.
@@ -248,9 +252,11 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     });
     EXPECT_NE(final_parameter, final_map.at("entries").array().end())
         << "The final generated declaration and body mappings must keep the second rename";
+    const auto before_restore_run_id = latest_function_source_run_id(function_id);
     const auto restored = service().handle("function/prototype/set",
                                            object({{"functionId", function_id}, {"prototype", original_prototype}}));
     EXPECT_EQ(restored.at("entityId").string(), function_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, before_restore_run_id));
 }
 
 /// Verifies a selected source refresh returns after durable admission while decompilation remains on queue workers.
@@ -678,7 +684,9 @@ TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirst
     std::map<std::string, std::string> parameter_symbol_names;
     std::map<std::string, std::string> local_symbol_names{{selected_id, "ped"}};
 
+    const recode::services::source_materialization::SourceMaterializationService materialization_service;
     const recode::runtime::rpc::service::source::GeneratedFunctionArtifactBuildContext context{
+        .materialization_service = std::addressof(materialization_service),
         .data_types = data_types,
         .data_objects = data_objects,
         .variable_renames = variable_renames,
@@ -700,9 +708,6 @@ TEST(GeneratedFunctionArtifactBuilderTests, MappedLocalTypeOverrideRespectsFirst
             return std::filesystem::path{target.name + std::string{extension}};
         },
         .function_source_name = [](const auto& target) { return target.name; },
-        .preceding_branch_condition_address = [](const auto&, std::uint64_t) -> std::optional<std::string> {
-            return std::nullopt;
-        },
         .append_declaration_entries = [](auto&, const auto&, const auto&, std::string_view, std::size_t) {},
     };
     const auto artifact =
@@ -1158,6 +1163,22 @@ TEST_F(BackendServiceIntegrationTest, FunctionDeclarationCanBeDisabled) {
     EXPECT_TRUE(refreshed.at("sourceFiles").at("declarationPath").string().empty());
     EXPECT_EQ(refreshed.at("sourceFiles").at("definitionPath").string(), definition_path);
     EXPECT_TRUE(no_declaration_include(read_definition()));
+
+    // The integration fixture is shared by the remaining tests; restore a usable declaration owner so later source
+    // inventory and navigation cases do not inherit this test's intentional header-disabled state.
+    auto header_to_restore = previous_header;
+    if (header_to_restore.empty()) {
+        auto fallback_header = std::filesystem::path{definition_path};
+        fallback_header.replace_extension(".h");
+        header_to_restore = fallback_header.generic_string();
+    }
+    static_cast<void>(service().handle(
+        "source/entity/location/set",
+        object({{"entityKind", "function"}, {"entityId", function_id}, {"role", "declaration"},
+                {"relativePath", header_to_restore}})));
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    const auto restored = service().handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(restored.at("sourceFiles").at("declarationPath").string(), header_to_restore);
 }
 
 /// Verifies a function move updates both role owners and refresh republishes only at those assigned paths.
@@ -1398,7 +1419,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
                    reference.at("entityId").string() == "type.player_kind" &&
                    reference.at("isDeclaration").boolean();
         });
-    EXPECT_NE(player_kind_declaration, player_kind_references.array().end());
+    EXPECT_NE(player_kind_declaration, player_kind_references.array().end()) << player_kind_references.stringify();
     const auto type_file_count = static_cast<std::size_t>(std::ranges::count_if(
         files, [](const auto& file) { return file.at("kind").string() == "type-header"; }));
     EXPECT_LT(player_kind_type_map_count, type_file_count + 1U)
@@ -1726,7 +1747,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
 /// Verifies structure grouping moves the type declaration with pointer-first-parameter functions into one source pair.
 TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethodsIntoSharedFiles) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const std::array<std::string_view, 1> pdb_targets{"update_entity_pointer"};
+    // The generated implementation includes update_entity's declaration, so import its exact PDB ABI too before
+    // asserting that the complete generated translation unit compiles.
+    const std::array<std::string_view, 2> pdb_targets{"update_entity_pointer", "update_entity"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto function_id = function_id_for_export("update_entity_pointer");
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
@@ -1784,6 +1807,71 @@ TEST_F(BackendServiceIntegrationTest, StructureMethodGroupingMovesTypeAndMethods
     EXPECT_NE(header_text.find("// <recode-type id=\"type.integration.entity\">"), std::string::npos);
     EXPECT_NE(header_text.find("update_entity_pointer("), std::string::npos);
     EXPECT_NE(implementation_text.find("update_entity_pointer("), std::string::npos);
+
+    auto generated_root = std::filesystem::path{header_layout.at("absolutePath").string()};
+    for (const auto& unused : std::filesystem::path{header_path->string()}) {
+        static_cast<void>(unused);
+        generated_root = generated_root.parent_path();
+    }
+    const auto compile_source_path = generated_root / "verify-mixed-structure-header.cpp";
+    const auto compile_executable_path = generated_root / "verify-mixed-structure-header.exe";
+    const auto compile_object_path = generated_root / "verify-mixed-structure-header.obj";
+    {
+        std::ofstream compile_source(compile_source_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(compile_source) << "Unable to write mixed-header compiler fixture: " << compile_source_path;
+        compile_source << "#include \"" << header_path->string() << "\"\nint main() { return 0; }\n";
+        ASSERT_TRUE(compile_source.good()) << "Unable to finish mixed-header compiler fixture: " << compile_source_path;
+    }
+    const auto compiler_command = shell_path(std::filesystem::path(RECODE_RUNTIME_RPC_CXX_COMPILER)) +
+                                  " /nologo /std:c++latest /EHsc /I" + shell_path(generated_root) + " " +
+                                  shell_path(compile_source_path) + " /Fo" + shell_path(compile_object_path) +
+                                  " /Fe" + shell_path(compile_executable_path);
+    const auto compile_command = "cmd.exe /d /s /c " + shell_path(compiler_command);
+    ASSERT_EQ(std::system(compile_command.c_str()), 0)
+        << "MSVC failed to compile the materialized mixed header: " << compile_command << "\n" << header_text;
+
+    const auto implementation_object_path = generated_root / "verify-grouped-structure-implementation.obj";
+    const auto implementation_compiler_command =
+        shell_path(std::filesystem::path(RECODE_RUNTIME_RPC_CXX_COMPILER)) +
+        " /nologo /std:c++latest /EHsc /c /I" + shell_path(generated_root) + " " +
+        shell_path(std::filesystem::path{implementation_layout.at("absolutePath").string()}) +
+        " /Fo" + shell_path(implementation_object_path);
+    const auto implementation_compile_command = "cmd.exe /d /s /c " + shell_path(implementation_compiler_command);
+    ASSERT_EQ(std::system(implementation_compile_command.c_str()), 0)
+        << "MSVC failed to compile the materialized grouped implementation: " << implementation_compile_command <<
+        "\n" << implementation_text;
+
+    const auto grouped_map = source_map_when_ready(
+        service(), object({{"documentPath", implementation_layout.at("absolutePath").string()},
+                           {"functionId", function_id}}),
+        function_id);
+    const auto grouped_function_entry = std::ranges::find_if(grouped_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "function" && entry.at("entityId").string() == function_id &&
+               entry.at("editTarget").string() == "prototype";
+    });
+    ASSERT_NE(grouped_function_entry, grouped_map.at("entries").array().end()) << grouped_map.stringify();
+    const auto declaration_name = implementation_text.find("update_entity_pointer(");
+    ASSERT_NE(declaration_name, std::string::npos) << implementation_text;
+    const auto declaration_line_start = implementation_text.rfind('\n', declaration_name);
+    const auto declaration_line = static_cast<std::int64_t>(
+        std::count(implementation_text.begin(),
+                   implementation_text.begin() + static_cast<std::ptrdiff_t>(declaration_name), '\n'));
+    const auto declaration_column = static_cast<std::int64_t>(
+        declaration_name - (declaration_line_start == std::string::npos ? 0U : declaration_line_start + 1U));
+    const auto& mapped_declaration_range = grouped_function_entry->at("range");
+    EXPECT_EQ(mapped_declaration_range.at("startLine").integer(), declaration_line);
+    EXPECT_LE(mapped_declaration_range.at("startCharacter").integer(), declaration_column);
+    EXPECT_GE(mapped_declaration_range.at("endCharacter").integer(),
+              declaration_column + static_cast<std::int64_t>(std::string_view{"update_entity_pointer"}.size()));
+    const auto resolved_declaration = service().handle(
+        "source/resolveSymbol",
+        object({{"documentPath", implementation_layout.at("absolutePath").string()},
+                {"functionId", function_id},
+                {"line", declaration_line},
+                {"character", declaration_column}}));
+    ASSERT_FALSE(resolved_declaration.is_null()) << grouped_function_entry->stringify();
+    EXPECT_EQ(resolved_declaration.at("entityType").string(), "function");
+    EXPECT_EQ(resolved_declaration.at("entityId").string(), function_id);
 }
 } // namespace
 } // namespace recode::runtime::rpc::tests

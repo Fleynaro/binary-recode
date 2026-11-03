@@ -145,13 +145,30 @@ export namespace recode::runtime::rpc::service::source {
 
 using recode::runtime::rpc::JsonValue;
 
+/// Captures one direct callee property that can affect generated caller text or its include graph.
+struct GeneratedFunctionCalleeDependency final {
+    /// Stable project identity of the resolved callee.
+    std::string function_id;
+    /// Canonical function name used by source-call rewriting.
+    std::string name;
+    /// Canonical namespace used by source-call qualification.
+    std::string namespace_name;
+    /// Stable source-facing name used to recognize native call spellings.
+    std::string source_name;
+    /// Current root-relative generated header path; empty when this callee has no managed header assignment.
+    std::string header_path;
+
+    friend auto operator<=>(const GeneratedFunctionCalleeDependency&, const GeneratedFunctionCalleeDependency&) =
+        default;
+};
+
 /// Stores one immutable generated C artifact and its source/navigation mappings.
 /// It owns serialized DTO snapshots so tree, map, and symbol-resolution calls observe the same publication.
 struct GeneratedFunctionArtifact final {
     /// Current durable presentation schema; version changes force stale generated text to rebuild from native inputs.
-    // Version 6 resolves each address-backed global include from its current generated-file owner. Native
-    // decompilation provenance remains reusable while source/navigation presentation is refreshed incrementally.
-    static constexpr std::int64_t presentation_schema_version{6};
+    // Version 7 stores function declaration maps produced by SourceMaterializationService. Version 9 records direct
+    // callee source dependencies so caller text is rebuilt when callees are discovered, renamed, namespaced, or moved.
+    static constexpr std::int64_t presentation_schema_version{9};
 
     /// Complete generated C source for this function.
     std::string source;
@@ -177,6 +194,8 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array high_pcode_source_nodes;
     /// The globals associated with this generated function artifact.
     std::vector<GeneratedGlobalSymbol> globals;
+    /// Direct callee identity, spelling, namespace, and header-path inputs used to build this presentation.
+    std::vector<GeneratedFunctionCalleeDependency> callee_dependencies;
     /// The entries associated with this generated function artifact.
     JsonValue::Array entries;
     /// The instruction mappings associated with this generated function artifact.
@@ -194,6 +213,13 @@ struct GeneratedFunctionArtifact final {
                                                                {"typeId", global.type_id}, {"space", global.space},
                                                                {"address", std::to_string(global.address)},
                                                                {"size", static_cast<std::int64_t>(global.size)}});
+        JsonValue::Array serialized_callee_dependencies;
+        serialized_callee_dependencies.reserve(callee_dependencies.size());
+        for (const auto& callee : callee_dependencies)
+            serialized_callee_dependencies.emplace_back(JsonValue::Object{
+                {"functionId", callee.function_id}, {"name", callee.name},
+                {"namespaceName", callee.namespace_name}, {"sourceName", callee.source_name},
+                {"headerPath", callee.header_path}});
         JsonValue::Object serialized_locals;
         for (const auto& [identity, variable] : local_symbol_bindings)
             serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
@@ -203,7 +229,8 @@ struct GeneratedFunctionArtifact final {
             {"highPcodeLocalVariables", high_pcode_local_variables}, {"localSymbolBindings", std::move(serialized_locals)},
             {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
             {"highControlFlowEdges", high_control_flow_edges}, {"highPcodeSourceNodes", high_pcode_source_nodes},
-            {"globals", std::move(serialized_globals)}, {"entries", entries},
+            {"globals", std::move(serialized_globals)},
+            {"calleeDependencies", std::move(serialized_callee_dependencies)}, {"entries", entries},
             {"instructionMappings", instruction_mappings}, {"instructionCoverageMappings", instruction_coverage_mappings}};
     }
 
@@ -244,6 +271,20 @@ struct GeneratedFunctionArtifact final {
                 generated_function_artifact_detail::parse_u64(global_value.at("address"), "global address"),
                 generated_function_artifact_detail::parse_u32(global_value.at("size"), "global size"),
                 std::move(namespace_name)});
+        }
+        if (const auto* dependencies = value.find("calleeDependencies"); dependencies != nullptr) {
+            if (!dependencies->is_array())
+                throw std::runtime_error("Generated artifact callee dependencies must be an array");
+            artifact.callee_dependencies.reserve(dependencies->array().size());
+            for (const auto& dependency : dependencies->array()) {
+                if (!dependency.is_object())
+                    throw std::runtime_error("Generated artifact callee dependency must be an object");
+                artifact.callee_dependencies.push_back({dependency.at("functionId").string(),
+                                                        dependency.at("name").string(),
+                                                        dependency.at("namespaceName").string(),
+                                                        dependency.at("sourceName").string(),
+                                                        dependency.at("headerPath").string()});
+            }
         }
         artifact.entries = value.at("entries").array();
         artifact.instruction_mappings = value.at("instructionMappings").array();

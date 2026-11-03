@@ -1,7 +1,26 @@
 # Generated Source Support
 
-This package contains values and collaborators shared by generated-source
-production and source-map consumers. `GeneratedSourceRepository` owns the
+This package contains runtime-owned generated-source orchestration and RPC
+adapters. Pure identifier, type, declaration, include-planning, and typed
+source-range algorithms live in
+[services/source_materialization](../../../../services/source_materialization/README.md).
+The `BackendService` composition root constructs one `ISourceMaterializationService`
+implementation and injects the contract into `BackendSourceRpcService` and
+source-map adaptation. Runtime source RPC modules do not import or instantiate
+the concrete renderer or its private `SourceMapBuilder` implementation.
+`BackendSourceRpcService` captures bounded query results and delegates selected
+type-header rendering, mixed type/global/function header composition, and
+grouped function implementation composition to that service. Function markup mapping, operation-to-instruction range choice, branch-predicate widening, debugger coverage, and batched local/parameter token mapping also run in the service; runtime resolves candidates and serializes typed results to the established JSON shape, then adds global/call symbols. This package owns function-artifact construction, project and task orchestration, persistence,
+and RPC wire adaptation. Function prototype, signature-type, parameter-name,
+and comment ranges are built by the service from a bounded batch of signature
+types; runtime only converts those typed entries to the established JSON shape.
+Fallback `extern` declarations for untyped address-backed globals also come
+from the service; runtime supplies the symbol and merges its include list.
+Local declaration lookup, local type-token range discovery, balanced array
+declarator handling, local type replacement, identifier rewriting, namespace
+call qualification, and MSVC scoped-name cleanup are also service-owned;
+runtime keeps only per-function context resolution and JSON entry adaptation.
+`GeneratedSourceRepository` owns the
 process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and explicit generated-root cleanup. Normal project close releases
@@ -15,8 +34,17 @@ durable sidecar before consulting the process-local cache. A cached handle is
 therefore only a presentation optimization and cannot bypass a newer task
 generation published by another backend process. Process-local source/type
 overlays remain scoped to their owning backend session.
-`GeneratedSourceTextBuilder` owns type, global, and
-function-header rendering. Generated identifiers preserve safe names and
+`GeneratedSourceTextBuilder` is now a compatibility re-export of the service
+renderer. Selected-type, mixed-header, and grouped implementation publishers
+construct bounded domain inputs and call `SourceMaterializationService`. The
+service also owns the pure source-line transform used to map a standalone
+function artifact into a grouped file after includes and namespace wrappers are
+removed. Runtime retains physical-file line alignment and RPC map adaptation;
+for ordinary files it anchors the offset to the emitted declaration while
+streaming the generated file, and for grouped files it uses the member marker.
+Local-variable/global/call symbol mapping and High-Pcode presentation DTO assembly plus broader tree,
+function-artifact, and publication orchestration remain in runtime. Generated
+identifiers preserve safe names and
 encode invalid or keyword names injectively. Imported type and global-variable
 declarations preserve their source names and sanitized namespace paths; stable
 IDs remain in source markers and source-map entries instead of being appended
@@ -64,10 +92,12 @@ reuse saved native builder input without rerunning the decompiler. If a queued
 task fails to publish either output, the queue retries it and does not report it
 as completed. Background recovery keeps up to the configured lane concurrency
 in flight instead of waiting for each function before queuing the next.
-`SourceMappingService` owns source-map DTO assembly, `SourceResolutionService`
-owns editor cursor and instruction-address resolution, and
-`GeneratedSourceTreeService` owns staged generated-file publication and stale-
-path reconciliation. Workspace-open tree requests publish shared headers and
+`SourceMappingService` owns source-map DTO assembly and delegates type-header
+cursor range selection to `SourceMaterializationService` over its typed map
+entries. `SourceResolutionService` owns path validation, function/global
+resolution, and instruction-address resolution, while adapting the selected
+type entry to its existing RPC shape. `GeneratedSourceTreeService`
+owns staged generated-file publication and stale-path reconciliation. Workspace-open tree requests publish shared headers and
 bounded inventory only; they do not schedule function decompilation. The
 explicit coordinator admits missing or stale internal functions in bounded
 pages, and each function task publishes its `.cpp` and `.h` files before
@@ -158,7 +188,8 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
 
 ## Navigation
 
-- [`type_rendering.cppm`](type_rendering.cppm) maps canonical type kinds to
+- [`type_rendering.cppm`](type_rendering.cppm) re-exports the implementation in
+  [`services/source_materialization/src/type_rendering.cppm`](../../../../services/source_materialization/src/type_rendering.cppm), which maps canonical type kinds to
   frontend spellings and renders pointer/array names and C++ declarators through
   a caller-provided type lookup. Generated declarations keep imported type,
   namespace, and global-variable spellings when they are valid C++ identifiers;
@@ -179,7 +210,8 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   and invalidation remove only the repository's reference while active readers
   keep both bytes and accounting alive. The composing RPC service serializes
   repository access under its request/state locks.
-- [`text_builder.cppm`](text_builder.cppm) owns deterministic type-header and
+- [`text_builder.cppm`](text_builder.cppm) re-exports the implementation in
+  [`services/source_materialization/src/text_builder.cppm`](../../../../services/source_materialization/src/text_builder.cppm), which owns deterministic type-header and
   global-header C++ text generation. Its context borrows canonical type-file
   bindings and type-resolution/rendering callbacks for one synchronous call;
   the builder owns no project, cache, or filesystem state.
@@ -193,6 +225,14 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   tokens receive the same source-map ID as their P-Code uses so F2 and context
   actions work on the declaration line as well; every local array extent is a
   type-edit range, and retyping replaces the complete prior array declarator.
+  The builder supplies local declaration candidates, emitted parameter/local
+  type spellings, markup nodes, and effective varnode types to the materialization
+  service. The service follows markup parents and resolves exact field-token
+  ranges through typed varnodes, then runtime adapts typed ranges into the
+  existing RPC artifact schema. High-Pcode SSA labels, reverse use lists,
+  operation categories, and display expressions are projected by the
+  materialization service into compact typed ranges; this builder still resolves
+  symbol/type/register metadata and serializes the High-Pcode RPC DTOs.
 - [`mutations.cppm`](mutations.cppm) owns source edit validation and applies
   type, bit-field, enum, comment, rename, and refresh operations. Canonical
   updates commit through `ProjectFacade`; short-lived callbacks preserve model
@@ -200,7 +240,10 @@ The project-wide dependency backfill indexes internal functions in bounded keyse
   ordering under the backend request lock.
 - [`mapping.cppm`](mapping.cppm) assembles source-map DTOs for generated global,
   type, and function documents. It receives canonical query spans and narrow
-  callbacks for type/function rendering and cached global entries.
+  callbacks for type/function rendering and cached global entries. Type-file
+  ranges are built from the exact current generated header bytes on disk under a
+  16 MiB read cap, so editor cursor coordinates do not silently use a regenerated
+  preview with different line layout or declaration text.
 - [`resolution.cppm`](resolution.cppm) owns cursor-to-symbol and static
   instruction-to-generated-source resolution. It borrows project/function
   snapshots and uses callbacks for source maps, type rendering, and decompiler

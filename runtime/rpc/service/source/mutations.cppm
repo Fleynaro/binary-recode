@@ -28,6 +28,12 @@ using recode::runtime::rpc::protocol::required_string;
 struct SourceMutationContext final {
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Function identity whose indexed paths were copied before a source mutation was committed.
+    std::string source_owner_function_id;
+    /// Copied indexed implementation path; a missing value uses the stable default layout.
+    std::optional<std::string> source_owner_definition_path;
+    /// Copied indexed declaration path; a missing value uses the stable default layout.
+    std::optional<std::string> source_owner_declaration_path;
     /// Text representing the project ID in this source mutation context.
     std::string project_id;
     /// Projected function records owned or indexed by this value.
@@ -1025,14 +1031,14 @@ private:
         const SourceMutationContext& context, const core::FunctionSnapshot& function,
         core::GeneratedSourceEntityRole role) {
         const auto extension = role == core::GeneratedSourceEntityRole::declaration ? ".h" : ".cpp";
-        const auto query = context.facade ? context.facade->query() : nullptr;
-        if (query) {
-            const auto owner = query->generated_source_file_for_member(
-                core::GeneratedSourceEntityKind::function, function.key.entity.value(), role);
-            if (!owner)
-                throw RpcError{-32001, "Unable to resolve function source ownership after mutation: " +
-                                           owner.error().message};
-            if (owner->has_value()) return std::filesystem::path{owner->value().relative_path};
+        // The owner paths are copied before the command so no SQLite read transaction stays open across the write.
+        // This avoids both the post-commit projection revision race and shared-cache write blocking in SQLite RAM mode.
+        if (context.source_owner_function_id == function.key.entity.value()) {
+            const auto& indexed_path = role == core::GeneratedSourceEntityRole::declaration
+                                           ? context.source_owner_declaration_path
+                                           : context.source_owner_definition_path;
+            if (indexed_path)
+                return std::filesystem::path{*indexed_path};
         }
         return GeneratedSourceRepository::function_source_relative_path(function, extension,
                                                                          context.functions.size());
