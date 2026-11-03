@@ -16,6 +16,10 @@ namespace core = recode::core;
 struct GeneratedSourceTextContext final {
     /// Generated files that contain projected data type declarations.
     std::vector<core::DataTypeFileBinding> data_type_files;
+    /// Pointer width of the target architecture, used when imported pointer descriptors omit their size.
+    std::uint32_t target_pointer_size{};
+    /// Native target compiler wchar_t width, used when imported built-in descriptors report a different size.
+    std::uint32_t target_wchar_size{};
     /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
     std::unordered_map<std::string, std::string> type_file_paths_by_id;
     /// Cross-header dependencies omitted to break include cycles, keyed by owning header then dependency header.
@@ -644,11 +648,12 @@ public:
                     };
                     const auto member_declaration = [&](const core::DataTypeField* field) {
                         std::set<std::string> active;
-                        const auto* field_type = context.find_type(field->type_id);
                         const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
                         if (field->length == 0U)
                             layout_assertions_valid = false;
-                        if (field_type && field->length != 0U && field_type->size > field->length)
+                        const auto natural_size = TypeRendering::source_object_size(
+                            field->type_id, context.find_type, context.target_pointer_size, context.target_wchar_size);
+                        if (natural_size && field->length != 0U && *natural_size > field->length)
                             layout_assertions_valid = false;
                         const auto& field_name = emitted_field_name(field);
                         if (invalid_type) {
@@ -664,20 +669,21 @@ public:
                     };
                     const auto emit_member_storage = [&](const core::DataTypeField* field, std::string_view indent) {
                         const auto declaration = member_declaration(field);
-                        const auto* field_type = context.find_type(field->type_id);
                         std::set<std::string> active;
                         const bool invalid_type = invalid_by_value_type(invalid_by_value_type, field->type_id, active);
+                        const auto natural_size = TypeRendering::source_object_size(
+                            field->type_id, context.find_type, context.target_pointer_size, context.target_wchar_size);
                         // Keep an explicit byte overlay only when the recovered field extent differs from the
                         // declared member type size. For ordinary fields the union is redundant and obscures
                         // the recovered source without changing layout.
                         const bool needs_storage_overlay =
                             !invalid_type && field->length != 0U &&
-                            (!field_type || field_type->size != field->length);
+                            (!natural_size || *natural_size != field->length);
                         if (needs_storage_overlay) {
                             result += std::string{indent} + "union {\n" + std::string{indent} + "    " + declaration +
                                       ";\n" + std::string{indent} + "    std::uint8_t " + next_padding_name() + "[" +
                                       std::to_string(field->length) + "];\n" + std::string{indent} + "};\n";
-                            if (field_type && field_type->size > field->length)
+                            if (natural_size && *natural_size > field->length)
                                 layout_assertions_valid = false;
                         } else {
                             result += std::string{indent} + declaration + "; // offset " +

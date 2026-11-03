@@ -130,6 +130,108 @@ TEST(SourceMaterializationService, RendersOneTypeFileWithStableMapsDigestAndIncl
     EXPECT_EQ(field->referenced_type_id, "type.i32");
 }
 
+TEST(SourceMaterializationService, UsesTargetPointerSizeForImportedPointerAndArrayFields) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.target_pointer_size = 8U;
+
+    core::DataTypeDescriptor byte;
+    byte.id = "type.int1";
+    byte.name = "int1";
+    byte.kind = core::DataTypeKind::signed_integer;
+    byte.size = 1U;
+    byte.alignment = 1U;
+    byte.file_id = "types.primitives";
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.int1.pointer";
+    pointer.name = "Int1Pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = byte.id;
+
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "type.int1.pointer.array7";
+    pointer_array.name = "Int1PointerArray7";
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = pointer.id;
+    pointer_array.element_count = 7U;
+
+    auto player = std::ranges::find(input.types, "type.player", &core::DataTypeDescriptor::id);
+    ASSERT_NE(player, input.types.end());
+    player->size = 72U;
+    player->alignment = 8U;
+    player->fields.push_back(core::DataTypeField{.id = "field.player.name",
+                                                  .name = "name",
+                                                  .type_id = pointer.id,
+                                                  .offset = 8U,
+                                                  .length = 8U,
+                                                  .ordinal = 1U});
+    player->fields.push_back(core::DataTypeField{.id = "field.player.wday_abbr",
+                                                  .name = "wday_abbr",
+                                                  .type_id = pointer_array.id,
+                                                  .offset = 16U,
+                                                  .length = 56U,
+                                                  .ordinal = 2U});
+    input.types.push_back(byte);
+    input.types.push_back(pointer);
+    input.types.push_back(pointer_array);
+    input.type_files.front().type_ids.push_back(byte.id);
+
+    const auto output = renderer.materialize(input, {});
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& header = output->files.front().content;
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int1 *name; // offset 8"), std::string::npos) << header;
+    EXPECT_NE(header.find("int1 *wday_abbr[7]; // offset 16"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(Player) == 72"), std::string::npos) << header;
+}
+
+TEST(SourceMaterializationService, UsesTargetWcharSizeForImportedWcharArrayFields) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_type_file_input();
+    input.target_wchar_size = 2U;
+
+    core::DataTypeDescriptor wchar_type;
+    wchar_type.id = "ghidra.type.wchar";
+    wchar_type.name = "wchar_t";
+    wchar_type.kind = core::DataTypeKind::unknown;
+    wchar_type.size = 1U;
+    wchar_type.alignment = 1U;
+    wchar_type.source_archive = "ghidra.gzf";
+    wchar_type.file_id = "types.primitives";
+
+    core::DataTypeDescriptor wchar_array;
+    wchar_array.id = "ghidra.type.wchar.array.64";
+    wchar_array.name = "wchar_t_array_64";
+    wchar_array.kind = core::DataTypeKind::array;
+    wchar_array.element_type = wchar_type.id;
+    wchar_array.element_count = 64U;
+    wchar_array.source_archive = "ghidra.gzf";
+
+    auto player = std::ranges::find(input.types, "type.player", &core::DataTypeDescriptor::id);
+    ASSERT_NE(player, input.types.end());
+    player->size = 128U;
+    player->alignment = 2U;
+    player->fields = {core::DataTypeField{.id = "field.player.wide-name",
+                                         .name = "wide_name",
+                                         .type_id = wchar_array.id,
+                                         .offset = 0U,
+                                         .length = 128U,
+                                         .ordinal = 0U}};
+    input.types.push_back(wchar_type);
+    input.types.push_back(wchar_array);
+    input.type_files.front().type_ids.push_back(wchar_type.id);
+
+    const auto output = renderer.materialize(input, {});
+    ASSERT_TRUE(output.has_value());
+    ASSERT_EQ(output->files.size(), 1U);
+    const auto& header = output->files.front().content;
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t wide_name[64]; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(Player) == 128"), std::string::npos) << header;
+}
+
 TEST(SourceMaterializationService, ExposesTypedDeclarationAndCompositionMapsThroughTheContract) {
     const service::SourceMaterializationService renderer;
     const auto input = make_type_file_input();

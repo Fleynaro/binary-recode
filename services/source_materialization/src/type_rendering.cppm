@@ -831,6 +831,75 @@ public:
         return declare(declare, id, std::move(declarator));
     }
 
+    /// Resolves the natural byte size of the emitted C++ object represented by one type descriptor.
+    ///
+    /// Imported pointer and array wrappers sometimes have no declared size even though the target architecture and
+    /// element graph determine their C++ extent. Using this result avoids an unnecessary byte overlay while retaining
+    /// the recovered field extent as the authority when the two sizes differ.
+    /// @param id Stable type identity to resolve.
+    /// @param resolver Borrowed lookup for canonical descriptors.
+    /// @param target_pointer_size Target pointer width, or zero when it is unknown.
+    /// @param target_wchar_size Target compiler wchar_t width, or zero when it is unknown.
+    /// @return Natural target-side C++ object size when it can be determined safely.
+    template <typename Resolver>
+    [[nodiscard]] static std::optional<std::uint32_t> source_object_size(std::string_view id,
+                                                                         const Resolver& resolver,
+                                                                         std::uint32_t target_pointer_size,
+                                                                         std::uint32_t target_wchar_size) {
+        std::set<std::string> active;
+        const auto object_size = [&](const auto& self, std::string_view current_id)
+            -> std::optional<std::uint32_t> {
+            const auto* type = resolver(current_id);
+            if (type == nullptr || !active.emplace(type->id).second)
+                return std::nullopt;
+
+            std::optional<std::uint32_t> result;
+            // GZF may record wchar_t as one byte even when ReCode emits the compiler's native wchar_t keyword.
+            // Use the project's compiler ABI for that declaration; an unknown compiler keeps the archive size.
+            if (type->name == "wchar_t" && target_wchar_size != 0U)
+                result = target_wchar_size;
+            else {
+                switch (type->kind) {
+                    case core::DataTypeKind::pointer:
+                        if (target_pointer_size != 0U)
+                            result = target_pointer_size;
+                        else if (type->size != 0U)
+                            result = type->size;
+                        break;
+                    case core::DataTypeKind::array:
+                        if (type->element_count != 0U) {
+                            if (const auto element_size = self(self, type->element_type);
+                                element_size &&
+                                *element_size <= std::numeric_limits<std::uint32_t>::max() / type->element_count)
+                                result = *element_size * type->element_count;
+                        }
+                        if (!result && type->size != 0U)
+                            result = type->size;
+                        break;
+                    case core::DataTypeKind::typedef_type:
+                        result = self(self, type->element_type);
+                        if (!result && type->size != 0U)
+                            result = type->size;
+                        break;
+                    case core::DataTypeKind::function_definition:
+                        if (type->source_archive && *type->source_archive == "ghidra.gzf" &&
+                            target_pointer_size != 0U)
+                            result = target_pointer_size; // GZF function definitions are emitted as function pointers.
+                        else if (type->size != 0U)
+                            result = type->size;
+                        break;
+                    default:
+                        if (type->size != 0U)
+                            result = type->size;
+                        break;
+                }
+            }
+            active.erase(type->id);
+            return result;
+        };
+        return object_size(object_size, id);
+    }
+
     /// Resolves an ID to the complete display spelling and preserves pointer/array kinds for precedence.
     /// @param id Stable type identity to resolve.
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.

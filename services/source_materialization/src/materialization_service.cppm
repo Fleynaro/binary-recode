@@ -672,6 +672,8 @@ public:
         std::map<std::string, std::string, std::less<>> spelling_cache;
         const GeneratedSourceTextContext render_context{
             .data_type_files = type_files,
+            .target_pointer_size = input.target_pointer_size,
+            .target_wchar_size = input.target_wchar_size,
             .type_file_paths_by_id = type_file_paths,
             .omitted_type_file_dependencies = dependency_plan.omitted_dependencies,
             .find_type = find_type,

@@ -335,6 +335,12 @@ struct SourceMaterializationInput final {
     std::string project_id;
     /// Captured project revision; per-entity and dependency epochs remain authoritative for cache validity.
     std::uint64_t project_revision{};
+    /// Pointer width of the target architecture, used to infer natural C++ pointer and pointer-array sizes.
+    /// Zero leaves pointer widths unknown and preserves conservative byte overlays.
+    std::uint32_t target_pointer_size{};
+    /// Target compiler's native wchar_t width, used for imported built-in spelling mismatches.
+    /// Zero leaves wchar_t width unknown and preserves conservative byte overlays.
+    std::uint32_t target_wchar_size{};
     /// Monotonic output generation assigned by the publisher for this physical file.
     std::uint64_t file_generation{};
     /// File layout and membership selected for this composition.

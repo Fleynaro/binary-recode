@@ -506,6 +506,9 @@ public:
     }
 
 private:
+    /// Bumped whenever source type layout rendering changes in a way that requires existing headers to be rewritten.
+    static constexpr std::int64_t current_type_header_renderer_version{3};
+
     /// Hashes the type model and lightweight metadata for every generated header without reading file contents.
     /// @param generated_root Root directory containing the generated type headers.
     /// @param project_id Stable project identity for which the header set is being checked.
@@ -677,13 +680,14 @@ private:
         return result;
     }
 
-    /// Reuses a durable header inventory only when the canonical source revision and every generated file still match.
+    /// Reuses a durable header inventory only when the renderer version, source revision, and files still match.
     /// @param project_root Absolute root of the project being opened.
     /// @param project_id Stable identity of the project owning the generated sources.
     /// @param source_version Canonical/source-overlay revision represented by the headers.
     /// @return Persisted model fingerprint when the file inventory is complete and unchanged.
     [[nodiscard]] static std::optional<std::uint64_t> reusable_type_header_fingerprint(
-        const std::filesystem::path& project_root, std::string_view project_id, std::uint64_t source_version) {
+        const std::filesystem::path& project_root, std::string_view project_id, std::uint64_t source_version,
+        std::uint32_t target_pointer_size, std::uint32_t target_wchar_size) {
         const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
         std::error_code error;
         const auto marker_size = std::filesystem::file_size(marker_path, error);
@@ -701,15 +705,24 @@ private:
             const auto* stored_project = marker.find("projectId");
             const auto* stored_root = marker.find("projectRoot");
             const auto* stored_source_version = marker.find("sourceVersion");
+            const auto* stored_renderer_version = marker.find("rendererVersion");
+            const auto* stored_pointer_size = marker.find("targetPointerSize");
+            const auto* stored_wchar_size = marker.find("targetWcharSize");
             const auto* stored_type_fingerprint = marker.find("typeHeaderFingerprint");
             const auto* stored_inventory_fingerprint = marker.find("inventoryFingerprint");
             const auto* stored_file_count = marker.find("fileCount");
-            if (schema == nullptr || !schema->is_integer() || schema->integer() != 1 ||
+            if (schema == nullptr || !schema->is_integer() || schema->integer() != 3 ||
                 stored_project == nullptr || !stored_project->is_string() || stored_project->string() != project_id ||
                 stored_root == nullptr || !stored_root->is_string() ||
                 stored_root->string() != project_root.generic_string() ||
                 stored_source_version == nullptr || !stored_source_version->is_string() ||
                 stored_source_version->string() != std::to_string(source_version) ||
+                stored_renderer_version == nullptr || !stored_renderer_version->is_integer() ||
+                stored_renderer_version->integer() != current_type_header_renderer_version ||
+                stored_pointer_size == nullptr || !stored_pointer_size->is_integer() ||
+                stored_pointer_size->integer() != target_pointer_size ||
+                stored_wchar_size == nullptr || !stored_wchar_size->is_integer() ||
+                stored_wchar_size->integer() != target_wchar_size ||
                 stored_type_fingerprint == nullptr || !stored_type_fingerprint->is_string() ||
                 stored_inventory_fingerprint == nullptr || !stored_inventory_fingerprint->is_string() ||
                 stored_file_count == nullptr || !stored_file_count->is_integer() || stored_file_count->integer() < 1)
@@ -743,12 +756,16 @@ private:
     /// @return Success when the small private manifest was written, false when the optional cache could not be stored.
     [[nodiscard]] static bool persist_type_header_manifest(
         const std::filesystem::path& project_root, std::string_view project_id, std::uint64_t source_version,
-        std::uint64_t type_header_fingerprint, const TypeHeaderInventorySignature& inventory) {
+        std::uint64_t type_header_fingerprint, const TypeHeaderInventorySignature& inventory,
+        std::uint32_t target_pointer_size, std::uint32_t target_wchar_size) {
         const auto marker_path = project_root / ".recode" / "runtime" / "generated-type-headers.json";
-        const auto marker = object({{"schemaVersion", std::int64_t{1}},
+        const auto marker = object({{"schemaVersion", std::int64_t{3}},
                                     {"projectId", std::string{project_id}},
                                     {"projectRoot", project_root.generic_string()},
                                     {"sourceVersion", std::to_string(source_version)},
+                                    {"rendererVersion", current_type_header_renderer_version},
+                                    {"targetPointerSize", static_cast<std::int64_t>(target_pointer_size)},
+                                    {"targetWcharSize", static_cast<std::int64_t>(target_wchar_size)},
                                     {"typeHeaderFingerprint", std::to_string(type_header_fingerprint)},
                                     {"inventoryFingerprint", std::to_string(inventory.fingerprint)},
                                     {"fileCount", static_cast<std::int64_t>(inventory.file_count)}});
@@ -2020,7 +2037,8 @@ public:
             if (owns_state_lock)
                 state_lock.unlock();
             const auto reusable_type_headers = reusable_type_header_fingerprint(
-                std::filesystem::path{project_root}, project_id, source_revision);
+                std::filesystem::path{project_root}, project_id, source_revision, target_pointer_size(),
+                target_wchar_size());
             const auto reusable_global_count = reusable_global_header_manifest(
                 std::filesystem::path{project_root}, project_id, source_revision);
             if (reusable_type_headers && reusable_global_count) {
@@ -2054,50 +2072,10 @@ public:
                                                           !selective_global_repair);
             const auto root = std::filesystem::path{project_root} / "recode";
 
-            // A previous process may have completed header publication but exited before persisting its marker.
-            // Verify the current revision's complete immutable tree and adopt it instead of rendering tens of
-            // thousands of files again.
-            const auto existing_tree_fingerprint = selective_global_repair
-                                                       ? reusable_type_headers
-                                                       : type_header_tree_fingerprint(
-                                                             root, project_id, source_revision,
-                                                             metadata->data_type_files, metadata->data_types);
-            const auto existing_inventory = existing_tree_fingerprint && !selective_global_repair
-                                                ? generated_type_header_inventory_signature(root)
-                                                : std::nullopt;
-            if (existing_tree_fingerprint && reusable_global_count && existing_inventory) {
-                if (owns_state_lock) {
-                    state_lock.lock();
-                    if (context_.project_state.descriptor.id != project_id ||
-                        context_.project_state.descriptor.rootPath != project_root || source_version() != source_revision) {
-                        const auto diagnostic = core::Error::make(
-                            core::DiagnosticCode::conflict,
-                            "The active project changed while its generated-header inventory was being adopted");
-                        span.fail(diagnostic, "project_changed_during_existing_header_adoption");
-                        return std::unexpected(diagnostic);
-                    }
-                }
-                {
-                    std::scoped_lock publication_lock{context_.source_publication_mutex};
-                    const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
-                    context_.source_state.type_header_fingerprint = *existing_tree_fingerprint;
-                }
-                const bool persisted = persist_type_header_manifest(
-                    std::filesystem::path{project_root}, project_id, source_revision, *existing_tree_fingerprint,
-                    *existing_inventory);
-                span.attribute("recode.source.headers.reused_existing", true);
-                span.attribute("recode.source.headers.manifest_persisted", persisted);
-                span.attribute("recode.source.headers.existing_file_count",
-                               static_cast<std::int64_t>(existing_inventory->file_count));
-                span.attribute("recode.source.headers.type_header_fingerprint",
-                               static_cast<std::int64_t>(*existing_tree_fingerprint & 0x7fffffffffffffffULL));
-                if (!persisted)
-                    telemetry::log(telemetry::Severity::warning, "source",
-                                   "Generated project-header inventory cache could not be persisted",
-                                   std::array{telemetry::Field{"recode.project.id", project_id}});
-                span.result("reused_complete_existing_headers");
-                return {};
-            }
+            // Reuse only a manifest produced by this renderer version and target ABI. If a previous process completed
+            // file writes but did not persist that manifest, regenerate once because the existing bytes' layout policy
+            // cannot be verified without reading every large generated header.
+            const auto existing_tree_fingerprint = reusable_type_headers;
 
             // The type tree can remain current while `default.h` is absent, stale, or was generated by an older
             // publisher that skipped imported data symbols. Repair only the global file in that case; do not touch
@@ -2154,7 +2132,7 @@ public:
                 const auto repaired_inventory = generated_type_header_inventory_signature(root);
                 const bool type_manifest_persisted = repaired_inventory && persist_type_header_manifest(
                     std::filesystem::path{project_root}, project_id, source_revision, *existing_tree_fingerprint,
-                    *repaired_inventory);
+                    *repaired_inventory, target_pointer_size(), target_wchar_size());
                 publication_lock.unlock();
                 if (owns_state_lock) {
                     state_lock.lock();
@@ -2346,7 +2324,7 @@ public:
                 context_.source_state.type_header_fingerprint = header_fingerprint;
                 const bool persisted = persist_type_header_manifest(
                     std::filesystem::path{project_root}, project_id, source_revision, *header_fingerprint,
-                    *header_inventory);
+                    *header_inventory, target_pointer_size(), target_wchar_size());
                 span.attribute("recode.source.headers.manifest_persisted", persisted);
                 if (!persisted)
                     telemetry::log(telemetry::Severity::warning, "source",
@@ -5346,6 +5324,34 @@ public:
                                                        static_cast<std::int64_t>(failures)}});
         });
     }
+    /// Resolves the target pointer width from the Ghidra language/architecture identifier retained by the project.
+    /// Unknown architecture spellings stay unknown so the renderer keeps its conservative storage overlay.
+    [[nodiscard]] std::uint32_t target_pointer_size() const noexcept {
+        const auto& architecture = context_.project_state.descriptor.architecture;
+        if (architecture.find("64") != std::string::npos)
+            return 8U;
+        if (architecture.find("32") != std::string::npos)
+            return 4U;
+        if (architecture.find("16") != std::string::npos)
+            return 2U;
+        if (architecture.find("x86") != std::string::npos)
+            return 4U;
+        return 0U;
+    }
+
+    /// Resolves the native wchar_t width from the target compiler family, not the host C++ compiler.
+    /// Windows ABIs use a two-byte wchar_t; unknown compiler metadata keeps imported size mismatches conservative.
+    [[nodiscard]] std::uint32_t target_wchar_size() const {
+        std::string compiler = context_.project_state.descriptor.compiler;
+        for (auto& character : compiler)
+            if (character >= 'A' && character <= 'Z')
+                character = static_cast<char>(character - 'A' + 'a');
+        if (compiler.find("windows") != std::string::npos || compiler.find("msvc") != std::string::npos ||
+            compiler.find("mingw") != std::string::npos)
+            return 2U;
+        return 0U;
+    }
+
     /// Builds synchronous type lookups for generated-source rendering from one canonical query view.
     /// @param project_query Optional caller query shared by nested rendering lookups.
     /// @param metadata Optional descriptor snapshot already loaded for one source-generation revision.
@@ -5390,6 +5396,8 @@ public:
                                   : std::unordered_map<std::string, std::string>{};
         return source::GeneratedSourceTextContext{
             .data_type_files = std::move(data_type_files),
+            .target_pointer_size = target_pointer_size(),
+            .target_wchar_size = target_wchar_size(),
             .type_file_paths_by_id = std::move(type_file_paths_by_id),
             .find_type = find_type,
             .source_type_spelling = [find_type](std::string_view id) {
@@ -5682,6 +5690,8 @@ public:
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
         input.project_revision = source_version();
+        input.target_pointer_size = target_pointer_size();
+        input.target_wchar_size = target_wchar_size();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
         input.file = file_layout != nullptr ? *file_layout : core::GeneratedSourceFile{};
         if (input.file.id.empty())
@@ -6099,6 +6109,8 @@ public:
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
         input.project_revision = source_version();
+        input.target_pointer_size = target_pointer_size();
+        input.target_wchar_size = target_wchar_size();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
         input.overlay_revision = input.project_revision;
         input.file = effective_file;
@@ -6252,6 +6264,8 @@ public:
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
         input.project_revision = source_version();
+        input.target_pointer_size = target_pointer_size();
+        input.target_wchar_size = target_wchar_size();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
         input.file = file;
         input.overlay_revision = input.project_revision;
@@ -8764,6 +8778,8 @@ public:
         core::SourceMaterializationInput input;
         input.project_id = context_.project_state.descriptor.id;
         input.project_revision = source_version();
+        input.target_pointer_size = target_pointer_size();
+        input.target_wchar_size = target_wchar_size();
         input.file_generation = std::max<std::uint64_t>(1U, input.project_revision);
         input.overlay_revision = input.project_revision;
         input.file = file;

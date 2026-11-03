@@ -217,6 +217,88 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLayoutShowsTypesDeclaredInTheMate
     EXPECT_TRUE(member->at("hasSourceDeclaration").boolean());
 }
 
+/// Verifies imported wchar_t arrays use the project compiler ABI instead of an inaccurate GZF scalar size.
+TEST_F(BackendServiceIntegrationTest, ImportedWcharArraysUseTargetCompilerAbiWithoutByteOverlays) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    constexpr std::string_view relative_path{"types/rpc-imported-wchar-layout.h"};
+    constexpr std::string_view file_id{"type-file.rpc.imported-wchar-layout"};
+    static_cast<void>(service().handle(
+        "type/create",
+        object({{"type", object({{"id", "type.rpc.imported.wchar"},
+                                 {"name", "wchar_t"},
+                                 {"kind", "unknown"},
+                                 {"size", std::int64_t{1}},
+                                 {"alignment", std::int64_t{1}},
+                                 {"fileId", std::string{file_id}}})},
+                {"relativePath", std::string{relative_path}}})));
+
+    const auto create_array = [&](std::string id, std::string name, std::int64_t byte_size,
+                                  std::int64_t element_count) {
+        static_cast<void>(service().handle(
+            "type/create",
+            object({{"type", object({{"id", std::move(id)},
+                                     {"name", std::move(name)},
+                                     {"kind", "array"},
+                                     {"size", byte_size},
+                                     {"alignment", std::int64_t{2}},
+                                     {"elementTypeId", "type.rpc.imported.wchar"},
+                                     {"elementCount", element_count},
+                                     {"fileId", std::string{file_id}}})},
+                    {"relativePath", std::string{relative_path}}})));
+    };
+    create_array("type.rpc.imported.wchar.array.64", "RpcWcharArray64", 128, 64);
+    create_array("type.rpc.imported.wchar.array.16", "RpcWcharArray16", 32, 16);
+    create_array("type.rpc.imported.wchar.array.85", "RpcWcharArray85", 170, 85);
+
+    const auto structure = object({
+        {"id", "type.rpc.imported.locale-strings"},
+        {"name", "RpcLocaleStrings"},
+        {"kind", "struct"},
+        {"size", std::int64_t{458}},
+        {"alignment", std::int64_t{2}},
+        {"fileId", std::string{file_id}},
+        {"fields", JsonValue{JsonValue::Array{
+                       object({{"id", "field.rpc.imported.locale.language"},
+                               {"name", "szLanguage"},
+                               {"typeId", "type.rpc.imported.wchar.array.64"},
+                               {"offset", std::int64_t{0}},
+                               {"length", std::int64_t{128}},
+                               {"ordinal", std::int64_t{0}}}),
+                       object({{"id", "field.rpc.imported.locale.country"},
+                               {"name", "szCountry"},
+                               {"typeId", "type.rpc.imported.wchar.array.64"},
+                               {"offset", std::int64_t{128}},
+                               {"length", std::int64_t{128}},
+                               {"ordinal", std::int64_t{1}}}),
+                       object({{"id", "field.rpc.imported.locale.code-page"},
+                               {"name", "szCodePage"},
+                               {"typeId", "type.rpc.imported.wchar.array.16"},
+                               {"offset", std::int64_t{256}},
+                               {"length", std::int64_t{32}},
+                               {"ordinal", std::int64_t{2}}}),
+                       object({{"id", "field.rpc.imported.locale.name"},
+                               {"name", "szLocaleName"},
+                               {"typeId", "type.rpc.imported.wchar.array.85"},
+                               {"offset", std::int64_t{288}},
+                               {"length", std::int64_t{170}},
+                               {"ordinal", std::int64_t{3}}}),
+                   }}}});
+    static_cast<void>(service().handle(
+        "type/create", object({{"type", structure}, {"relativePath", std::string{relative_path}}})));
+
+    const auto header_path = project_root_ / "recode" / relative_path;
+    std::ifstream input{header_path, std::ios::binary};
+    ASSERT_TRUE(input.is_open()) << header_path;
+    const std::string header{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_padding_"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLanguage[64]; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCountry[64]; // offset 128"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCodePage[16]; // offset 256"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLocaleName[85]; // offset 288"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(RpcLocaleStrings) == 458"), std::string::npos) << header;
+}
+
 /// A generic layout record may share a header with a legacy type binding; both sources must appear in one layout.
 TEST_F(BackendServiceIntegrationTest, GeneratedLayoutMergesLegacyTypesIntoGenericFileMembership) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

@@ -1079,6 +1079,152 @@ TEST(SourceMaterializationTypeRendering, DisambiguatesDuplicateGeneratedMemberId
         << header;
 }
 
+/// Verifies pointer fields and pointer arrays use their architecture-derived C++ extent without redundant unions.
+TEST(SourceMaterializationTypeRendering, InfersPointerAndPointerArrayFieldSizesFromTargetArchitecture) {
+    core::DataTypeDescriptor int1;
+    int1.id = "type.int1";
+    int1.name = "int1";
+    int1.kind = core::DataTypeKind::signed_integer;
+    int1.size = 1U;
+    int1.alignment = 1U;
+
+    core::DataTypeDescriptor pointer;
+    pointer.id = "type.pointer.int1";
+    pointer.name = "int1_pointer";
+    pointer.kind = core::DataTypeKind::pointer;
+    pointer.element_type = int1.id;
+    // Imported generic pointers can omit their architecture-dependent width.
+
+    core::DataTypeDescriptor pointer_array;
+    pointer_array.id = "type.array.pointer.int1.7";
+    pointer_array.name = "int1_pointer_array_7";
+    pointer_array.kind = core::DataTypeKind::array;
+    pointer_array.element_type = pointer.id;
+    pointer_array.element_count = 7U;
+
+    core::DataTypeDescriptor structure;
+    structure.id = "type.time-data-pointer-fields";
+    structure.name = "TimeDataPointerFields";
+    structure.kind = core::DataTypeKind::structure;
+    structure.size = 64U;
+    structure.alignment = 8U;
+    structure.fields = {
+        core::DataTypeField{.id = "field.name", .name = "name", .type_id = pointer.id,
+                            .offset = 0U, .length = 8U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.day_abbr", .name = "wday_abbr", .type_id = pointer_array.id,
+                            .offset = 8U, .length = 56U, .ordinal = 1U},
+    };
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {int1.id, int1}, {pointer.id, pointer}, {pointer_array.id, pointer_array}, {structure.id, structure}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int1.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .target_pointer_size = 8U,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array declarations{structure};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/TimeDataPointerFields.h", context);
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_NE(header.find("int1 *name; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("int1 *wday_abbr[7]; // offset 8"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(TimeDataPointerFields) == 64"), std::string::npos) << header;
+}
+
+/// Verifies imported wchar_t arrays use their target compiler width when the archived builtin size is inaccurate.
+TEST(SourceMaterializationTypeRendering, InfersImportedWcharArraySizesFromTargetCompilerAbi) {
+    core::DataTypeDescriptor wchar_type;
+    wchar_type.id = "ghidra.type.wchar";
+    wchar_type.name = "wchar_t";
+    wchar_type.kind = core::DataTypeKind::unknown;
+    wchar_type.size = 1U; // The imported GZF descriptor is one byte, while the Windows compiler spelling is two.
+    wchar_type.alignment = 1U;
+    wchar_type.source_archive = "ghidra.gzf";
+
+    const auto wchar_array = [](std::string id, std::uint32_t count) {
+        core::DataTypeDescriptor array;
+        array.id = std::move(id);
+        array.name = "wchar_t_array";
+        array.kind = core::DataTypeKind::array;
+        array.element_type = "ghidra.type.wchar";
+        array.element_count = count;
+        array.source_archive = "ghidra.gzf";
+        return array;
+    };
+    const auto language = wchar_array("ghidra.type.wchar.array.64", 64U);
+    const auto country = wchar_array("ghidra.type.wchar.array.64.country", 64U);
+    const auto code_page = wchar_array("ghidra.type.wchar.array.16", 16U);
+    const auto locale_name = wchar_array("ghidra.type.wchar.array.85", 85U);
+
+    core::DataTypeDescriptor structure;
+    structure.id = "ghidra.type.locale-strings";
+    structure.name = "LocaleStrings";
+    structure.kind = core::DataTypeKind::structure;
+    structure.size = 458U;
+    structure.alignment = 2U;
+    structure.fields = {
+        core::DataTypeField{.id = "field.locale.language", .name = "szLanguage", .type_id = language.id,
+                            .offset = 0U, .length = 128U, .ordinal = 0U},
+        core::DataTypeField{.id = "field.locale.country", .name = "szCountry", .type_id = country.id,
+                            .offset = 128U, .length = 128U, .ordinal = 1U},
+        core::DataTypeField{.id = "field.locale.code-page", .name = "szCodePage", .type_id = code_page.id,
+                            .offset = 256U, .length = 32U, .ordinal = 2U},
+        core::DataTypeField{.id = "field.locale.name", .name = "szLocaleName", .type_id = locale_name.id,
+                            .offset = 288U, .length = 170U, .ordinal = 3U},
+    };
+
+    const std::map<std::string, core::DataTypeDescriptor, std::less<>> types{
+        {wchar_type.id, wchar_type}, {language.id, language}, {country.id, country},
+        {code_page.id, code_page}, {locale_name.id, locale_name}, {structure.id, structure}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    source::GeneratedSourceTextContext context{
+        .data_type_files = {core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h",
+                                                       {wchar_type.id}, true, 0U}},
+        .target_pointer_size = 8U,
+        .target_wchar_size = 2U,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array declarations{structure};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/LocaleStrings.h", context);
+    EXPECT_EQ(header.find("union {"), std::string::npos) << header;
+    EXPECT_EQ(header.find("recode_padding_"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLanguage[64]; // offset 0"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCountry[64]; // offset 128"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szCodePage[16]; // offset 256"), std::string::npos) << header;
+    EXPECT_NE(header.find("wchar_t szLocaleName[85]; // offset 288"), std::string::npos) << header;
+    EXPECT_NE(header.find("sizeof(LocaleStrings) == 458"), std::string::npos) << header;
+
+    context.target_wchar_size = 0U;
+    const auto unknown_abi_header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/ghidra/LocaleStrings.h", context);
+    EXPECT_NE(unknown_abi_header.find("union {"), std::string::npos) << unknown_abi_header;
+}
+
 /// Verifies overlapping archived fields use union storage and unusable by-value types fall back to sized bytes.
 TEST(SourceMaterializationTypeRendering, RendersOverlappingAndUnavailableFieldsAsCompilableStorage) {
     core::DataTypeDescriptor byte_type;
