@@ -765,8 +765,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto target_entry = fixture_function_entry("mutual_alpha");
     const auto function_id = function_id_for_pdb_name("mutual_beta");
-    const auto source_tree = wait_for_generated_source_tree();
     const auto target_function_id = function_id_for_pdb_name("mutual_alpha");
+    telemetry::SpanCaptureScope captured_callee_resolution{"rpc.backend.source.called_functions"};
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", target_function_id}})));
+    static_cast<void>(wait_for_function_source_files(target_function_id));
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -780,8 +784,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     std::ifstream generated_file(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_file) << "Unable to read generated caller source";
     const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
-    EXPECT_NE(source.find("#include \"" + target_header->at("relativePath").string() + "\""), std::string::npos)
-        << source;
     const auto source_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto& functions = snapshot.at("functions").array();
@@ -799,6 +801,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallInstructionMapsToCallExpressi
     });
     ASSERT_NE(call_instruction, instructions.at("instructions").array().end())
         << "fixture caller no longer contains the expected direct CALL";
+    std::string callee_resolution_diagnostics;
+    for (const auto& span : captured_callee_resolution.spans()) {
+        callee_resolution_diagnostics += "\ncalled_functions outcome=" + span.outcome;
+        for (const auto& attribute : span.attributes) {
+            if (attribute.key != "recode.function.id" && attribute.key != "recode.function.instruction_source" &&
+                attribute.key != "recode.function.body_instruction_count" &&
+                attribute.key != "recode.function.called_function_count")
+                continue;
+            callee_resolution_diagnostics += " " + attribute.key + "=";
+            std::visit(
+                [&](const auto& value) {
+                    using Value = std::remove_cvref_t<decltype(value)>;
+                    if constexpr (std::is_same_v<Value, std::string>)
+                        callee_resolution_diagnostics += value;
+                    else if constexpr (std::is_same_v<Value, bool>)
+                        callee_resolution_diagnostics += value ? "true" : "false";
+                    else
+                        callee_resolution_diagnostics += std::to_string(value);
+                },
+                attribute.value);
+        }
+    }
+    EXPECT_NE(source.find("#include \"" + target_header->at("relativePath").string() + "\""), std::string::npos)
+        << "Expected callee header: " << target_header->stringify() << "\n"
+        << "Direct call listing row: " << call_instruction->stringify() << callee_resolution_diagnostics << "\n"
+        << source;
     const auto instruction_mapping =
         std::ranges::find_if(source_map.at("instructionMappings").array(), [&](const auto& mapping) {
             return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& address) {

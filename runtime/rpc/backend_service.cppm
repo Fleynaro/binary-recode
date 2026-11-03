@@ -2332,6 +2332,8 @@ private:
         source_state_.local_type_signature_overrides.clear();
         std::unique_lock symbol_names_lock{source_state_.symbol_names_mutex};
         source_state_.global_symbol_names.clear();
+        source_state_.global_symbol_aliases.clear();
+        source_state_.global_symbol_aliases_by_canonical.clear();
         source_state_.repository.clear_generated_global_symbols();
         source_state_.parameter_symbol_names.clear();
         source_state_.local_symbol_names.clear();

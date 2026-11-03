@@ -954,11 +954,38 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     const auto body_line = line_at(body_offset);
     ASSERT_NE(condition_line, body_line) << source;
 
-    EXPECT_TRUE(has_mapping("0x140002502", condition_line)) << source_map.stringify();
-    EXPECT_FALSE(has_mapping("0x140002502", body_line)) << source_map.stringify();
-    EXPECT_TRUE(has_mapping("0x140002505", condition_line)) << source_map.stringify();
-    EXPECT_TRUE(has_mapping("0x140002507", body_line)) << source_map.stringify();
-    EXPECT_FALSE(has_mapping("0x140002507", condition_line)) << source_map.stringify();
+    const auto mapping_diagnostics = [&] {
+        auto diagnostic = "instructionMappings=" + std::to_string(mappings.size()) +
+                          ", instructionCoverageMappings=" +
+                          std::to_string(source_map.at("instructionCoverageMappings").array().size());
+        const auto source_line = [&source](std::size_t target_line) {
+            std::size_t start{};
+            for (std::size_t line{}; line < target_line; ++line) {
+                const auto newline = source.find('\n', start);
+                if (newline == std::string::npos)
+                    return std::string{};
+                start = newline + 1U;
+            }
+            const auto newline = source.find('\n', start);
+            return source.substr(start, newline == std::string::npos ? std::string::npos : newline - start);
+        };
+        for (const auto address : {std::string_view{"0x140002502"}, std::string_view{"0x140002505"},
+                                   std::string_view{"0x140002507"}})
+            for (const auto& mapping : mappings)
+                if (std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                        return candidate.string() == address;
+                    })) {
+                    const auto line = static_cast<std::size_t>(mapping.at("range").at("startLine").integer());
+                    diagnostic += "\naddress " + std::string{address} + " maps to line " +
+                                  std::to_string(line) + ": " + source_line(line);
+                }
+        return diagnostic;
+    };
+    EXPECT_TRUE(has_mapping("0x140002502", condition_line)) << mapping_diagnostics();
+    EXPECT_FALSE(has_mapping("0x140002502", body_line)) << mapping_diagnostics();
+    EXPECT_TRUE(has_mapping("0x140002505", condition_line)) << mapping_diagnostics();
+    EXPECT_TRUE(has_mapping("0x140002507", body_line)) << mapping_diagnostics();
+    EXPECT_FALSE(has_mapping("0x140002507", condition_line)) << mapping_diagnostics();
 
     const auto resolved_compare = service().handle("source/resolveAddress", object({{"address", "0x140002502"}}));
     const auto resolved_body_command =

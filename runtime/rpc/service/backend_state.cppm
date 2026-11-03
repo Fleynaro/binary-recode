@@ -252,6 +252,11 @@ private:
         mutable std::shared_mutex symbol_names_mutex;
         /// Resolved global names indexed by symbol identity.
         mutable std::map<std::string, std::string> global_symbol_names;
+        /// Artifact-derived global IDs that resolve to one canonical project symbol ID.
+        /// This is sparse (duplicate identities only) and shares the name-map lock and project lifecycle.
+        mutable std::map<std::string, std::string> global_symbol_aliases;
+        /// Reverse index used by one generated declaration to expose its known artifact aliases in source maps.
+        mutable std::map<std::string, std::vector<std::string>, std::less<>> global_symbol_aliases_by_canonical;
         /// Stable symbol names assigned to function parameters.
         mutable std::map<std::string, std::string> parameter_symbol_names;
         /// Stable symbol names assigned to function locals.

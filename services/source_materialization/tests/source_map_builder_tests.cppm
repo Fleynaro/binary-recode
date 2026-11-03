@@ -325,6 +325,215 @@ TEST(SourceMaterializationSourceMap, MapsResolvedFunctionMarkupToNarrowAddressAn
               "void update_state() {");
 }
 
+TEST(SourceMaterializationSourceMap, MapsNestedStatementTokensBeyondANarrowParentRange) {
+    constexpr std::string_view source_text =
+        "void select_value() {\n"
+        "    if (ready) {\n"
+        "        perform_work();\n"
+        "    }\n"
+        "}\n";
+    constexpr std::array<std::uint64_t, 1> addresses{0x140001010U};
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                     .element = "statement",
+                                                     .emitted_text = "if",
+                                                     .statement_id = 7U},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                     .element = "var",
+                                                     .emitted_text = "ready",
+                                                     .statement_id = 7U,
+                                                     .originating_addresses = addresses,
+                                                     .parent_id = 1U,
+                                                     .primary_operation_ref = 10U},
+    };
+    const std::array instruction_provenance{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = addresses.front(), .pcode_operations = {10U}}};
+    const std::array debug_mappings{core::DecompilationDebugInstructionMapping{
+        .address = addresses.front(), .source_anchor_id = 7U}};
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 10U, .opcode = "INT_EQUAL", .address = addresses.front(), .clang_node_ids = {2U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("if (ready)"),
+        .statement_search_start = source_text.find("if (ready)"),
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .debug_instruction_mappings = debug_mappings,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->instruction_mappings.size(), 1U);
+    const auto ready_offset = source_text.find("ready");
+    EXPECT_EQ(mapped->instruction_mappings.front().addresses,
+              (std::vector<std::uint64_t>{addresses.front()}));
+    EXPECT_EQ(mapped->instruction_mappings.front().range.first, ready_offset);
+    EXPECT_EQ(mapped->instruction_mappings.front().range.second, ready_offset + 5U);
+}
+
+TEST(SourceMaterializationSourceMap, MapsUnanchoredNestedTokensBeyondANarrowParentRange) {
+    constexpr std::string_view source_text = "void compare() { if (param_1 < pxVar6) { perform_work(); } }";
+    constexpr std::uint64_t address = 0x140001018U;
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U, .element = "op", .emitted_text = "if"},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                     .element = "variable",
+                                                     .emitted_text = "param_1",
+                                                     .parent_id = 1U,
+                                                     .primary_operation_ref = 10U},
+    };
+    const std::array instruction_provenance{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = address, .pcode_operations = {10U}}};
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 10U, .opcode = "INT_LESS", .address = address, .clang_node_ids = {2U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->instruction_mappings.size(), 1U);
+    const auto token_offset = source_text.find("param_1");
+    EXPECT_EQ(mapped->instruction_mappings.front().range.first, token_offset);
+    EXPECT_EQ(source_text.substr(mapped->instruction_mappings.front().range.first,
+                                 mapped->instruction_mappings.front().range.second -
+                                     mapped->instruction_mappings.front().range.first),
+              "param_1");
+}
+
+TEST(SourceMaterializationSourceMap, MapsConditionalBranchAndComparisonToFallthroughCondition) {
+    constexpr std::string_view source_text =
+        "void compare() {\n"
+        "    if (target) {\n"
+        "        first_work();\n"
+        "    }\n"
+        "    if (unrelated) {\n"
+        "        second_work();\n"
+        "    }\n"
+        "}";
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"function.compare"}, core::Address{ram, 0x1010U}};
+    function.body.add(core::AddressRange{core::Address{ram, 0x1010U}, core::Address{ram, 0x1012U}});
+    constexpr std::array<std::uint64_t, 3> addresses{0x1010U, 0x1011U, 0x1012U};
+    const std::array instructions{
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, addresses[0]}},
+                          .mnemonic = "CMP"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, addresses[1]}},
+                          .mnemonic = "JNC"},
+        core::Instruction{.key = core::InstructionKey{function.key.entity, core::Address{ram, addresses[2]}},
+                          .mnemonic = "MOV"},
+    };
+    constexpr std::array<std::uint64_t, 1> body_addresses{addresses[2]};
+    const std::array nodes{core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                                        .element = "statement",
+                                                                        .emitted_text = "first_work();",
+                                                                        .statement_id = 10U,
+                                                                        .originating_addresses = body_addresses,
+                                                                        .primary_operation_ref = 30U}};
+    const std::array instruction_provenance{
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[0]},
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[1]},
+        core::DecompilationInstructionProvenance{.address_space = "ram", .address = addresses[2],
+                                                 .pcode_operations = {30U}},
+    };
+    const std::array debug_mappings{
+        core::DecompilationDebugInstructionMapping{.address = addresses[0], .source_anchor_id = 10U},
+        core::DecompilationDebugInstructionMapping{.address = addresses[1], .source_anchor_id = 10U},
+        core::DecompilationDebugInstructionMapping{.address = addresses[2], .source_anchor_id = 10U},
+    };
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 30U, .opcode = "STORE", .address = addresses[2], .clang_node_ids = {1U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = 0U,
+        .statement_search_start = 0U,
+        .declaration_search_start = 0U,
+        .function = &function,
+        .function_instructions = instructions,
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .debug_instruction_mappings = debug_mappings,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->instruction_mappings.size(), 3U);
+    const auto target_condition = source_text.find("if (target)");
+    ASSERT_NE(target_condition, std::string_view::npos);
+    const auto body = source_text.find("first_work();");
+    ASSERT_NE(body, std::string_view::npos);
+    const auto mapped_line = [&](std::uint64_t address) {
+        const auto mapping = std::ranges::find_if(mapped->instruction_mappings, [&](const auto& candidate) {
+            return std::ranges::find(candidate.addresses, address) != candidate.addresses.end();
+        });
+        return mapping == mapped->instruction_mappings.end()
+                   ? std::string_view::npos
+                   : source_text.rfind('\n', mapping->range.first);
+    };
+    EXPECT_EQ(mapped_line(addresses[0]), source_text.rfind('\n', target_condition));
+    EXPECT_EQ(mapped_line(addresses[1]), source_text.rfind('\n', target_condition));
+    EXPECT_EQ(mapped_line(addresses[2]), source_text.rfind('\n', body));
+}
+
+TEST(SourceMaterializationSourceMap, KeepsStatementSearchIndependentFromLaterUnscopedMarkup) {
+    constexpr std::string_view source_text =
+        "void update_state() {\n"
+        "    first_statement();\n"
+        "    later_expression();\n"
+        "}\n";
+    constexpr std::array<std::uint64_t, 1> addresses{0x140001020U};
+    const std::array nodes{
+        core::SourceMaterializationFunctionMarkupText{.node_id = 1U,
+                                                     .element = "var",
+                                                     .emitted_text = "later_expression"},
+        core::SourceMaterializationFunctionMarkupText{.node_id = 2U,
+                                                     .element = "statement",
+                                                     .emitted_text = "first_statement();",
+                                                     .statement_id = 10U,
+                                                     .originating_addresses = addresses,
+                                                     .primary_operation_ref = 20U},
+    };
+    const std::array instruction_provenance{core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = addresses.front(), .pcode_operations = {20U}}};
+    const std::array pcode_provenance{core::DecompilationPcodeOperationProvenance{
+        .sequence = 20U, .opcode = "CALL", .address = addresses.front(), .clang_node_ids = {2U}}};
+    const core::SourceMaterializationFunctionMarkupRequest request{
+        .source = source_text,
+        .search_start = source_text.find("void update_state"),
+        .statement_search_start = source_text.find("void update_state"),
+        .declaration_search_start = source_text.find("void update_state"),
+        .nodes = nodes,
+        .instruction_provenance = instruction_provenance,
+        .pcode_provenance = pcode_provenance,
+    };
+    const source::SourceMaterializationService materializer;
+
+    const auto mapped = materializer.map_function_markup(request);
+
+    ASSERT_TRUE(mapped.has_value());
+    ASSERT_EQ(mapped->instruction_mappings.size(), 1U);
+    const auto statement_offset = source_text.find("first_statement");
+    EXPECT_EQ(mapped->instruction_mappings.front().addresses,
+              (std::vector<std::uint64_t>{addresses.front()}));
+    EXPECT_EQ(mapped->instruction_mappings.front().range.first, statement_offset);
+}
+
 TEST(SourceMaterializationSourceMap, MapsFieldMarkupToACompleteCodeToken) {
     constexpr std::string_view source_text =
         "void read_health() {\n"

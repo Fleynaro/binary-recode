@@ -1954,6 +1954,28 @@ private:
         return {unique_targets.begin(), unique_targets.end()};
     }
 
+    /// Reads the small source-dependency list without restoring the much larger debugger presentation graph.
+    /// @param presentation Durable generated-function presentation object.
+    /// @return Stored direct callee dependencies, or no value for an older presentation without this field.
+    [[nodiscard]] static std::optional<std::vector<source::GeneratedFunctionCalleeDependency>>
+    durable_callee_source_dependencies(const JsonValue& presentation) {
+        const auto* dependencies = presentation.find("calleeDependencies");
+        if (dependencies == nullptr)
+            return std::nullopt;
+        if (!dependencies->is_array())
+            throw std::runtime_error("Generated artifact callee dependencies must be an array");
+        std::vector<source::GeneratedFunctionCalleeDependency> result;
+        result.reserve(dependencies->array().size());
+        for (const auto& dependency : dependencies->array()) {
+            if (!dependency.is_object())
+                throw std::runtime_error("Generated artifact callee dependency must be an object");
+            result.push_back({dependency.at("functionId").string(), dependency.at("name").string(),
+                              dependency.at("namespaceName").string(), dependency.at("sourceName").string(),
+                              dependency.at("headerPath").string()});
+        }
+        return result;
+    }
+
 public:
     /// Writes project-wide type and global headers from one stable SQLite view before function workers are released.
     /// @return Success after every current project header is on disk, or a diagnostic for a failed query or write.
@@ -2701,31 +2723,39 @@ public:
             throw RpcError{-32001, "No project is open"};
         const auto entity_id = required_string(params, "globalId");
         const auto query = context_.project_state.facade->query();
-        const auto selected = query->symbol_by_identity(entity_id);
-        const auto cached_symbol = context_.source_state.repository.find_cached_global_symbol(entity_id);
-        const bool selected_is_global = selected &&
-                                        (selected->kind == core::SymbolKind::data ||
-                                         selected->kind == core::SymbolKind::label);
-        if (!selected_is_global && !cached_symbol)
+        const auto declaration_id = canonical_global_symbol_id(query, entity_id);
+        auto selected = query->symbol_by_identity(entity_id);
+        const auto is_global = [](const std::optional<core::Symbol>& symbol) {
+            return symbol && (symbol->kind == core::SymbolKind::data || symbol->kind == core::SymbolKind::label);
+        };
+        if (!is_global(selected))
+            selected = query->symbol_by_identity(declaration_id);
+        auto cached_symbol = known_generated_global_symbol(query, entity_id);
+        if (!cached_symbol && declaration_id != entity_id)
+            cached_symbol = known_generated_global_symbol(query, declaration_id);
+        if (!is_global(selected) && !cached_symbol)
             throw RpcError{-32602, "Unknown global identity: " + entity_id};
-        std::string name = selected_is_global ? selected->name : cached_symbol->name;
+        std::string name = is_global(selected) ? selected->name : cached_symbol->name;
         if (const auto renamed = context_.source_state.global_renames.find(entity_id);
             renamed != context_.source_state.global_renames.end())
             name = renamed->second.second;
-        std::string type_id = selected_is_global && selected->data_type ? selected->data_type->value()
+        else if (const auto renamed = context_.source_state.global_renames.find(declaration_id);
+                 renamed != context_.source_state.global_renames.end())
+            name = renamed->second.second;
+        std::string type_id = is_global(selected) && selected->data_type ? selected->data_type->value()
                                                                          : std::string{};
         if (type_id.empty() && cached_symbol)
             type_id = cached_symbol->type_id;
         if (const auto override = context_.source_state.global_type_overrides.find(entity_id);
             override != context_.source_state.global_type_overrides.end())
             type_id = override->second;
+        else if (const auto override = context_.source_state.global_type_overrides.find(declaration_id);
+                 override != context_.source_state.global_type_overrides.end())
+            type_id = override->second;
         std::string relative_path;
-        const auto owner = query->generated_source_file_for_member(
-            core::GeneratedSourceEntityKind::global, entity_id, core::GeneratedSourceEntityRole::declaration);
-        if (!owner)
-            throw RpcError{-32001, "Unable to resolve global file assignment: " + owner.error().message};
-        if (owner->has_value())
-            relative_path = owner->value().relative_path;
+        std::string owner_member_id;
+        if (const auto owner = generated_global_file_owner(query, entity_id, declaration_id, owner_member_id))
+            relative_path = owner->relative_path;
         return object({{"id", entity_id},
                        {"name", std::move(name)},
                        {"typeId", std::move(type_id)},
@@ -3735,23 +3765,26 @@ public:
         const auto snapshot = query ? query->pinned_snapshot() : nullptr;
         if (!snapshot)
             throw RpcError{-32001, "Unable to pin the project query for global file reassignment."};
-        const auto selected = snapshot->symbol_by_identity(entity_id);
-        const auto cached_symbol = context_.source_state.repository.find_cached_global_symbol(entity_id);
+        const auto declaration_id = canonical_global_symbol_id(snapshot, entity_id);
+        auto selected = snapshot->symbol_by_identity(declaration_id);
+        if (!selected && declaration_id != entity_id)
+            selected = snapshot->symbol_by_identity(entity_id);
+        auto cached_symbol = known_generated_global_symbol(query, entity_id);
+        if (!cached_symbol && declaration_id != entity_id)
+            cached_symbol = known_generated_global_symbol(query, declaration_id);
         const bool selected_is_global = selected &&
                                         (selected->kind == core::SymbolKind::data ||
                                          selected->kind == core::SymbolKind::label);
         if (!selected_is_global && !cached_symbol)
             throw RpcError{-32602, "Unknown global symbol identity: " + entity_id};
 
-        const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::global, entity_id,
-                                                     core::GeneratedSourceEntityRole::declaration};
-        const auto owner = snapshot->generated_source_file_for_member(
-            member.entity_kind, member.entity_id, member.role);
-        if (!owner)
-            throw RpcError{-32001, "Unable to resolve the current global file: " + owner.error().message};
-        if (!owner->has_value())
+        std::string owner_member_id;
+        const auto current_owner = generated_global_file_owner(snapshot, entity_id, declaration_id, owner_member_id);
+        if (!current_owner)
             throw RpcError{-32602, "The selected global does not have a generated-file assignment yet."};
-        const auto current = owner->value();
+        const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::global, owner_member_id,
+                                                     core::GeneratedSourceEntityRole::declaration};
+        const auto& current = *current_owner;
         if (current.relative_path == relative_path) {
             ArtifactChangeSet unchanged;
             unchanged.source_version = source_version();
@@ -5793,6 +5826,16 @@ public:
             for (const auto& owner : *owners)
                 current_owners.emplace(owner.member, owner.file_id);
         }
+        // Imported generated-file snapshots can predate the reverse member-owner projection. Re-emit only the
+        // affected bounded shard so the durable file-membership event repairs that projection before editor RPCs
+        // query the selected global by identity.
+        for (const auto& [index, file] : files_by_shard)
+            if (std::ranges::any_of(file.members, [&](const auto& member) {
+                    return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                           member.role == core::GeneratedSourceEntityRole::declaration &&
+                           symbols.contains(member.entity_id) && !current_owners.contains(member);
+                }))
+                changed_shards.emplace(index);
 
         bool has_default_file{};
         for (const auto& [index, file] : files_by_shard) {
@@ -5820,7 +5863,10 @@ public:
                 continue;
             const core::GeneratedSourceFileMember member{core::GeneratedSourceEntityKind::global, id,
                                                          core::GeneratedSourceEntityRole::declaration};
-            if (!current_owners.contains(member))
+            // Legacy imported file snapshots can retain their members before the reverse SQLite owner index was
+            // introduced. The file-owned layout is still authoritative in that case; do not append the same global
+            // again merely because the optional lookup index has no row yet.
+            if (!current_owners.contains(member) && !existing_global_owners.contains(id))
                 unassigned.push_back(std::addressof(symbol));
         }
         std::ranges::sort(unassigned, [](const auto* left, const auto* right) {
@@ -5990,6 +6036,19 @@ public:
             for (const auto& [id, symbol] : recovered)
                 effective_symbols.try_emplace(id, symbol);
         }
+        std::vector<std::string> artifact_missing_ids;
+        artifact_missing_ids.reserve(missing_symbol_ids.size());
+        for (const auto& id : missing_symbol_ids)
+            if (!effective_symbols.contains(id))
+                artifact_missing_ids.push_back(id);
+        if (!artifact_missing_ids.empty()) {
+            // Imported headers can retain address-backed members whose descriptor exists only in durable
+            // decompilation artifacts. Resolve those exact IDs through the bounded reverse dependency index rather
+            // than making an empty global map look like a project-wide source-tree failure.
+            const auto recovered = recover_global_symbols_from_durable_artifacts(query, artifact_missing_ids);
+            for (const auto& [id, symbol] : recovered)
+                effective_symbols.try_emplace(id, symbol);
+        }
         apply_global_symbol_overlays(effective_symbols);
 
         core::SourceMaterializationInput input;
@@ -6007,7 +6066,7 @@ public:
             if (!type_id.empty() && owner_type_ids.emplace(type_id).second)
                 pending_type_ids.emplace_back(type_id);
         };
-        for (const auto& member : effective_file.members) {
+        for (auto& member : input.file.members) {
             if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
                 member.role != core::GeneratedSourceEntityRole::declaration)
                 throw RpcError{-32602, "Generated global headers accept global declarations only."};
@@ -6015,7 +6074,10 @@ public:
             if (symbol == effective_symbols.end())
                 throw RpcError{-32001, "A global assigned to the generated header is missing from its bounded inventory: " +
                                           member.entity_id};
-            input.globals.push_back(symbol->second);
+            auto rendered_symbol = symbol->second;
+            rendered_symbol.id = preferred_global_declaration_id(member.entity_id);
+            member.entity_id = rendered_symbol.id;
+            input.globals.push_back(std::move(rendered_symbol));
             enqueue_global_type(symbol->second.type_id);
         }
 
@@ -6466,16 +6528,20 @@ public:
             context_.source_state.repository.set_generated_global_symbols(std::move(collected));
             symbols = context_.source_state.repository.generated_global_symbols();
         }
+        const auto declaration_id = canonical_global_symbol_id(query, symbol_id);
         if (!symbols || !symbols->symbols.contains(std::string{symbol_id})) {
             // A nonempty snapshot can predate a symbol first discovered in a later source artifact. Repair only that
-            // entry from the exact project identity or the bounded artifact LRU; never walk all project functions.
-            auto recovered = project_global_symbol(query, symbol_id);
-            if (!recovered)
-                recovered = context_.source_state.repository.find_cached_global_symbol(symbol_id);
+            // entry from its exact project identity, bounded cache, or related durable artifact.
+            auto recovered = known_generated_global_symbol(query, symbol_id);
+            if (!recovered && declaration_id != symbol_id)
+                recovered = known_generated_global_symbol(query, declaration_id);
             if (recovered) {
                 auto expanded = symbols ? symbols->symbols : std::map<std::string, GeneratedGlobalSymbol>{};
                 apply_global_symbol_overlays(expanded);
-                expanded.insert_or_assign(std::string{symbol_id}, std::move(*recovered));
+                expanded.insert_or_assign(std::string{symbol_id}, *recovered);
+                const auto recovered_id = recovered->id;
+                if (recovered_id != symbol_id)
+                    expanded.insert_or_assign(recovered_id, std::move(*recovered));
                 apply_global_symbol_overlays(expanded);
                 symbols.reset();
                 context_.source_state.repository.set_generated_global_symbols(std::move(expanded));
@@ -6486,19 +6552,14 @@ public:
         if (!symbols || !symbols->symbols.contains(std::string{symbol_id}))
             throw RpcError{-32001, "The selected global is not present in the generated symbol inventory."};
 
-        const core::GeneratedSourceFileMember selected_member{
-            core::GeneratedSourceEntityKind::global, std::string{symbol_id},
-            core::GeneratedSourceEntityRole::declaration};
-        const auto assigned_file = query->generated_source_file_for_member(
-            selected_member.entity_kind, selected_member.entity_id, selected_member.role);
-        if (!assigned_file)
-            throw RpcError{-32001, "Unable to resolve the selected global's current source file: " +
-                                      assigned_file.error().message};
-        if (assigned_file->has_value() &&
-            std::ranges::any_of(assigned_file->value().members, [](const auto& member) {
+        std::string declaration_member_id;
+        const auto assigned_file = generated_global_file_owner(query, symbol_id, declaration_id,
+                                                               declaration_member_id);
+        if (assigned_file &&
+            std::ranges::any_of(assigned_file->members, [](const auto& member) {
                 return member.entity_kind != core::GeneratedSourceEntityKind::global;
             })) {
-            const auto changes = publish_mixed_header_file_layout(assigned_file->value());
+            const auto changes = publish_mixed_header_file_layout(*assigned_file);
             auto result = changes.to_json().object();
             result.emplace("entityId", std::string{symbol_id});
             span.result("published_mixed_header");
@@ -6508,8 +6569,8 @@ public:
         std::filesystem::path shard_path;
         std::optional<std::size_t> default_shard_index;
         const core::GeneratedSourceFile* file_layout{};
-        if (assigned_file->has_value()) {
-            const auto& file = assigned_file->value();
+        if (assigned_file) {
+            const auto& file = *assigned_file;
             file_layout = std::addressof(file);
             shard_path = file.relative_path;
             default_shard_index = source::GeneratedSourceRepository::global_shard_index_from_path(
@@ -6548,11 +6609,28 @@ public:
         if (error)
             throw RpcError{-32001, "Unable to create the generated global-header directory: " + error.message()};
         const auto rename = context_.source_state.global_renames.find(std::string{symbol_id});
-        const auto renamed_symbol_id = rename == context_.source_state.global_renames.end() ? std::string_view{}
-                                                                                           : symbol_id;
-        const auto effective_name = rename == context_.source_state.global_renames.end()
+        const auto canonical_rename = context_.source_state.global_renames.find(declaration_id);
+        const auto effective_rename = rename != context_.source_state.global_renames.end() ? rename : canonical_rename;
+        const auto renamed_symbol_id = effective_rename == context_.source_state.global_renames.end()
+                                           ? std::string_view{}
+                                           : std::string_view{declaration_member_id.empty()
+                                                                  ? declaration_id
+                                                                  : declaration_member_id};
+        const auto effective_name = effective_rename == context_.source_state.global_renames.end()
                                         ? std::string_view{}
-                                        : std::string_view{rename->second.second};
+                                        : std::string_view{effective_rename->second.second};
+        if (const auto type_override = context_.source_state.global_type_overrides.find(std::string{symbol_id});
+            type_override != context_.source_state.global_type_overrides.end()) {
+            const auto selected_member = declaration_member_id.empty() ? declaration_id : declaration_member_id;
+            if (const auto selected = shard_symbols.find(selected_member); selected != shard_symbols.end())
+                selected->second.type_id = type_override->second;
+            else if (const auto canonical = shard_symbols.find(declaration_id); canonical != shard_symbols.end())
+                canonical->second.type_id = type_override->second;
+        } else if (const auto type_override = context_.source_state.global_type_overrides.find(declaration_id);
+                   type_override != context_.source_state.global_type_overrides.end()) {
+            if (const auto canonical = shard_symbols.find(declaration_id); canonical != shard_symbols.end())
+                canonical->second.type_id = type_override->second;
+        }
         auto generated_source = generated_global_file(shard_symbols, query, metadata, renamed_symbol_id, effective_name,
                                                      file_layout);
         if (default_shard_index == std::optional<std::size_t>{0U}) {
@@ -6802,10 +6880,30 @@ public:
                 if (id_end != std::string_view::npos && id_end > id_start) {
                     const auto marker_id = line.substr(id_start, id_end - id_start);
                     ++marker_count;
-                    const auto symbol_iterator = symbols.find(std::string{marker_id});
+                    const auto canonical_marker_id = canonical_global_symbol_id(marker_id);
+                    const auto symbol_iterator = symbols.find(canonical_marker_id);
                     if (symbol_iterator != symbols.end() && line_index < std::numeric_limits<std::uint32_t>::max() &&
                         line_end != std::string::npos) {
                         const auto& [id, symbol] = *symbol_iterator;
+                        std::vector<std::string> alias_ids;
+                        {
+                            std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+                            if (const auto aliases =
+                                    context_.source_state.global_symbol_aliases_by_canonical.find(id);
+                                aliases != context_.source_state.global_symbol_aliases_by_canonical.end())
+                                alias_ids = aliases->second;
+                        }
+                        const auto append_alias_entry = [&] {
+                            if (alias_ids.empty() || entries.empty() ||
+                                entries.back().at("entityType").string() != "global")
+                                return;
+                            const auto canonical_entry = entries.back();
+                            for (const auto& alias_id : alias_ids) {
+                                auto alias_entry = canonical_entry.object();
+                                alias_entry.insert_or_assign("entityId", alias_id);
+                                entries.emplace_back(std::move(alias_entry));
+                            }
+                        };
                         auto declaration_start = line_end + 1U;
                         auto declaration_end = source.find('\n', declaration_start);
                         auto declaration_line = line_index + 1U;
@@ -6829,6 +6927,13 @@ public:
                         auto type_id = override == context_.source_state.global_type_overrides.end()
                                            ? symbol.type_id
                                            : override->second;
+                        if (override == context_.source_state.global_type_overrides.end())
+                            for (const auto& alias_id : alias_ids)
+                                if (const auto alias_override = context_.source_state.global_type_overrides.find(alias_id);
+                                    alias_override != context_.source_state.global_type_overrides.end()) {
+                                    type_id = alias_override->second;
+                                    break;
+                                }
                         const auto qualified_name = TypeRendering::source_global_qualified_name(
                             symbol.name, symbol.namespace_name, symbol.id);
                         const auto qualified_separator = qualified_name.rfind("::");
@@ -6846,6 +6951,7 @@ public:
                                         {"entityId", id},
                                         {"name", symbol.name},
                                         {"editTarget", "name"}}));
+                            append_alias_entry();
 
                             if (type_id.empty())
                                 type_id = primitive_global_type_id(symbol.size);
@@ -6880,6 +6986,7 @@ public:
                                              {"typeId", type_id},
                                              {"typeKind", type_wire_kind(outer_type_kind)},
                                              {"editTarget", "type"}}));
+                                        append_alias_entry();
                                         // Keep the referenced type identity separate from the global's editable type
                                         // token for navigation.
                                         entries.push_back(object(
@@ -7057,6 +7164,25 @@ public:
                 symbol->id != groups[group_index].canonical_id)
                 aliases.emplace(symbol->id, groups[group_index].canonical_id);
         }
+        {
+            std::unique_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+            for (const auto& [alias, canonical] : aliases) {
+                if (const auto current = context_.source_state.global_symbol_aliases.find(alias);
+                    current != context_.source_state.global_symbol_aliases.end() && current->second != canonical) {
+                    if (const auto reverse =
+                            context_.source_state.global_symbol_aliases_by_canonical.find(current->second);
+                        reverse != context_.source_state.global_symbol_aliases_by_canonical.end()) {
+                        std::erase(reverse->second, alias);
+                        if (reverse->second.empty())
+                            context_.source_state.global_symbol_aliases_by_canonical.erase(reverse);
+                    }
+                }
+                context_.source_state.global_symbol_aliases.insert_or_assign(alias, canonical);
+                auto& reverse = context_.source_state.global_symbol_aliases_by_canonical[canonical];
+                if (std::ranges::find(reverse, alias) == reverse.end())
+                    reverse.push_back(alias);
+            }
+        }
         apply_global_symbol_overlays(symbols);
         return aliases;
     }
@@ -7065,12 +7191,40 @@ public:
     /// @param symbols Mutable inventory whose overlays must match the files published for the current source version.
     void apply_global_symbol_overlays(std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         for (auto& [symbol_id, symbol] : symbols) {
+            std::optional<std::string> renamed_symbol;
             if (const auto rename = context_.source_state.global_renames.find(symbol_id);
                 rename != context_.source_state.global_renames.end())
-                symbol.name = rename->second.second;
+                renamed_symbol = rename->second.second;
+            if (!renamed_symbol) {
+                std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+                if (const auto aliases = context_.source_state.global_symbol_aliases_by_canonical.find(symbol_id);
+                    aliases != context_.source_state.global_symbol_aliases_by_canonical.end())
+                    for (const auto& alias : aliases->second)
+                        if (const auto rename = context_.source_state.global_renames.find(alias);
+                            rename != context_.source_state.global_renames.end()) {
+                            renamed_symbol = rename->second.second;
+                            break;
+                        }
+            }
+            if (renamed_symbol)
+                symbol.name = std::move(*renamed_symbol);
+            std::optional<std::string> overridden_type;
             if (const auto type = context_.source_state.global_type_overrides.find(symbol_id);
                 type != context_.source_state.global_type_overrides.end())
-                symbol.type_id = type->second;
+                overridden_type = type->second;
+            if (!overridden_type) {
+                std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+                if (const auto aliases = context_.source_state.global_symbol_aliases_by_canonical.find(symbol_id);
+                    aliases != context_.source_state.global_symbol_aliases_by_canonical.end())
+                    for (const auto& alias : aliases->second)
+                        if (const auto type = context_.source_state.global_type_overrides.find(alias);
+                            type != context_.source_state.global_type_overrides.end()) {
+                            overridden_type = type->second;
+                            break;
+                        }
+            }
+            if (overridden_type)
+                symbol.type_id = std::move(*overridden_type);
             else if (symbol.type_id.empty())
                 symbol.type_id = primitive_global_type_id(symbol.size);
         }
@@ -7106,6 +7260,147 @@ public:
         return GeneratedGlobalSymbol{symbol->id.value(), symbol->name, std::move(type_id),
                                      symbol->address->space.name(), symbol->address->offset, size,
                                      symbol->namespace_name};
+    }
+
+    /// Maps an artifact identity to the canonical declaration identity selected for generated headers.
+    /// @param symbol_id Exact project or artifact identity received by the RPC.
+    /// @return Canonical project identity when this duplicate address/name was merged; otherwise the input ID.
+    [[nodiscard]] std::string canonical_global_symbol_id(std::string_view symbol_id) const {
+        std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+        auto current = std::string{symbol_id};
+        // The alias table is built from one pass over IDs and is normally one hop; the small cap also protects against
+        // malformed cycles if an imported identity is reused by a later project revision.
+        for (std::size_t depth{}; depth < 4U; ++depth) {
+            const auto alias = context_.source_state.global_symbol_aliases.find(current);
+            if (alias == context_.source_state.global_symbol_aliases.end() || alias->second == current)
+                break;
+            current = alias->second;
+        }
+        return current;
+    }
+
+    /// Resolves an address-backed artifact identity to the project symbol that owns its generated declaration.
+    /// The fallback performs one indexed exact-address lookup when the imported file inventory was reused before the
+    /// process-local alias table was populated; it never scans the symbol or function catalog.
+    [[nodiscard]] std::string canonical_global_symbol_id(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view symbol_id) const {
+        const auto known_alias = canonical_global_symbol_id(symbol_id);
+        if (known_alias != symbol_id || !query)
+            return known_alias;
+        const auto artifact_symbol = known_generated_global_symbol(query, symbol_id);
+        if (!artifact_symbol || artifact_symbol->space.empty() || artifact_symbol->name.empty())
+            return known_alias;
+        const core::Address address{core::AddressSpaceId{artifact_symbol->space}, artifact_symbol->address};
+        const std::array<core::AddressRange, 1U> range{core::AddressRange{address, address}};
+        std::optional<core::Symbol> selected;
+        for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
+            const auto related = query->symbols_of_kind_in_address_ranges(kind, range);
+            if (!related)
+                throw RpcError{-32001, "Unable to resolve address-backed global identity: " +
+                                          related.error().message};
+            for (const auto& candidate : *related) {
+                if (!candidate.address || candidate.address->space.name() != artifact_symbol->space ||
+                    candidate.address->offset != artifact_symbol->address ||
+                    candidate.name != artifact_symbol->name ||
+                    candidate.namespace_name != artifact_symbol->namespace_name ||
+                    candidate.id.value() == symbol_id)
+                    continue;
+                const auto better = [&] {
+                    if (!selected)
+                        return true;
+                    const auto candidate_rank =
+                        std::tuple{candidate.data_type.has_value(), candidate.primary, candidate.source_priority};
+                    const auto selected_rank =
+                        std::tuple{selected->data_type.has_value(), selected->primary, selected->source_priority};
+                    return candidate_rank > selected_rank ||
+                           (candidate_rank == selected_rank && candidate.id.value() < selected->id.value());
+                };
+                if (better())
+                    selected = candidate;
+            }
+        }
+        if (!selected)
+            return known_alias;
+
+        const auto selected_owner = query->generated_source_file_for_member(
+            core::GeneratedSourceEntityKind::global, selected->id.value(),
+            core::GeneratedSourceEntityRole::declaration);
+        if (!selected_owner)
+            throw RpcError{-32001, "Unable to resolve the project global's generated file: " +
+                                      selected_owner.error().message};
+        if (!selected_owner->has_value())
+            return known_alias;
+
+        const auto canonical = selected->id.value();
+        {
+            std::unique_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+            context_.source_state.global_symbol_aliases.insert_or_assign(std::string{symbol_id}, canonical);
+            auto& aliases = context_.source_state.global_symbol_aliases_by_canonical[canonical];
+            if (std::ranges::find(aliases, symbol_id) == aliases.end())
+                aliases.emplace_back(symbol_id);
+        }
+        return canonical;
+    }
+
+    /// Selects one stable artifact identity for a canonical project global's visible declaration marker.
+    /// Generated-file ownership stays canonical in SQLite while address-based identities learned from decompilation
+    /// remain directly navigable in the materialized header.
+    [[nodiscard]] std::string preferred_global_declaration_id(std::string_view canonical_id) const {
+        std::shared_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
+        const auto aliases = context_.source_state.global_symbol_aliases_by_canonical.find(canonical_id);
+        return aliases == context_.source_state.global_symbol_aliases_by_canonical.end() || aliases->second.empty()
+                   ? std::string{canonical_id}
+                   : aliases->second.front();
+    }
+
+    /// Finds the member identity that actually owns one generated global declaration.
+    /// Older imported layouts can retain an address identity while newer symbol resolution prefers a canonical
+    /// project ID, so check the requested identity before following its alias.
+    [[nodiscard]] std::optional<core::GeneratedSourceFile> generated_global_file_owner(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view requested_id,
+        std::string_view canonical_id, std::string& owner_member_id) const {
+        owner_member_id = std::string{requested_id};
+        if (!query)
+            return std::nullopt;
+        const auto requested = query->generated_source_file_for_member(
+            core::GeneratedSourceEntityKind::global, requested_id,
+            core::GeneratedSourceEntityRole::declaration);
+        if (!requested)
+            throw RpcError{-32001, "Unable to resolve global file assignment: " + requested.error().message};
+        if (requested->has_value())
+            return requested->value();
+        if (canonical_id == requested_id)
+            return std::nullopt;
+        const auto canonical = query->generated_source_file_for_member(
+            core::GeneratedSourceEntityKind::global, canonical_id,
+            core::GeneratedSourceEntityRole::declaration);
+        if (!canonical)
+            throw RpcError{-32001, "Unable to resolve canonical global file assignment: " + canonical.error().message};
+        if (!canonical->has_value())
+            return std::nullopt;
+        owner_member_id = std::string{canonical_id};
+        return canonical->value();
+    }
+
+    /// Resolves one global from its direct project identity, bounded inventories, or a related durable artifact.
+    /// @param query Pinned project view used for exact symbol identity lookup.
+    /// @param symbol_id Selected global identity, including artifact-only address IDs.
+    /// @return The selected global descriptor when available.
+    [[nodiscard]] std::optional<GeneratedGlobalSymbol>
+    known_generated_global_symbol(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                  std::string_view symbol_id) const {
+        if (auto symbol = project_global_symbol(query, symbol_id))
+            return symbol;
+        if (const auto retained = context_.source_state.repository.generated_global_symbols())
+            if (const auto found = retained->symbols.find(std::string{symbol_id}); found != retained->symbols.end())
+                return found->second;
+        if (auto cached = context_.source_state.repository.find_cached_global_symbol(symbol_id))
+            return cached;
+        const std::array<std::string, 1U> selected_ids{std::string{symbol_id}};
+        const auto recovered = recover_global_symbols_from_durable_artifacts(query, selected_ids);
+        if (const auto found = recovered.find(std::string{symbol_id}); found != recovered.end())
+            return found->second;
+        return std::nullopt;
     }
 
     /// Recovers artifact-only global descriptors from the indexed functions that reference them.
@@ -7651,30 +7946,50 @@ public:
                             auto signature = function.signature;
                             if (!signature)
                                 signature = durable_inferred_signature;
-                            if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
-                                // Source-only callers need neither the durable graph DTOs nor the JSON allocation
-                                // needed to restore them. The full presentation remains available under its own key.
-                                source::GeneratedFunctionArtifact artifact;
-                                artifact.source = presented_source->string();
-                                artifact.signature = std::move(signature);
-                                artifact.high_pcode_complete = false;
-                                return context_.source_state.repository.get_or_create_artifact(
-                                    cache_key, [&] { return std::move(artifact); });
-                            }
-                            auto artifact =
-                                source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
                             const auto durable_call_targets = durable_pcode_call_targets(envelope);
                             auto dependency_query = context_.project_state.facade->query();
                             const auto current_dependencies =
                                 current_callee_source_dependencies(function, std::move(dependency_query),
                                                                    durable_call_targets);
-                            if (artifact.callee_dependencies == current_dependencies &&
-                                (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text ||
-                                 artifact.high_pcode_complete))
-                                return context_.source_state.repository.get_or_create_artifact(
-                                    cache_key, [&] { return std::move(artifact); });
+                            if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
+                                // Compare only the compact callee dependency list before taking the source-only fast
+                                // path. A changed/missing dependency forces a rebuild from durable native input while
+                                // avoiding restoration of debugger-only graph DTOs on the common cache hit.
+                                const auto stored_dependencies = durable_callee_source_dependencies(*presentation);
+                                if (stored_dependencies && *stored_dependencies == current_dependencies) {
+                                    source::GeneratedFunctionArtifact artifact;
+                                    artifact.source = presented_source->string();
+                                    artifact.signature = std::move(signature);
+                                    artifact.callee_dependencies = *stored_dependencies;
+                                    artifact.high_pcode_complete = false;
+                                    return context_.source_state.repository.get_or_create_artifact(
+                                        cache_key, [&] { return std::move(artifact); });
+                                }
+                            } else {
+                                auto artifact =
+                                    source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
+                                const auto* build_input = envelope.find("rpcBuildInput");
+                                const auto has_recoverable_source_map_input = [&] {
+                                    if (build_input == nullptr || !build_input->is_object())
+                                        return false;
+                                    for (const auto key : {"instructionProvenance", "debugMappings", "pcodeOperations"}) {
+                                        const auto* values = build_input->find(key);
+                                        if (values != nullptr && values->is_array() && !values->array().empty())
+                                            return true;
+                                    }
+                                    return false;
+                                }();
+                                const bool navigation_data_missing =
+                                    artifact.instruction_mappings.empty() &&
+                                    artifact.instruction_coverage_mappings.empty() &&
+                                    has_recoverable_source_map_input;
+                                if (artifact.callee_dependencies == current_dependencies &&
+                                    artifact.high_pcode_complete && !navigation_data_missing)
+                                    return context_.source_state.repository.get_or_create_artifact(
+                                        cache_key, [&] { return std::move(artifact); });
+                            }
                             // Source-only presentations are valid for source requests; graph requests rebuild the
-                            // retained native input when durable presentation omitted debugger DTOs.
+                            // retained native input when dependencies changed or debugger DTOs are incomplete.
                         }
                         // Empty or older presentation text is rebuilt from durable native provenance so builder fixes
                         // take effect without repeating expensive native decompilation when rpcBuildInput is present.
@@ -8037,14 +8352,11 @@ public:
                 return TypeRendering::display_name(type_id, resolver);
             },
             .type_file_path = find_function_type_file_path,
-            .global_file_path = [query](std::string_view global_id) -> std::optional<std::string> {
-                const auto owner = query->generated_source_file_for_member(
-                    core::GeneratedSourceEntityKind::global, global_id,
-                    core::GeneratedSourceEntityRole::declaration);
-                if (!owner)
-                    throw RpcError{-32001, "Unable to resolve generated global-header ownership: " +
-                                               owner.error().message};
-                return owner->has_value() ? std::optional<std::string>{owner->value().relative_path} : std::nullopt;
+            .global_file_path = [this, query](std::string_view global_id) -> std::optional<std::string> {
+                const auto canonical_id = canonical_global_symbol_id(query, global_id);
+                std::string owner_member_id;
+                const auto owner = generated_global_file_owner(query, global_id, canonical_id, owner_member_id);
+                return owner ? std::optional<std::string>{owner->relative_path} : std::nullopt;
             },
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
@@ -9225,28 +9537,26 @@ public:
         if (query && selected_global_id != nullptr) {
             if (std::filesystem::path(path).extension() != ".h")
                 throw RpcError{-32602, "globalId is only valid for a generated header."};
-            auto symbol = project_global_symbol(query, selected_global_id->string());
-            if (!symbol) {
-                // Some generated globals are known to the published header without a direct project symbol row. Reuse
-                // the retained, bounded global inventory before consulting the smaller function-artifact LRU.
-                const auto retained_globals = context_.source_state.repository.generated_global_symbols();
-                if (retained_globals) {
-                    const auto retained = retained_globals->symbols.find(selected_global_id->string());
-                    if (retained != retained_globals->symbols.end())
-                        symbol = retained->second;
-                }
-            }
+            const auto requested_global_id = selected_global_id->string();
+            const auto declaration_id = canonical_global_symbol_id(query, requested_global_id);
+            auto symbol = known_generated_global_symbol(query, declaration_id);
             if (!symbol)
-                symbol = context_.source_state.repository.find_cached_global_symbol(selected_global_id->string());
+                symbol = known_generated_global_symbol(query, requested_global_id);
             if (!symbol)
-                throw RpcError{-32602, "Unknown generated global symbol identity: " + selected_global_id->string()};
+                throw RpcError{-32602, "Unknown generated global symbol identity: " + requested_global_id};
             auto effective_name = symbol->name;
-            if (const auto rename = context_.source_state.global_renames.find(selected_global_id->string());
+            if (const auto rename = context_.source_state.global_renames.find(requested_global_id);
                 rename != context_.source_state.global_renames.end())
                 effective_name = rename->second.second;
+            else if (const auto rename = context_.source_state.global_renames.find(declaration_id);
+                     rename != context_.source_state.global_renames.end())
+                effective_name = rename->second.second;
             auto effective_type_id = symbol->type_id;
-            if (const auto type_override = context_.source_state.global_type_overrides.find(selected_global_id->string());
+            if (const auto type_override = context_.source_state.global_type_overrides.find(requested_global_id);
                 type_override != context_.source_state.global_type_overrides.end())
+                effective_type_id = type_override->second;
+            else if (const auto type_override = context_.source_state.global_type_overrides.find(declaration_id);
+                     type_override != context_.source_state.global_type_overrides.end())
                 effective_type_id = type_override->second;
             if (effective_type_id.empty())
                 effective_type_id = primitive_global_type_id(symbol->size);
@@ -9273,26 +9583,22 @@ public:
                 return std::nullopt;
             };
 
-            const core::GeneratedSourceFileMember selected_global_member{
-                core::GeneratedSourceEntityKind::global, selected_global_id->string(),
-                core::GeneratedSourceEntityRole::declaration};
-            const auto global_owner = query->generated_source_file_for_member(
-                selected_global_member.entity_kind, selected_global_member.entity_id, selected_global_member.role);
+            std::string declaration_member_id;
+            const auto global_owner = generated_global_file_owner(query, requested_global_id, declaration_id,
+                                                                 declaration_member_id);
             if (!global_owner)
-                throw RpcError{-32001, "Unable to resolve the selected global's generated file: " +
-                                          global_owner.error().message};
-            if (!global_owner->has_value())
                 throw RpcError{-32602, "The selected global has no generated-file assignment: " +
                                           selected_global_id->string()};
             auto normalized_document_path = path;
             std::ranges::replace(normalized_document_path, '\\', '/');
-            const auto expected_global_suffix = "/" + global_owner->value().relative_path;
-            if (normalized_document_path != global_owner->value().relative_path &&
+            const auto expected_global_suffix = "/" + global_owner->relative_path;
+            if (normalized_document_path != global_owner->relative_path &&
                 !normalized_document_path.ends_with(expected_global_suffix))
                 throw RpcError{-32602, "The selected global does not belong to the requested generated header."};
             const auto global_path = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode" /
-                                     global_owner->value().relative_path;
-            const auto marker = "// <recode-global id=\"" + selected_global_id->string() + "\">";
+                                     global_owner->relative_path;
+            const auto marker_id = preferred_global_declaration_id(declaration_member_id);
+            const auto marker = "// <recode-global id=\"" + marker_id + "\">";
             const auto find_declaration = [&]() -> std::optional<std::pair<std::uint32_t, std::string>> {
                 std::ifstream input{global_path, std::ios::binary};
                 if (!input)
@@ -9660,20 +9966,43 @@ public:
                     return JsonValue::Array{};
                 std::map<std::string, GeneratedGlobalSymbol> file_symbols;
                 const auto retained_symbols = context_.source_state.repository.generated_global_symbols();
+                std::vector<std::string> file_global_ids;
                 for (const auto& member : layout.members) {
                     if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
                         member.role != core::GeneratedSourceEntityRole::declaration)
                         continue;
-                    std::optional<GeneratedGlobalSymbol> symbol;
-                    if (retained_symbols) {
-                        if (const auto found = retained_symbols->symbols.find(member.entity_id);
-                            found != retained_symbols->symbols.end())
-                            symbol = found->second;
+                    file_global_ids.push_back(member.entity_id);
+                }
+                constexpr auto global_descriptor_batch_size =
+                    core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+                std::map<std::string, GeneratedGlobalSymbol, std::less<>> current_project_symbols;
+                if (query)
+                    for (std::size_t offset{}; offset < file_global_ids.size(); offset += global_descriptor_batch_size) {
+                        const auto count = std::min(global_descriptor_batch_size, file_global_ids.size() - offset);
+                        const auto current = project_global_symbols_by_identity(
+                            query, std::span<const std::string>{file_global_ids}.subspan(offset, count));
+                        current_project_symbols.insert(current.begin(), current.end());
                     }
-                    if (!symbol)
-                        symbol = project_global_symbol(query, member.entity_id);
+                for (const auto& global_id : file_global_ids) {
+                    std::optional<GeneratedGlobalSymbol> symbol;
+                    if (const auto current = current_project_symbols.find(global_id);
+                        current != current_project_symbols.end())
+                        symbol = current->second;
+                    if (retained_symbols) {
+                        if (const auto retained = retained_symbols->symbols.find(global_id);
+                            retained != retained_symbols->symbols.end()) {
+                            if (!symbol)
+                                symbol = retained->second;
+                            else {
+                                if (symbol->type_id.empty())
+                                    symbol->type_id = retained->second.type_id;
+                                if (symbol->size == 0U)
+                                    symbol->size = retained->second.size;
+                            }
+                        }
+                    }
                     if (symbol)
-                        file_symbols.emplace(member.entity_id, std::move(*symbol));
+                        file_symbols.emplace(global_id, std::move(*symbol));
                 }
                 if (file_symbols.empty())
                     return JsonValue::Array{};
@@ -10666,9 +10995,9 @@ public:
         ArtifactChangeSet changes;
         changes.invalidated_files = {
             source::GeneratedSourceRepository::function_source_relative_path(
-                *function, ".cpp", context_.query_state.project_function_count).generic_string(),
+                function, ".cpp", context_.query_state.project_function_count).generic_string(),
             source::GeneratedSourceRepository::function_source_relative_path(
-                *function, ".h", context_.query_state.project_function_count).generic_string()};
+                function, ".h", context_.query_state.project_function_count).generic_string()};
         changes.source_version = source_version();
         changes.revision = revision;
         auto result = changes.to_json().object();

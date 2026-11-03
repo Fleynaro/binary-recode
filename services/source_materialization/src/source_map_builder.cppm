@@ -262,10 +262,14 @@ public:
         node_indices.reserve(request.nodes.size());
         for (std::size_t index = 0; index < request.nodes.size(); ++index)
             node_indices.try_emplace(request.nodes[index].node_id, index);
+        std::map<std::uint64_t, const core::DecompilationPcodeOperationProvenance*> operations_by_sequence;
+        for (const auto& operation : request.pcode_provenance)
+            operations_by_sequence.try_emplace(operation.sequence, std::addressof(operation));
         std::vector<std::optional<core::SourceMaterializationTextRange>> resolved_node_locations(request.nodes.size());
         std::unordered_map<std::uint64_t, std::size_t> parent_search_cursors;
         std::unordered_map<std::uint64_t, std::size_t> statement_search_cursors;
         std::map<std::uint64_t, core::SourceMaterializationTextRange> statement_ranges;
+        std::size_t next_statement_search_cursor = request.statement_search_start;
 
         for (std::size_t node_index = 0; node_index < request.nodes.size(); ++node_index) {
             const auto& node = request.nodes[node_index];
@@ -287,10 +291,13 @@ public:
                 }
             }
             if (!parent_scoped && node.statement_id) {
-                auto [cursor, inserted] = statement_search_cursors.try_emplace(*node.statement_id,
-                                                                                request.statement_search_start);
+                auto [cursor, inserted] =
+                    statement_search_cursors.try_emplace(*node.statement_id, next_statement_search_cursor);
                 static_cast<void>(inserted);
-                start = std::max(search_cursor, cursor->second);
+                // Statement tokens are emitted in Clang traversal order, while declarations and non-statement
+                // markup may be serialized before them even when those tokens occur later in the C body. Keep a
+                // separate forward cursor per statement so an unrelated markup match cannot skip its source range.
+                start = cursor->second;
             }
 
             auto [match, search_exceeded] =
@@ -298,22 +305,35 @@ public:
                                         : find_markup_text(node.emitted_text, start, end);
             if (search_exceeded)
                 return search_limit();
-            // A statement root or its descendants may contain overlapping text. If a token was not found after the
-            // statement cursor, retry from the first already located token of this statement. This admits a parent's
-            // full spelling after one of its children was visited, while still keeping the retry ordered after prior
-            // statements and within the shared source-work budget.
-            if (match == std::string_view::npos && !parent_scoped && node.statement_id) {
-                const auto statement_range = statement_ranges.find(*node.statement_id);
-                if (statement_range != statement_ranges.end()) {
+            // A statement root or one of its parents may contain only part of a nested expression in the emitted
+            // source. If a child token does not fit inside the parent's range, retry from this point through the
+            // remaining source. For an unscoped node, retry from the first located token of its statement so a
+            // parent's complete spelling can still map after one of its children was visited.
+            if (match == std::string_view::npos && (parent_scoped || node.statement_id)) {
+                const auto statement_range = node.statement_id ? statement_ranges.find(*node.statement_id)
+                                                                : statement_ranges.end();
+                if (parent_scoped) {
+                    const auto fallback_start = statement_range != statement_ranges.end()
+                                                    ? std::max(start, statement_range->second.first)
+                                                    : start;
                     std::tie(match, search_exceeded) =
-                        node.element == "field"
-                            ? find_markup_field_token(node.emitted_text, statement_range->second.first,
-                                                      request.source.size())
-                            : find_markup_text(node.emitted_text, statement_range->second.first,
-                                               request.source.size());
+                        node.element == "field" ? find_markup_field_token(node.emitted_text, fallback_start,
+                                                                           request.source.size())
+                                                 : find_markup_text(node.emitted_text, fallback_start,
+                                                                    request.source.size());
+                } else if (node.statement_id && statement_range != statement_ranges.end()) {
+                    std::tie(match, search_exceeded) = node.element == "field"
+                                                           ? find_markup_field_token(node.emitted_text,
+                                                                                     statement_range->second.first,
+                                                                                     request.source.size())
+                                                           : find_markup_text(node.emitted_text,
+                                                                              statement_range->second.first,
+                                                                              request.source.size());
                     if (search_exceeded)
                         return search_limit();
                 }
+                if (search_exceeded)
+                    return search_limit();
             }
             if (match == std::string_view::npos)
                 continue;
@@ -321,10 +341,14 @@ public:
             resolved_node_locations[node_index] = node_range;
             if (node.parent_id && parent_scoped)
                 parent_search_cursors[*node.parent_id] = node_range.second;
-            else {
+            else if (node.statement_id) {
+                auto [statement_cursor, inserted] =
+                    statement_search_cursors.try_emplace(*node.statement_id, node_range.second);
+                static_cast<void>(inserted);
+                statement_cursor->second = std::max(statement_cursor->second, node_range.second);
+                next_statement_search_cursor = std::max(next_statement_search_cursor, node_range.second);
+            } else {
                 search_cursor = std::max(search_cursor, node_range.second);
-                if (node.statement_id)
-                    statement_search_cursors[*node.statement_id] = node_range.second;
             }
 
             if (node.statement_id) {
@@ -407,9 +431,6 @@ public:
             return std::nullopt;
         };
 
-        std::map<std::uint64_t, const core::DecompilationPcodeOperationProvenance*> operations_by_sequence;
-        for (const auto& operation : request.pcode_provenance)
-            operations_by_sequence.try_emplace(operation.sequence, std::addressof(operation));
         struct ExactOperationRange final {
             std::uint64_t sequence{};
             core::SourceMaterializationTextRange range;
@@ -670,6 +691,62 @@ public:
             if (const auto range = source_anchor(mapping.source_anchor_id))
                 debug_statement_ranges.try_emplace(mapping.address, *range);
         }
+        std::set<std::uint64_t> branch_condition_addresses;
+        for (const auto& [unused_branch, comparison] : result.branch_condition_addresses) {
+            static_cast<void>(unused_branch);
+            branch_condition_addresses.emplace(comparison);
+        }
+        std::map<std::uint64_t, core::SourceMaterializationTextRange> fallthrough_condition_ranges;
+        for (const auto& [branch_address, comparison_address] : result.branch_condition_addresses) {
+            if (!request.function || request.function_instructions.empty())
+                break;
+            const auto branch = std::ranges::lower_bound(
+                request.function_instructions, branch_address, std::ranges::less{},
+                [](const core::Instruction& instruction) { return instruction.key.address.offset; });
+            if (branch == request.function_instructions.end() || branch->key.address.offset != branch_address ||
+                std::next(branch) == request.function_instructions.end())
+                continue;
+            const auto& fallthrough = *std::next(branch);
+            if (fallthrough.key.address.space != branch->key.address.space ||
+                fallthrough.key.address.offset <= branch_address)
+                continue;
+            std::optional<core::SourceMaterializationTextRange> fallthrough_range;
+            if (const auto exact = exact_operation_ranges.find(fallthrough.key.address.offset);
+                exact != exact_operation_ranges.end())
+                fallthrough_range = exact->second.range;
+            else if (const auto token = result.address_locations.find(fallthrough.key.address.offset);
+                     token != result.address_locations.end())
+                fallthrough_range = token->second;
+            if (!fallthrough_range || fallthrough_range->first < request.statement_search_start)
+                continue;
+
+            constexpr std::size_t maximum_condition_lookback_bytes = 1024U;
+            const auto lookback = std::min(maximum_condition_lookback_bytes,
+                                           fallthrough_range->first - request.statement_search_start);
+            const auto search_start = fallthrough_range->first - lookback;
+            const auto before_fallthrough = request.source.substr(search_start, lookback);
+            auto candidate = before_fallthrough.rfind("if");
+            while (candidate != std::string_view::npos) {
+                const auto absolute = search_start + candidate;
+                const auto after = absolute + 2U;
+                const bool identifier_before = absolute > search_start &&
+                                               (std::isalnum(static_cast<unsigned char>(request.source[absolute - 1U])) !=
+                                                    0 ||
+                                                request.source[absolute - 1U] == '_');
+                const bool identifier_after = after < fallthrough_range->first &&
+                                              (std::isalnum(static_cast<unsigned char>(request.source[after])) != 0 ||
+                                               request.source[after] == '_');
+                if (!identifier_before && !identifier_after) {
+                    const core::SourceMaterializationTextRange condition_range{absolute, after};
+                    fallthrough_condition_ranges.try_emplace(branch_address, condition_range);
+                    fallthrough_condition_ranges.try_emplace(comparison_address, condition_range);
+                    break;
+                }
+                if (candidate == 0U)
+                    break;
+                candidate = before_fallthrough.rfind("if", candidate - 1U);
+            }
+        }
         std::set<std::uint64_t> mapped_addresses;
         std::set<std::uint64_t> mapped_source_addresses;
         for (const auto& provenance : request.instruction_provenance) {
@@ -694,10 +771,17 @@ public:
                     mapping.addresses.emplace_back(preceding->second);
                 mapped_source_addresses.emplace(preceding->second);
             }
-            // A native operation-to-Clang association is more precise than a debugger statement anchor. Debug anchors
-            // can intentionally cover a neighboring statement for stepping or can be stale after source rewrites, so
-            // use them only when this address has no exact operation mapping.
-            if (exact_operation != exact_operation_ranges.end()) {
+            // Keep exact expression mappings for data operations. Branches and their comparison instructions are
+            // statement-level control-flow evidence; prefer their shared debug statement anchor when available so
+            // a token lookup that drifted to a repeated expression cannot split the condition from the branch.
+            const bool prefer_debug_statement =
+                debug_statement != debug_statement_ranges.end() &&
+                (exact_operation == exact_operation_ranges.end() || exact_operation->second.control_flow ||
+                 branch_condition_addresses.contains(address));
+            if (const auto fallthrough_condition = fallthrough_condition_ranges.find(address);
+                fallthrough_condition != fallthrough_condition_ranges.end()) {
+                mapping.range = fallthrough_condition->second;
+            } else if (exact_operation != exact_operation_ranges.end() && !prefer_debug_statement) {
                 mapping.range = exact_operation->second.range;
                 if (exact_operation->second.parent_id) {
                     const auto operation_line_start = request.source.rfind('\n', mapping.range.first);

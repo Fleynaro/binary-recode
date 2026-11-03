@@ -1235,8 +1235,10 @@ public:
 
         // Source-text reads and queued file publication consume only finalized translation-unit text and ABI. Keep
         // debugger graphs and navigation projections out of this path; graph consumers build them on demand.
-        if (mode == GeneratedFunctionArtifactBuildMode::source_text)
+        if (mode == GeneratedFunctionArtifactBuildMode::source_text) {
+            artifact.high_pcode_complete = false;
             return artifact;
+        }
 
         std::vector<std::size_t> line_starts{0};
         for (std::size_t index = 0; index < artifact.source.size(); ++index)
