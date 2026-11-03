@@ -1328,6 +1328,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                      " was not found: " + page.stringify());
         return model_function->at("id").string();
     };
+    // The fixture's imported __acrt_FlsGetValue thunk has a saved parameter and an external target. Its report
+    // exercises the complete GZF payload -> FunctionSnapshot -> prototype-provider path, including the thunk marker.
+    const auto imported_thunk_id = find_migrated_function_at(
+        "__acrt_FlsGetValue", "0x140003c8c", "migration-imported-thunk-search");
+    const auto imported_thunk_reports = checked_migration_rpc(
+        "migrated thunk report", "function/reports/generate",
+        object({{"functionIds", JsonValue{JsonValue::Array{JsonValue{imported_thunk_id}}}}}));
+    ASSERT_EQ(imported_thunk_reports.at("generatedFunctionCount").integer(), 1);
+    ASSERT_EQ(imported_thunk_reports.at("reports").array().size(), 1U);
+    const auto& imported_thunk_markdown = imported_thunk_reports.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(imported_thunk_markdown.find("- **Function kind:** `thunk`"), std::string::npos)
+        << imported_thunk_markdown;
+    EXPECT_NE(imported_thunk_markdown.find("param_1"), std::string::npos) << imported_thunk_markdown;
+
     // Compare lexer tokens rather than rendered bytes so the report's indentation, includes, and comments do
     // not hide real signature, expression, call-target, or control-flow differences.
     const auto canonical_source_tokens = [](std::string_view text) {
@@ -1436,7 +1450,37 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             tokens.emplace_back(1U, character);
             ++cursor;
         }
-        return tokens;
+        // MSVC may print an IEEE-754 float constant as `__real@<bits>` while Ghidra prints the equivalent decimal
+        // literal. Decode only this exact 32-bit spelling so semantic token checks ignore the representation.
+        std::vector<std::string> normalized_tokens;
+        normalized_tokens.reserve(tokens.size());
+        for (std::size_t index{}; index < tokens.size();) {
+            if (tokens[index] == "__real" && index + 2U < tokens.size() && tokens[index + 1U] == "@" &&
+                tokens[index + 2U].size() == 8U) {
+                std::uint32_t bits{};
+                const auto& hexadecimal = tokens[index + 2U];
+                const auto [end, error] = std::from_chars(
+                    hexadecimal.data(), hexadecimal.data() + hexadecimal.size(), bits, 16);
+                if (error == std::errc{} && end == hexadecimal.data() + hexadecimal.size()) {
+                    const auto value = std::bit_cast<float>(bits);
+                    std::array<char, 32U> decimal{};
+                    const auto [decimal_end, decimal_error] = std::to_chars(
+                        decimal.data(), decimal.data() + decimal.size(), value, std::chars_format::general);
+                    if (decimal_error == std::errc{}) {
+                        std::string spelling{decimal.data(), decimal_end};
+                        if (spelling.starts_with('-')) {
+                            normalized_tokens.emplace_back("-");
+                            spelling.erase(spelling.begin());
+                        }
+                        normalized_tokens.push_back(std::move(spelling));
+                        index += 3U;
+                        continue;
+                    }
+                }
+            }
+            normalized_tokens.push_back(tokens[index++]);
+        }
+        return normalized_tokens;
     };
     // The report's fenced C block is the behavioral baseline; report headings independently identify its function.
     const auto extract_report_value = [](std::string_view line) {

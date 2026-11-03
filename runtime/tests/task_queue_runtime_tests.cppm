@@ -124,6 +124,39 @@ TEST(RuntimeTaskQueue, EmptyClaimDoesNotAcquireWriterLock) {
     EXPECT_FALSE(empty->has_value());
 }
 
+/// Captures the oldest active function run so a coordinator can exclude signatures that may publish during its scan.
+TEST(RuntimeTaskQueue, MinimumRunningFunctionRunIdIgnoresCoordinatorAndOtherTaskKinds) {
+    ScopedTaskQueueDirectory directory{"function-run-watermark"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 3U));
+
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-watermark-a",
+                                "function-watermark-a", "{}", "fingerprint-a", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-watermark-b",
+                                "function-watermark-b", "{}", "fingerprint-b", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_all_functions", "coordinator-watermark",
+                                "", "{}", "fingerprint-coordinator", 1U, 0, std::nullopt},
+    };
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), requests.size());
+
+    const auto first = (*store)->claim_next("decompilation", "function-worker-a", std::chrono::seconds{30});
+    const auto second = (*store)->claim_next("decompilation", "function-worker-b", std::chrono::seconds{30});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(first->has_value());
+    ASSERT_TRUE(second->has_value());
+    EXPECT_EQ(first->value().task_kind, "decompile_all_functions");
+    EXPECT_EQ(second->value().task_kind, "decompile_function");
+
+    const auto watermark = (*store)->minimum_running_function_run_id(first->value().task_id);
+    ASSERT_TRUE(watermark) << (watermark ? "" : watermark.error().message);
+    EXPECT_EQ(*watermark, second->value().active_run_id);
+}
+
 /// Verifies one bulk request creates separate durable telemetry roots and pending coalescing preserves each root.
 TEST(RuntimeTaskQueue, BulkEnqueuePersistsIndependentPerTaskTelemetryContexts) {
     telemetry::initialize("runtime-task-queue-context-test");
@@ -1291,7 +1324,8 @@ TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) 
         [&](const task_queue::TaskRecord&, std::stop_token) {
             executions.fetch_add(1U, std::memory_order_relaxed);
             return core::Result<task_queue::TaskHandlerResult>{std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported, "Native decompilation failed deterministically for this input"))};
+                core::DiagnosticCode::unsupported, "Native decompilation failed deterministically for this input",
+                "simulated filesystem sharing violation"))};
         }};
     ASSERT_TRUE(dispatcher.start());
     dispatcher.wake();
@@ -1313,6 +1347,8 @@ TEST(RuntimeTaskQueueDispatcher, StableNativeFailureDoesNotRetryIdenticalInput) 
     ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
     EXPECT_EQ(persisted->attempt_count, 1U);
     EXPECT_EQ(persisted->status, "failed");
+    EXPECT_EQ(persisted->last_error,
+              "Native decompilation failed deterministically for this input: simulated filesystem sharing violation");
 }
 
 /// Verifies the persisted queue concurrency limit admits multiple workers and no slot is lost to a blocked handler.

@@ -276,6 +276,16 @@ promote_migration_bookmark(const MigrationEntityView& entity) {
     function.namespace_name = payload["namespace"].get<std::string>();
     function.source = std::string{format_id};
     function.analysis_status = "migrated";
+    if (const auto thunk_target = payload.find("thunk_target"); thunk_target != payload.end()) {
+        if (!thunk_target->is_string() || thunk_target->get_ref<const std::string&>().empty())
+            return std::unexpected(migration_entity_error("A normalized function thunk target is invalid"));
+        const auto target_entry = migration_function_address(thunk_target->get_ref<const std::string&>(), true);
+        if (!target_entry)
+            return std::unexpected(migration_entity_error("A normalized function thunk target address is invalid"));
+        function.thunk_target = core::FunctionKey{
+            core::EntityId{core::make_identifier("function", target_entry->offset)}, *target_entry};
+        function.thunk_target_state = core::FactState::present;
+    }
     if (payload.contains("external")) {
         function.external = external;
         function.external_state = core::FactState::present;
@@ -1164,6 +1174,8 @@ struct DurableTaskOptions final {
     bool publish_generated_source{};
     /// Forces the native provider to run even if the same input fingerprint already has a durable artifact.
     bool force_native_decompilation{};
+    /// Exclusive durable-source run watermark carried by coordinator children.
+    std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
 
 /// Carries one durable, paged fan-out over the reverse dependency index.
@@ -1191,6 +1203,8 @@ struct DecompileAllFunctionsTask final {
     std::vector<recode::runtime::decompilation_index::DecompilationFunction> page_functions;
     bool page_enqueued{};
     bool force_all{};
+    /// Source run watermark frozen before the first function page is admitted.
+    std::int64_t artifact_source_run_id_exclusive_ceiling{};
 };
 
 /// Bounds the number of identity/fingerprint pairs retained by the persistent all-functions coordinator.
@@ -1199,14 +1213,15 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
 /// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
 /// @param options Handler behaviors selected by a typed project API call.
 /// @return Stable versioned JSON consumed by this project-session module after the task is claimed.
-[[nodiscard]] std::string serialize_task_options(DurableTaskOptions options, std::int64_t parent_run_id = 0) {
+[[nodiscard]] std::string serialize_task_options(
+    DurableTaskOptions options, std::int64_t artifact_source_run_id_exclusive_ceiling = 0) {
     nlohmann::json payload{{"schemaVersion", 1}};
     if (options.publish_generated_source)
         payload["publishGeneratedSource"] = true;
     if (options.force_native_decompilation)
         payload["forceNativeDecompilation"] = true;
-    if (parent_run_id > 0)
-        payload["parentRunId"] = parent_run_id;
+    if (artifact_source_run_id_exclusive_ceiling > 0)
+        payload["signatureArtifactRunCeiling"] = artifact_source_run_id_exclusive_ceiling;
     return payload.dump();
 }
 
@@ -1235,7 +1250,8 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
                           {"pageEnd", task.page_end},
                           {"pageFunctions", std::move(page)},
                           {"pageEnqueued", task.page_enqueued},
-                          {"forceAll", task.force_all}}
+                          {"forceAll", task.force_all},
+                          {"signatureArtifactRunCeiling", task.artifact_source_run_id_exclusive_ceiling}}
         .dump();
 }
 
@@ -1253,6 +1269,10 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
         json["pageFunctions"].size() > maximum_decompile_all_page_size || !json.contains("pageEnqueued") ||
         !json["pageEnqueued"].is_boolean() || !json.contains("forceAll") || !json["forceAll"].is_boolean())
         return std::nullopt;
+    if (json.contains("signatureArtifactRunCeiling") &&
+        (!json["signatureArtifactRunCeiling"].is_number_integer() ||
+         json["signatureArtifactRunCeiling"].get<std::int64_t>() < 0))
+        return std::nullopt;
     DecompileAllFunctionsTask task;
     task.project_revision = json["projectRevision"].get<std::uint64_t>();
     task.completed_functions = json["completedFunctions"].get<std::uint64_t>();
@@ -1262,6 +1282,8 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
     task.page_end = json["pageEnd"].get<std::string>();
     task.page_enqueued = json["pageEnqueued"].get<bool>();
     task.force_all = json["forceAll"].get<bool>();
+    if (json.contains("signatureArtifactRunCeiling"))
+        task.artifact_source_run_id_exclusive_ceiling = json["signatureArtifactRunCeiling"].get<std::int64_t>();
     task.page_functions.reserve(json["pageFunctions"].size());
     for (const auto& entry : json["pageFunctions"]) {
         if (!entry.is_object() || !entry.contains("identity") || !entry["identity"].is_string() ||
@@ -1297,9 +1319,21 @@ inline constexpr std::size_t maximum_decompile_all_page_size{2'000U};
             return std::nullopt;
         options.force_native_decompilation = json["forceNativeDecompilation"].get<bool>();
     }
-    if (json.contains("parentRunId") &&
-        (!json["parentRunId"].is_number_integer() || json["parentRunId"].get<std::int64_t>() <= 0))
+    const auto legacy_parent_run = json.contains("parentRunId");
+    const auto artifact_ceiling = json.contains("signatureArtifactRunCeiling");
+    if ((legacy_parent_run &&
+         (!json["parentRunId"].is_number_integer() || json["parentRunId"].get<std::int64_t>() <= 0)) ||
+        (artifact_ceiling &&
+         (!json["signatureArtifactRunCeiling"].is_number_integer() ||
+          json["signatureArtifactRunCeiling"].get<std::int64_t>() <= 0)) ||
+        (legacy_parent_run && artifact_ceiling &&
+         json["parentRunId"].get<std::int64_t>() != json["signatureArtifactRunCeiling"].get<std::int64_t>()))
         return std::nullopt;
+    if (artifact_ceiling)
+        options.artifact_source_run_id_exclusive_ceiling =
+            json["signatureArtifactRunCeiling"].get<std::int64_t>();
+    else if (legacy_parent_run)
+        options.artifact_source_run_id_exclusive_ceiling = json["parentRunId"].get<std::int64_t>();
     return options;
 }
 
@@ -4013,6 +4047,20 @@ private:
             state.page_end.clear();
             state.page_functions.clear();
             state.page_enqueued = false;
+            state.artifact_source_run_id_exclusive_ceiling = 0;
+        }
+
+        if (state.artifact_source_run_id_exclusive_ceiling == 0) {
+            const auto oldest_running_function_run = task_queue_->minimum_running_function_run_id(task.task_id);
+            if (!oldest_running_function_run)
+                return std::unexpected(oldest_running_function_run.error());
+            const auto coordinator_run_id = task.active_run_id;
+            state.artifact_source_run_id_exclusive_ceiling =
+                *oldest_running_function_run > 0
+                    ? std::min(coordinator_run_id, *oldest_running_function_run)
+                    : coordinator_run_id;
+            span.attribute("recode.task.signature_artifact_run_ceiling",
+                           state.artifact_source_run_id_exclusive_ceiling);
         }
 
         if (state.page_functions.empty()) {
@@ -4048,7 +4096,8 @@ private:
             requests.reserve(state.page_functions.size());
             for (const auto& function : state.page_functions) {
                 const auto task_options = project_session_detail::serialize_task_options(
-                    project_session_detail::DurableTaskOptions{true, state.force_all}, task.active_run_id);
+                    project_session_detail::DurableTaskOptions{true, state.force_all},
+                    state.artifact_source_run_id_exclusive_ceiling);
                 requests.push_back(task_queue::TaskRequest{
                     .queue_name = "decompilation",
                     .task_kind = "decompile_function",
@@ -4065,7 +4114,8 @@ private:
                     // terminal per-function task in either case so an earlier failure cannot pin this child page.
                     .restart_if_terminal = true,
                     .restart_payload_json = project_session_detail::serialize_task_options(
-                        project_session_detail::DurableTaskOptions{true, true})});
+                        project_session_detail::DurableTaskOptions{true, true},
+                        state.artifact_source_run_id_exclusive_ceiling)});
             }
             const auto enqueued = task_queue_->enqueue_page(requests);
             if (!enqueued)
@@ -4431,6 +4481,8 @@ private:
             std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
             image_, query_snapshot, architecture_};
         request.providers.recover_existing_function_signature = config_.recover_existing_function_signature;
+        request.providers.artifact_source_run_id_exclusive_ceiling =
+            static_cast<std::uint64_t>(task_options->artifact_source_run_id_exclusive_ceiling);
         span.attribute("recode.task.input_prepare_elapsed_us",
                        std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - handler_started_at)

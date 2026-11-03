@@ -1234,6 +1234,61 @@ TEST(DecompilerDatatests, NoReturnExitProcessPrototypeKeepsUintArgumentWidth) {
     expect_excludes(body, "halt_missing()");
 }
 
+/// Keeps every register and stack argument at an imported Windows API call with five stack-passed parameters.
+TEST(DecompilerDatatests, ImportedNineParameterCallPreservesAllCallArguments) {
+    const std::uint64_t entry = 0x40b280;
+    const std::uint64_t target = 0x430000;
+    const std::vector<std::uint8_t> bytes{
+        0xb9, 0x01, 0x00, 0x00, 0x00,                         // mov ecx, 1
+        0xba, 0x02, 0x00, 0x00, 0x00,                         // mov edx, 2
+        0x41, 0xb8, 0x03, 0x00, 0x00, 0x00,                   // mov r8d, 3
+        0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,                   // mov r9d, 4
+        0x48, 0x83, 0xec, 0x58,                               // sub rsp, 0x58
+        0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00,       // arg 5: dwAuthnLevel
+        0xc7, 0x44, 0x24, 0x28, 0x06, 0x00, 0x00, 0x00,       // arg 6: dwImpLevel
+        0x48, 0xc7, 0x44, 0x24, 0x30, 0x07, 0x00, 0x00, 0x00, // arg 7: pAuthList
+        0xc7, 0x44, 0x24, 0x38, 0x08, 0x00, 0x00, 0x00,       // arg 8: dwCapabilities
+        0x48, 0xc7, 0x44, 0x24, 0x40, 0x09, 0x00, 0x00, 0x00, // arg 9: pReserved3
+        0x48, 0xb8, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, imported API
+        0xff, 0xd0,                                           // call rax
+        0x48, 0x83, 0xc4, 0x58,                               // add rsp, 0x58
+        0xc3,                                                 // ret
+    };
+    const auto api_prototype = make_prototype(
+        "__fastcall", "int4", Storage{"register", 0U, 4U},
+        {PrototypeParameterDescription{"pSecDesc", "void *", {}},
+         PrototypeParameterDescription{"cAuthSvc", "int4", {}},
+         PrototypeParameterDescription{"asAuthSvc", "void *", {}},
+         PrototypeParameterDescription{"pReserved1", "void *", {}},
+         PrototypeParameterDescription{"dwAuthnLevel", "uint4", {}},
+         PrototypeParameterDescription{"dwImpLevel", "uint4", {}},
+         PrototypeParameterDescription{"pAuthList", "void *", {}},
+         PrototypeParameterDescription{"dwCapabilities", "uint4", {}},
+         PrototypeParameterDescription{"pReserved3", "void *", {}}});
+    auto metadata = make_metadata(
+        {{entry, "co_initialize_security_wrapper", ""}, {target, "CoInitializeSecurity", ""}},
+        {integer_type("int4", 4U, true), integer_type("uint4", 4U, false), pointer_type("void *", "uint4")},
+        {{target, api_prototype}});
+    FlowDescription flow;
+    flow.indirect_call_targets.push_back(IndirectCallTargetDescription{entry + 78U, target});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+
+    ArchitectureDescription architecture = recode::decompiler::make_x86_64_architecture();
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "co_initialize_security_wrapper", std::move(metadata),
+                           std::move(architecture));
+
+    expect_complete_analysis(result);
+    const std::string_view body = generated_function_body(result.c_source, "co_initialize_security_wrapper");
+    const std::size_t call_start = body.find("CoInitializeSecurity(");
+    ASSERT_NE(call_start, std::string_view::npos);
+    const std::size_t call_end = body.find(");", call_start);
+    ASSERT_NE(call_end, std::string_view::npos);
+    const std::string_view call = body.substr(call_start, call_end - call_start);
+    EXPECT_EQ(static_cast<std::size_t>(std::ranges::count(call, ',')), 8U);
+}
+
 /// Verifies native prototype metadata preserves an indirect logical value stored behind its ABI pointer.
 /// Original contract: Ghidra `ParameterPieces::indirectstorage` marks storage as a pointer to the true parameter.
 TEST(DecompilerDatatests, ProviderIndirectStorageParameter) {
@@ -1773,6 +1828,180 @@ TEST(DecompilerDatatests, NamedUntypedGlobalKeepsItsProviderName) {
         << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
 }
 
+/// Keeps a read-only SIMD table dispatch across many conditional branches from materializing writes to its data.
+/// This stresses the large read-only lookup shape that exposed false global assignments in GTA V.
+TEST(DecompilerDatatests, ReadonlyVectorDispatchDoesNotEmitGlobalWrites) {
+    constexpr std::uint64_t entry = 0x100000U;
+    constexpr std::size_t case_count = 32U;
+    constexpr std::size_t table_entry_count = case_count + 1U;
+    constexpr std::size_t table_offset = 0x800U;
+    constexpr std::uint64_t table_address = entry + table_offset;
+    std::vector<std::uint8_t> image(table_offset + table_entry_count * 16U, 0U);
+    std::vector<std::uint8_t> code;
+    std::array<std::size_t, case_count> load_offsets{};
+    std::array<std::size_t, case_count> jump_displacements{};
+    const auto append = [&code](std::initializer_list<std::uint8_t> bytes) {
+        code.insert(code.end(), bytes.begin(), bytes.end());
+    };
+    for (std::size_t index = 0; index < case_count; ++index) {
+        append({0x41, 0x80, 0xf8, static_cast<std::uint8_t>(index), 0x75, 0x0c}); // cmp r8b, case; jne next
+        load_offsets[index] = code.size();
+        append({0x0f, 0x28, 0x05, 0, 0, 0, 0}); // movaps xmm0, [rip + table[index]]
+        const std::size_t jump = code.size();
+        append({0xe9, 0, 0, 0, 0}); // jmp common copy
+        jump_displacements[index] = jump + 1U;
+    }
+    const std::size_t default_load = code.size();
+    append({0x0f, 0x28, 0x05, 0, 0, 0, 0}); // default vector
+    const std::size_t common_copy = code.size();
+    append({0x0f, 0x29, 0x02, 0x48, 0x89, 0xd0, 0xc3}); // copy result to [rdx], return rdx
+    const auto write_rel32 = [&code](std::size_t offset, std::int64_t displacement) {
+        const std::uint32_t encoded = static_cast<std::uint32_t>(static_cast<std::int32_t>(displacement));
+        for (std::size_t byte = 0; byte < 4U; ++byte)
+            code[offset + byte] = static_cast<std::uint8_t>(encoded >> (byte * 8U));
+    };
+    for (std::size_t index = 0; index < case_count; ++index) {
+        write_rel32(load_offsets[index] + 3U,
+                    static_cast<std::int64_t>(table_offset + index * 16U) -
+                        static_cast<std::int64_t>(load_offsets[index] + 7U));
+        write_rel32(jump_displacements[index],
+                    static_cast<std::int64_t>(common_copy) -
+                        static_cast<std::int64_t>(jump_displacements[index] + 4U));
+    }
+    write_rel32(default_load + 3U,
+                static_cast<std::int64_t>(table_offset + case_count * 16U) -
+                    static_cast<std::int64_t>(default_load + 7U));
+    std::ranges::copy(code, image.begin());
+    for (std::size_t index = 0; index < table_entry_count; ++index) {
+        for (std::size_t lane = 0; lane < 4U; ++lane) {
+            const std::uint32_t value = 0x3e800000U + static_cast<std::uint32_t>(index * 0x800U + lane * 0x100U);
+            for (std::size_t byte = 0; byte < 4U; ++byte) {
+                image[table_offset + index * 16U + lane * 4U + byte] =
+                    static_cast<std::uint8_t>(value >> (byte * 8U));
+            }
+        }
+    }
+
+    const PrototypeDescription prototype = make_prototype(
+        "__fastcall", "uint8 *", Storage{"register", 0U, 8U},
+        {PrototypeParameterDescription{"input", "uint8 *", Storage{"register", 8U, 8U}},
+         PrototypeParameterDescription{"output", "uint8 *", Storage{"register", 0x10U, 8U}}});
+    ProviderContext metadata = make_metadata(
+        {{entry, "readonly_vector_dispatch", ""}},
+        {integer_type("uint8", 8U, false), pointer_type("uint8 *", "uint8")}, {{entry, prototype}});
+    metadata.analysis_options.readonly_propagate = true;
+
+    const DecompilationResult result = decompile_embedded(
+        entry, std::move(image), code.size(), "readonly_vector_dispatch", std::move(metadata),
+        make_x86_64_extended_architecture(),
+        {MemoryRangeDescription{"ram", table_address, table_entry_count * 16U}});
+
+    expect_complete_analysis(result);
+    EXPECT_FALSE(std::regex_search(result.c_source, std::regex{"\\bDAT_[A-Fa-f0-9]+\\s*="}))
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+}
+/// Replays the GTA V vector-selection instruction shape in a bounded fixture and guards against writes to its read-only vectors.
+TEST(DecompilerDatatests, GhidraReadonlyVectorDispatchOriginalLayoutDoesNotWriteBackConstants) {
+    constexpr std::uint64_t entry = 0x140D513A4ULL;
+    constexpr std::size_t vector_size = 16U;
+    constexpr std::size_t vector_count = 17U;
+    constexpr std::array<std::string_view, vector_count> vector_hex{
+        "0000803f0000803f0000803f0000803f",
+        "0000803f0000403f0000803e0000803f",
+        "0000003f0000003f0000003f0000003f",
+        "0000003f9a99193fcdcccc3e0000003f",
+        "0000003f9a99193f1f85eb3e0000003f",
+        "cdcccc3e9a99193f0000803fcdcccc3e",
+        "0000803f0000803e0000803e0000803f",
+        "0000803e0000803e0000803f0000803e",
+        "0000403f0000003f0000003e0000403f",
+        "0000803f0000803ecdcc4c3f0000803f",
+        "0000003f0000803e0000803f0000003f",
+        "0000003e0000003f0000003e0000003e",
+        "0000003f0000403f0000003e0000003f",
+        "0000803e0000003f0000803f0000803e",
+        "9a99193f0000003fcdcccc3e9a99193f",
+        "6666e63e9a99193f0000803f6666e63e",
+        "0000403f0000803e0000003e0000403f",
+    };
+    std::vector<std::uint8_t> code = bytes_from_hex(
+        "0f280525c1ae000f29024584c0750c0f2805667dbe00e9800100004180f80174ee4180f802750c0f28050ec1ae00e9680100"
+        "004180f80374ee4180f804750c0f2805267cbe00e9500100004180f805750c0f2805247cbe00e93e0100004180f806750c0f"
+        "2805927bbe00e92c0100004180f80774ca4180f80874c44180f809750c0f2805e47cbe00e90e0100004180f80a750c0f2805"
+        "127bbe00e9fc0000004180f80b750c0f2805307cbe00e9ea0000004180f80c0f84d90000004180f80d750c0f2805f47cbe00"
+        "e9ce0000004180f80e750c0f2805b27bbe00e9bc0000004180f80f0f84ab0000004180f810750c0f2805467abe00e9a00000"
+        "004180f81174804180f812750c0f28054e7bbe00e9880000004180f81375090f28059c7abe00eb794180f8140f8479ffffff"
+        "4180f8150f844bffffff4180f8160f8453ffffff4180f8170f845bffffff4180f8180f84d3feffff4180f81975090f28054b"
+        "7bbe00eb384180f81a749e4180f81b0f840effffff4180f81c74a04180f81d749a4180f81e75090f2805a07abe00eb0d4180"
+        "f81f750a0f2805717cbb000f2902488bc2c3");
+    constexpr std::array<std::uint64_t, vector_count> vector_addresses{
+        0x14183d4d0ULL, 0x141939120ULL, 0x14183d4e0ULL, 0x141939010ULL, 0x141939020ULL,
+        0x141938fa0ULL, 0x141939110ULL, 0x141938f50ULL, 0x141939080ULL, 0x141939160ULL,
+        0x141939030ULL, 0x141938ee0ULL, 0x141939000ULL, 0x141938f60ULL, 0x141939050ULL,
+        0x141938fd0ULL, 0x1419091b0ULL};
+    std::uint64_t image_end = entry + code.size();
+    for (const std::uint64_t address : vector_addresses)
+        image_end = std::max(image_end, address + vector_size);
+    std::vector<std::uint8_t> image(static_cast<std::size_t>(image_end - entry), 0U);
+    std::ranges::copy(code, image.begin());
+    std::vector<MemoryRangeDescription> readonly_ranges{
+        MemoryRangeDescription{"ram", 0x14182b000ULL, 0x392c00ULL}};
+    for (std::size_t index = 0; index < vector_count; ++index) {
+        const std::vector<std::uint8_t> bytes = bytes_from_hex(vector_hex[index]);
+        const std::size_t offset = static_cast<std::size_t>(vector_addresses[index] - entry);
+        std::ranges::copy(bytes, image.begin() + static_cast<std::ptrdiff_t>(offset));
+    }
+
+    std::vector<SymbolDescription> symbols{{entry, "readonly_vector_dispatch", ""}};
+    for (const std::uint64_t address : vector_addresses) {
+        for (std::uint64_t offset{}; offset < vector_size; offset += sizeof(std::uint32_t)) {
+            const std::uint64_t lane_address = address + offset;
+            std::ostringstream name;
+            name << "DAT_" << std::hex << lane_address;
+            SymbolDescription data_symbol{lane_address, name.str(), "", SymbolKind::data};
+            // Match the service provider: inferred ranges are immutable, but the synthetic data labels carry no
+            // symbol-level type facts and do not claim the width of a vector access for one scalar lane.
+            data_symbol.size = sizeof(std::uint32_t);
+            data_symbol.read_only = false;
+            symbols.push_back(std::move(data_symbol));
+        }
+    }
+    const PrototypeDescription prototype =
+        make_prototype("unknown", "undefined8", Storage{"register", 0U, 8U}, {});
+    ProviderContext metadata =
+        make_metadata(std::move(symbols),
+                      {legacy_type("undefined8", 8U, TypeKind::unknown),
+                       legacy_type("undefined4", 4U, TypeKind::unknown), integer_type("int1", 1U, true),
+                       pointer_type("undefined8 *", "undefined8")},
+                      {{entry, prototype}});
+    // Match Ghidra's default option state for the GTA V oracle; enabling readonly constant
+    // propagation here turns heritage's unchanged global versions into explicit global writes.
+    metadata.analysis_options.readonly_propagate = false;
+
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image),
+                                                 std::vector<MemoryRangeDescription>{}, std::move(readonly_ranges));
+    auto pcode = std::make_shared<SleighPcodeProvider>("x86-64.sla", memory, make_x86_64_context());
+    metadata.pcode = pcode;
+    metadata.memory = memory;
+    Decompiler decompiler(recode::decompiler::make_x86_64_architecture(), std::move(metadata));
+    FunctionDescription function{"readonly_vector_dispatch", entry, entry + code.size()};
+    function.body_ranges.push_back(FunctionCodeRange{entry, entry + code.size()});
+    std::uint64_t address = entry;
+    while (address < function.end) {
+        const auto decoded = pcode->decode(address);
+        ASSERT_TRUE(decoded.has_value()) << "Failed to decode original instruction at 0x" << std::hex << address;
+        function.instruction_starts.push_back(address);
+        ASSERT_GT(decoded->length, 0U) << "Decoded zero-length instruction at 0x" << std::hex << address;
+        address += decoded->length;
+    }
+    ASSERT_EQ(address, function.end);
+    const DecompilationResult result = decompiler.decompile(function);
+
+    expect_complete_analysis(result);
+    EXPECT_FALSE(std::regex_search(result.c_source,
+                                   std::regex{R"(\bDAT_[A-Fa-f0-9]+(?:\.[A-Za-z0-9_]+)*\s*=)"}))
+        << "High P-code:\n" << result.high_pcode << "C source:\n" << result.c_source;
+}
 /// Verifies a read-only mapped floating operand folds into a numeric constant in an SSE arithmetic expression.
 /// The provider range and explicit native option mirror the immutable-data propagation path used for PE sections.
 TEST(DecompilerDatatests, ReadonlyFloatMemoryPropagatesAsNumericConstant) {
@@ -2066,6 +2295,95 @@ TEST(DecompilerDatatests, PortedStructuredCallFixupInjection) {
     expect_complete_analysis(result);
     expect_contains(result.c_source, "return");
     expect_contains(result.c_source, "return 7");
+}
+
+/// Replaces the Windows x64 stack probe with the compiler-spec RSP adjustment so stack-frame analysis sees the real
+/// allocation and retains RAX as the requested frame size.
+/// Original source: `Ghidra/Processors/x86/data/languages/x86-64-win.cspec`, `alloca_probe`.
+TEST(DecompilerDatatests, WindowsAllocaProbeFixupPreservesStackAllocation) {
+    constexpr std::uint64_t entry = 0x451000;
+    constexpr std::uint64_t target = entry + 0x40U;
+    std::vector<std::uint8_t> bytes = bytes_from_hex("48c7c020000000e8340000004829c448894c2408488b4424084883c420c3");
+    bytes.resize(static_cast<std::size_t>(target - entry), 0x90U);
+    bytes.push_back(0xc3U); // The target body is replaced by the call-fixup.
+
+    PrototypeDescription root = make_prototype("default", "undefined8", std::nullopt, {});
+    root.infer_inputs = true;
+    PrototypeDescription stack_probe = make_prototype("default", "void", std::nullopt, {});
+    stack_probe.call_fixup = "alloca_probe";
+    CallFixupDescription fixup;
+    fixup.name = "alloca_probe";
+    const Storage rsp{"register", 0x20U, 8U};
+    fixup.operations.push_back(InjectionOperation{
+        std::to_underlying(sleigh_runtime::PcodeOpcode::int_add),
+        InjectionVarnode{InjectionVarnodeKind::storage, rsp, 0U},
+        {InjectionVarnode{InjectionVarnodeKind::storage, rsp, 0U},
+         InjectionVarnode{InjectionVarnodeKind::storage, Storage{"const", 8U, 8U}, 0U}}});
+
+    ProviderContext metadata = make_metadata(
+        {{entry, "alloca_probe_root", ""}, {target, "__chkstk", ""}}, {},
+        {{entry, root}, {target, stack_probe}});
+    metadata.injections = std::make_shared<InjectionTableProvider>(std::vector<CallFixupDescription>{fixup});
+
+    const DecompilationResult result = decompile_embedded(entry, bytes, 30U, "alloca_probe_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "__chkstk(");
+    expect_excludes(result.high_pcode, "CALL");
+    expect_contains(result.c_source, "param_1");
+}
+
+/// Keeps a body-used RDX input after an imported one-parameter prototype is unlocked for native ABI recovery.
+TEST(DecompilerDatatests, UnlockedPartialPrototypeRecoversAdditionalUsedRegisterInput) {
+    constexpr std::uint64_t entry = 0x451800U;
+    // test ecx,ecx; jz zero; mov eax,edx; ret; nop; xor eax,eax; ret
+    const std::vector<std::uint8_t> bytes = bytes_from_hex("85c9740489d0c39031c0c3");
+    PrototypeDescription root =
+        make_prototype("__cdecl", "int32", Storage{"register", 0U, 4U},
+                       {PrototypeParameterDescription{"param_1", "int32", Storage{"register", 8U, 4U}}});
+    root.infer_inputs = true;
+    ProviderContext metadata =
+        make_metadata({{entry, "partial_import_root", ""}}, {integer_type("int32", 4U, true)}, {{entry, root}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, bytes.size(), "partial_import_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "param_1");
+    expect_contains(result.c_source, "param_2");
+}
+
+/// Preserves EAX across the exact Windows x64 cookie fixup so a preceding zero result remains the function return.
+/// Original source: `Ghidra/Processors/x86/data/languages/x86-64-win.cspec`, `security_check_cookie`.
+TEST(DecompilerDatatests, WindowsSecurityCookieFixupPreservesPriorReturnValue) {
+    constexpr std::uint64_t entry = 0x452000U;
+    constexpr std::uint64_t target = entry + 0x20U;
+    std::vector<std::uint8_t> bytes = bytes_from_hex("31c0b934120000e814000000c3");
+    bytes.resize(static_cast<std::size_t>(target - entry), 0x90U);
+    bytes.push_back(0xC3U); // The target body is replaced by the call-fixup.
+
+    PrototypeDescription root = make_prototype("default", "undefined8", std::nullopt, {});
+    root.infer_inputs = true;
+    PrototypeDescription security_cookie = make_prototype("default", "void", std::nullopt, {});
+    security_cookie.call_fixup = "security_check_cookie";
+    CallFixupDescription fixup;
+    fixup.name = "security_check_cookie";
+    fixup.operations.push_back(InjectionOperation{
+        std::to_underlying(sleigh_runtime::PcodeOpcode::copy),
+        InjectionVarnode{InjectionVarnodeKind::storage, Storage{"unique", 0xFFFFFFF0U, 4U}, 0U},
+        {InjectionVarnode{InjectionVarnodeKind::storage, Storage{"const", 0U, 4U}, 0U}}});
+
+    ProviderContext metadata = make_metadata(
+        {{entry, "security_cookie_return_root", ""}, {target, "__security_check_cookie", ""}}, {},
+        {{entry, root}, {target, security_cookie}});
+    metadata.injections = std::make_shared<InjectionTableProvider>(std::vector<CallFixupDescription>{fixup});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, bytes, 13U, "security_cookie_return_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_excludes(result.c_source, "__security_check_cookie(");
+    expect_contains(result.c_source, "return 0");
 }
 
 /// Replaces a direct call to the Windows CFG dispatcher with an indirect call through RAX.
@@ -4492,6 +4810,129 @@ TEST(DecompilerDatatests, PortedCallReturnOverrideSynthesizesTerminalReturn) {
     expect_contains(result.c_source, "callreturn_terminal_target()");
     expect_contains(result.c_source, "return");
     expect_excludes(result.c_source, "goto");
+}
+
+/// Keeps a forwarded unknown-width return type active when a terminal CALL_RETURN has no direct RETURN data-flow.
+TEST(DecompilerDatatests, PortedCallReturnPreservesForwardedUndefinedReturn) {
+    const std::uint64_t entry = 0x485180;
+    const std::uint64_t child = entry + 0x10;
+    const std::vector<Instruction> instructions{
+        Instruction{
+            entry,
+            1,
+            "branch",
+            "branch",
+            {{std::to_underlying(sleigh_runtime::PcodeOpcode::branch), std::nullopt, {Storage{"ram", child, 8}}}}},
+        Instruction{child,
+                    1,
+                    "return",
+                    "return",
+                    {{std::to_underlying(sleigh_runtime::PcodeOpcode::return_op), std::nullopt,
+                      {Storage{"const", 1, 1}}}}},
+    };
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    const PrototypeDescription prototype = make_prototype(
+        "__thiscall", "undefined1", std::nullopt,
+        {PrototypeParameterDescription{"this", "void *", Storage{"register", 8, 8}}});
+    ProviderContext metadata =
+        make_metadata({{entry, "callreturn_undefined_root", ""}, {child, "callreturn_undefined_target", ""}}, {},
+                      {{entry, prototype}, {child, prototype}});
+    metadata.flow =
+        std::make_shared<FlowTableProvider>(std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, flow}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"callreturn_undefined_target", child, child + 1}});
+    const DecompilationResult result =
+        decompile_scripted(entry, 1, instructions, "callreturn_undefined_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "undefined1 __thiscall callreturn_undefined_root");
+    expect_contains(result.c_source, "callreturn_undefined_target(this)");
+    expect_contains(result.c_source, "return uVar1");
+    expect_excludes(result.c_source, "goto");
+}
+
+/// Reproduces a direct JMP thunk with Ghidra's ID-backed one-byte unknown return type.
+TEST(DecompilerDatatests, PortedDirectJumpCallReturnPreservesUnknownByteResult) {
+    const std::uint64_t entry = 0x485280;
+    const std::uint64_t child = entry + 0x10;
+    std::vector<std::uint8_t> image(0x13, 0x90);
+    write_fixture_bytes(image, 0, {0xe9, 0x0b, 0x00, 0x00, 0x00}); // jmp child
+    write_fixture_bytes(image, 0x10, {0xb0, 0x01, 0xc3});          // mov al, 1; ret
+
+    PrototypeDescription prototype = make_prototype(
+        "__thiscall", "ghidra.type.117", std::nullopt,
+        {PrototypeParameterDescription{"this", "void *", Storage{"register", 8, 8}, {}, false, true}});
+    TypeDescription undefined_byte;
+    undefined_byte.name = "undefined1";
+    undefined_byte.size = 1;
+    undefined_byte.kind = TypeKind::unknown;
+    MetadataCallbacks callbacks;
+    callbacks.type_named = [undefined_byte](std::string_view name) -> std::optional<TypeDescription> {
+        return name == "ghidra.type.117" ? std::optional<TypeDescription>{undefined_byte} : std::nullopt;
+    };
+    PrototypeDescription root_prototype = prototype;
+    root_prototype.direct_tail_thunk = true;
+    ProviderContext metadata =
+        make_metadata({{entry, "callreturn_direct_root", ""},
+                       {child, "vfunction19", "rage::sysMemAllocator"}},
+                      {}, {{entry, root_prototype}, {child, prototype}}, {}, std::move(callbacks));
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"vfunction19", child, child + 3}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, std::move(image), 5, "callreturn_direct_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "undefined1 __thiscall callreturn_direct_root");
+    expect_contains(result.c_source, "vfunction19(this)");
+    expect_contains(result.c_source, "return");
+    expect_excludes(result.c_source, "goto");
+}
+
+/// Keeps an inferred generated-source ABI on a direct tail wrapper so its CALL_RETURN forwards every argument.
+TEST(DecompilerDatatests, PortedDirectTailThunkPreservesUnstoredForwardedParameters) {
+    const std::uint64_t entry = 0x485380;
+    const std::uint64_t child = entry + 0x10U;
+    std::vector<std::uint8_t> image(0x12U, 0x90U);
+    write_fixture_bytes(image, 0U, {0xe9U, 0x0bU, 0x00U, 0x00U, 0x00U}); // jmp child
+    write_fixture_bytes(image, 0x10U, {0xc3U});                         // child: ret
+
+    const std::vector<PrototypeParameterDescription> parameters{
+        PrototypeParameterDescription{"param_1", "undefined8", std::nullopt},
+        PrototypeParameterDescription{"param_2", "int4", std::nullopt},
+        PrototypeParameterDescription{"param_3", "uint4", std::nullopt},
+    };
+    PrototypeDescription target_prototype =
+        make_prototype("__fastcall", "void", std::nullopt, parameters);
+    // The request-local prototype provider locks this target ABI when the wrapper itself is a direct tail thunk.
+    target_prototype.infer_inputs = false;
+    PrototypeDescription root_prototype = target_prototype;
+    root_prototype.direct_tail_thunk = true;
+    root_prototype.infer_inputs = false;
+
+    ProviderContext metadata = make_metadata(
+        {{entry, "callreturn_unstored_root", ""}, {child, "callreturn_unstored_target", ""}},
+        {integer_type("undefined8", 8U, false), integer_type("int4", 4U, true), integer_type("uint4", 4U, false)},
+        {{entry, root_prototype}, {child, target_prototype}});
+    FlowDescription flow;
+    flow.flow_overrides.push_back(FlowOverrideDescription{entry, "callreturn"});
+    metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{entry, std::move(flow)}});
+    metadata.functions = std::make_shared<FunctionTableProvider>(
+        std::vector<FunctionDescription>{{"callreturn_unstored_target", child, child + 1U}});
+
+    const DecompilationResult result =
+        decompile_embedded(entry, std::move(image), 5U, "callreturn_unstored_root", std::move(metadata));
+
+    expect_complete_analysis(result);
+    expect_contains(result.c_source, "callreturn_unstored_root(undefined8 param_1,int4 param_2,uint4 param_3)");
+    expect_contains(result.c_source, "callreturn_unstored_target(param_1,param_2,param_3)");
+    expect_excludes(result.c_source, "callreturn_unstored_target()");
 }
 
 /// Uses CodeView's declared member offsets and size when the record is smaller than host-native tail padding.

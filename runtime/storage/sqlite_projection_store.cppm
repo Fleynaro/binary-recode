@@ -689,6 +689,8 @@ public:
             "CREATE TABLE IF NOT EXISTS data_type_search_page_state(project_id TEXT PRIMARY KEY,version INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_name ON "
             "data_type_search_documents(project_id,namespace,name,type_id) WHERE category<>'field';"
+            "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
+            "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
             "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON data_type_search_documents(project_id,category);"
             "CREATE VIRTUAL TABLE IF NOT EXISTS data_type_search_fts USING fts5(search_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS current_entity_events(project_id TEXT NOT NULL,aggregate_kind TEXT NOT NULL,"
@@ -3047,6 +3049,7 @@ private:
                 "DROP INDEX IF EXISTS data_objects_by_provenance_entity;"
                 "DROP INDEX IF EXISTS data_objects_by_string_identity;"
                 "DROP INDEX IF EXISTS data_type_files_by_path;"
+                "DROP INDEX IF EXISTS data_type_search_by_unqualified_name;"
                 "DROP INDEX IF EXISTS data_type_search_by_category;"
                 "DROP INDEX IF EXISTS data_type_search_by_field_type;"
                 "DROP INDEX IF EXISTS data_type_search_page_by_recent;"
@@ -3141,6 +3144,8 @@ private:
                 "file_id,type_id);"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_category ON "
                 "data_type_search_documents(project_id,category);"
+                "CREATE INDEX IF NOT EXISTS data_type_search_by_unqualified_name ON "
+                "data_type_search_documents(project_id,name,type_id) WHERE category<>'field';"
                 "CREATE INDEX IF NOT EXISTS data_type_search_by_field_type ON "
                 "data_type_search_documents(project_id,field_type_id) WHERE category='field';"};
             restored_indexes += control_flow_reference_index_statements();

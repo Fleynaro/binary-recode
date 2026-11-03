@@ -1324,6 +1324,47 @@ private:
         std::uint64_t encoded_size{};
     };
 
+    /// Retains the encoded event offset and size for one member of an immutable event-log frame.
+    struct FrameMemberOffset final {
+        /// Byte offset of the encoded event payload in events.log.
+        std::uint64_t payload_offset{};
+        /// Encoded envelope size, excluding the frame member-length prefix.
+        std::uint64_t encoded_size{};
+    };
+
+    /// LRU entry for lazily indexed event members within one physical frame.
+    struct FrameMemberOffsetIndex final {
+        /// Frame identity used to retrieve the bounded offset vector.
+        std::uint64_t frame_offset{};
+        /// Encoded frame size guards accidental reuse against a changed file at the same offset.
+        std::uint64_t payload_size{};
+        /// Frame checksum and schema guard cache identity if a same-size external rewrite occurs.
+        std::uint32_t checksum{};
+        std::uint32_t version{};
+        /// Frame event count guards accidental reuse against a changed frame header.
+        std::size_t event_count{};
+        /// Direct offsets for the scanned sequence prefix, retained within a fixed per-store byte budget.
+        std::vector<FrameMemberOffset> members;
+        /// Absolute byte offset of the next member-length prefix after this cached prefix.
+        std::uint64_t next_member_prefix_offset{};
+        /// Remaining frame-member bytes after this cached prefix.
+        std::uint64_t remaining_payload_bytes{};
+    };
+
+    /// One direct lookup result and the bounded-index work that produced it.
+    struct FrameMemberOffsetLookup final {
+        /// Exact physical event location selected by frame and member ordinal.
+        EventLocation location;
+        /// True when a previously indexed frame supplied the location.
+        bool cache_hit{};
+        /// Number of frame members indexed on this lookup; zero on a cache hit.
+        std::size_t indexed_member_count{};
+        /// Current retained offset bytes after this lookup.
+        std::size_t cache_bytes{};
+        /// Number of frame indexes currently retained.
+        std::size_t cache_frame_count{};
+    };
+
     /// Captures the compact local index needed to skip earlier physical frames during sequential history reads.
     struct FrameLocation final {
         /// Byte offset where this frame header begins in the local event-log file.
@@ -1459,6 +1500,11 @@ private:
             return;
         verified_frame_offsets_.clear();
         verified_frame_fifo_.clear();
+        {
+            std::scoped_lock offset_cache_lock{frame_member_offset_cache_mutex_};
+            frame_member_offset_cache_.clear();
+            frame_member_offset_cache_bytes_ = 0U;
+        }
         frame_checksum_cache_fingerprint_ = fingerprint;
     }
 
@@ -1699,6 +1745,128 @@ private:
         return std::move(events->front());
     }
 
+    /// Resolves one sequence directly from a lazily built, bounded index of its physical frame members.
+    /// @param input Open event-log stream reused by the selected-member reader.
+    /// @param frame Verified physical frame containing the selected event.
+    /// @param member_index Zero-based event ordinal within the frame.
+    /// @return Direct event offset plus cache/build measurements for tracing.
+    [[nodiscard]] core::Result<FrameMemberOffsetLookup> frame_member_offset(
+        std::ifstream& input, const FrameLocation& frame, std::size_t member_index) const {
+        if (member_index >= frame.event_count)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The selected event ordinal is outside its indexed frame"));
+
+        // Serialize first access to the same frame so concurrent workers share one bounded scan. Different frames
+        // normally use different stripes and do not wait on each other's file reads.
+        const auto lock_index = static_cast<std::size_t>(frame.frame_offset % frame_member_offset_build_locks_.size());
+        std::lock_guard build_lock{frame_member_offset_build_locks_[lock_index]};
+        std::vector<FrameMemberOffset> members;
+        auto next_member_prefix_offset = frame.payload_offset + sizeof(std::uint64_t);
+        auto remaining = frame.payload_size >= sizeof(std::uint64_t)
+                             ? frame.payload_size - sizeof(std::uint64_t)
+                             : std::uint64_t{};
+        std::size_t start_index{};
+        {
+            std::scoped_lock cache_lock{frame_member_offset_cache_mutex_};
+            const auto cached = std::ranges::find(frame_member_offset_cache_, frame.frame_offset,
+                                                  &FrameMemberOffsetIndex::frame_offset);
+            if (cached != frame_member_offset_cache_.end()) {
+                const bool cache_identity_matches = cached->payload_size == frame.payload_size &&
+                                                    cached->checksum == frame.checksum &&
+                                                    cached->version == frame.version &&
+                                                    cached->event_count == frame.event_count;
+                if (cache_identity_matches && member_index < cached->members.size()) {
+                    const auto offset = cached->members[member_index];
+                    frame_member_offset_cache_.splice(frame_member_offset_cache_.end(), frame_member_offset_cache_,
+                                                      cached);
+                    return FrameMemberOffsetLookup{
+                        EventLocation{frame.frame_offset, offset.payload_offset, offset.encoded_size}, true, 0U,
+                        frame_member_offset_cache_bytes_, frame_member_offset_cache_.size()};
+                }
+                if (cache_identity_matches) {
+                    members = std::move(cached->members);
+                    start_index = members.size();
+                    next_member_prefix_offset = cached->next_member_prefix_offset;
+                    remaining = cached->remaining_payload_bytes;
+                }
+                const auto retained_bytes = cached->members.capacity() * sizeof(FrameMemberOffset);
+                frame_member_offset_cache_bytes_ -= retained_bytes;
+                frame_member_offset_cache_.erase(cached);
+            }
+        }
+
+        if (frame.event_count == 0U || frame.payload_size < sizeof(std::uint64_t) ||
+            frame.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) -
+                                       sizeof(std::uint64_t) ||
+            frame.payload_offset > std::numeric_limits<std::uint64_t>::max() - frame.payload_size ||
+            start_index > member_index || remaining > frame.payload_size - sizeof(std::uint64_t) ||
+            next_member_prefix_offset > frame.payload_offset + frame.payload_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The indexed event frame has invalid member bounds"));
+        input.clear();
+        if (next_member_prefix_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "The indexed event frame exceeds the supported stream range"));
+        input.seekg(static_cast<std::streamoff>(next_member_prefix_offset), std::ios::beg);
+        if (!input)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to seek to indexed event members in events.log"));
+
+        members.reserve(member_index + 1U);
+        for (std::size_t index = start_index; index <= member_index; ++index) {
+            if (remaining < sizeof(std::uint64_t))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
+            const auto encoded_size = read_u64(input);
+            if (!encoded_size)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The indexed event frame has a truncated member length"));
+            remaining -= sizeof(std::uint64_t);
+            if (*encoded_size > remaining || *encoded_size > maximum_encoded_event_bytes_ ||
+                *encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The indexed event frame has an invalid member size"));
+            if (next_member_prefix_offset > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t) -
+                                                 *encoded_size)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The indexed event member offset overflows its frame"));
+            const auto payload_offset = next_member_prefix_offset + sizeof(std::uint64_t);
+            members.push_back(FrameMemberOffset{payload_offset, *encoded_size});
+            if (*encoded_size != 0U) {
+                input.seekg(static_cast<std::streamoff>(*encoded_size), std::ios::cur);
+                if (!input)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "The indexed event frame cannot skip a member"));
+            }
+            remaining -= *encoded_size;
+            next_member_prefix_offset += sizeof(std::uint64_t) + *encoded_size;
+        }
+
+        const auto selected = members[member_index];
+        const auto indexed_member_count = member_index + 1U - start_index;
+        const auto indexed_bytes = members.capacity() * sizeof(FrameMemberOffset);
+        {
+            std::scoped_lock cache_lock{frame_member_offset_cache_mutex_};
+            if (indexed_bytes <= maximum_frame_member_offset_cache_bytes_) {
+                while (!frame_member_offset_cache_.empty() &&
+                       (frame_member_offset_cache_.size() >= maximum_frame_member_offset_cache_frames_ ||
+                        frame_member_offset_cache_bytes_ > maximum_frame_member_offset_cache_bytes_ - indexed_bytes)) {
+                    frame_member_offset_cache_bytes_ -=
+                        frame_member_offset_cache_.front().members.capacity() * sizeof(FrameMemberOffset);
+                    frame_member_offset_cache_.pop_front();
+                }
+                FrameMemberOffsetIndex cached{frame.frame_offset, frame.payload_size, frame.checksum, frame.version,
+                                              frame.event_count, std::move(members), next_member_prefix_offset,
+                                              remaining};
+                frame_member_offset_cache_bytes_ += cached.members.capacity() * sizeof(FrameMemberOffset);
+                frame_member_offset_cache_.push_back(std::move(cached));
+            }
+            return FrameMemberOffsetLookup{
+                EventLocation{frame.frame_offset, selected.payload_offset, selected.encoded_size}, false,
+                indexed_member_count, frame_member_offset_cache_bytes_, frame_member_offset_cache_.size()};
+        }
+    }
+
     /// Selects ordered members from a checksum-verified frame without decoding unrelated envelope bodies.
     /// @param input Open log stream reused by the bounded frame reader.
     /// @param frame Physical frame selected by the compact sequence index.
@@ -1738,6 +1906,51 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt,
                 "The indexed event-log frame count disagrees with its bounded sequence range"));
+
+        if (requests.size() == 1U) {
+            const auto& request = requests.front();
+            if (request.revision.value < frame.first_sequence || request.revision.value > frame.last_sequence)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The selected SQLite event sequence is outside its indexed frame"));
+            const auto target_member = static_cast<std::size_t>(request.revision.value - frame.first_sequence);
+            telemetry::Span index_span{"event_store.frame_member_index", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "event_store"};
+            index_span.attribute("recode.event_store.read.frame_member_index.event_count",
+                                 static_cast<std::int64_t>(frame.event_count));
+            index_span.attribute("recode.event_store.read.frame_member_index.target_ordinal",
+                                 static_cast<std::int64_t>(target_member));
+            const auto indexed = frame_member_offset(input, frame, target_member);
+            if (!indexed) {
+                index_span.fail(indexed.error(), "resolve_frame_member_offset");
+                return std::unexpected(indexed.error());
+            }
+            index_span.attribute("recode.event_store.read.frame_member_index.cache_hit", indexed->cache_hit);
+            index_span.attribute("recode.event_store.read.frame_member_index.indexed_member_count",
+                                 static_cast<std::int64_t>(indexed->indexed_member_count));
+            index_span.attribute("recode.event_store.read.frame_member_index.cache_bytes",
+                                 static_cast<std::int64_t>(indexed->cache_bytes));
+            index_span.attribute("recode.event_store.read.frame_member_index.cached_frame_count",
+                                 static_cast<std::int64_t>(indexed->cache_frame_count));
+            auto event = read_indexed_event(input, indexed->location, false);
+            if (!event) {
+                index_span.fail(event.error(), "decode_indexed_frame_member");
+                return std::unexpected(event.error());
+            }
+            if (event->project != project || event->event_id != request.event_id ||
+                event->global_sequence != request.revision.value) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "The indexed frame member does not match its authoritative event-history identity",
+                    "Rebuild the disposable SQLite projection from the verified event log.");
+                index_span.fail(error, "validate_indexed_frame_member");
+                return std::unexpected(error);
+            }
+            index_span.result(indexed->cache_hit ? "offset_cache_hit" : "offset_cache_built");
+            std::vector<core::events::EventEnvelope> result;
+            result.push_back(std::move(*event));
+            return result;
+        }
 
         std::vector<core::events::EventEnvelope> result;
         result.reserve(requests.size());
@@ -2736,6 +2949,15 @@ private:
     mutable std::optional<EventFileFingerprint> frame_checksum_cache_fingerprint_;
     mutable std::unordered_set<std::uint64_t> verified_frame_offsets_;
     mutable std::deque<std::uint64_t> verified_frame_fifo_;
+    /// Separate mutex protects the bounded lazy offset cache used for point reads inside large frames.
+    mutable std::mutex frame_member_offset_cache_mutex_;
+    /// At most 8 MiB of event offsets across 32 frames is retained; entries are evicted in LRU order.
+    static constexpr std::size_t maximum_frame_member_offset_cache_bytes_{8U * 1024U * 1024U};
+    static constexpr std::size_t maximum_frame_member_offset_cache_frames_{32U};
+    mutable std::list<FrameMemberOffsetIndex> frame_member_offset_cache_;
+    mutable std::size_t frame_member_offset_cache_bytes_{};
+    /// Striped first-access locks prevent concurrent workers from scanning the same frame repeatedly.
+    mutable std::array<std::mutex, 64U> frame_member_offset_build_locks_;
     /// Rolling SHA-256 identity for the complete committed event-log prefix after the last indexed frame.
     std::string history_prefix_identity_{empty_prefix_identity()};
     /// Compact physical-frame metadata used to seek history without retaining decoded envelopes.

@@ -39,7 +39,7 @@ struct ProjectConfig {
     bool publish_decompilation_source_files{};
     /// Reads a signature already stored in project metadata/artifacts without triggering source generation.
     std::function<std::optional<core::FunctionSignature>(
-        const core::FunctionSnapshot&, std::shared_ptr<const core::contracts::IProjectQuery>)>
+        const core::FunctionSnapshot&, std::shared_ptr<const core::contracts::IProjectQuery>, std::uint64_t)>
         recover_existing_function_signature;
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.

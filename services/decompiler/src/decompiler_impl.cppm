@@ -150,6 +150,7 @@ struct HighPcodeCacheJsonPayload final {
         {"returnStorage", prototype.return_storage ? encode_storage(*prototype.return_storage) : nlohmann::json{}},
         {"returnStoragePieces", encode_storage_sequence(prototype.return_storage_pieces)},
         {"parameters", std::move(parameters)},
+        {"inferInputs", prototype.infer_inputs},
         {"noReturn", prototype.no_return},
         {"inline", prototype.inline_function},
         {"variadic", prototype.variadic},
@@ -172,6 +173,8 @@ struct HighPcodeCacheJsonPayload final {
     prototype.hidden_return_storage =
         parse_optional_storage(value.at("hiddenReturnStorage"), "rootPrototype.hiddenReturnStorage");
     prototype.no_return = value.at("noReturn").get<bool>();
+    if (const auto infer_inputs = value.find("inferInputs"); infer_inputs != value.end())
+        prototype.infer_inputs = infer_inputs->get<bool>();
     prototype.inline_function = value.at("inline").get<bool>();
     prototype.variadic = value.at("variadic").get<bool>();
     const nlohmann::json& call_fixup = value.at("callFixup");
@@ -732,6 +735,8 @@ struct HighPcodeCacheJsonPayload final {
 static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, ghidra::TypeFactory* types,
                                                const std::string& name, std::map<std::string, ghidra::Datatype*>& cache,
                                                std::uint32_t pointer_size, std::vector<std::string>* declarations);
+/// Resolves the named provider calling convention to a model owned by the native architecture.
+static ghidra::ProtoModel* resolve_provider_model(ghidra::Architecture* architecture, std::string_view convention);
 
 /// Parses the stable textual kind used for a structured control-flow node.
 /// @param value JSON node's `type` field.
@@ -3384,6 +3389,37 @@ public:
     }
 
 private:
+    /// Installs preferred vector lane widths directly into native architecture metadata.
+    /// Grouping by register size matches Ghidra's register_data semantics without parsing synthetic XML.
+    void configure_provider_laned_registers() {
+        std::map<ghidra::int4, ghidra::uint4> lane_masks;
+        for (const RegisterDescription& register_description : description_.registers) {
+            if (register_description.vector_lane_sizes.empty()) {
+                continue;
+            }
+            if (register_description.location.size == 0 || register_description.location.size >
+                                                              static_cast<std::uint32_t>(
+                                                                  std::numeric_limits<ghidra::int4>::max())) {
+                throw std::invalid_argument("Provider vector register has an invalid storage width: " +
+                                            register_description.name);
+            }
+            const auto register_size = static_cast<ghidra::int4>(register_description.location.size);
+            ghidra::uint4& lane_mask = lane_masks[register_size];
+            for (const std::uint32_t lane_size : register_description.vector_lane_sizes) {
+                if (lane_size == 0 || lane_size >= register_description.location.size || lane_size > 16U) {
+                    throw std::invalid_argument("Provider vector register has an invalid lane width: " +
+                                                register_description.name);
+                }
+                lane_mask |= ghidra::uint4{1} << lane_size;
+            }
+        }
+        lanerecords.clear();
+        lanerecords.reserve(lane_masks.size());
+        for (const auto& [register_size, lane_mask] : lane_masks) {
+            lanerecords.emplace_back(register_size, lane_mask);
+        }
+    }
+
     /// Applies provider volatile ranges after the compiler-spec bootstrap has
     /// created the final global scope and address-space map.
     void apply_provider_volatile_ranges() {
@@ -3502,6 +3538,7 @@ private:
         insertSpace(new ghidra::FspecSpace(this, translate, numSpaces()));
         insertSpace(new ghidra::IopSpace(this, translate, numSpaces()));
         insertSpace(new ghidra::JoinSpace(this, translate, numSpaces()));
+        configure_provider_laned_registers();
         context = new ghidra::ContextInternal();
         types = new ghidra::TypeFactory(this);
         types->setupSizes();
@@ -3980,6 +4017,14 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
     // native datatypes avoids redefining a composite when several functions
     // reference the same metadata name.
     if (ghidra::Datatype* existing = types->findByName(effective_name); existing != nullptr) {
+        if (description.kind == TypeKind::function_definition) {
+            if (existing->getMetatype() != ghidra::TYPE_CODE ||
+                (description.function_signature &&
+                 static_cast<const ghidra::TypeCode*>(existing)->getPrototype() == nullptr)) {
+                throw std::invalid_argument("Provider function type conflicts with an existing native type: " +
+                                            effective_name);
+            }
+        }
         cache.emplace(name, existing);
         return apply_type_display_format(types, existing, description.display_format);
     }
@@ -3987,6 +4032,37 @@ static ghidra::Datatype* resolve_provider_type(const ProviderContext& context, g
     if (description.kind == TypeKind::void_type || name == "void") {
         cache.emplace(name, types->getTypeVoid());
         return types->getTypeVoid();
+    }
+    if (description.kind == TypeKind::function_definition) {
+        ghidra::TypeCode* function_type{};
+        if (!description.function_signature) {
+            function_type = types->getProviderFunctionType(effective_name);
+        } else {
+            const TypeFunctionSignatureDescription& signature = *description.function_signature;
+            if (signature.parameters.size() >
+                static_cast<std::size_t>(std::numeric_limits<ghidra::int4>::max())) {
+                throw std::invalid_argument("Provider function type has too many parameters: " + effective_name);
+            }
+            ghidra::PrototypePieces pieces{};
+            pieces.model = resolve_provider_model(types->getArch(), signature.calling_convention);
+            pieces.name = effective_name;
+            pieces.outtype = resolve_provider_type(
+                context, types, signature.return_type.empty() ? std::string{"void"} : signature.return_type, cache,
+                pointer_size, declarations);
+            pieces.firstVarArgSlot = -1;
+            pieces.innames.reserve(signature.parameters.size());
+            pieces.intypes.reserve(signature.parameters.size());
+            for (const TypeFunctionParameterDescription& parameter : signature.parameters) {
+                pieces.innames.push_back(parameter.name);
+                pieces.intypes.push_back(resolve_provider_type(context, types, parameter.type_name, cache,
+                                                               pointer_size, declarations));
+            }
+            if (signature.variadic)
+                pieces.firstVarArgSlot = static_cast<ghidra::int4>(pieces.intypes.size());
+            function_type = types->getProviderFunctionType(effective_name, pieces, signature.no_return);
+        }
+        cache.emplace(name, function_type);
+        return apply_type_display_format(types, function_type, description.display_format);
     }
     if (description.kind == TypeKind::pointer) {
         ghidra::Datatype* pointed_to =
@@ -4638,6 +4714,8 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     prototype_span.attribute("recode.decompiler.prototype.return_storage_piece_count",
                              static_cast<std::int64_t>(prototype.return_storage_pieces.size() +
                                                        static_cast<std::size_t>(prototype.return_storage.has_value())));
+    prototype_span.attribute("recode.decompiler.prototype.return_type", prototype.return_type.substr(0, 256));
+    prototype_span.attribute("recode.decompiler.prototype.infer_inputs", prototype.infer_inputs);
     prototype_span.attribute("recode.decompiler.prototype.calling_convention", prototype.calling_convention);
     prototype_span.attribute("recode.decompiler.prototype.variadic", prototype.variadic);
     prototype_span.attribute("recode.decompiler.prototype.no_return", prototype.no_return);
@@ -4817,13 +4895,27 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     // The provider-storage branches bypass updateAllTypes, so preserve the same
     // variadic state explicitly for both model-assigned and custom ABIs.
     function_prototype.setDotdotdot(prototype.variadic);
+    if (prototype.infer_inputs)
+        function_prototype.setInputLock(false);
     function_prototype.setInline(prototype.inline_function);
+    if (const ghidra::ProtoParameter* output = function_prototype.getOutput(); output != nullptr) {
+        const ghidra::Address output_address = output->getAddress();
+        prototype_span.attribute("recode.decompiler.prototype.output_storage_size",
+                                 static_cast<std::int64_t>(std::max(output->getSize(), 0)));
+        prototype_span.attribute("recode.decompiler.prototype.output_storage_address_valid",
+                                 !output_address.isInvalid());
+        prototype_span.attribute("recode.decompiler.prototype.output_type_metatype",
+                                 static_cast<std::int64_t>(output->getType()->getMetatype()));
+        prototype_span.attribute("recode.decompiler.prototype.output_type_locked", output->isTypeLocked());
+        prototype_span.attribute("recode.decompiler.prototype.output_size_locked", output->isSizeTypeLocked());
+    }
     const bool has_explicit_return_storage =
         prototype.return_storage.has_value() || !prototype.return_storage_pieces.empty();
+    const bool preserve_direct_tail_return = infer_missing_root_return_storage && prototype.direct_tail_thunk;
     const bool infer_root_return_storage =
         infer_missing_root_return_storage && !has_explicit_return_storage && !prototype.hidden_return_storage &&
         !prototype.return_type.empty() && prototype.return_type != "void" &&
-        pieces.outtype->getMetatype() == ghidra::TYPE_UNKNOWN;
+        pieces.outtype->getMetatype() == ghidra::TYPE_UNKNOWN && !preserve_direct_tail_return;
     if (infer_root_return_storage) {
         // GZF function records retain the return datatype but do not include an ABI register location. Keep the
         // provider's type as a hint while allowing the native output-prototype action to select the register proven
@@ -4832,6 +4924,8 @@ static void apply_provider_prototype(ghidra::Architecture* architecture, ghidra:
     }
     prototype_span.attribute("recode.decompiler.prototype.root_return_storage_inference_enabled",
                              infer_root_return_storage);
+    prototype_span.attribute("recode.decompiler.prototype.direct_tail_return_lock_preserved",
+                             preserve_direct_tail_return);
     if (prototype.call_fixup) {
         const ghidra::int4 injection_id =
             architecture->pcodeinjectlib->getPayloadId(ghidra::InjectPayload::CALLFIXUP_TYPE, *prototype.call_fixup);
@@ -5189,14 +5283,50 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         return cache_entry.second.function_identity.entry == function.entry;
     };
     std::erase_if(state_->high_pcode_cache_entries, cache_entry_is_stale);
-    decompile_span.attribute("recode.function.body_bytes", static_cast<std::int64_t>(function.end - function.entry));
+    const std::uint64_t body_outer_extent_bytes = function.end - function.entry;
+    std::uint64_t body_bytes{};
+    bool body_range_byte_count_saturated{};
+    bool body_ranges_valid = true;
+    if (function.body_ranges.empty()) {
+        body_bytes = body_outer_extent_bytes;
+    } else {
+        for (const FunctionCodeRange& range : function.body_ranges) {
+            if (range.end_exclusive <= range.start) {
+                body_ranges_valid = false;
+                break;
+            }
+            const std::uint64_t range_bytes = range.end_exclusive - range.start;
+            if (range_bytes > std::numeric_limits<std::uint64_t>::max() - body_bytes) {
+                body_bytes = std::numeric_limits<std::uint64_t>::max();
+                body_range_byte_count_saturated = true;
+                break;
+            }
+            body_bytes += range_bytes;
+        }
+    }
+    const auto telemetry_size = [](std::uint64_t value) {
+        return static_cast<std::int64_t>(std::min<std::uint64_t>(
+            value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+    };
+    decompile_span.attribute("recode.function.body_bytes", telemetry_size(body_bytes));
+    decompile_span.attribute("recode.function.body_outer_extent_bytes", telemetry_size(body_outer_extent_bytes));
+    decompile_span.attribute("recode.function.body_range_count",
+                             telemetry_size(static_cast<std::uint64_t>(function.body_ranges.size())));
+    decompile_span.attribute("recode.function.body_ranges_valid", body_ranges_valid);
+    decompile_span.attribute("recode.function.body_byte_count_saturated", body_range_byte_count_saturated);
     if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
         telemetry::log(
             telemetry::Severity::trace, "decompiler", "Native decompilation started",
             std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
                        telemetry::Field{"recode.function.name", function.name.substr(0, 256)},
-                       telemetry::Field{"recode.decompiler.body_bytes",
-                                        static_cast<std::int64_t>(function.end - function.entry)},
+                       telemetry::Field{"recode.decompiler.body_bytes", telemetry_size(body_bytes)},
+                       telemetry::Field{"recode.decompiler.body_outer_extent_bytes",
+                                        telemetry_size(body_outer_extent_bytes)},
+                       telemetry::Field{"recode.decompiler.body_range_count",
+                                        telemetry_size(static_cast<std::uint64_t>(function.body_ranges.size()))},
+                       telemetry::Field{"recode.decompiler.body_ranges_valid", body_ranges_valid},
+                       telemetry::Field{"recode.decompiler.body_byte_count_saturated",
+                                        body_range_byte_count_saturated},
                        telemetry::Field{"recode.decompiler.capture_provenance", function.capture_provenance},
                        telemetry::Field{"recode.decompiler.generate_signature", function.generate_signature}});
     }
@@ -6069,32 +6199,56 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::size_t applied_flow_count{};
     detail::ProviderFlowOverrideCounts applied_flow_overrides;
     std::optional<PrototypeDescription> root_provider_prototype;
+    std::vector<std::uint64_t> native_function_addresses;
+    native_function_addresses.reserve(native_functions.size());
     for (const auto& [address, symbol] : native_functions) {
-        ghidra::Funcdata* native_data = symbol->getFunction();
-        std::string native_name = symbol->getName();
-        if (state_->context.prototypes && metadata_function_addresses.contains(address)) {
-            const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
-            if (prototype) {
-                // Cache refresh is rooted in the analyzed function's own ABI; callee prototypes cannot define its token.
-                if (address == function.entry)
-                    root_provider_prototype = *prototype;
-                detail::apply_provider_prototype(state_->architecture.get(), native_data, native_name, *prototype,
-                                                 state_->context, state_->description.pointer_size, state_->type_cache,
-                                                 &state_->type_declarations, address == function.entry);
-                ++applied_prototype_count;
-            }
+        static_cast<void>(symbol);
+        native_function_addresses.push_back(address);
+    }
+    constexpr std::size_t prototype_prefetch_page_size{64U};
+    for (std::size_t page_start{}; page_start < native_function_addresses.size();
+         page_start += prototype_prefetch_page_size) {
+        const auto page_count = std::min(prototype_prefetch_page_size, native_function_addresses.size() - page_start);
+        const std::span<const std::uint64_t> native_page{native_function_addresses.data() + page_start, page_count};
+        std::vector<std::uint64_t> prototype_page;
+        if (state_->context.prototypes) {
+            prototype_page.reserve(native_page.size());
+            for (const std::uint64_t address : native_page)
+                if (metadata_function_addresses.contains(address))
+                    prototype_page.push_back(address);
+            if (!prototype_page.empty())
+                state_->context.prototypes->prefetch(prototype_page);
         }
-        const auto flow = provider_flows.find(address);
-        if (flow != provider_flows.end()) {
-            const detail::ProviderFlowOverrideCounts counts = detail::apply_flow_description(
-                state_->architecture.get(), native_data, flow->second);
-            applied_flow_overrides.indirect_call_target_count += counts.indirect_call_target_count;
-            applied_flow_overrides.jump_table_count += counts.jump_table_count;
-            applied_flow_overrides.jump_table_case_count += counts.jump_table_case_count;
-            applied_flow_overrides.flow_override_count += counts.flow_override_count;
-            applied_flow_overrides.destination_override_count += counts.destination_override_count;
-            applied_flow_overrides.force_goto_count += counts.force_goto_count;
-            ++applied_flow_count;
+
+        for (const std::uint64_t address : native_page) {
+            ghidra::FunctionSymbol* symbol = native_functions.at(address);
+            ghidra::Funcdata* native_data = symbol->getFunction();
+            std::string native_name = symbol->getName();
+            if (state_->context.prototypes && metadata_function_addresses.contains(address)) {
+                const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
+                if (prototype) {
+                    // Cache refresh is rooted in the analyzed function's own ABI; callee prototypes cannot define its token.
+                    if (address == function.entry)
+                        root_provider_prototype = *prototype;
+                    detail::apply_provider_prototype(state_->architecture.get(), native_data, native_name, *prototype,
+                                                     state_->context, state_->description.pointer_size,
+                                                     state_->type_cache, &state_->type_declarations,
+                                                     address == function.entry);
+                    ++applied_prototype_count;
+                }
+            }
+            const auto flow = provider_flows.find(address);
+            if (flow != provider_flows.end()) {
+                const detail::ProviderFlowOverrideCounts counts = detail::apply_flow_description(
+                    state_->architecture.get(), native_data, flow->second);
+                applied_flow_overrides.indirect_call_target_count += counts.indirect_call_target_count;
+                applied_flow_overrides.jump_table_count += counts.jump_table_count;
+                applied_flow_overrides.jump_table_case_count += counts.jump_table_case_count;
+                applied_flow_overrides.flow_override_count += counts.flow_override_count;
+                applied_flow_overrides.destination_override_count += counts.destination_override_count;
+                applied_flow_overrides.force_goto_count += counts.force_goto_count;
+                ++applied_flow_count;
+            }
         }
     }
     metadata_span.attribute("recode.decompiler.metadata.symbol_count",

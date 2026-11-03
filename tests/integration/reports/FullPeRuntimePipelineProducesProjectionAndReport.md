@@ -89,28 +89,28 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ram | 5368713216 | filler_engine_a |  | false | false | decoded | 4 | ram:5368713216-5368713231 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713248 | filler_engine_b |  | false | false | decoded | 4 | ram:5368713248-5368713263 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: void filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713280 | filler_engine_c |  | false | false | decoded | 4 | ram:5368713280-5368713295 | C source: type.undefined8 filler_engine_c(void) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713312 | filler_engine_d |  | false | false | decoded | 4 | ram:5368713312-5368713327 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713328 | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |  | false | false | decoded | 4 | ram:5368713328-5368713344 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713360 | ?scale@Calculator@demangle_fixture@@SAHH@Z |  | false | false | decoded | 4 | ram:5368713360-5368713375 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713392 | ?combine@overload_fixture@@YAHHH@Z |  | false | false | decoded | 3 | ram:5368713392-5368713397 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713408 | ?combine@overload_fixture@@YAMMM@Z |  | false | false | decoded | 4 | ram:5368713408-5368713424 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713440 | callback_add |  | false | false | decoded | 2 | ram:5368713440-5368713443 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | C source: uint4 callback_rotate(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: uint4 callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713504 | overloaded_sum |  | false | false | decoded | 3 | ram:5368713504-5368713509 | C source: int4 overloaded_sum(int4 param_1,int4 param_2) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713456 | callback_rotate |  | false | false | decoded | 3 | ram:5368713456-5368713461 | C source: type.undefined8 callback_rotate(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713472 | callback_mask |  | false | false | decoded | 4 | ram:5368713472-5368713486 | C source: type.undefined8 callback_mask(uint4 param_1) | blocks=1, thunk=<none>, variables=0 |
+| ram | 5368713504 | overloaded_sum |  | false | false | decoded | 3 | ram:5368713504-5368713509 | C source: type.undefined8 overloaded_sum(int4 param_1,int4 param_2) | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713520 | overloaded_sum_float |  | false | false | decoded | 4 | ram:5368713520-5368713540 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713552 | recursive_score |  | false | false | decoded | 15 | ram:5368713552-5368713590 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | C source: int4 mutual_alpha(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713600 | mutual_alpha |  | false | false | decoded | 11 | ram:5368713600-5368713631 | C source: type.undefined8 mutual_alpha(int4 param_1) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713648 | mutual_beta |  | false | false | decoded | 11 | ram:5368713648-5368713680 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368713696 | switch_mode |  | false | false | decoded | 9 | ram:5368713696-5368713722,ram:5368713771-5368713776 | <none> | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
+| ram | 5368713824 | sparse_mode |  | false | false | decoded | 13 | ram:5368713824-5368713862 | C source: type.undefined8 sparse_mode(int4 param_1) | blocks=6, thunk=<none>, variables=0 |
 | ram | 5368713872 | invoke_callback |  | false | false | decoded | 6 | ram:5368713872-5368713892 | <none> | blocks=1, thunk=<none>, variables=0 |
 | ram | 5368713904 | update_entity |  | false | false | decoded | 19 | ram:5368713904-5368713962 | <none> | blocks=1, thunk=<none>, variables=0 |
-| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368714016 | snapshot_damage |  | false | false | decoded | 8 | ram:5368714016-5368714035 | C source: int4 snapshot_damage(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
-| ram | 5368714048 | engine_abort |  | false | false | decoded | 5 | ram:5368714048-5368714068 | C source: void engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
-| ram | 5368714080 | abort_path_one |  | false | false | decoded | 19 | ram:5368714080-5368714127 | C source: void abort_path_one(void) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368713984 | update_entity_pointer |  | false | false | decoded | 6 | ram:5368713984-5368713999 | C source: type.undefined8 update_entity_pointer(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714016 | snapshot_damage |  | false | false | decoded | 8 | ram:5368714016-5368714035 | C source: type.undefined8 snapshot_damage(int8 param_1,int4 param_2) | blocks=3, thunk=<none>, variables=0 |
+| ram | 5368714048 | engine_abort |  | false | false | decoded | 5 | ram:5368714048-5368714068 | C source: type.undefined8 engine_abort(void) | blocks=2, thunk=<none>, variables=0 |
+| ram | 5368714080 | abort_path_one |  | false | false | decoded | 19 | ram:5368714080-5368714127 | C source: type.undefined8 abort_path_one(void) | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714128 | abort_path_two |  | false | false | decoded | 18 | ram:5368714128-5368714175 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714176 | abort_path_three |  | false | false | decoded | 18 | ram:5368714176-5368714223 | <none> | blocks=3, thunk=<none>, variables=0 |
 | ram | 5368714224 | resource_lookup |  | false | false | decoded | 27 | ram:5368714224-5368714343 | <none> | blocks=1, thunk=<none>, variables=0 |
@@ -490,7 +490,7 @@
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: void filler_engine_c(void)`
+- Signature: `C source: type.undefined8 filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -499,11 +499,11 @@
 
 ```c
 
-void filler_engine_c(void)
+type.undefined8 filler_engine_c(void)
 
 {
   engine_state = engine_state + 0x33;
-  return;
+  return (uint8)engine_state;
 }
 
 ```
@@ -532,7 +532,7 @@ void filler_engine_c(void)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: uint4 callback_rotate(uint4 param_1)`
+- Signature: `C source: type.undefined8 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
 - Switches: 0
@@ -541,10 +541,10 @@ void filler_engine_c(void)
 
 ```c
 
-uint4 callback_rotate(uint4 param_1)
+type.undefined8 callback_rotate(uint4 param_1)
 
 {
-  return param_1 << 3 | param_1 >> 0x1d;
+  return (uint8)(param_1 << 3 | param_1 >> 0x1d);
 }
 
 ```
@@ -573,7 +573,7 @@ uint4 callback_rotate(uint4 param_1)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: uint4 callback_mask(uint4 param_1)`
+- Signature: `C source: type.undefined8 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
 - Switches: 0
@@ -582,10 +582,10 @@ uint4 callback_rotate(uint4 param_1)
 
 ```c
 
-uint4 callback_mask(uint4 param_1)
+type.undefined8 callback_mask(uint4 param_1)
 
 {
-  return (param_1 ^ 0xffa5a5a5) & 0xffffff;
+  return (uint8)((param_1 ^ 0xffa5a5a5) & 0xffffff);
 }
 
 ```
@@ -614,7 +614,7 @@ uint4 callback_mask(uint4 param_1)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: int4 overloaded_sum(int4 param_1,int4 param_2)`
+- Signature: `C source: type.undefined8 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
 - Switches: 0
@@ -623,10 +623,10 @@ uint4 callback_mask(uint4 param_1)
 
 ```c
 
-int4 overloaded_sum(int4 param_1,int4 param_2)
+type.undefined8 overloaded_sum(int4 param_1,int4 param_2)
 
 {
-  return param_2 + 0x21 + param_1;
+  return (uint8)(uint4)(param_2 + 0x21 + param_1);
 }
 
 ```
@@ -655,7 +655,7 @@ int4 overloaded_sum(int4 param_1,int4 param_2)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: int4 mutual_alpha(int4 param_1)`
+- Signature: `C source: type.undefined8 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
 - Switches: 0
@@ -664,7 +664,7 @@ int4 overloaded_sum(int4 param_1,int4 param_2)
 
 ```c
 
-int4 mutual_alpha(int4 param_1)
+type.undefined8 mutual_alpha(int4 param_1)
 
 {
   int4 iVar1;
@@ -673,7 +673,7 @@ int4 mutual_alpha(int4 param_1)
     return 2;
   }
   iVar1 = mutual_beta(param_1 + -1);
-  return iVar1 + 1;
+  return (uint8)(iVar1 + 1);
 }
 
 ```
@@ -705,7 +705,7 @@ int4 mutual_alpha(int4 param_1)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: undefined8 sparse_mode(int4 param_1)`
+- Signature: `C source: type.undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
 - Switches: 0
@@ -714,10 +714,10 @@ int4 mutual_alpha(int4 param_1)
 
 ```c
 
-undefined8 sparse_mode(int4 param_1)
+type.undefined8 sparse_mode(int4 param_1)
 
 {
-  undefined8 xVar1;
+  type.undefined8 tVar1;
 
   if (param_1 == -100) {
     return 1;
@@ -725,11 +725,11 @@ undefined8 sparse_mode(int4 param_1)
   if (param_1 == 0x4d) {
     return 2;
   }
-  xVar1 = 3;
+  tVar1 = 3;
   if (param_1 != 1000) {
-    xVar1 = 0;
+    tVar1 = 0;
   }
-  return xVar1;
+  return tVar1;
 }
 
 ```
@@ -756,7 +756,7 @@ undefined8 sparse_mode(int4 param_1)
 - Total items: 1
 - Items shown: 1
 
-- `xVar1:xunknown8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
+- `tVar1:type.undefined8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -769,7 +769,7 @@ undefined8 sparse_mode(int4 param_1)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
+- Signature: `C source: type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
 - Switches: 0
@@ -778,16 +778,16 @@ undefined8 sparse_mode(int4 param_1)
 
 ```c
 
-undefined8 update_entity_pointer(int8 param_1,int4 param_2)
+type.undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 
 {
-  undefined8 xVar1;
+  type.undefined8 tVar1;
 
   if (param_1 == 0) {
     return 0xffffffff;
   }
-  xVar1 = update_entity(param_1,param_2 + 1);
-  return xVar1;
+  tVar1 = update_entity(param_1,param_2 + 1);
+  return tVar1;
 }
 
 ```
@@ -806,7 +806,7 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 - Total items: 1
 - Items shown: 1
 
-- `xVar1:xunknown8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
+- `tVar1:type.undefined8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -819,7 +819,7 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: int4 snapshot_damage(int8 param_1,int4 param_2)`
+- Signature: `C source: type.undefined8 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
 - Switches: 0
@@ -828,15 +828,17 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 
 ```c
 
-int4 snapshot_damage(int8 param_1,int4 param_2)
+type.undefined8 snapshot_damage(int8 param_1,int4 param_2)
 
 {
+  uint4 uVar1;
+
   if (param_1 == 0) {
-    return -1;
+    return 0xffffffff;
   }
-  param_2 = *(int4 *)(param_1 + 0x18) - param_2;
-  *(int4 *)(param_1 + 0x18) = param_2;
-  return param_2;
+  uVar1 = *(int4 *)(param_1 + 0x18) - param_2;
+  *(uint4 *)(param_1 + 0x18) = uVar1;
+  return (uint8)uVar1;
 }
 
 ```
@@ -852,10 +854,10 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 
 #### Recovered Variables
 
-- Total items: 0
-- Items shown: 0
+- Total items: 1
+- Items shown: 1
 
-- _none_
+- `uVar1:uint4 @register:0x0:4 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 
@@ -868,7 +870,7 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: void engine_abort(void)`
+- Signature: `C source: type.undefined8 engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
 - Switches: 0
@@ -877,7 +879,7 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 
 ```c
 
-void engine_abort(void)
+type.undefined8 engine_abort(void)
 
 {
   do {
@@ -914,7 +916,7 @@ void engine_abort(void)
 
 - Status: `complete`
 - Read revision: 106
-- Signature: `C source: void abort_path_one(void)`
+- Signature: `C source: type.undefined8 abort_path_one(void)`
 - Raw instructions: 19
 - Control-flow chars: 169
 - Switches: 0
@@ -923,19 +925,20 @@ void engine_abort(void)
 
 ```c
 
-void abort_path_one(void)
+type.undefined8 abort_path_one(void)
 
 {
-  code *pcVar1;
+  type.undefined8 tVar1;
+  code *pcVar2;
 
   if (engine_selector == -1) {
     engine_abort();
-    pcVar1 = (code *)swi(3);
-    (*pcVar1)();
-    return;
+    pcVar2 = (code *)swi(3);
+    tVar1 = (*pcVar2)();
+    return tVar1;
   }
   engine_state = engine_state + 1;
-  return;
+  return (uint8)engine_state;
 }
 
 ```
@@ -951,10 +954,11 @@ void abort_path_one(void)
 
 #### Recovered Variables
 
-- Total items: 1
-- Items shown: 1
+- Total items: 2
+- Items shown: 2
 
-- `pcVar1: @unique:0x97f00:8 [source=native-high-symbol, isolated=false]`
+- `tVar1:type.undefined8 @register:0x0:8 [source=native-high-symbol, isolated=false]`
+- `pcVar2: @unique:0x97f00:8 [source=native-high-symbol, isolated=false]`
 
 #### Diagnostics
 

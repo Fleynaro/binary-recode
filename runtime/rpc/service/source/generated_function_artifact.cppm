@@ -172,6 +172,10 @@ struct GeneratedFunctionArtifact final {
 
     /// Complete generated C source for this function.
     std::string source;
+    /// Whether this presentation retains the debugger-only High-Pcode graph and source-navigation mappings.
+    /// Source-text reads and queued file publication may retain only source/ABI/local bindings; graph consumers must
+    /// rebuild from durable native provenance when this flag is false.
+    bool high_pcode_complete{true};
     /// High-level P-code representation used for debugger inspection.
     std::string high_pcode;
     /// Function signature applied to the function.
@@ -224,7 +228,8 @@ struct GeneratedFunctionArtifact final {
         for (const auto& [identity, variable] : local_symbol_bindings)
             serialized_locals.emplace(identity, generated_function_artifact_detail::variable_json(variable));
         return JsonValue::Object{
-            {"schemaVersion", presentation_schema_version}, {"source", source}, {"highPcode", high_pcode},
+            {"schemaVersion", presentation_schema_version}, {"source", source},
+            {"highPcodeComplete", high_pcode_complete}, {"highPcode", high_pcode},
             {"highPcodeOperations", high_pcode_operations}, {"highPcodeValues", high_pcode_values},
             {"highPcodeLocalVariables", high_pcode_local_variables}, {"localSymbolBindings", std::move(serialized_locals)},
             {"highPcodeInstructions", high_pcode_instructions}, {"highControlFlowBlocks", high_control_flow_blocks},
@@ -248,6 +253,11 @@ struct GeneratedFunctionArtifact final {
             throw std::runtime_error("Generated artifact presentation schema is unsupported");
         GeneratedFunctionArtifact artifact;
         artifact.source = value.at("source").string();
+        if (const auto* high_pcode_complete = value.find("highPcodeComplete"); high_pcode_complete != nullptr) {
+            if (!high_pcode_complete->is_boolean())
+                throw std::runtime_error("Generated artifact High-Pcode completeness must be a boolean");
+            artifact.high_pcode_complete = high_pcode_complete->boolean();
+        }
         artifact.high_pcode = value.at("highPcode").string();
         artifact.signature = std::move(recovered_signature);
         artifact.high_pcode_operations = value.at("highPcodeOperations").array();

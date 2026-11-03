@@ -130,6 +130,8 @@ struct DecompilationPrototype {
     bool inline_function{};
     /// Whether calls may supply additional arguments after the declared fixed parameters.
     bool variadic{};
+    /// Whether native analysis was allowed to recover inputs omitted by the provider.
+    bool infer_inputs{};
     /// Optional native call-fixup identity supplied with the prototype.
     std::optional<std::string> call_fixup;
     /// ABI location of an implicit hidden structure-return pointer, when supplied.

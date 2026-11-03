@@ -249,6 +249,71 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     }
 }
 
+/// Verifies prototype edits beyond the resident 512-function page use indexed snapshot reads and return normally.
+TEST_F(BackendServiceIntegrationTest, NonresidentFunctionPrototypeMutationUsesBoundedSnapshot) {
+    constexpr std::size_t resident_function_limit = 64U;
+    const auto isolated_root = project_root_ / "nonresident-function-prototype";
+    std::filesystem::create_directories(isolated_root);
+    BackendService isolated_backend(DebuggerSessionHosting::managed_workers,
+                                    runtime_rpc_test_sqlite_configuration(), resident_function_limit);
+    static_cast<void>(isolated_backend.handle(
+        "project/create", object({{"project", object({{"id", "rpc-nonresident-function-prototype"},
+                                                       {"name", "Nonresident function prototype test"},
+                                                       {"rootPath", isolated_root.string()},
+                                                       {"binaryPath", fixture_path_.string()},
+                                                       {"architecture", "x86-64"},
+                                                       {"compiler", "windows-msvc"},
+                                                       {"fixtureProfile", "test-analyzers-integration"},
+                                                       {"analysisComplete", false}})}})));
+    const auto catalog = isolated_backend.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array())
+        if (analyzer.at("id").string() != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer.at("id").string());
+    static_cast<void>(start_analysis_when_idle(
+        isolated_backend, object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}})));
+
+    const auto page = isolated_backend.handle(
+        "workspace/load",
+        object({{"functionOffset", static_cast<std::int64_t>(resident_function_limit)},
+                {"functionLimit", std::int64_t{1}}}));
+    ASSERT_GT(page.at("functionCount").integer(), static_cast<std::int64_t>(resident_function_limit));
+    ASSERT_EQ(page.at("functions").array().size(), 1U);
+    const auto function_id = page.at("functions").array().front().at("id").string();
+    static_cast<void>(decompiler_get_when_ready(isolated_backend, function_id));
+    const auto prototype = object({{"comment", "Nonresident snapshot mutation regression"},
+                                   {"returnTypeId", "type.uint32"},
+                                   {"callingConvention", "cdecl"},
+                                   {"varargs", false},
+                                   {"noReturn", false},
+                                   {"inline", false},
+                                   {"thisCall", false},
+                                   {"parameters", JsonValue{JsonValue::Array{}}}});
+    recode::observability::telemetry::SpanCaptureScope captured_mutation;
+    const auto updated = isolated_backend.handle(
+        "function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}}));
+
+    EXPECT_EQ(updated.at("entityId").string(), function_id);
+    ASSERT_EQ(updated.at("invalidatedFiles").array().size(), 2U);
+    const auto snapshot_refresh = std::ranges::find_if(captured_mutation.spans(), [](const auto& span) {
+        return span.name == "rpc.model.function_snapshot.refresh";
+    });
+    ASSERT_NE(snapshot_refresh, captured_mutation.spans().end());
+    const auto resident_attribute = std::ranges::find_if(snapshot_refresh->attributes, [](const auto& field) {
+        return field.key == "recode.rpc.model.function_in_working_set";
+    });
+    ASSERT_NE(resident_attribute, snapshot_refresh->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(resident_attribute->value));
+    EXPECT_FALSE(std::get<bool>(resident_attribute->value));
+    EXPECT_EQ(std::ranges::count_if(captured_mutation.spans(), [](const auto& span) {
+                  return span.name == "rpc.backend.refresh_model";
+              }),
+              0U);
+
+    const auto current = isolated_backend.handle("function/get", object({{"functionId", function_id}}));
+    EXPECT_EQ(current.at("prototype").at("comment").string(), "Nonresident snapshot mutation regression");
+}
+
 /// Verifies inferred native `undefinedN` parameters are returned as editable width-preserving project types.
 TEST_F(BackendServiceIntegrationTest, FunctionGetRecoversUndefinedDecompilerParametersForEditing) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

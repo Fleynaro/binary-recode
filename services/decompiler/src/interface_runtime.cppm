@@ -14309,6 +14309,10 @@ void Funcdata::startProcessing(void) {
     std::uint64_t locked_input_prototype_count{};
     std::uint64_t locked_output_prototype_count{};
     std::uint64_t unavailable_callee_prototype_count{};
+    std::uint64_t call_output_type_size_total{};
+    std::uint64_t call_output_type_void_count{};
+    std::uint64_t call_output_pcode_present_count{};
+    std::uint64_t call_output_pcode_size_total{};
     for (int4 call_index = 0; call_index < numCalls(); ++call_index) {
         const FuncCallSpecs* call = getCallSpecs(call_index);
         if (call->getEntryAddress().isInvalid())
@@ -14325,6 +14329,16 @@ void Funcdata::startProcessing(void) {
             const FuncProto& callee_prototype = callee->getFuncProto();
             locked_input_prototype_count += static_cast<std::uint64_t>(callee_prototype.isInputLocked());
             locked_output_prototype_count += static_cast<std::uint64_t>(callee_prototype.isOutputLocked());
+            if (const Datatype* output_type = callee_prototype.getOutputType(); output_type != nullptr) {
+                call_output_type_size_total += static_cast<std::uint64_t>(std::max(output_type->getSize(), 0));
+                call_output_type_void_count += static_cast<std::uint64_t>(output_type->getMetatype() == TYPE_VOID);
+            }
+            if (const PcodeOp* call_op = call->getOp(); call_op != nullptr) {
+                if (const Varnode* output = call_op->getOut(); output != nullptr) {
+                    ++call_output_pcode_present_count;
+                    call_output_pcode_size_total += static_cast<std::uint64_t>(std::max(output->getSize(), 0));
+                }
+            }
         } else {
             ++unavailable_callee_prototype_count;
         }
@@ -14345,6 +14359,14 @@ void Funcdata::startProcessing(void) {
                               static_cast<std::int64_t>(locked_output_prototype_count));
     call_specs_span.attribute("recode.decompiler.call_spec.callee_prototype_unavailable_count",
                               static_cast<std::int64_t>(unavailable_callee_prototype_count));
+    call_specs_span.attribute("recode.decompiler.call_spec.output_type_size_total",
+                              static_cast<std::int64_t>(call_output_type_size_total));
+    call_specs_span.attribute("recode.decompiler.call_spec.output_type_void_count",
+                              static_cast<std::int64_t>(call_output_type_void_count));
+    call_specs_span.attribute("recode.decompiler.call_spec.pcode_output_present_count",
+                              static_cast<std::int64_t>(call_output_pcode_present_count));
+    call_specs_span.attribute("recode.decompiler.call_spec.pcode_output_size_total",
+                              static_cast<std::int64_t>(call_output_pcode_size_total));
     call_specs_span.result("summarized");
     structureReset();
     sortCallSpecs(); // Must come after structure reset
@@ -23475,6 +23497,29 @@ int4 ActionPool::apply(Funcdata& data) {
         }
     } catch (...) {
         flushTelemetryRuleEvents(data, true);
+        std::uint64_t tests_after{};
+        std::uint64_t applications_after{};
+        for (Rule* rule : allrules) {
+            tests_after += rule->getNumTests();
+            applications_after += rule->getNumApply();
+        }
+        // Keep the work completed before an exception visible. In particular,
+        // a cooperative action timeout otherwise loses the pool-level counters
+        // needed to distinguish a large P-Code graph from excessive rule work.
+        pool_span.attribute("recode.decompiler.action_pool.operation_count",
+                            static_cast<std::int64_t>(visited_operation_count));
+        pool_span.attribute("recode.decompiler.action_pool.rule_test_count",
+                            static_cast<std::int64_t>(tests_after - tests_before));
+        pool_span.attribute("recode.decompiler.action_pool.rule_application_count",
+                            static_cast<std::int64_t>(applications_after - applications_before));
+        pool_span.attribute("recode.decompiler.action_pool.change_count",
+                            static_cast<std::int64_t>(count - changes_before));
+        pool_span.attribute("recode.decompiler.action_pool.rule_trace_attempt_count",
+                            static_cast<std::int64_t>(telemetry_rule_events_attempted - attempts_before));
+        pool_span.attribute("recode.decompiler.action_pool.rule_trace_captured_count",
+                            static_cast<std::int64_t>(telemetry_rule_events_captured - captures_before));
+        pool_span.attribute("recode.decompiler.action_pool.rule_trace_capture_failure_count",
+                            static_cast<std::int64_t>(telemetry_rule_capture_failures - capture_failures_before));
         record_applied_rule_summary();
         pool_span.fail("Native action pool threw while applying rules");
         throw;

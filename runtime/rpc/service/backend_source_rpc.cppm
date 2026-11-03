@@ -291,20 +291,20 @@ public:
                 const core::Decompilation* builder_input = native_decompilation;
                 if (builder_input == nullptr) {
                     restored_native.emplace(source::GeneratedFunctionArtifactBuilder::restore_from_durable(
-                        source_function, *task_envelope));
+                        source_function, *task_envelope, source::GeneratedFunctionArtifactBuildMode::source_text));
                     builder_input = std::addressof(*restored_native);
                 }
-                const auto generated = generated_function_artifact(
-                    source_function, builder_input, nullptr, project_query, &*task_envelope);
+                const auto generated =
+                    generated_function_artifact(source_function, builder_input, nullptr, project_query, &*task_envelope,
+                                                false, false, source::GeneratedFunctionArtifactBuildMode::source_text);
                 if (!generated)
                     throw std::runtime_error("Generated function artifact could not be restored for disk publication");
                 generated_source = generated->source;
                 generated_signature = generated->signature;
-                preparation_span.attribute(
-                    "recode.source.artifact.preparation_path",
-                    native_decompilation != nullptr
-                        ? "rebuilt_from_live_decompilation"
-                        : has_process_local_overlays ? "rebuilt_for_overlays" : "rebuilt_stale_source");
+                preparation_span.attribute("recode.source.artifact.preparation_path",
+                                           native_decompilation != nullptr ? "rebuilt_from_live_decompilation"
+                                           : has_process_local_overlays    ? "rebuilt_for_overlays"
+                                                                           : "rebuilt_stale_source");
                 preparation_span.result("source_rebuilt");
             } else {
                 if (presentation == nullptr || !presentation->is_object() || presented_source == nullptr ||
@@ -1768,6 +1768,11 @@ private:
                 const auto spelling = TypeRendering::source_spelling(type.id, resolve_descriptor, resolved_spellings);
                 const auto key = normalize_source_type_spelling(spelling);
                 metadata->type_ids_by_source_spelling.try_emplace(key, core::DataTypeId{type.id});
+                if (const auto alias = TypeRendering::project_source_type_alias("type.pdb.primitive.void_pointer");
+                    alias && type.namespace_name == alias->name_space && type.name == alias->name &&
+                    type.kind == core::DataTypeKind::typedef_type)
+                    metadata->type_ids_by_source_spelling.try_emplace(
+                        "type.pdb.primitive.void_pointer", core::DataTypeId{type.id});
                 metadata->estimated_bytes = add_estimated_bytes(
                     metadata->estimated_bytes, key.capacity() + type.id.capacity() + 96U);
             }
@@ -4864,7 +4869,7 @@ public:
                 if (!file_pair_exists)
                     context_.source_state.materialized_function_ids.erase(function_id);
                 if (function_generation_allowed &&
-                    context_.source_state.repository.contains_artifact(source_artifact_cache_key(function))) {
+                    has_cached_function_source_artifact(function)) {
                     ++cached_function_artifact_count;
                 }
                 // Cached presentation data still needs a durable task when either generated file is absent.
@@ -5030,8 +5035,7 @@ public:
                 },
             .function_artifact_available =
                 [this, function_generation_allowed](const auto& function) {
-                    return function_generation_allowed &&
-                           context_.source_state.repository.contains_artifact(source_artifact_cache_key(function));
+                    return function_generation_allowed && has_cached_function_source_artifact(function);
                 },
             .function_files_materialized =
                 [this, function_generation_allowed](const auto& function) {
@@ -5137,7 +5141,7 @@ public:
             // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
             // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
             for (const auto& function : source_functions)
-                if (context_.source_state.repository.contains_artifact(source_artifact_cache_key(function)))
+                if (has_cached_function_source_artifact(function))
                     context_.source_state.materialized_function_ids.insert(function.key.entity.value());
         }
         if (!omit_function_inventory && function_generation_allowed && !defer_function_materialization && !manifest_current &&
@@ -7516,10 +7520,53 @@ public:
         return source;
     }
 
-    /// Returns a stable per-function cache key; source mutations erase or invalidate the affected cached entries.
+    /// Returns the cache key for a complete debugger and navigation presentation.
     /// @param function Function identity or snapshot to process.
     [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
+        return function.key.entity.value() + ":source:complete";
+    }
+
+    /// Returns the lightweight cache key for generated C source and ABI data without debugger-only graph DTOs.
+    /// @param function Function identity or snapshot to process.
+    [[nodiscard]] std::string source_text_artifact_cache_key(const core::FunctionSnapshot& function) const {
         return function.key.entity.value() + ":source";
+    }
+
+    /// Reports whether either source-only text or a complete source presentation is cached for one function.
+    /// @param function Function identity or snapshot to process.
+    [[nodiscard]] bool has_cached_function_source_artifact(const core::FunctionSnapshot& function) const {
+        return context_.source_state.repository.contains_artifact(source_text_artifact_cache_key(function)) ||
+               context_.source_state.repository.contains_artifact(source_artifact_cache_key(function));
+    }
+
+    /// Finds the closest earlier comparison instruction for a conditional branch at one address.
+    /// The lookup borrows query indexes protected by the backend request lock and returns a wire-formatted address.
+    /// @param function Function identity or snapshot to process.
+    /// @param address Address of the instruction whose preceding branch is inspected.
+    [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(
+        const core::FunctionSnapshot& function, std::uint64_t address,
+        std::span<const core::Instruction> function_instructions) const {
+        const core::Address branch_address{function.key.entry.space, address};
+        const auto current = std::ranges::lower_bound(
+            function_instructions, branch_address, std::ranges::less{},
+            [](const core::Instruction& instruction) -> const core::Address& { return instruction.key.address; });
+        if (current == function_instructions.end() || current->key.address != branch_address)
+            return std::nullopt;
+        const auto& branch = *current;
+        if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
+            return std::nullopt;
+        std::optional<std::size_t> previous;
+        const auto instruction_indices = core::instruction_indices_in_function(function, function_instructions);
+        for (const auto instruction_index : instruction_indices) {
+            const auto& candidate = function_instructions[instruction_index];
+            if (candidate.key.address.offset < address &&
+                (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" || candidate.mnemonic == "TST") &&
+                (!previous || candidate.key.address.offset > function_instructions[*previous].key.address.offset))
+                previous = instruction_index;
+        }
+        if (!previous)
+            return std::nullopt;
+        return context_.address_string(function_instructions[*previous].key.address);
     }
 
     /// Resolves one function artifact against its durable native generation before applying the process-local cache.
@@ -7541,10 +7588,14 @@ public:
                                 std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
                                 const JsonValue* supplied_durable_envelope = nullptr,
                                 bool queue_missing_when_unavailable = true,
-                                bool force_rebuild_from_durable_input = false) const {
+                                bool force_rebuild_from_durable_input = false,
+                                source::GeneratedFunctionArtifactBuildMode build_mode =
+                                    source::GeneratedFunctionArtifactBuildMode::complete) const {
         if (cache_hit != nullptr)
             *cache_hit = false;
-        const auto cache_key = source_artifact_cache_key(function);
+        const auto cache_key = build_mode == source::GeneratedFunctionArtifactBuildMode::source_text
+                                   ? source_text_artifact_cache_key(function)
+                                   : source_artifact_cache_key(function);
         if (!context_.project_state.facade)
             throw RpcError{-32001, "No project is open"};
         const auto function_id = function.key.entity.value();
@@ -7600,6 +7651,16 @@ public:
                             auto signature = function.signature;
                             if (!signature)
                                 signature = durable_inferred_signature;
+                            if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text) {
+                                // Source-only callers need neither the durable graph DTOs nor the JSON allocation
+                                // needed to restore them. The full presentation remains available under its own key.
+                                source::GeneratedFunctionArtifact artifact;
+                                artifact.source = presented_source->string();
+                                artifact.signature = std::move(signature);
+                                artifact.high_pcode_complete = false;
+                                return context_.source_state.repository.get_or_create_artifact(
+                                    cache_key, [&] { return std::move(artifact); });
+                            }
                             auto artifact =
                                 source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
                             const auto durable_call_targets = durable_pcode_call_targets(envelope);
@@ -7607,9 +7668,13 @@ public:
                             const auto current_dependencies =
                                 current_callee_source_dependencies(function, std::move(dependency_query),
                                                                    durable_call_targets);
-                            if (artifact.callee_dependencies == current_dependencies)
+                            if (artifact.callee_dependencies == current_dependencies &&
+                                (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text ||
+                                 artifact.high_pcode_complete))
                                 return context_.source_state.repository.get_or_create_artifact(
                                     cache_key, [&] { return std::move(artifact); });
+                            // Source-only presentations are valid for source requests; graph requests rebuild the
+                            // retained native input when durable presentation omitted debugger DTOs.
                         }
                         // Empty or older presentation text is rebuilt from durable native provenance so builder fixes
                         // take effect without repeating expensive native decompilation when rpcBuildInput is present.
@@ -7650,10 +7715,10 @@ public:
         if (result == nullptr) {
             if (!durable_envelope)
                 throw RpcError{-32001, "Durable generated-function input is unavailable for " + function_id};
-            // The durable presentation fallback is a complete source-builder input. Restore it once here so its
-            // varnode provenance can drive bounded global lookups below, then reuse the same DTO for artifact build.
+            // Restore the requested evidence subset once so source publication avoids copying debugger-only graph
+            // provenance while retaining varnodes needed for local overlays and global-name resolution.
             restored_durable_decompilation = source::GeneratedFunctionArtifactBuilder::restore_from_durable(
-                function, *durable_envelope);
+                function, *durable_envelope, build_mode);
             result = std::addressof(*restored_durable_decompilation);
         }
 
@@ -7875,8 +7940,7 @@ public:
             .symbols = std::span<const core::Symbol>{function_global_symbols},
             .find_data_type = find_function_type,
             .find_typed_global_symbol = [find_function_type, &function_global_symbols, &symbols_by_address](
-                                            std::string_view space, std::uint64_t offset)
-                -> const core::Symbol* {
+                                            std::string_view space, std::uint64_t offset) -> const core::Symbol* {
                 const auto indexed_address = symbols_by_address.find({std::string{space}, offset});
                 if (indexed_address == symbols_by_address.end())
                     return nullptr;
@@ -8030,7 +8094,7 @@ public:
         auto build_function = function;
         if (!build_function.signature && !context_.source_state.local_type_signature_overrides.contains(function_id))
             build_function.signature = durable_inferred_signature;
-        auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context);
+        auto artifact = source::GeneratedFunctionArtifactBuilder::build(build_function, *result, context, build_mode);
         {
             std::scoped_lock symbol_names_lock{context_.source_state.symbol_names_mutex};
             for (const auto& [symbol_id, symbol_name] : generated_global_symbol_names)
@@ -8046,6 +8110,11 @@ public:
                                       static_cast<std::int64_t>(function_type_cache->estimated_bytes));
         global_context_span.attribute("recode.source.function.type_cache_budget_exceeded",
                                       function_type_cache->budget_exceeded);
+        global_context_span.attribute(
+            "recode.source.function.artifact_build_mode",
+            build_mode == source::GeneratedFunctionArtifactBuildMode::source_text ? "source_text" : "complete");
+        if (build_mode == source::GeneratedFunctionArtifactBuildMode::source_text)
+            return std::make_shared<const source::GeneratedFunctionArtifact>(std::move(artifact));
         if (!has_process_local_overlays) {
             // Presentation caching is opportunistic: source generation remains available if the sidecar is read-only,
             // while a successful update makes later clean-session source/High-Pcode reads independent of native work.
@@ -9788,26 +9857,62 @@ public:
             if (!fallback_type_query)
                 return std::nullopt;
         }
+        const auto project_type_by_source_name = [&](std::string_view name_space,
+                                                     std::string_view name) -> std::optional<core::DataTypeId> {
+            if (!fallback_type_query)
+                return std::nullopt;
+            const auto exact = fallback_type_query->data_type_by_name(name_space, name);
+            if (exact && *exact)
+                return core::DataTypeId{(**exact).id};
+            if (name_space.empty()) {
+                // Generated C can omit the archive namespace for a uniquely named class receiver. Resolve only an
+                // exact, unique spelling through the name index; never choose arbitrarily between same-named types.
+                const auto unqualified = fallback_type_query->data_type_by_unqualified_name(name);
+                if (unqualified && *unqualified)
+                    return core::DataTypeId{(**unqualified).id};
+            }
+            return std::nullopt;
+        };
         std::unordered_map<std::string, std::optional<core::DataTypeId>> resolved_type_cache;
         const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
             auto normalized = normalize_source_type_spelling(spelling);
             if (const auto cached = resolved_type_cache.find(normalized); cached != resolved_type_cache.end())
                 return cached->second;
-            std::optional<core::DataTypeId> resolved;
-            if (type_ids_by_spelling != nullptr) {
+            std::optional<core::DataTypeId> resolved = TypeRendering::builtin_type_identity_from_source(normalized);
+            if (!resolved && type_ids_by_spelling != nullptr) {
                 if (const auto found = type_ids_by_spelling->find(normalized); found != type_ids_by_spelling->end())
                     resolved = found->second;
-            } else if (fallback_type_query) {
+                if (!resolved && metadata != nullptr) {
+                    resolved = TypeRendering::canonical_type_identity_from_source(
+                        normalized, [metadata](std::string_view identity) -> std::optional<core::DataTypeId> {
+                            const auto found = metadata->type_indices.find(identity);
+                            if (found == metadata->type_indices.end())
+                                return std::nullopt;
+                            return core::DataTypeId{metadata->data_types[found->second].id};
+                        });
+                }
+            } else if (!resolved && fallback_type_query) {
                 // Resolve only the handful of spellings present in this prototype through the indexed name query.
                 // This keeps interactive function metadata independent of the full project type catalog size.
+                resolved = TypeRendering::canonical_type_identity_from_source(
+                    normalized, [query = fallback_type_query](std::string_view identity)
+                                    -> std::optional<core::DataTypeId> {
+                        const auto descriptor = query->data_type(identity);
+                        return descriptor ? std::optional<core::DataTypeId>{core::DataTypeId{descriptor->id}}
+                                          : std::nullopt;
+                    });
+                if (!resolved) {
+                    if (const auto alias = TypeRendering::project_source_type_alias(normalized)) {
+                        resolved = project_type_by_source_name(alias->name_space, alias->name);
+                    }
+                }
                 const auto separator = normalized.rfind("::");
                 const auto name_space = separator == std::string::npos ? std::string_view{}
                                                                          : std::string_view{normalized}.substr(0U, separator);
                 const auto name = separator == std::string::npos ? std::string_view{normalized}
                                                                   : std::string_view{normalized}.substr(separator + 2U);
-                const auto descriptor = fallback_type_query->data_type_by_name(name_space, name);
-                if (descriptor && *descriptor)
-                    resolved = core::DataTypeId{(**descriptor).id};
+                if (!resolved)
+                    resolved = project_type_by_source_name(name_space, name);
             }
             // Canonical primitive rows can be present by stable ID even when an imported type-name index cannot
             // disambiguate a compiler spelling. Accept these exact built-in aliases only when their rows exist.
@@ -9837,8 +9942,42 @@ public:
                     }
             // These compiler-spec scalars are native built-ins but are not rows in GTA's imported type catalog.
             // Keep them as transient provider names; the native TypeFactory resolves them by its existing name.
-            if (!resolved && (normalized == "float4" || normalized == "float8"))
+            if (!resolved && (normalized == "bool" || normalized == "float4" || normalized == "float8"))
                 resolved = core::DataTypeId{normalized};
+            // Pointers emitted by native C have no required project typedef row. Retain their normalized
+            // declarator when its pointee is a known primitive or indexed project type; QueryTypeProvider
+            // reconstructs the exact pointer around that pointee when the native decompiler asks for the ABI.
+            if (!resolved && normalized.ends_with('*') && normalized.find('*') == normalized.size() - 1U) {
+                const auto pointee = std::string_view{normalized}.substr(0U, normalized.size() - 1U);
+                bool known_pointee = TypeRendering::builtin_type_identity_from_source(pointee).has_value() ||
+                                     pointee == "bool" || pointee == "code" || pointee == "float4" ||
+                                     pointee == "float8";
+                if (!known_pointee && type_ids_by_spelling != nullptr)
+                    known_pointee = type_ids_by_spelling->contains(std::string{pointee});
+                if (!known_pointee && metadata != nullptr) {
+                    known_pointee = TypeRendering::canonical_type_identity_from_source(
+                        pointee, [metadata](std::string_view identity) -> std::optional<core::DataTypeId> {
+                            const auto found = metadata->type_indices.find(identity);
+                            if (found == metadata->type_indices.end())
+                                return std::nullopt;
+                            return core::DataTypeId{metadata->data_types[found->second].id};
+                        }).has_value();
+                }
+                if (!known_pointee && fallback_type_query) {
+                    if (const auto alias = TypeRendering::project_source_type_alias(pointee)) {
+                        known_pointee = project_type_by_source_name(alias->name_space, alias->name).has_value();
+                    }
+                    const auto separator = pointee.rfind("::");
+                    const auto name_space = separator == std::string_view::npos
+                                                ? std::string_view{}
+                                                : pointee.substr(0U, separator);
+                    const auto name = separator == std::string_view::npos ? pointee : pointee.substr(separator + 2U);
+                    if (!known_pointee)
+                        known_pointee = project_type_by_source_name(name_space, name).has_value();
+                }
+                if (known_pointee)
+                    resolved = core::DataTypeId{normalized};
+            }
             // Pointer-to-array parameter spellings are also transient provider types. Validate their bounded,
             // exact shape here; the native provider resolves the element type and constructs the ABI pointer.
             if (!resolved) {
@@ -9893,7 +10032,38 @@ public:
             signature.parameters.push_back(
                 core::FunctionParameter{parameter.name, *parameter_type_id, {}, ordinal, false});
         }
+        signature.source = "generated_source";
         return signature;
+    }
+
+    /// Selects source persisted in a native artifact or its newer generated presentation for bounded ABI recovery.
+    /// @param envelope Parsed durable function artifact.
+    /// @return Generated source retained by the envelope, preferring the RPC presentation when available.
+    [[nodiscard]] static std::optional<std::string_view>
+    durable_source_for_signature_recovery(const JsonValue& envelope) noexcept {
+        if (!envelope.is_object())
+            return std::nullopt;
+        if (const auto* presentation = envelope.find("rpcArtifact");
+            presentation != nullptr && presentation->is_object()) {
+            const auto* source = presentation->find("source");
+            if (source != nullptr && source->is_string() && !source->string().empty())
+                return source->string();
+        }
+        // Native task artifacts always retain the decompiler C body at the envelope root. Generated RPC source is
+        // published to files separately, so older/current durable rows may have no nested rpcArtifact at all.
+        const auto* native_source = envelope.find("source");
+        if (native_source != nullptr && native_source->is_string() && !native_source->string().empty())
+            return native_source->string();
+        return std::nullopt;
+    }
+
+    /// Rejects durable signatures produced at or after the current coordinator run was admitted.
+    /// @param source_run_id Durable task run that published the candidate artifact.
+    /// @param exclusive_ceiling Coordinator run ID carried by its child tasks, or zero outside a coordinator run.
+    /// @return True when the artifact predates the run and is safe as a stable prototype input.
+    [[nodiscard]] static bool signature_artifact_precedes_run_watermark(
+        std::uint64_t source_run_id, std::uint64_t exclusive_ceiling) noexcept {
+        return exclusive_ceiling == 0U || source_run_id < exclusive_ceiling;
     }
 
     /// Resolves a missing canonical ABI from durable metadata or generated C and optionally retains the parsed result.
@@ -9912,7 +10082,8 @@ public:
         const core::FunctionSnapshot& function,
         std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
         bool allow_source_reconstruction = true,
-        bool retain_recovered_signature = true) const {
+        bool retain_recovered_signature = true,
+        std::uint64_t artifact_source_run_id_exclusive_ceiling = 0U) const {
         if (function.signature)
             return function.signature;
         const auto function_id = function.key.entity.value();
@@ -9921,7 +10092,10 @@ public:
             const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
             if (const auto cached = context_.source_state.recovered_function_signatures.find(function_id);
                 cached != context_.source_state.recovered_function_signatures.end() &&
-                cached->second.source_version == current_source_version)
+                cached->second.source_version == current_source_version &&
+                (artifact_source_run_id_exclusive_ceiling == 0U ||
+                 (cached->second.durable_artifact_source && signature_artifact_precedes_run_watermark(
+                     cached->second.source_task_run_id, artifact_source_run_id_exclusive_ceiling))))
                 return cached->second.signature;
         }
         if (context_.project_state.facade) {
@@ -9932,7 +10106,9 @@ public:
             const auto durable = context_.project_state.facade->durable_artifact(function_id);
             if (!durable)
                 throw RpcError{-32000, durable.error().message};
-            if (durable->has_value()) {
+            if (durable->has_value() &&
+                signature_artifact_precedes_run_watermark(
+                    durable->value().run_id, artifact_source_run_id_exclusive_ceiling)) {
                 JsonValue envelope;
                 try {
                     envelope = JsonValue::parse(durable->value().artifact_json);
@@ -9944,29 +10120,27 @@ public:
                     if (retain_recovered_signature) {
                         const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
                         context_.source_state.recovered_function_signatures.insert_or_assign(
-                            function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                            function_id, BackendSourceState::CachedFunctionSignature{
+                                             current_source_version, signature, durable->value().run_id, true});
                     }
                     return signature;
                 }
-                // A completed durable presentation can contain the exact native prototype even when older artifact
-                // writers did not persist the separate inferred-prototype column. Recover it with indexed type-name
-                // lookups; this remains a bounded metadata read and does not enqueue or decompile the function.
-                if (const auto* presentation = envelope.find("rpcArtifact");
-                    presentation != nullptr && presentation->is_object()) {
-                    const auto* source = presentation->find("source");
-                    if (source != nullptr && source->is_string()) {
-                        auto live_query = project_query ? project_query : context_.project_state.facade->query();
-                        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-                        signature = function_signature_for_source(function, source->string(), query);
-                        if (signature) {
-                            if (retain_recovered_signature) {
-                                const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
-                                context_.source_state.recovered_function_signatures.insert_or_assign(
-                                    function_id,
-                                    BackendSourceState::CachedFunctionSignature{current_source_version, signature});
-                            }
-                            return signature;
+                // A durable native artifact retains its original C source even before an RPC presentation exists.
+                // Recover its prototype with indexed type-name lookups; this bounded read does not enqueue or
+                // decompile the callee and therefore remains safe on a call-site query path.
+                if (const auto source = durable_source_for_signature_recovery(envelope)) {
+                    auto live_query = project_query ? project_query : context_.project_state.facade->query();
+                    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+                    signature = function_signature_for_source(function, *source, query);
+                    if (signature) {
+                        if (retain_recovered_signature) {
+                            const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
+                            context_.source_state.recovered_function_signatures.insert_or_assign(
+                                function_id,
+                                BackendSourceState::CachedFunctionSignature{
+                                    current_source_version, signature, durable->value().run_id, true});
                         }
+                        return signature;
                     }
                 }
                 // Durable rows can have complete generated C but no inferred-prototype payload. Continue through the
@@ -9994,7 +10168,7 @@ public:
         if (retain_recovered_signature) {
             const std::scoped_lock cache_lock{recovered_function_signatures_mutex_};
             context_.source_state.recovered_function_signatures.insert_or_assign(
-                function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature, 0U, false});
         }
         return signature;
     }
@@ -10472,15 +10646,22 @@ public:
     /// @param entity_id Stable identity of the edited function, parameter, or local.
     /// @param revision Canonical project revision produced by the mutation.
     /// @param function_id Owning function identity whose source and header were refreshed.
-    /// @return Targeted invalidation paths for the owning function's files.
-    /// @throws RpcError when the owning function is absent from the current projected snapshot.
+    /// @return Targeted invalidation paths resolved by one indexed function-identity query.
+    /// @throws RpcError when the project query cannot resolve the owning function.
     [[nodiscard]] JsonValue function_source_mutation_result(std::string entity_id, std::uint64_t revision,
                                                             std::string_view function_id) const {
-        const auto function = std::ranges::find(
-            context_.query_state.functions, function_id,
-            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
-        if (function == context_.query_state.functions.end())
-            throw RpcError{-32001, "The function source mutation owner is not present in the current project snapshot"};
+        if (!context_.project_state.facade)
+            throw RpcError{-32001, "No project is open"};
+        const auto live_query = context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "The function source mutation owner query is unavailable"};
+        const auto projected = query->function_by_identity(function_id);
+        if (!projected)
+            throw RpcError{-32000, "Unable to read the function source mutation owner: " + projected.error().message};
+        if (!projected->has_value())
+            throw RpcError{-32001, "The function source mutation owner is absent from the current project projection"};
+        const auto& function = projected->value();
 
         ArtifactChangeSet changes;
         changes.invalidated_files = {

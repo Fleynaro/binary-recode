@@ -448,9 +448,12 @@ public:
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
-        storage::SqliteRuntimeConfiguration sqlite_configuration = {})
+        storage::SqliteRuntimeConfiguration sqlite_configuration = {},
+        std::size_t function_working_set_page_size = 512U)
         : runtime_(std::make_shared<project::RuntimeCore>(
               project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
+          function_working_set_page_size_(std::clamp(function_working_set_page_size, std::size_t{1U},
+                                                     core::contracts::maximum_project_model_enumeration_page_size)),
           debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
           source_rpc_(service::BackendSourceRpcContext{
@@ -2080,6 +2083,25 @@ private:
                             return left.start == right.start && left.end == right.end;
                         });
         }
+        if (!same_identity) {
+            const auto resident = std::ranges::find(
+                query_state_.functions, function_id,
+                [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
+            if (resident == query_state_.functions.end()) {
+                // The project keeps only the first bounded function page resident. A scoped metadata edit outside
+                // that page must update its one-entry cache, not rebuild the bounded page and clear every source cache.
+                if (const auto cached = function_snapshot_cache_.find(std::string{function_id});
+                    cached != function_snapshot_cache_.end())
+                    cached->second = std::move(function);
+                query_state_.project_query = live_query;
+                listing_state_.listing_version = query->current_revision().value;
+                span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
+                span.attribute("recode.rpc.model.full_refresh_fallback", false);
+                span.attribute("recode.rpc.model.function_in_working_set", false);
+                span.result("updated_nonresident_function");
+                return;
+            }
+        }
         if (!same_body) {
             telemetry::log(telemetry::Severity::warning, "rpc",
                            "A scoped function mutation changed model membership; rebuilding canonical indexes",
@@ -2105,6 +2127,7 @@ private:
         query_state_.project_query = live_query;
         listing_state_.listing_version = query->current_revision().value;
         span.attribute("recode.rpc.model.full_refresh_fallback", false);
+        span.attribute("recode.rpc.model.function_in_working_set", true);
         span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
         span.result("updated_one_function");
     }
@@ -2426,10 +2449,12 @@ private:
         // source reconstruction keeps queue preparation bounded and prevents nested decompilation work.
         config.recover_existing_function_signature =
             [this](const core::FunctionSnapshot& function,
-                   std::shared_ptr<const core::contracts::IProjectQuery> project_query) {
+                   std::shared_ptr<const core::contracts::IProjectQuery> project_query,
+                   std::uint64_t artifact_source_run_id_exclusive_ceiling) {
                 // Decompiler call-site recovery runs across many functions in large projects. Reuse any existing
                 // metadata cache entry, but do not retain every newly touched callee ABI in a project-sized map.
-                return source_rpc_.recoverable_function_signature(function, std::move(project_query), false, false);
+                return source_rpc_.recoverable_function_signature(
+                    function, std::move(project_query), false, false, artifact_source_run_id_exclusive_ceiling);
             };
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
@@ -3546,8 +3571,8 @@ private:
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
             .project_query = project_query,
-            .function_containing = [this, project_query](core::Address address)
-                -> std::optional<core::FunctionSnapshot> {
+            .function_containing = [this,
+                                    project_query](core::Address address) -> std::optional<core::FunctionSnapshot> {
                 const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
                 if (!query)
                     return std::nullopt;
@@ -3558,29 +3583,33 @@ private:
             },
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
-            .function_metadata = [this, project_query](const core::FunctionSnapshot& function) {
-                return function_metadata(function, project_query);
-            },
+            .function_metadata =
+                [this, project_query](const core::FunctionSnapshot& function) {
+                    return function_metadata(function, project_query);
+                },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
-            .low_pcode_operations = [this](const core::Instruction& instruction) {
-                // Stored low P-Code is authoritative; decoding only fills older snapshots that retained bytes alone.
-                if (!instruction.pcode.operations.empty())
-                    return instruction.pcode.operations;
-                if (!project_state_.facade || instruction.bytes.empty())
-                    return std::vector<core::PcodeOp>{};
-                const core::contracts::DecodeRequest request{instruction.key.address, instruction.bytes,
-                                                             instruction_processor_context()};
-                const auto decoded = project_state_.facade->decode_instruction(request);
-                if (!decoded) {
-                    // Keep one undecodable instruction local to its report while leaving a bounded diagnostic trace.
-                    telemetry::log(telemetry::Severity::warning, "analysis",
-                                   "Function report instruction has no decodable low P-Code",
-                                   std::array{telemetry::Field{"recode.error.code",
-                                                               std::string{"instruction_decode_failed"}}});
-                    return std::vector<core::PcodeOp>{};
-                }
-                return decoded->pcode;
-            },
+            .low_pcode_operations =
+                [this](const core::Instruction& instruction) {
+                    // Stored low P-Code is authoritative; decoding only fills older snapshots that retained bytes
+                    // alone.
+                    if (!instruction.pcode.operations.empty())
+                        return instruction.pcode.operations;
+                    if (!project_state_.facade || instruction.bytes.empty())
+                        return std::vector<core::PcodeOp>{};
+                    const core::contracts::DecodeRequest request{instruction.key.address, instruction.bytes,
+                                                                 instruction_processor_context()};
+                    const auto decoded = project_state_.facade->decode_instruction(request);
+                    if (!decoded) {
+                        // Keep one undecodable instruction local to its report while leaving a bounded diagnostic
+                        // trace.
+                        telemetry::log(telemetry::Severity::warning, "analysis",
+                                       "Function report instruction has no decodable low P-Code",
+                                       std::array{telemetry::Field{"recode.error.code",
+                                                                   std::string{"instruction_decode_failed"}}});
+                        return std::vector<core::PcodeOp>{};
+                    }
+                    return decoded->pcode;
+                },
             .parse_address = [](std::string_view address) { return parse_address(address); },
             .address_string = [](const core::Address& address) { return address_string(address); },
             .project_id = project_state_.descriptor.id,
@@ -3590,21 +3619,21 @@ private:
             .source_revision = source_state_.source_revision,
             .generated_source =
                 [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit) {
-                    const auto artifact =
-                        source_rpc_.generated_function_artifact(function, nullptr, &cache_hit, project_query);
+                    const auto artifact = source_rpc_.generated_function_artifact(
+                        function, nullptr, &cache_hit, project_query, nullptr, true, false,
+                        source::GeneratedFunctionArtifactBuildMode::source_text);
                     if (!artifact)
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return artifact->source;
                 },
             .durable_source = [this](const core::FunctionSnapshot& function) -> std::optional<std::string> {
                 // Durable native C predates process-local editor overlays, so only a pristine source view may reuse it.
-                const bool has_process_local_overlays = !source_state_.function_renames.empty() ||
-                                                        !source_state_.variable_renames.empty() ||
-                                                        !source_state_.global_renames.empty() ||
-                                                        !source_state_.global_type_overrides.empty() ||
-                                                        !source_state_.local_type_overrides.empty() ||
-                                                        !source_state_.local_variable_type_bindings.empty() ||
-                                                        !source_state_.local_type_signature_overrides.empty();
+                const bool has_process_local_overlays =
+                    !source_state_.function_renames.empty() || !source_state_.variable_renames.empty() ||
+                    !source_state_.global_renames.empty() || !source_state_.global_type_overrides.empty() ||
+                    !source_state_.local_type_overrides.empty() ||
+                    !source_state_.local_variable_type_bindings.empty() ||
+                    !source_state_.local_type_signature_overrides.empty();
                 if (has_process_local_overlays || !project_state_.facade)
                     return std::nullopt;
                 const auto stored = project_state_.facade->durable_artifact(function.key.entity.value());
@@ -3619,8 +3648,8 @@ private:
                 return source->string();
             },
             .source_version = [this] { return source_rpc_.source_version(); },
-            .high_pcode_artifact = [this, project_query](const core::FunctionSnapshot& function)
-                -> source::GeneratedArtifactHandle {
+            .high_pcode_artifact =
+                [this, project_query](const core::FunctionSnapshot& function) -> source::GeneratedArtifactHandle {
                 return source_rpc_.generated_function_artifact(function, nullptr, nullptr, project_query);
             },
             .recover_signature =
@@ -5634,6 +5663,8 @@ private:
 
     /// Shared runtime services used by the project session.
     std::shared_ptr<project::RuntimeCore> runtime_;
+    /// Maximum resident function page; defaults to 512 and is reducible for small-scale integration coverage.
+    std::size_t function_working_set_page_size_{512U};
     /// Debugger session registry owned by this backend service.
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.

@@ -8,6 +8,7 @@ import recode.core.address;
 import recode.core.address_range;
 import recode.core.data_object;
 import recode.core.function;
+import recode.core.function_signature;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.memory_region;
@@ -40,6 +41,9 @@ inline constexpr std::size_t maximum_project_model_type_descriptor_lookup_count{
 /// Maximum number of function identities a caller may resolve in one bounded metadata request.
 inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U};
 
+/// Maximum number of function entry addresses accepted by one prototype-metadata lookup.
+inline constexpr std::size_t maximum_function_prototype_lookup_batch_size{64U};
+
 /// Maximum number of entity identities accepted by one batched last-modified lookup.
 inline constexpr std::size_t maximum_entity_last_modified_batch_size{500U};
 
@@ -62,6 +66,29 @@ struct FunctionIdentityMetadata final {
     Address entry;
     /// Whether the function is an imported/external linkage stub rather than code in the loaded image.
     bool external{};
+};
+
+/// Carries only the function fields needed to install a native call prototype.
+struct FunctionPrototypeMetadata final {
+    /// Stable identity used to recover an optional signature from a durable artifact.
+    EntityId identity;
+    /// Exact function entry returned by the address-indexed lookup.
+    Address entry;
+    /// Current display name used for the native function symbol.
+    std::string name;
+    /// Namespace used to reconstruct an omitted method receiver type.
+    std::string namespace_name;
+    /// Whether this function is an imported/external linkage stub.
+    bool external{};
+    /// Whether the function is known not to return.
+    bool no_return{};
+    /// Optional exact ABI signature installed for call sites.
+    std::optional<FunctionSignature> signature;
+    /// Exact function whose ABI is forwarded by this function when it is a verified direct tail thunk.
+    std::optional<FunctionKey> thunk_target;
+
+    /// Supports deterministic provider and projection comparisons.
+    friend bool operator==(const FunctionPrototypeMetadata&, const FunctionPrototypeMetadata&) = default;
 };
 
 /// Carries the scalar type-size fact needed to size a bounded set of project globals without hydrating full types.
@@ -1977,6 +2004,42 @@ public:
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 
+    /// Resolves exact-entry prototype facts for a bounded, single-address-space set in one query.
+    /// @param addresses Function entries to resolve; repeated offsets are collapsed.
+    /// @return Existing functions in ascending entry order, or a bounded-query diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionPrototypeMetadata>>
+    function_prototypes_at(std::span<const Address> addresses) const {
+        if (addresses.size() > maximum_function_prototype_lookup_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function prototype lookup exceeds its 64-entry limit"));
+        if (!addresses.empty() &&
+            std::ranges::any_of(addresses, [&](const Address& address) {
+                return address.space != addresses.front().space;
+            }))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function prototype lookup requires one address space"));
+
+        std::vector<Address> unique_addresses;
+        unique_addresses.reserve(addresses.size());
+        for (const Address& address : addresses)
+            if (std::ranges::find(unique_addresses, address) == unique_addresses.end())
+                unique_addresses.push_back(address);
+        std::ranges::sort(unique_addresses, {}, &Address::offset);
+
+        std::vector<FunctionPrototypeMetadata> result;
+        result.reserve(unique_addresses.size());
+        for (const Address& address : unique_addresses) {
+            const auto function = function_at(address);
+            if (!function)
+                continue;
+            result.push_back(FunctionPrototypeMetadata{function->key.entity, function->key.entry, function->name,
+                                                       function->namespace_name, function->external,
+                                                       function->no_return, function->signature,
+                                                       function->thunk_target});
+        }
+        return result;
+    }
+
     /// Returns one current function snapshot by its stable project entity identity.
     /// @param entity_id Stable function entity ID stored by durable runtime tasks and dependency edges.
     /// @return The current snapshot or an error when the query provider cannot resolve it by identity.
@@ -2331,6 +2394,17 @@ public:
         return std::unexpected(Error::make(
             DiagnosticCode::unsupported,
             "This project query provider cannot resolve a data type by exact canonical name"));
+    }
+
+    /// Returns one canonical data type when its exact unqualified name is unique across all namespaces.
+    /// @param name Exact unqualified source type name.
+    /// @return The unique descriptor, or no value when absent or ambiguous to the provider.
+    [[nodiscard]] virtual Result<std::optional<DataTypeDescriptor>>
+    data_type_by_unqualified_name(std::string_view name) const {
+        static_cast<void>(name);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve a unique unqualified data-type name"));
     }
 
     /// Returns the largest current declared type size through a provider-side aggregate/index query.

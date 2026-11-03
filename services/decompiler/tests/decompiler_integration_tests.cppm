@@ -718,6 +718,44 @@ TEST(DecompilerLowPcode, CastsWideTypedStackLocalAtNarrowReturn) {
     return low_pcode::operation(opcode, std::nullopt, inputs);
 }
 
+/// Applies a provider function-definition signature to an indirect call through a typed function pointer.
+TEST(DecompilerLowPcode, AppliesFunctionDefinitionSignatureToIndirectCall) {
+    constexpr std::uint64_t entry = 0x40B0U;
+    AdvancedLowPcodeProgram program{entry};
+    program.add(advanced_effect(PcodeOpcode::call_ind, {advanced_reg(0x20U)}));
+    program.add(low_pcode::RETURN(advanced_const(0U)));
+
+    TypeDescription callback;
+    callback.name = "Callback";
+    callback.size = 1U;
+    callback.kind = TypeKind::function_definition;
+    TypeFunctionSignatureDescription callback_signature;
+    callback_signature.return_type = "void";
+    callback_signature.calling_convention = "generic_lowpcode_cc";
+    callback_signature.parameters = {{"object", "void *"}, {"index", "uint16_t"}};
+    callback.function_signature = std::move(callback_signature);
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("void", 1U, TypeKind::void_type));
+    types.push_back(pointer_type("void *", "void"));
+    types.push_back(std::move(callback));
+    types.push_back(pointer_type("Callback *", "Callback"));
+    ProviderContext metadata = make_metadata(
+        {}, std::move(types),
+        {{entry, make_prototype("generic_lowpcode_cc", "void", std::nullopt,
+                                {parameter("object", "void *", Storage{"registers", 0x10U, 8U}),
+                                 parameter("index", "uint16_t", Storage{"registers", 0x18U, 2U}),
+                                 parameter("callback", "Callback *", Storage{"registers", 0x20U, 8U})})}});
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "typed_indirect_callback",
+                                             std::move(metadata));
+
+    ASSERT_TRUE(run.has_value());
+    expect_complete_analysis(run->result);
+    const std::regex typed_callback_call{R"(\(\*callback\)\s*\(\s*object\s*,\s*index\s*\))"};
+    EXPECT_TRUE(std::regex_search(run->result.c_source, typed_callback_call)) << run->result.c_source;
+}
+
 /// Verifies a selected wide type still drives a cast when the native value occupies a narrow return register.
 /// The helper returns `int32`, while the caller's mapped four-byte return value is named `lol` and selected as
 /// `uint64_t`. The output must assign to the scalar local, then narrow it explicitly at return without inventing a field;
@@ -755,6 +793,34 @@ TEST(DecompilerLowPcode, CastsWideTypedRegisterLocalAtNarrowReturn) {
     const auto* scoped_mapping_count_value = std::get_if<std::int64_t>(&scoped_mapping_count->value);
     ASSERT_NE(scoped_mapping_count_value, nullptr);
     EXPECT_EQ(*scoped_mapping_count_value, 1);
+}
+
+/// Keeps a call result when its callee has an unknown-width return type and no explicit ABI storage.
+TEST(DecompilerLowPcode, KeepsUnknownCalleeReturnValueAvailable) {
+    constexpr std::uint64_t entry = 0x4090;
+    constexpr std::uint64_t callee_entry = 0x40A0;
+    AdvancedLowPcodeProgram program{entry};
+    const Storage return_register{"registers", 0, 8};
+    program.add(advanced_operation(PcodeOpcode::call, return_register,
+                                   {Storage{"program", callee_entry, 8}}));
+    program.add(low_pcode::RETURN(return_register));
+
+    auto types = advanced_common_types();
+    types.push_back(legacy_type("undefined8", 8, TypeKind::unknown));
+    auto callee = make_prototype("generic_lowpcode_cc", "undefined8", std::nullopt, {});
+    const std::vector<SymbolDescription> symbols{
+        SymbolDescription{callee_entry, "unknown_return_helper", "", SymbolKind::function}};
+    auto providers = advanced_metadata(entry, "undefined8", return_register, {}, std::move(types),
+                                       {{callee_entry, std::move(callee)}}, symbols);
+
+    const auto run = run_advanced_low_pcode(entry, std::move(program), "unknown_return_caller",
+                                             std::move(providers));
+    ASSERT_TRUE(run.has_value());
+    expect_complete_analysis(run->result);
+    expect_raw_opcode(run->result, PcodeOpcode::call, 1);
+    EXPECT_NE(run->result.c_source.find("uVar1 = unknown_return_helper();"), std::string::npos)
+        << run->result.c_source;
+    EXPECT_NE(run->result.c_source.find("return uVar1;"), std::string::npos) << run->result.c_source;
 }
 
 /// Verifies that typed parameters and a mixed arithmetic Low P-Code stream pass directly to native analysis.
@@ -3138,6 +3204,52 @@ TEST(DecompilerExamples, X64DefaultPrototypeReportsFastcallAndFloatingStorage) {
     EXPECT_EQ(result.parameter_id_inputs[1].type_name, "float");
     ASSERT_TRUE(result.parameter_id_inputs[1].storage.has_value());
     EXPECT_EQ(result.parameter_id_inputs[1].storage->offset, 0x1240U);
+}
+
+/// Verifies a packed MOVAPS load is divided into scalar lanes before a scalar float operation consumes it.
+TEST(DecompilerExamples, X64ProviderArchitectureSplitsPackedLoadForScalarFloatUse) {
+    constexpr std::uint64_t entry = 0x140001110;
+    const std::vector<std::uint8_t> function_bytes{
+        0x0f, 0x28, 0x01,       // MOVAPS XMM0, [RCX].
+        0xf3, 0x0f, 0x58, 0xc1, // ADDSS XMM0, XMM1.
+        0xc3,                   // RET.
+    };
+    std::vector<std::uint8_t> image_bytes = function_bytes;
+    image_bytes.insert(image_bytes.end(), 16U, 0x90U);
+    auto memory = std::make_shared<SparseMemory>(entry, std::move(image_bytes));
+    auto provider = std::make_shared<SleighPcodeProvider>("x86-64.sla", memory, x86_64_context());
+    const auto make_providers = [&]() {
+        ProviderContext providers = make_metadata(
+            {}, {floating_type("float", 4), pointer_type("float *", "float")},
+            {{entry, make_prototype("__fastcall", "float", Storage{"register", 0x1200U, 4U},
+                                    {PrototypeParameterDescription{"param_1", "float *",
+                                                                  Storage{"register", 0x08U, 8U}},
+                                     PrototypeParameterDescription{"param_2", "float",
+                                                                  Storage{"register", 0x1240U, 4U}}})}});
+        providers.pcode = provider;
+        providers.memory = memory;
+        return providers;
+    };
+
+    Decompiler decompiler(make_x86_64_architecture(), make_providers());
+    const DecompilationResult result =
+        decompiler.decompile(FunctionDescription{"packed_load_scalar_float", entry, entry + function_bytes.size()});
+    ArchitectureDescription without_lane_metadata = make_x86_64_architecture();
+    for (RegisterDescription& register_description : without_lane_metadata.registers) {
+        register_description.vector_lane_sizes.clear();
+    }
+    Decompiler baseline_decompiler(std::move(without_lane_metadata), make_providers());
+    const DecompilationResult baseline_result = baseline_decompiler.decompile(
+        FunctionDescription{"packed_load_scalar_float", entry, entry + function_bytes.size()});
+
+    ASSERT_FALSE(result.c_source.empty());
+    ASSERT_FALSE(result.high_pcode.empty());
+    SCOPED_TRACE(result.c_source);
+    EXPECT_NE(result.high_pcode, baseline_result.high_pcode);
+    EXPECT_NE(result.c_source.find("param_1"), std::string::npos);
+    EXPECT_NE(result.c_source.find("param_2"), std::string::npos);
+    EXPECT_NE(result.c_source.find("+"), std::string::npos);
+    EXPECT_EQ(result.c_source.find("uint4"), std::string::npos);
 }
 
 /// Verifies a provider prototype without an explicit return register does not lock the x64 default RAX location when

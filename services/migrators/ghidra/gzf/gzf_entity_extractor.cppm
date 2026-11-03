@@ -818,7 +818,7 @@ public:
             "Symbols", "Function Data", "Built-in datatypes", "Typedefs", "Arrays", "Pointers", "Prototypes",
             "Range Map - SCOPE ADDRESSES", "Composite Data Types", "Function Definitions",
             "Enumeration Data Types", "Component Data Types", "Enumeration Values", "Function Parameters",
-            "Calling Conventions", "Categories"};
+            "Calling Conventions", "Thunk Functions", "Categories"};
         std::uint64_t staged_source_rows{};
         std::uint64_t source_rows_total{};
         std::uint64_t indexed_source_table_count{};
@@ -2711,6 +2711,43 @@ private:
                 function_symbol_bytes_ += key.size() + fields_json.size() + cache_node_overhead_bytes;
         }
 
+        /// Retains one saved thunk edge so function normalization avoids one SQLite seek per Function Data row.
+        /// The complete map is capped independently; overflow clears the partial map and uses exact indexed lookups.
+        /// @param key Decimal primary key shared by the Function Data and Thunk Functions tables.
+        /// @param linked_function_id Ghidra function/symbol ID referenced by the thunk, or empty for malformed data.
+        void retain_function_thunk_target(
+            std::string_view key, std::optional<std::uint64_t> linked_function_id) {
+            if (!function_thunk_targets_complete_)
+                return;
+            const auto row_bytes = key.size() + sizeof(std::uint64_t) + cache_node_overhead_bytes;
+            if (!linked_function_id || function_thunk_targets_.size() >= maximum_function_thunk_target_entries ||
+                row_bytes > maximum_function_thunk_target_bytes -
+                                std::min(function_thunk_target_bytes_, maximum_function_thunk_target_bytes)) {
+                decltype(function_thunk_targets_){}.swap(function_thunk_targets_);
+                function_thunk_target_bytes_ = 0U;
+                function_thunk_targets_complete_ = false;
+                return;
+            }
+            const auto [_, inserted] = function_thunk_targets_.try_emplace(std::string{key}, *linked_function_id);
+            if (inserted)
+                function_thunk_target_bytes_ += row_bytes;
+        }
+
+        /// Returns whether every saved thunk relation is available in the bounded in-memory lookup.
+        /// @return True when a missing map key proves a function is not a thunk; false requires SQLite fallback.
+        [[nodiscard]] bool function_thunk_targets_complete() const noexcept {
+            return function_thunk_targets_complete_;
+        }
+
+        /// Looks up one immutable function-to-thunk-target edge without allocating a temporary key.
+        /// @param function_id Decimal Function Data key.
+        /// @return Linked Function Data/Symbols key, or empty when this function is not a saved thunk.
+        [[nodiscard]] std::optional<std::uint64_t> cached_function_thunk_target(std::string_view function_id) const {
+            const auto found = function_thunk_targets_.find(function_id);
+            return found == function_thunk_targets_.end() ? std::nullopt
+                                                          : std::optional<std::uint64_t>{found->second};
+        }
+
         /// Retains the parent ID for one saved PARAMETER symbol within the fixed owner-index budget.
         /// @param owner_id Decimal function Symbol ID stored in the parameter's Namespace field.
         /// @return Nothing; an overflow invalidates this optional index so all callers safely fall back to SQLite.
@@ -2861,6 +2898,9 @@ private:
         static constexpr std::size_t maximum_function_range_cache_entries{250'000U};
         /// Caps the complete owner-to-range lookup map independently at 32 MiB.
         static constexpr std::size_t maximum_function_range_cache_bytes{32U * 1024U * 1024U};
+        /// Holds all thunk edges for the 200,000-function planning baseline within a separate 24 MiB budget.
+        static constexpr std::size_t maximum_function_thunk_target_entries{200'000U};
+        static constexpr std::size_t maximum_function_thunk_target_bytes{24U * 1024U * 1024U};
         /// Holds parameter-bearing function IDs for the planned 200,000-function scale without retaining row payloads.
         static constexpr std::size_t maximum_function_parameter_owner_entries{200'000U};
         /// Bounds the optional owner-only index; overflow disables it and preserves the exact SQLite query path.
@@ -2870,18 +2910,25 @@ private:
         /// Range rows are usable only while every source row has been retained.
         std::unordered_map<std::string, std::vector<FunctionBodyRange>, TransparentStringHash,
                            TransparentStringEqual> function_ranges_;
+        /// Complete bounded function-to-thunk target map; overflow disables it and keeps indexed SQLite fallback.
+        std::unordered_map<std::string, std::uint64_t, TransparentStringHash, TransparentStringEqual>
+            function_thunk_targets_;
         /// Complete set of functions with at least one saved parameter for skipping empty disk-index scans.
         std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> function_parameter_owners_;
         /// Approximate bytes owned by the function symbol map.
         std::size_t function_symbol_bytes_{};
         /// Approximate bytes owned by the body-range map.
         std::size_t function_range_bytes_{};
+        /// Approximate key, value, and hash-node bytes owned by the thunk target map.
+        std::size_t function_thunk_target_bytes_{};
         /// Number of individual body-range rows retained.
         std::size_t function_range_entries_{};
         /// Approximate node/key bytes retained by the owner-only parameter index.
         std::size_t function_parameter_owner_bytes_{};
         /// Becomes false if the complete range map exceeds its explicit budget.
         bool function_ranges_complete_{true};
+        /// False after thunk-map overflow or an invalid link so absent IDs cannot be mistaken for non-thunks.
+        bool function_thunk_targets_complete_{true};
         /// False after owner-index overflow so an absent ID can never be mistaken for a parameterless function.
         bool function_parameter_owner_index_complete_{true};
         /// Concurrent counters are atomic because isolated worker readers share this immutable cache.
@@ -3234,6 +3281,21 @@ private:
                                             : std::nullopt;
         }
 
+        /// Checks whether every saved Thunk Functions row fits in the shared bounded function metadata cache.
+        /// @return True when an absent function key proves it is not a thunk; false requires indexed fallback.
+        [[nodiscard]] bool function_thunk_targets_complete() const noexcept {
+            return function_metadata_cache_ && function_metadata_cache_->function_thunk_targets_complete();
+        }
+
+        /// Returns a saved thunk's linked function ID from the shared bounded cache without a SQLite lookup.
+        /// @param function_id Decimal primary key shared with the Function Data table.
+        /// @return Linked Function Data/Symbols key, or empty when this function is not a saved thunk.
+        [[nodiscard]] std::optional<std::uint64_t> cached_function_thunk_target(
+            std::string_view function_id) const {
+            return function_metadata_cache_ ? function_metadata_cache_->cached_function_thunk_target(function_id)
+                                            : std::nullopt;
+        }
+
         /// Inserts one decoded source row while preserving its table traversal order on disk.
         /// @param table_name Persisted primary-table name from the validated MasterTable catalog.
         /// @param row One callback-delivered source row; its fields are copied into the disk index.
@@ -3287,6 +3349,13 @@ private:
             if (symbol_type && static_cast<std::uint64_t>(*symbol_type) == ghidra_parameter_symbol_type &&
                 function_metadata_cache_)
                 function_metadata_cache_->retain_function_parameter_owner(parent_id);
+            if (table_name == "Thunk Functions" && function_metadata_cache_) {
+                const auto target_id = unsigned_value(field_value(row.fields_json, "Linked Function ID"));
+                const auto valid_target = target_id && *target_id != std::numeric_limits<std::uint64_t>::max()
+                                              ? target_id
+                                              : std::optional<std::uint64_t>{};
+                function_metadata_cache_->retain_function_thunk_target(row.key, valid_target);
+            }
             if (table_name == "Symbols" && symbol_type &&
                 (*symbol_type == 0 || *symbol_type == 8)) {
                 const auto name = field_value(row.fields_json, "Name");
@@ -7902,6 +7971,49 @@ private:
         const auto& return_type_value = selected_function_fields->values[1U];
         const auto& calling_convention_value = selected_function_fields->values[2U];
         const auto function_flags = unsigned_value(function_flags_value).value_or(0U);
+        std::optional<std::uint64_t> thunk_target_function_id;
+        if (source_index.function_thunk_targets_complete()) {
+            thunk_target_function_id = source_index.cached_function_thunk_target(function.key);
+        } else {
+            const auto thunk_row = source_index.find_record("Thunk Functions", function.key);
+            if (!thunk_row)
+                return std::unexpected(thunk_row.error());
+            if (*thunk_row) {
+                static constexpr std::array<std::string_view, 1U> thunk_field_names{"Linked Function ID"};
+                const auto selected_thunk_fields = selected_field_values(
+                    (**thunk_row).fields_json, thunk_field_names, function.key);
+                if (!selected_thunk_fields)
+                    return std::unexpected(selected_thunk_fields.error());
+                const auto target_id = unsigned_value(selected_thunk_fields->values.front());
+                if (!target_id)
+                    return std::unexpected(record_error(
+                        "A GZF thunk has no linked function identity", "Thunk Functions", function.key));
+                if (*target_id != std::numeric_limits<std::uint64_t>::max())
+                    thunk_target_function_id = *target_id;
+            }
+        }
+        std::optional<std::string> thunk_target_entry;
+        if (thunk_target_function_id) {
+            const auto target_symbol_id =
+                std::to_string(std::bit_cast<std::int64_t>(*thunk_target_function_id));
+            const std::string* target_symbol_fields = source_index.cached_function_symbol_fields(target_symbol_id);
+            std::optional<std::string> owned_target_symbol_fields;
+            if (target_symbol_fields == nullptr) {
+                const auto target_symbol = source_index.find_record("Symbols", target_symbol_id);
+                if (!target_symbol)
+                    return std::unexpected(target_symbol.error());
+                if (!*target_symbol)
+                    return std::unexpected(record_error(
+                        "A GZF thunk references a missing target function symbol", "Thunk Functions", function.key));
+                owned_target_symbol_fields = std::move((**target_symbol).fields_json);
+                target_symbol_fields = &*owned_target_symbol_fields;
+            }
+            const auto target_address = unsigned_value(field_value(*target_symbol_fields, "Address"));
+            if (!target_address)
+                return std::unexpected(record_error(
+                    "A GZF thunk target function has no usable entry address", "Thunk Functions", function.key));
+            thunk_target_entry = address_decoder.decode(*target_address);
+        }
         /// Holds signature values directly so normalization does not allocate one JSON map per parameter.
         struct ImportedParameter final {
             /// Zero-based source ordinal used to restore the signature's declared argument order.
@@ -8101,6 +8213,10 @@ private:
         payload_json.append(parameter_models);
         payload_json.append(",\"source_function_id\":");
         append_json_string(payload_json, function.key);
+        if (thunk_target_entry) {
+            payload_json.append(",\"thunk_target\":");
+            append_json_string(payload_json, *thunk_target_entry);
+        }
         if (canonical_return_type) {
             payload_json.append(",\"return_type_id\":");
             append_json_string(payload_json, *canonical_return_type);
