@@ -1770,6 +1770,7 @@ private:
                                         ? qualified_name.substr(0U, namespace_separator)
                                         : std::string{};
             strip_function_namespace(definition, name_space);
+            static_cast<void>(SourceTextRewriter::normalize_function_definition_whitespace(definition));
             const auto name = namespace_separator == std::string::npos
                                   ? qualified_name
                                   : qualified_name.substr(namespace_separator + 2U);

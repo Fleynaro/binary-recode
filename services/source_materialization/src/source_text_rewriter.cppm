@@ -14,6 +14,110 @@ using GeneratedTextRange = std::pair<std::size_t, std::size_t>;
 /// Provides deterministic lookup and replacement for one local declaration in generated C++ text.
 class SourceTextRewriter final {
 public:
+    /// Removes blank padding before one function and between its declaration and body brace.
+    /// Blank lines inside comments and the function body remain unchanged.
+    /// @param source One generated function definition.
+    /// @return True when source whitespace was normalized.
+    [[nodiscard]] static bool normalize_function_definition_whitespace(std::string& source) {
+        bool changed{};
+        std::size_t leading{};
+        while (leading < source.size()) {
+            const auto line_end = source.find('\n', leading);
+            const auto line = std::string_view{source}.substr(
+                leading, line_end == std::string::npos ? std::string::npos : line_end - leading);
+            if (line.find_first_not_of(" \t\r") != std::string_view::npos)
+                break;
+            if (line_end == std::string::npos) {
+                leading = source.size();
+                break;
+            }
+            leading = line_end + 1U;
+        }
+        if (leading < source.size() && leading != 0U) {
+            source.erase(0U, leading);
+            changed = true;
+        }
+
+        std::size_t parenthesis_depth{};
+        std::size_t bracket_depth{};
+        std::size_t open_brace = std::string::npos;
+        for (std::size_t cursor{}; cursor < source.size();) {
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '/') {
+                const auto line_end = source.find('\n', cursor + 2U);
+                cursor = line_end == std::string::npos ? source.size() : line_end + 1U;
+                continue;
+            }
+            if (source[cursor] == '/' && cursor + 1U < source.size() && source[cursor + 1U] == '*') {
+                const auto comment_end = source.find("*/", cursor + 2U);
+                cursor = comment_end == std::string::npos ? source.size() : comment_end + 2U;
+                continue;
+            }
+            if (source.compare(cursor, 2U, "R\"") == 0) {
+                const auto delimiter_end = source.find('(', cursor + 2U);
+                if (delimiter_end != std::string::npos && delimiter_end - (cursor + 2U) <= 16U) {
+                    const auto delimiter = std::string_view{source}.substr(
+                        cursor + 2U, delimiter_end - (cursor + 2U));
+                    const auto terminator = ")" + std::string{delimiter} + "\"";
+                    const auto literal_end = source.find(terminator, delimiter_end + 1U);
+                    cursor = literal_end == std::string::npos ? source.size() : literal_end + terminator.size();
+                    continue;
+                }
+            }
+            if (source[cursor] == '\"' || source[cursor] == '\'') {
+                const auto quote = source[cursor++];
+                while (cursor < source.size()) {
+                    if (source[cursor] == '\\') {
+                        cursor = std::min(source.size(), cursor + 2U);
+                        continue;
+                    }
+                    if (source[cursor++] == quote)
+                        break;
+                }
+                continue;
+            }
+
+            switch (source[cursor]) {
+                case '(':
+                    ++parenthesis_depth;
+                    break;
+                case ')':
+                    if (parenthesis_depth != 0U)
+                        --parenthesis_depth;
+                    break;
+                case '[':
+                    ++bracket_depth;
+                    break;
+                case ']':
+                    if (bracket_depth != 0U)
+                        --bracket_depth;
+                    break;
+                case '{':
+                    if (parenthesis_depth == 0U && bracket_depth == 0U) {
+                        open_brace = cursor;
+                        cursor = source.size();
+                        continue;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            ++cursor;
+        }
+        if (open_brace == std::string::npos)
+            return changed;
+
+        auto whitespace_start = open_brace;
+        while (whitespace_start != 0U &&
+               std::isspace(static_cast<unsigned char>(source[whitespace_start - 1U])))
+            --whitespace_start;
+        const auto gap = std::string_view{source}.substr(whitespace_start, open_brace - whitespace_start);
+        if (std::ranges::count(gap, '\n') <= 1)
+            return changed;
+        const std::string_view line_ending = gap.find("\r\n") != std::string_view::npos ? "\r\n" : "\n";
+        source.replace(whitespace_start, open_brace - whitespace_start, line_ending);
+        return true;
+    }
+
     /// Replaces the existing function declaration when its C++ tokens differ from the canonical declaration.
     /// Equivalent tokens with different whitespace keep the native spelling and avoid unnecessary artifact churn.
     /// @param source Source bytes containing one declaration followed by a function body.

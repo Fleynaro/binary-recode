@@ -376,6 +376,57 @@ TEST(SourceMaterializationService, MaterializesFunctionPrototypeAndBodyFromTheSa
     EXPECT_EQ(implementation->files.front().source_map.front().entity_id, "function.main");
 }
 
+TEST(SourceMaterializationService, RemovesPaddingAroundEveryFunctionDefinition) {
+    const service::SourceMaterializationService renderer;
+    auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
+    auto reset = make_function();
+    reset.key.entity = core::EntityId{"function.reset"};
+    reset.key.entry.offset = 0x2000U;
+    reset.name = "reset";
+    input.file.members = {
+        {core::GeneratedSourceEntityKind::function, "function.main", core::GeneratedSourceEntityRole::definition},
+        {core::GeneratedSourceEntityKind::function, "function.reset", core::GeneratedSourceEntityRole::definition},
+    };
+    input.functions = {make_function(), reset};
+    input.decompilations.clear();
+    input.function_artifacts = {
+        {"function.main", "\n\nvoid update(const char* text = \"{\")\n\n{\n    int value = 1;\n\n    return;\n}\n", std::nullopt},
+        {"function.reset", "\n\nvoid reset()\n\n{\n    return;\n}\n", std::nullopt},
+    };
+    input.include_paired_header = false;
+
+    const auto result = renderer.materialize(input, {});
+
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->files.size(), 1U);
+    const auto& file = result->files.front();
+    ASSERT_FALSE(file.source_map.empty());
+    const auto& content = file.content;
+    for (const auto& [function_id, declaration] :
+         std::array<std::pair<std::string_view, std::string_view>, 2>{
+             std::pair{"function.main", "void update(const char* text = \"{\")"},
+             std::pair{"function.reset", "void reset()"}}) {
+        EXPECT_TRUE(std::ranges::any_of(file.source_map, [&](const auto& entry) {
+            return entry.entity_id == function_id;
+        })) << function_id;
+        const auto marker = "// <recode-function id=\"" + std::string{function_id} + "\">";
+        const auto marker_position = content.find(marker);
+        ASSERT_NE(marker_position, std::string::npos) << function_id;
+        const auto body_start = marker_position + marker.size();
+        ASSERT_LT(body_start, content.size());
+        EXPECT_EQ(content[body_start], '\n') << function_id;
+        const auto declaration_position = content.find(declaration, body_start);
+        ASSERT_NE(declaration_position, std::string::npos) << function_id;
+        EXPECT_EQ(declaration_position, body_start + 1U) << function_id;
+        const auto compact_declaration = std::string{declaration} + "\n{";
+        EXPECT_EQ(content.substr(declaration_position, compact_declaration.size()), compact_declaration)
+            << function_id;
+        EXPECT_EQ(content.find(std::string{declaration} + "\n\n{", body_start), std::string::npos)
+            << function_id;
+    }
+    EXPECT_NE(content.find("    int value = 1;\n\n    return;"), std::string::npos);
+}
+
 TEST(SourceMaterializationService, ComposesGroupedImplementationFromPreparedArtifactsAndTheirIncludes) {
     const service::SourceMaterializationService renderer;
     auto input = make_function_input(core::GeneratedSourceFileKind::implementation);
