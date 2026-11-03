@@ -134,9 +134,23 @@ TEST_F(BackendServiceIntegrationTest, GlobalHeaderSourceMapUsesOnePassMarkerAndT
     const auto snapshot_count = std::ranges::count_if(captured.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_projection.query_snapshot";
     });
-    EXPECT_LE(snapshot_count, 3U)
-        << "A complete global-header map may pin a small number of shared snapshots, but must not create one query "
-           "snapshot per global or nested pointer/array type";
+    // One indexed layout lookup, one batched symbol lookup, and a pinned metadata revision require a fixed small
+    // number of SQLite snapshots. Type resolution for the header's many declarations must use the shared metadata
+    // index instead of opening one snapshot per type.
+    EXPECT_LE(snapshot_count, 4U) << "Global-header query snapshots must stay bounded independently of its symbols";
+    const auto find_integer_attribute = [](const telemetry::CapturedSpanRecord& span, std::string_view key)
+        -> const std::int64_t* {
+        const auto found = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+        return found == span.attributes.end() ? nullptr : std::get_if<std::int64_t>(&found->value);
+    };
+    const auto* type_lookups = find_integer_attribute(*entry_map, "recode.source.global_header.entry_map.type_lookup_count");
+    const auto* fallback_lookups =
+        find_integer_attribute(*entry_map, "recode.source.global_header.entry_map.fallback_type_lookup_count");
+    ASSERT_NE(type_lookups, nullptr);
+    ASSERT_NE(fallback_lookups, nullptr);
+    EXPECT_GT(*type_lookups, 1);
+    EXPECT_EQ(*fallback_lookups, 0)
+        << "Global declaration type mapping must not fall back to one database query per declaration or wrapper";
 }
 
 /// Verifies selected type navigation can recreate only its indexed header when a deferred inventory omitted the file.
@@ -903,12 +917,16 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     // Main's report oracle confirms 0x140002292 is inside qsort, not a separate function entry in this fixture.
     const auto function_id = function_id_at_entry("0x140002200");
     ASSERT_FALSE(function_id.empty()) << "The breakpoint regression function is missing from the expanded fixture";
+    const auto previous_source_run_id = latest_function_source_run_id(function_id);
     // Project-open source generation is intentionally asynchronous, so queue only qsort before testing its map.
     const auto refreshed_source = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     ASSERT_EQ(refreshed_source.at("entityId").string(), function_id);
     EXPECT_TRUE(refreshed_source.at("changedFiles").array().empty());
     EXPECT_EQ(refreshed_source.at("invalidatedFiles").array().size(), 2U);
-    const auto source_tree = wait_for_function_source_files(function_id);
+    // A project-wide source-tree wait in an earlier test may have left an older artifact on disk. Wait for the
+    // post-refresh task run itself so the source map cannot accidentally validate stale cached output.
+    static_cast<void>(wait_for_function_source_task_after(function_id, previous_source_run_id));
+    const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });

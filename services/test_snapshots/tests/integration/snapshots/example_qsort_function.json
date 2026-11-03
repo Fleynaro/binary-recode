@@ -68,17 +68,33 @@
         "byteSize": 8,
         "alignment": 1,
         "ownership": "arena"
+      },
+      {
+        "id": "target.memory.3",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
       }
     ],
     "aliases": [
       {
-        "id": "callee.46144.enter.callee.46144.global_memory.0",
+        "id": "callee.11040.enter.callee.11040.global_memory.0",
         "objectId": "target.memory.2",
         "offset": 0
       },
       {
-        "id": "callee.46144.leave.callee.46144.global_memory.0",
+        "id": "callee.11040.leave.callee.11040.global_memory.0",
         "objectId": "target.memory.2",
+        "offset": 0
+      },
+      {
+        "id": "callee.46144.enter.callee.46144.global_memory.0",
+        "objectId": "target.memory.3",
+        "offset": 0
+      },
+      {
+        "id": "callee.46144.leave.callee.46144.global_memory.0",
+        "objectId": "target.memory.3",
         "offset": 0
       },
       {
@@ -97,6 +113,11 @@
         "offset": 0
       },
       {
+        "id": "target.enter.target.memory.3",
+        "objectId": "target.memory.3",
+        "offset": 0
+      },
+      {
         "id": "target.leave.target.memory.0",
         "objectId": "target.memory.0",
         "offset": 0
@@ -109,6 +130,11 @@
       {
         "id": "target.leave.target.memory.2",
         "objectId": "target.memory.2",
+        "offset": 0
+      },
+      {
+        "id": "target.leave.target.memory.3",
+        "objectId": "target.memory.3",
         "offset": 0
       }
     ],
@@ -321,6 +347,17 @@
         "encoding": "bytes",
         "read": true,
         "write": true
+      },
+      {
+        "id": "target.memory.3.cell.0",
+        "objectId": "target.memory.3",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
       }
     ],
     "targetCells": [
@@ -342,7 +379,8 @@
       "target.memory.1.cell.1",
       "target.memory.1.cell.2",
       "target.memory.1.cell.3",
-      "target.memory.2.cell.0"
+      "target.memory.2.cell.0",
+      "target.memory.3.cell.0"
     ]
   },
   "base": [
@@ -420,6 +458,10 @@
     },
     {
       "cellId": "target.memory.2.cell.0",
+      "hex": "40502dd0f77f0000"
+    },
+    {
+      "cellId": "target.memory.3.cell.0",
       "hex": "ff85e8b6f6740000"
     }
   ],
@@ -434,13 +476,27 @@
       },
       "calleeEnter": {
         "bindings": [],
-        "values": [],
-        "writeCells": []
+        "values": [
+          {
+            "cellId": "callee.11040.global_memory.0.cell.0",
+            "hex": "40502dd0f77f0000"
+          }
+        ],
+        "writeCells": [
+          "callee.11040.global_memory.0.cell.0"
+        ]
       },
       "calleeLeave": {
         "bindings": [],
-        "values": [],
-        "writeCells": []
+        "values": [
+          {
+            "cellId": "callee.11040.global_memory.0.cell.0",
+            "hex": "40502dd0f77f0000"
+          }
+        ],
+        "writeCells": [
+          "callee.11040.global_memory.0.cell.0"
+        ]
       },
       "effect": {
         "byteChanges": [],
@@ -1227,6 +1283,10 @@
       },
       {
         "cellId": "target.memory.2.cell.0",
+        "hex": "40502dd0f77f0000"
+      },
+      {
+        "cellId": "target.memory.3.cell.0",
         "hex": "ff85e8b6f6740000"
       }
     ],
@@ -1249,9 +1309,10 @@
       "target.memory.1.cell.1",
       "target.memory.1.cell.2",
       "target.memory.1.cell.3",
-      "target.memory.2.cell.0"
+      "target.memory.2.cell.0",
+      "target.memory.3.cell.0"
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-c17fd21e172da2df.schema.json"
+  "schemaPath": "schemas/recording-schema-367570f5b9717446.schema.json"
 }

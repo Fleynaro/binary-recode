@@ -495,6 +495,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
             selected_rvas.push_back(';');
         selected_rvas += std::format("0x{:X}", relative_entry);
     }
+    // snapshot_static_qsort at 0x1630 calls the statically linked qsort body at 0x2200. Analyze that dependency so
+    // the trace recorder can bind the call site to its durable function instead of recording an opaque passthrough.
+    constexpr std::uint64_t qsort_dependency_rva = 0x2200U;
+    ASSERT_NE(std::ranges::find(report_targets, qsort_dependency_rva, &NativeReportTraceTarget::relative_entry),
+              report_targets.end());
+    selected_rvas += ";0x2200";
     // Native report headers may use short display names such as `add`; selecting by exact RVA keeps analysis and
     // snapshot lookup stable even when that spelling is not unique in the PDB's source-name index.
     try {

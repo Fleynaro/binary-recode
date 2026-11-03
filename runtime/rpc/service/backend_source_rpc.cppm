@@ -5806,6 +5806,48 @@ public:
             }
         }
 
+        // Imported default headers can outlive an artifact-only descriptor after its owner artifact is evicted or
+        // refreshed. Rehydrate only the missing members from indexed project symbols/artifacts; prune a membership
+        // only when neither durable source can resolve it, so one orphan cannot make every source-tree request fail.
+        std::map<std::string, GeneratedGlobalSymbol, std::less<>> recovered_global_symbols;
+        for (auto& [index, file] : files_by_shard) {
+            std::vector<std::string> missing_member_ids;
+            std::unordered_set<std::string> seen_missing_member_ids;
+            for (const auto& member : file.members) {
+                if (member.entity_kind != core::GeneratedSourceEntityKind::global ||
+                    member.role != core::GeneratedSourceEntityRole::declaration || symbols.contains(member.entity_id) ||
+                    recovered_global_symbols.contains(member.entity_id))
+                    continue;
+                if (seen_missing_member_ids.emplace(member.entity_id).second)
+                    missing_member_ids.push_back(member.entity_id);
+            }
+            constexpr auto recovery_batch_size =
+                core::contracts::maximum_project_model_symbol_descriptor_lookup_count;
+            for (std::size_t offset{}; offset < missing_member_ids.size(); offset += recovery_batch_size) {
+                const auto count = std::min(recovery_batch_size, missing_member_ids.size() - offset);
+                const auto recovered = project_global_symbols_by_identity(
+                    query, std::span<const std::string>{missing_member_ids}.subspan(offset, count));
+                recovered_global_symbols.insert(recovered.begin(), recovered.end());
+            }
+            std::vector<std::string> artifact_missing_ids;
+            artifact_missing_ids.reserve(missing_member_ids.size());
+            for (const auto& id : missing_member_ids)
+                if (!recovered_global_symbols.contains(id))
+                    artifact_missing_ids.push_back(id);
+            if (!artifact_missing_ids.empty()) {
+                const auto recovered = recover_global_symbols_from_durable_artifacts(query, artifact_missing_ids);
+                recovered_global_symbols.insert(recovered.begin(), recovered.end());
+            }
+            const auto previous_member_count = file.members.size();
+            std::erase_if(file.members, [&](const auto& member) {
+                return member.entity_kind == core::GeneratedSourceEntityKind::global &&
+                       member.role == core::GeneratedSourceEntityRole::declaration &&
+                       !symbols.contains(member.entity_id) && !recovered_global_symbols.contains(member.entity_id);
+            });
+            if (file.members.size() != previous_member_count)
+                changed_shards.emplace(index);
+        }
+
         std::vector<core::GeneratedSourceFileMember> global_members;
         global_members.reserve(symbols.size());
         for (const auto& [id, symbol] : symbols) {
@@ -5936,6 +5978,9 @@ public:
                 const auto symbol = symbols.find(member.entity_id);
                 if (symbol != symbols.end())
                     shard_symbols.emplace(symbol->first, symbol->second);
+                else if (const auto recovered = recovered_global_symbols.find(member.entity_id);
+                         recovered != recovered_global_symbols.end())
+                    shard_symbols.emplace(recovered->first, recovered->second);
             }
             std::string text;
             const bool mixed_file = std::ranges::any_of(file.members, [](const auto& member) {
@@ -6060,6 +6105,9 @@ public:
         input.include_source_map = false;
         std::unordered_set<std::string> owner_type_ids;
         std::vector<std::string> pending_type_ids;
+        std::unordered_set<std::string> rendered_global_ids;
+        std::vector<core::GeneratedSourceFileMember> rendered_global_members;
+        rendered_global_members.reserve(input.file.members.size());
         owner_type_ids.reserve(effective_symbols.size());
         pending_type_ids.reserve(effective_symbols.size());
         const auto enqueue_global_type = [&](std::string_view type_id) {
@@ -6077,9 +6125,13 @@ public:
             auto rendered_symbol = symbol->second;
             rendered_symbol.id = preferred_global_declaration_id(member.entity_id);
             member.entity_id = rendered_symbol.id;
+            if (!rendered_global_ids.emplace(member.entity_id).second)
+                continue;
+            rendered_global_members.push_back(member);
             input.globals.push_back(std::move(rendered_symbol));
             enqueue_global_type(symbol->second.type_id);
         }
+        input.file.members = std::move(rendered_global_members);
 
         std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> type_cache;
         telemetry::Span dependency_span{"source.global_header.type_dependency_prefetch",
@@ -7285,12 +7337,38 @@ public:
     [[nodiscard]] std::string canonical_global_symbol_id(
         const std::shared_ptr<const core::contracts::IProjectQuery>& query, std::string_view symbol_id) const {
         const auto known_alias = canonical_global_symbol_id(symbol_id);
-        if (known_alias != symbol_id || !query)
+        if (!query)
             return known_alias;
+        if (known_alias != symbol_id) {
+            const auto canonical_symbol = query->symbol_by_identity(known_alias);
+            if (canonical_symbol &&
+                (canonical_symbol->kind == core::SymbolKind::data ||
+                 canonical_symbol->kind == core::SymbolKind::label))
+                return known_alias;
+        }
         const auto artifact_symbol = known_generated_global_symbol(query, symbol_id);
-        if (!artifact_symbol || artifact_symbol->space.empty() || artifact_symbol->name.empty())
-            return known_alias;
-        const core::Address address{core::AddressSpaceId{artifact_symbol->space}, artifact_symbol->address};
+        std::string address_space;
+        std::uint64_t address_offset{};
+        if (artifact_symbol && !artifact_symbol->space.empty() && !artifact_symbol->name.empty()) {
+            address_space = artifact_symbol->space;
+            address_offset = artifact_symbol->address;
+        } else {
+            // Generated address identities can outlive the bounded artifact cache. Recover their canonical symbol
+            // from the exact SQLite address index so moving a global file does not make its editor identity stale.
+            constexpr std::string_view identity_prefix{"global."};
+            const auto address_marker = symbol_id.rfind(".0x");
+            if (!symbol_id.starts_with(identity_prefix) || address_marker == std::string_view::npos ||
+                address_marker <= identity_prefix.size() || address_marker + 3U >= symbol_id.size())
+                return known_alias;
+            address_space = std::string{symbol_id.substr(identity_prefix.size(),
+                                                          address_marker - identity_prefix.size())};
+            const auto hexadecimal = symbol_id.substr(address_marker + 3U);
+            const auto [end, error] = std::from_chars(hexadecimal.data(), hexadecimal.data() + hexadecimal.size(),
+                                                      address_offset, 16);
+            if (address_space.empty() || error != std::errc{} || end != hexadecimal.data() + hexadecimal.size())
+                return known_alias;
+        }
+        const core::Address address{core::AddressSpaceId{address_space}, address_offset};
         const std::array<core::AddressRange, 1U> range{core::AddressRange{address, address}};
         std::optional<core::Symbol> selected;
         for (const auto kind : {core::SymbolKind::data, core::SymbolKind::label}) {
@@ -7299,10 +7377,10 @@ public:
                 throw RpcError{-32001, "Unable to resolve address-backed global identity: " +
                                           related.error().message};
             for (const auto& candidate : *related) {
-                if (!candidate.address || candidate.address->space.name() != artifact_symbol->space ||
-                    candidate.address->offset != artifact_symbol->address ||
-                    candidate.name != artifact_symbol->name ||
-                    candidate.namespace_name != artifact_symbol->namespace_name ||
+                if (!candidate.address || candidate.address->space.name() != address_space ||
+                    candidate.address->offset != address_offset ||
+                    (artifact_symbol && (candidate.name != artifact_symbol->name ||
+                                         candidate.namespace_name != artifact_symbol->namespace_name)) ||
                     candidate.id.value() == symbol_id)
                     continue;
                 const auto better = [&] {
@@ -7319,7 +7397,7 @@ public:
                     selected = candidate;
             }
         }
-        if (!selected)
+        if (!selected || selected->address->space.name() != address_space)
             return known_alias;
 
         const auto selected_owner = query->generated_source_file_for_member(

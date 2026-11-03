@@ -106,5 +106,27 @@ TEST(ObservabilityTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentCon
     EXPECT_EQ(telemetry::current_operation_id(), operation_id);
 }
 
+/// Verifies a multi-name capture retains selected parent and child spans while filtering unrelated volume.
+TEST(ObservabilityTelemetryTest, SpanCaptureScopeFiltersAnExactNameSet) {
+    telemetry::initialize("observability-span-filter-test");
+    telemetry::SpanCaptureScope captured{std::initializer_list<std::string_view>{"test.capture.parent",
+                                                                                   "test.capture.child"}};
+    {
+        telemetry::Span parent{"test.capture.parent"};
+        ASSERT_TRUE(parent.valid());
+        {
+            telemetry::Span child{"test.capture.child"};
+            ASSERT_TRUE(child.valid());
+        }
+        telemetry::Span ignored{"test.capture.ignored"};
+        ASSERT_TRUE(ignored.valid());
+    }
+
+    ASSERT_EQ(captured.spans().size(), 2U);
+    EXPECT_EQ(captured.spans()[0].name, "test.capture.child");
+    EXPECT_EQ(captured.spans()[1].name, "test.capture.parent");
+    EXPECT_EQ(captured.truncated_span_count(), 0U);
+}
+
 } // namespace
 } // namespace recode::observability::tests

@@ -124,6 +124,55 @@ public:
                 }
             }
         }
+        if (request.function && !request.pcode_provenance.empty()) {
+            std::map<std::uint32_t, const core::DecompilationPcodeOperationProvenance*> definitions;
+            for (const auto& operation : request.pcode_provenance)
+                if (operation.output_varnode)
+                    definitions.insert_or_assign(*operation.output_varnode, std::addressof(operation));
+            const auto is_comparison = [](std::uint32_t value) {
+                switch (static_cast<core::PcodeOpcode>(value)) {
+                case core::PcodeOpcode::int_equal:
+                case core::PcodeOpcode::int_not_equal:
+                case core::PcodeOpcode::int_sless:
+                case core::PcodeOpcode::int_sless_equal:
+                case core::PcodeOpcode::int_less:
+                case core::PcodeOpcode::int_less_equal:
+                case core::PcodeOpcode::float_equal:
+                case core::PcodeOpcode::float_not_equal:
+                case core::PcodeOpcode::float_less:
+                case core::PcodeOpcode::float_less_equal:
+                    return true;
+                default:
+                    return false;
+                }
+            };
+            for (const auto& operation : request.pcode_provenance) {
+                if (operation.opcode_value != static_cast<std::uint32_t>(core::PcodeOpcode::cbranch) ||
+                    operation.input_varnodes.size() < 2U)
+                    continue;
+                const auto instruction_key =
+                    std::pair<std::string_view, std::uint64_t>{operation.address_space, operation.address};
+                const auto instruction_key_for = [](const core::DecompilationInstructionProvenance& instruction) {
+                    return std::pair<std::string_view, std::uint64_t>{instruction.address_space, instruction.address};
+                };
+                const auto instruction = std::ranges::lower_bound(request.instruction_provenance, instruction_key,
+                                                                  std::ranges::less{}, instruction_key_for);
+                // A normalized High-Pcode CBRANCH can share one machine address with later COPYs (for example,
+                // x86 CMOV lowering). Only treat a branch-only machine instruction as a native conditional jump.
+                if (instruction == request.instruction_provenance.end() || instruction_key_for(*instruction) != instruction_key ||
+                    instruction->pcode_operations.size() != 1U ||
+                    instruction->pcode_operations.front() != operation.sequence)
+                    continue;
+                const auto definition = definitions.find(operation.input_varnodes.back());
+                if (definition == definitions.end() || !is_comparison(definition->second->opcode_value) ||
+                    definition->second->address_space != operation.address_space ||
+                    definition->second->address >= operation.address)
+                    continue;
+                // Some migrated functions retain exact P-code and instruction provenance but no decoded
+                // instruction rows. The CBRANCH condition's SSA definition still identifies the comparison address.
+                result.branch_condition_addresses.try_emplace(operation.address, definition->second->address);
+            }
+        }
 
         const auto function_node = std::ranges::find_if(request.nodes, [](const auto& node) {
             return node.element == "function";
@@ -698,23 +747,46 @@ public:
         }
         std::map<std::uint64_t, core::SourceMaterializationTextRange> fallthrough_condition_ranges;
         for (const auto& [branch_address, comparison_address] : result.branch_condition_addresses) {
-            if (!request.function || request.function_instructions.empty())
+            if (!request.function)
                 break;
-            const auto branch = std::ranges::lower_bound(
-                request.function_instructions, branch_address, std::ranges::less{},
-                [](const core::Instruction& instruction) { return instruction.key.address.offset; });
-            if (branch == request.function_instructions.end() || branch->key.address.offset != branch_address ||
-                std::next(branch) == request.function_instructions.end())
-                continue;
-            const auto& fallthrough = *std::next(branch);
-            if (fallthrough.key.address.space != branch->key.address.space ||
-                fallthrough.key.address.offset <= branch_address)
+            std::optional<std::uint64_t> fallthrough_address;
+            if (!request.function_instructions.empty()) {
+                const auto branch = std::ranges::lower_bound(
+                    request.function_instructions, branch_address, std::ranges::less{},
+                    [](const core::Instruction& instruction) { return instruction.key.address.offset; });
+                if (branch == request.function_instructions.end() || branch->key.address.offset != branch_address ||
+                    std::next(branch) == request.function_instructions.end())
+                    continue;
+                const auto& fallthrough = *std::next(branch);
+                if (fallthrough.key.address.space != branch->key.address.space ||
+                    fallthrough.key.address.offset <= branch_address)
+                    continue;
+                fallthrough_address = fallthrough.key.address.offset;
+            } else {
+                // Decompilation provenance is captured in address order and remains ordered in durable artifacts.
+                // Use it as the bounded neighbor index when a migrated function has no decoded Listing rows.
+                const auto branch_space = request.function->key.entry.space.name();
+                const auto branch_key = std::pair<std::string_view, std::uint64_t>{branch_space, branch_address};
+                const auto provenance_key = [](const core::DecompilationInstructionProvenance& instruction) {
+                    return std::pair<std::string_view, std::uint64_t>{instruction.address_space, instruction.address};
+                };
+                const auto branch = std::ranges::lower_bound(request.instruction_provenance, branch_key,
+                                                             std::ranges::less{}, provenance_key);
+                if (branch == request.instruction_provenance.end() || provenance_key(*branch) != branch_key ||
+                    std::next(branch) == request.instruction_provenance.end())
+                    continue;
+                const auto& fallthrough = *std::next(branch);
+                if (fallthrough.address_space != branch->address_space || fallthrough.address <= branch_address)
+                    continue;
+                fallthrough_address = fallthrough.address;
+            }
+            if (!fallthrough_address)
                 continue;
             std::optional<core::SourceMaterializationTextRange> fallthrough_range;
-            if (const auto exact = exact_operation_ranges.find(fallthrough.key.address.offset);
+            if (const auto exact = exact_operation_ranges.find(*fallthrough_address);
                 exact != exact_operation_ranges.end())
                 fallthrough_range = exact->second.range;
-            else if (const auto token = result.address_locations.find(fallthrough.key.address.offset);
+            else if (const auto token = result.address_locations.find(*fallthrough_address);
                      token != result.address_locations.end())
                 fallthrough_range = token->second;
             if (!fallthrough_range || fallthrough_range->first < request.statement_search_start)
@@ -737,7 +809,16 @@ public:
                                               (std::isalnum(static_cast<unsigned char>(request.source[after])) != 0 ||
                                                request.source[after] == '_');
                 if (!identifier_before && !identifier_after) {
-                    const core::SourceMaterializationTextRange condition_range{absolute, after};
+                    auto condition_range = core::SourceMaterializationTextRange{absolute, after};
+                    auto open_parenthesis = after;
+                    while (open_parenthesis < fallthrough_range->first &&
+                           std::isspace(static_cast<unsigned char>(request.source[open_parenthesis])) != 0)
+                        ++open_parenthesis;
+                    if (open_parenthesis < fallthrough_range->first && request.source[open_parenthesis] == '(') {
+                        const auto widened = widen_call_expression({absolute, open_parenthesis});
+                        if (!widened.second && widened.first.second > open_parenthesis)
+                            condition_range = widened.first;
+                    }
                     fallthrough_condition_ranges.try_emplace(branch_address, condition_range);
                     fallthrough_condition_ranges.try_emplace(comparison_address, condition_range);
                     break;

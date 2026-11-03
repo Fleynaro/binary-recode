@@ -167,17 +167,83 @@
       "id": "callee.11040.enter",
       "fingerprint": "high-pcode-callee-enter-v1",
       "phase": "before_call",
-      "objects": [],
+      "objects": [
+        {
+          "id": "callee.11040.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 49632
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
       "bindings": [],
-      "cells": []
+      "cells": [
+        {
+          "id": "callee.11040.global_memory.0.cell.0",
+          "objectId": "callee.11040.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
+        }
+      ]
     },
     {
       "id": "callee.11040.leave",
       "fingerprint": "high-pcode-callee-leave-v1",
       "phase": "after_call",
-      "objects": [],
+      "objects": [
+        {
+          "id": "callee.11040.global_memory.0",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "callee.11040.enter",
+              "objectId": "callee.11040.global_memory.0"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        }
+      ],
       "bindings": [],
-      "cells": []
+      "cells": [
+        {
+          "id": "callee.11040.global_memory.0.cell.0",
+          "objectId": "callee.11040.global_memory.0",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        }
+      ]
     },
     {
       "id": "callee.46144.enter",
@@ -319,6 +385,23 @@
         },
         {
           "id": "target.memory.2",
+          "base": {
+            "root": {
+              "kind": "module_symbol",
+              "module": "test_analyzers_integration.exe",
+              "relativeAddress": 49632
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.3",
           "base": {
             "root": {
               "kind": "module_symbol",
@@ -655,6 +738,20 @@
           "encoding": "bytes",
           "read": true,
           "write": true
+        },
+        {
+          "id": "target.memory.3.cell.0",
+          "objectId": "target.memory.3",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": true,
+          "write": true
         }
       ]
     },
@@ -704,6 +801,23 @@
               "kind": "bound_object",
               "schemaId": "target.enter",
               "objectId": "target.memory.2"
+            },
+            "steps": []
+          },
+          "extent": {
+            "kind": "fixed",
+            "bytes": 8
+          },
+          "alignment": 1,
+          "onNull": "absent"
+        },
+        {
+          "id": "target.memory.3",
+          "base": {
+            "root": {
+              "kind": "bound_object",
+              "schemaId": "target.enter",
+              "objectId": "target.memory.3"
             },
             "steps": []
           },
@@ -972,6 +1086,20 @@
         {
           "id": "target.memory.2.cell.0",
           "objectId": "target.memory.2",
+          "offset": 0,
+          "elementWidth": 8,
+          "stride": 8,
+          "repeat": {
+            "kind": "fixed",
+            "count": 1
+          },
+          "encoding": "bytes",
+          "read": false,
+          "write": true
+        },
+        {
+          "id": "target.memory.3.cell.0",
+          "objectId": "target.memory.3",
           "offset": 0,
           "elementWidth": 8,
           "stride": 8,

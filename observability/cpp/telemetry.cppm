@@ -124,6 +124,10 @@ public:
     /// @param name_filter Optional exact span name to capture; empty captures all spans up to the fixed limit.
     explicit SpanCaptureScope(std::string_view name_filter = {});
 
+    /// Installs a capture that retains spans matching one of the exact names.
+    /// @param name_filters Exact span names to capture; an empty set captures all spans up to the fixed limit.
+    explicit SpanCaptureScope(std::initializer_list<std::string_view> name_filters);
+
     /// Restores the previous capture without changing records already observed.
     ~SpanCaptureScope();
 
@@ -806,8 +810,8 @@ struct DiagnosticCaptureBuffer final {
 
 /// Owns bounded span records captured for one test operation across propagated worker contexts.
 struct SpanCaptureBuffer final {
-    /// Optional exact span name retained by this scope; empty accepts every span.
-    const std::string name_filter;
+    /// Exact span names retained by this scope; empty accepts every span.
+    const std::vector<std::string> name_filters;
     /// Protects records when nested or parallel work completes spans concurrently.
     mutable std::mutex mutex;
     /// Completed spans retained before the fixed cap is reached.
@@ -815,9 +819,23 @@ struct SpanCaptureBuffer final {
     /// Records omitted after reaching the global cap or after an allocation failure.
     std::size_t truncated_span_count{};
 
-    /// Initializes an optional filter before the capture is shared with propagated worker contexts.
+    /// Initializes one optional exact-name filter before sharing the capture with propagated contexts.
     /// @param filter Exact span name to retain, or empty for the ordinary all-span capture.
-    explicit SpanCaptureBuffer(std::string filter = {}) : name_filter(std::move(filter)) {}
+    explicit SpanCaptureBuffer(std::string filter = {})
+        : name_filters(filter.empty() ? std::vector<std::string>{}
+                                      : std::vector<std::string>{std::move(filter)}) {}
+
+    /// Initializes a bounded exact-name filter set before sharing the capture with propagated contexts.
+    /// @param filters Exact span names to retain; an empty set accepts every span.
+    explicit SpanCaptureBuffer(std::initializer_list<std::string_view> filters)
+        : name_filters([&filters] {
+              std::vector<std::string> selected;
+              selected.reserve(filters.size());
+              for (const auto filter : filters)
+                  if (!filter.empty() && std::ranges::find(selected, filter) == selected.end())
+                      selected.emplace_back(filter);
+              return selected;
+          }()) {}
 
     /// Appends one completed span while enforcing the test-only capture cap.
     /// @param name Stable instrumentation span name.
@@ -827,7 +845,8 @@ struct SpanCaptureBuffer final {
     /// @param attributes Bounded attributes retained for deterministic assertions.
     void capture_span(std::string_view name, std::string_view operation_id, std::string_view outcome, double duration_ms,
                       std::span<const Field> attributes) noexcept {
-        if (!name_filter.empty() && name != name_filter)
+        if (!name_filters.empty() &&
+            std::ranges::none_of(name_filters, [name](const auto& filter) { return name == filter; }))
             return;
         constexpr std::size_t maximum_captured_spans = 4096U;
         const std::scoped_lock lock(mutex);
@@ -1319,6 +1338,7 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
     if (!span.capture_enabled || active_span_capture_state == nullptr)
         return;
     if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.search.") ||
+          field.key.starts_with("recode.source.") ||
           field.key.starts_with("recode.storage.") ||
           field.key.starts_with("recode.event_store.") ||
           field.key.starts_with("recode.listing.") || field.key.starts_with("recode.projection.") ||
@@ -1592,6 +1612,13 @@ void DiagnosticCaptureScope::capture_span_event(std::string_view name, std::span
 SpanCaptureScope::SpanCaptureScope(std::string_view name_filter) {
     previous_state_ = active_span_capture_state;
     state_ = std::make_shared<SpanCaptureBuffer>(std::string{name_filter.substr(0U, 128U)});
+    active_span_capture_state = state_;
+}
+
+/// Installs an exact-name set so high-volume child spans cannot evict a later parent span from the test buffer.
+SpanCaptureScope::SpanCaptureScope(std::initializer_list<std::string_view> name_filters) {
+    previous_state_ = active_span_capture_state;
+    state_ = std::make_shared<SpanCaptureBuffer>(name_filters);
     active_span_capture_state = state_;
 }
 

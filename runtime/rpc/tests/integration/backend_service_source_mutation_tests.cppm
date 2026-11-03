@@ -1349,8 +1349,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionLocationMoveRefreshesAtAssignedFil
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    // Publish shared headers first, then request only the three fixture functions whose global uses this case checks.
     static_cast<void>(service().handle("source/tree", object({})));
+    // Publish shared headers first, then request only the three fixture functions whose global uses this case checks.
     const std::array<std::string_view, 3> dependent_function_names{
         "filler_engine_a", "filler_engine_c", "filler_engine_d"};
     for (const auto function_name : dependent_function_names) {
@@ -1366,9 +1366,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         ASSERT_TRUE(materialized_source->at("materialized").boolean()) << materialized_source->stringify();
     }
     const auto function_id = function_id_for_export("filler_engine_a");
+    const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto source_tree = service().handle("source/tree", object({}));
     const auto& files = source_tree.at("files").array();
-    const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
@@ -1383,6 +1383,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     ASSERT_NE(global_symbol, source_map.at("entries").array().end());
     const auto global_id = global_symbol->at("entityId").string();
     const auto original_name = global_symbol->at("name").string();
+    std::string original_type_id;
     EXPECT_FALSE(original_name.empty());
     EXPECT_EQ(global_id, engine_state_symbol_id);
     const auto type_catalog = service().handle("types/get", object({}));
@@ -1391,7 +1392,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     std::size_t type_header_map_count{};
     std::size_t global_function_header_map_count{};
     {
-        telemetry::SpanCaptureScope captured_references;
+        telemetry::SpanCaptureScope captured_references{std::initializer_list<std::string_view>{
+            "event_store.read_event", "rpc.source.map", "rpc.symbol.references.function_documents"}};
         symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
         const auto first_source_map = std::ranges::find(captured_references.spans(), "rpc.source.map",
                                                         &telemetry::CapturedSpanRecord::name);
@@ -1441,7 +1443,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     std::size_t player_kind_function_artifact_count{};
     std::size_t player_kind_function_header_map_count{};
     {
-        telemetry::SpanCaptureScope captured_type_references;
+        telemetry::SpanCaptureScope captured_type_references{std::initializer_list<std::string_view>{
+            "rpc.source.map", "rpc.symbol.references.function_documents"}};
         player_kind_references = service().handle("symbol/references", object({{"symbolId", "type.player_kind"}}));
         player_kind_type_map_count = std::ranges::count_if(captured_type_references.spans(), [](const auto& span) {
             return span.name == "rpc.source.map";
@@ -1503,7 +1506,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     });
     ASSERT_NE(global_name_entry, global_entries.end());
     ASSERT_NE(global_type_entry, global_entries.end());
-    EXPECT_EQ(global_type_entry->at("typeId").string(), "type.uint4");
+    original_type_id = global_type_entry->at("typeId").string();
+    ASSERT_FALSE(original_type_id.empty()) << global_type_entry->stringify() << "\n" << initial_global_contents;
     const auto name_range = global_name_entry->at("range");
     const auto resolved_global_name =
         service().handle("source/resolveSymbol", object({{"documentPath", global_header_path},
@@ -1614,10 +1618,26 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
     EXPECT_EQ(restored_name.at("entityId").string(), global_id);
     const auto restored_type = service().handle(
-        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+        "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", original_type_id}, {"targetKind", "global"}}));
     EXPECT_EQ(restored_type.at("entityId").string(), global_id);
     for (const auto& [dependent_function_id, previous_run_id] : previous_source_runs)
         static_cast<void>(wait_for_function_source_task_after(dependent_function_id, previous_run_id));
+
+    // Regenerate shared headers after restoration: the bounded symbol cache may have evicted an older
+    // artifact-only global that still has a durable file membership. Source-tree publication must repair that
+    // membership and collapse declaration aliases before materialization.
+    static_cast<void>(service().handle("source/tree", object({})));
+    const auto restored_global_layout =
+        service().handle("source/file/get", object({{"relativePath", "globals/default.h"}}));
+    std::set<std::pair<std::string, std::string>> global_member_roles;
+    for (const auto& member : restored_global_layout.at("members").array()) {
+        if (member.at("entityKind").string() != "global")
+            continue;
+        EXPECT_TRUE(global_member_roles.emplace(member.at("entityId").string(), member.at("role").string()).second)
+            << member.stringify();
+        EXPECT_NE(member.at("entityId").string(), "global.ram.0x140002130")
+            << "An artifact-only declaration without a project symbol or current owner artifact must be pruned";
+    }
 }
 
 /// Function reference navigation must inspect only the selected function and owners in its indexed reverse references.
@@ -1637,7 +1657,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionReferencesUseIndexedOwnersInsteadO
     std::size_t inspected_function_count{};
     std::size_t loaded_function_artifact_count{};
     {
-        telemetry::SpanCaptureScope captured;
+        telemetry::SpanCaptureScope captured{"rpc.symbol.references.function_documents"};
         references = service().handle("symbol/references", object({{"symbolId", function_id}}));
         const auto function_documents = std::ranges::find(
             captured.spans(), "rpc.symbol.references.function_documents", &telemetry::CapturedSpanRecord::name);

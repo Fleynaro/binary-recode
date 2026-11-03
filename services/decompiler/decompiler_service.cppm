@@ -1611,21 +1611,6 @@ public:
         const std::vector<core::Instruction>* instructions = std::addressof(cached_root_instructions);
         const FunctionInstructionStartLookup root_instruction_starts{root_.instruction_starts};
         std::set<core::Address> queried_targets;
-        const bool debug_memset_root = root_.key.entry.offset == 0x140005C80U;
-        if (debug_memset_root) {
-            std::clog << "provider-root instructions=" << cached_root_instructions.size()
-                      << " starts=" << root_.instruction_starts.size() << std::endl;
-            for (const auto& candidate : cached_root_instructions) {
-                if (candidate.key.address.offset == 0x140005D6CU || candidate.key.address.offset == 0x140005F40U) {
-                    std::clog << "provider-transfer address=" << core::format_address(candidate.key.address)
-                              << " mnemonic=" << candidate.mnemonic
-                              << " kind=" << static_cast<unsigned>(candidate.flow.kind)
-                              << " target="
-                              << (candidate.flow.target ? core::format_address(*candidate.flow.target) : "none")
-                              << std::endl;
-                }
-            }
-        }
         if (pcode_ &&
             (cached_root_instructions.empty() ||
              (root_.analysis_status == "migrated" && root_.instruction_starts.empty()))) {
@@ -1679,10 +1664,6 @@ public:
                     continue;
                 }
                 auto child = query_->function_at(target);
-                if (debug_memset_root && target.offset == 0x140005C60U) {
-                    std::clog << "provider-child found=" << static_cast<unsigned>(!!child)
-                              << " range_count=" << (child ? child->body.ranges().size() : 0U) << std::endl;
-                }
                 if (!child) {
                     child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
@@ -1742,8 +1723,6 @@ public:
                         return candidate.flow.kind == core::FlowKind::indirect_branch;
                     });
                 if (child_has_indirect_dispatch) {
-                    if (debug_memset_root && target.offset == 0x140005C60U)
-                        std::clog << "provider-child rejected indirect dispatcher" << std::endl;
                     indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
                     continue;
                 }
@@ -1753,9 +1732,6 @@ public:
                     duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
                 else
                     child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
-                if (debug_memset_root && target.offset == 0x140005C60U)
-                    std::clog << "provider-child accepted=" << static_cast<unsigned>(inserted)
-                              << " instructions=" << (**child_instructions).size() << std::endl;
             }
         }
         std::vector<recode::decompiler::FunctionDescription> result;
@@ -1788,8 +1764,6 @@ public:
                 description.instruction_starts.push_back(start);
             result.push_back(std::move(description));
         }
-        if (debug_memset_root)
-            std::clog << "provider-root accepted-children=" << result.size() << std::endl;
         return result;
     }
 

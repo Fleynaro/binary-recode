@@ -59,6 +59,7 @@ protected:
             return;
         }
         project_roots_.push_back(project_root_);
+        fixture_project_root_count_ = 0U;
         if (!std::filesystem::is_regular_file(fixture_path_) || !std::filesystem::is_regular_file(snapshot_fixture_path_)) {
             setup_error_ = "A real RPC fixture is missing: compact='" + fixture_path_.string() + "', snapshot='" +
                            snapshot_fixture_path_.string() + "'";
@@ -168,6 +169,16 @@ protected:
                 if (closed.at("state").string() != "closed")
                     throw std::runtime_error("project/close did not close the current fixture");
             }
+            // Fixture binaries have different address inventories. Reusing the same event-store root carries
+            // generated-source memberships and queued artifacts from the previous image into the next one.
+            project_root_ = std::filesystem::temp_directory_path() /
+                            ("rrpc-" + suite_token_ + "-fixture-" + std::to_string(++fixture_project_root_count_));
+            std::error_code root_error;
+            std::filesystem::create_directories(project_root_, root_error);
+            if (root_error)
+                throw std::runtime_error("Unable to create a clean project root for the selected fixture: " +
+                                         root_error.message());
+            project_roots_.push_back(project_root_);
             fixture_path_ = desired_fixture;
             // Analysis state belongs to the selected input image, so fixture changes must invalidate the suite cache.
             analyzed_ = false;
@@ -1124,5 +1135,7 @@ protected:
     inline static std::set<std::string> analyzed_snapshot_function_names_;
     /// Number of project reopen operations recorded by the fixture.
     inline static std::uint32_t reopen_count_{};
+    /// Number of distinct roots allocated when switching between binary fixtures.
+    inline static std::size_t fixture_project_root_count_{};
 };
 } // namespace recode::runtime::rpc::tests

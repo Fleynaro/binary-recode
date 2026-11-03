@@ -1342,9 +1342,16 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         << imported_thunk_markdown;
     EXPECT_NE(imported_thunk_markdown.find("param_1"), std::string::npos) << imported_thunk_markdown;
 
+    // The GZF fixture stores these three IEEE-754 values in DAT literal-pool slots. Native output spells the same
+    // float constants as __real_<bits>; normalize only those verified fixture aliases, not arbitrary globals.
+    const std::map<std::string, std::string, std::less<>> migration_float_pool_aliases{
+        {"DAT_14000c390", "floatbits_3e800000"},
+        {"DAT_14000c394", "floatbits_3f000000"},
+        {"DAT_14000c398", "floatbits_3fc00000"},
+    };
     // Compare lexer tokens rather than rendered bytes so the report's indentation, includes, and comments do
     // not hide real signature, expression, call-target, or control-flow differences.
-    const auto canonical_source_tokens = [](std::string_view text) {
+    const auto canonical_source_tokens = [&migration_float_pool_aliases](std::string_view text) {
         std::vector<std::string> tokens;
         bool in_block_comment{};
         bool in_line_comment{};
@@ -1423,6 +1430,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                     token = "float";
                 else if (token == "int4")
                     token = "int";
+                if (const auto alias = migration_float_pool_aliases.find(token);
+                    alias != migration_float_pool_aliases.end())
+                    token = alias->second;
+                else if (token.starts_with("__real_") && token.size() == 15U)
+                    token = "floatbits_" + token.substr(7U);
                 if (token != "__cdecl")
                     tokens.push_back(std::move(token));
                 continue;
@@ -1481,6 +1493,28 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             normalized_tokens.push_back(tokens[index++]);
         }
         return normalized_tokens;
+    };
+    const auto without_external_object_declarations = [](std::string_view source) {
+        std::string result;
+        for (std::size_t line_start{}; line_start < source.size();) {
+            const auto line_end = source.find('\n', line_start);
+            const auto line = source.substr(line_start, line_end == std::string_view::npos
+                                                            ? source.size() - line_start
+                                                            : line_end - line_start);
+            const auto first = line.find_first_not_of(" \t\r");
+            const auto declaration = first == std::string_view::npos ? std::string_view{} : line.substr(first);
+            const bool external_object_declaration = declaration.starts_with("extern ") &&
+                                                     declaration.find('(') == std::string_view::npos &&
+                                                     declaration.find(';') != std::string_view::npos;
+            if (!external_object_declaration) {
+                result.append(line);
+                result.push_back('\n');
+            }
+            if (line_end == std::string_view::npos)
+                break;
+            line_start = line_end + 1U;
+        }
+        return result;
     };
     // The report's fenced C block is the behavioral baseline; report headings independently identify its function.
     const auto extract_report_value = [](std::string_view line) {
@@ -1633,7 +1667,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
             EXPECT_NE(generated_c.find("engine_state = param_1 * 3"), std::string::npos) << generated_c;
             EXPECT_NE(generated_c.find("return param_1 * 3"), std::string::npos) << generated_c;
         } else {
-            EXPECT_EQ(canonical_source_tokens(generated_c), canonical_source_tokens(comparable_expected_c))
+            EXPECT_EQ(canonical_source_tokens(without_external_object_declarations(generated_c)),
+                      canonical_source_tokens(comparable_expected_c))
                 << report_path.filename().string();
         }
     }

@@ -158,7 +158,8 @@ struct SourceMaterializationFunctionMarkupRequest final {
     std::span<const Instruction> function_instructions;
     /// Ordered node text and address provenance; view lifetime must cover this call only.
     std::span<const SourceMaterializationFunctionMarkupText> nodes;
-    /// Exact native instruction provenance for source-to-address navigation.
+    /// Exact native instruction provenance for source-to-address navigation, ordered by address space and offset.
+    /// This stable order lets source mapping find a branch's fall-through instruction without loading Listing rows.
     std::span<const DecompilationInstructionProvenance> instruction_provenance;
     /// Debugger statement/coverage anchors for instructions without precise Clang markup.
     std::span<const DecompilationDebugInstructionMapping> debug_instruction_mappings;
